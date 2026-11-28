@@ -116,6 +116,25 @@ enum MachineUpdateRetainedSetupHealthEvidence {
             throw MachineUpdateRoleChallengeError.invalidSignature
         }
     }
+    /// V1 is the activation stage. The later stages require their own live custody and cannot enter this client.
+    static func activationChallenge(nonce: Data, expected: Requirement) throws -> Data {
+        try requireActivation(expected)
+        return try Challenge(nonce: nonce, requirement: expected).encoded
+    }
+
+    static func verifyActivationReply(request: Data, response: Data, expected: Requirement) throws {
+        try requireActivation(expected)
+        let challenge = try Challenge.decode(request)
+        guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
+        try authenticateReply(response, challenge: challenge)
+    }
+
+    private static func requireActivation(_ requirement: Requirement) throws {
+        guard requirement.completionBoundaryDigest == nil, requirement.promotionDigest == nil else {
+            throw MachineUpdateRoleChallengeError.changedScope
+        }
+    }
+
     static func decodeRequestedRequirement(_ bytes: Data) throws -> Requirement { try Challenge.decode(bytes).requirement }
     static func verifyTransportReply(request: Data, response: Data, expected: Requirement,
         boundTo root: Data) throws {
