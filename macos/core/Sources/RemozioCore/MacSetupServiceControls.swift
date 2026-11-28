@@ -120,14 +120,18 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
                 == AdministrativeSetupConfiguration.executablePath else { throw SetupRegistrationError.wrongRelease }
         try validateManifest(bundle)
         try placement.validate()
+        var registrationAttempted = false
         if registering {
-            switch service.status {
-            case .notRegistered: try service.register()
+            switch MacSetupServiceStatus.state(service.status, manifestVerified: true) {
+            case .notRegistered:
+                try service.register()
+                registrationAttempted = true
             case .enabled, .requiresApproval: break
             default: throw SetupRegistrationError.unavailable
             }
         }
-        let result = Self.state(service.status)
+        let result = MacSetupServiceStatus.state(service.status, manifestVerified: true,
+            registrationAttempted: registrationAttempted)
         try placement.validate()
         _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
         let current = try SignedReleaseInspection.inspect(bundle, teamID: identity.team, appIdentifier: "dev.sebastiano.remozio.macos")
@@ -166,12 +170,16 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
         guard let actual = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
               NSDictionary(dictionary: expected).isEqual(to: actual) else { throw SetupRegistrationError.wrongRelease }
     }
-    private static func state(_ value: SMAppService.Status) -> MacSetupServiceState {
+}
+
+enum MacSetupServiceStatus {
+    static func state(_ value: SMAppService.Status, manifestVerified: Bool,
+        registrationAttempted: Bool = false) -> MacSetupServiceState {
         switch value {
         case .notRegistered: .notRegistered
         case .requiresApproval: .requiresApproval
         case .enabled: .enabled
-        case .notFound: .notFound
+        case .notFound: manifestVerified && !registrationAttempted ? .notRegistered : .notFound
         @unknown default: .unavailable
         }
     }
