@@ -5702,32 +5702,24 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func rewriteInventoryFromSeparateConnection(_ inventory: InstallationInventory, fixture: RetainedSelectionFixture) throws {
-        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
-        try fixture.fixture.machine.close()
-        try fixture.fixture.files.sql("UPDATE installation_inventory_v1 SET revision=X'\(hex(inventory.revision))',record=X'\(hex(inventory.canonicalBytes))' WHERE id=1")
-        try fixture.fixture.files.reopen()
-    }
-
     func testRetainedInventoryCASRejectsARevisionChangedByASeparateConnection() throws {
         try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
-            let original = before.runtime.setup.source.actual.inventory
-            var revision = Data(repeating: 0x27, count: 16)
-            if revision == original.revision { revision[0] = 0x28 }
-            let changed = try InstallationInventory(macID: original.macID, installationID: original.installationID,
-                revision: revision, bundlePath: original.bundlePath, releaseDigest: original.releaseDigest,
-                accounts: original.accounts, services: original.services, formatVersion: original.formatVersion)
-            try rewriteInventoryFromSeparateConnection(changed, fixture: f)
-            let machine = f.fixture.machine, candidate = f.fixture.candidate
-            let fresh = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
-            XCTAssertEqual(fresh.runtime.setup.source.actual.inventory, changed)
-            for stale in [before, fresh] {
-                XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: stale, inputs: inputs,
-                    candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Stale inventory CAS") }) {
-                        XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
-                    }
-            }
-            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: fresh)
+            let files = f.fixture.files, candidate = f.fixture.candidate
+            try files.reopen()
+            let committed = try files.store.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            try committed.requireInventoryEnrollment(plan, from: before)
+            try files.reopen()
+            let machine = files.store
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: committed)
+            var writes = 0
+            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Stale inventory CAS") }) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                }
+            XCTAssertEqual(writes, 0)
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: committed)
         }
     }
 
@@ -5743,16 +5735,19 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let changed = try InstallationInventory(macID: inventory.macID, installationID: inventory.installationID,
                 revision: inventory.revision, bundlePath: inventory.bundlePath, releaseDigest: inventory.releaseDigest,
                 accounts: inventory.accounts, services: inventory.services + [extra], formatVersion: inventory.formatVersion)
-            try rewriteInventoryFromSeparateConnection(changed, fixture: f)
+            try injectReaderInventory(changed, files: f.fixture.files)
             let machine = f.fixture.machine
-            let fresh = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
-            XCTAssertEqual(fresh.runtime.setup.account?.inInventory, true)
-            XCTAssertEqual(fresh.runtime.setup.source.actual.inventory, changed)
-            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: fresh, inputs: inputs,
+            var writes = 0
+            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+            XCTAssertThrowsError(try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: enrolled, inputs: inputs,
                 candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Foreign inventory delta") }) {
-                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                    XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
                 }
-            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: fresh)
+            XCTAssertEqual(writes, 0)
+            XCTAssertEqual(try machine.inventory(), changed)
         }
     }
 

@@ -6158,6 +6158,7 @@ public final class PreparationIntentStore {
     }
 
     /// Each step proves one complete enrollment. Pending plans outside the added accounts do not participate.
+    /// The revision is an opaque compare-and-swap token. Each enrollment requires a token different from its predecessor.
     static func requireRetainedInventoryChain(_ inventory: InstallationInventory, from archived: InstallationInventory,
         loadStep: (InstallationAccount) throws -> (before: InstallationInventory, after: InstallationInventory)) throws {
         if inventory == archived { return }
