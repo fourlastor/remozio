@@ -6,6 +6,7 @@ import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionKeyCreation
 import dev.sebastiano.remozio.android.requests.RequestElapsedClock
 import dev.sebastiano.remozio.android.requests.commandInspectionCapabilities
+import dev.remozio.phone.transport.ApprovalCarrierRoute
 import dev.sebastiano.remozio.android.transport.AndroidTransportKeyCreation
 import dev.sebastiano.remozio.android.transport.AndroidTransportLeaves
 import dev.sebastiano.remozio.android.transport.TRANSPORT_LEAF_LIFETIME_DAYS
@@ -15,15 +16,40 @@ import dev.sebastiano.remozio.android.transport.androidPairingRoutes
 import dev.remozio.phone.enrollment.*
 import dev.remozio.pairing.PairingSetupChannel
 import dev.remozio.protocol.*
+import java.io.IOException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.map
 import dev.remozio.phone.transport.authenticatePairingRoutes
 import dev.remozio.phone.transport.authenticatePairingV2Routes
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal enum class PairingConnectStage {
+    INVITATION,
+    LOCAL_ENROLLMENT,
+    TRANSPORT_KEY,
+    DECISION_KEY,
+    BIOMETRIC_KEY,
+    PROPOSAL,
+    DISCOVERY,
+    TCP_CONNECT,
+    CHANNEL_AUTHENTICATION,
+    TRANSCRIPT,
+    VALIDATION,
+}
+
+/** Give the route selector's timeout the same cleanup path as other connection failures. */
+internal suspend fun <T> awaitPairingRoute(open: suspend () -> T): T = try {
+    open()
+} catch (_: TimeoutCancellationException) {
+    currentCoroutineContext().ensureActive()
+    throw IOException("Pairing route timed out")
+}
 
 /** One explicit setup owner. No network input can select a retained record or activate it without its Root receipt. */
 internal class AndroidPairingAttempt(
@@ -42,6 +68,8 @@ internal class AndroidPairingAttempt(
     private val scope = CoroutineScope(job + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val operations = Mutex()
+    private val stage = AtomicReference(PairingConnectStage.INVITATION)
+    val connectStage: PairingConnectStage get() = stage.get()
     private val ownedKeys = mutableListOf<EnrollmentKeyReference>()
     private var identity: CreatedTransportIdentity? = null
     private var channel: PairingSetupChannel? = null
@@ -81,6 +109,7 @@ internal class AndroidPairingAttempt(
     ): PairingTranscript = operation {
         check(invitation == null)
         require(recoveryRecordID == null || rePair != null)
+        stage.set(PairingConnectStage.LOCAL_ENROLLMENT)
         val keyIDs = EnrollmentKeyRole.entries.map { CborValue.Bytes(randomID()) }
         if (rePair == null) {
             val snapshot = store.setupSnapshot()
@@ -104,6 +133,7 @@ internal class AndroidPairingAttempt(
         // Provider calls cannot be interrupted safely. Each returned key belongs to the chosen attempt.
         withContext(NonCancellable + Dispatchers.IO) {
             active()
+            stage.set(PairingConnectStage.TRANSPORT_KEY)
             val now = Instant.now()
             val transportID = keyIDs[EnrollmentKeyRole.TRANSPORT.ordinal].copyBytes()
             val made = createTransportKey(now, transportID)
@@ -112,15 +142,18 @@ internal class AndroidPairingAttempt(
             transportKey = transport
             ownedKeys.add(transport)
             active()
+            stage.set(PairingConnectStage.DECISION_KEY)
             val decision = AndroidDecisionKeyCreation.createForEnrollment(application(), keyIDs[EnrollmentKeyRole.DECISION.ordinal].copyBytes())
             decisionKey = decision
             ownedKeys.add(decision)
             active()
+            stage.set(PairingConnectStage.BIOMETRIC_KEY)
             val bio = AndroidBiometricKeyCreation.createForEnrollment(application(), keyIDs[EnrollmentKeyRole.BIOMETRIC.ordinal].copyBytes())
             biometricKey = bio
             ownedKeys.add(bio)
         }
         active()
+        stage.set(PairingConnectStage.PROPOSAL)
         val offer = ChannelOffer(ChannelRole.PHONE,
             ChannelScope(selected.macID.copyBytes(), selected.accountID.copyBytes(), phoneID, epoch), randomBytes(32),
             setOf(1uL), commandInspectionCapabilities(), emptySet())
@@ -128,12 +161,23 @@ internal class AndroidPairingAttempt(
         val proposal = PairingPhoneProposal(offer, claim(checkNotNull(transportKey)), claim(checkNotNull(decisionKey)),
             claim(checkNotNull(biometricKey)), rePair?.predecessor)
         active()
-        val routes = androidPairingRoutes(application(), selected, v2)
         val keys = arrayOf<javax.net.ssl.KeyManager>(checkNotNull(identity).identity.keyManager)
         val timeout = LocalNetworkSettings(application()).timeoutSeconds() * 1000L
-        val opened = if (v2 == null) authenticatePairingRoutes(scope, routes, keys, selected, proposal, timeout)
+        stage.set(PairingConnectStage.DISCOVERY)
+        val routes = androidPairingRoutes(application(), selected, v2).map { route ->
+            ApprovalCarrierRoute { parent ->
+                stage.compareAndSet(PairingConnectStage.DISCOVERY, PairingConnectStage.TCP_CONNECT)
+                route.open(parent).also {
+                    stage.compareAndSet(PairingConnectStage.TCP_CONNECT, PairingConnectStage.CHANNEL_AUTHENTICATION)
+                }
+            }
+        }
+        val opened = awaitPairingRoute {
+            if (v2 == null) authenticatePairingRoutes(scope, routes, keys, selected, proposal, timeout)
             else authenticatePairingV2Routes(scope, routes, keys, v2, proposal, timeout, AndroidInvitationExporter,
                 offerDecisionProof = offerDecisionProof)
+        }
+        stage.set(PairingConnectStage.TRANSCRIPT)
         channel = opened; active()
         val prepareProposal: suspend () -> Unit = {
             rePairRecordID?.let { store.prepareRePairProposal(it, RePairProposalMaterial(proposal, ownedKeys)) }
@@ -141,6 +185,7 @@ internal class AndroidPairingAttempt(
         val transcript = if (v2 == null) opened.awaitTranscript(prepareProposal)
             else opened.awaitTranscriptV2(v2, prepareProposal)
         active()
+        stage.set(PairingConnectStage.VALIDATION)
         selected.validateMacClaims(transcript)
         proposal.validate(transcript)
         val receivedAt = RequestElapsedClock.now()

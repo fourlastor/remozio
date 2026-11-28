@@ -1,8 +1,13 @@
 package dev.sebastiano.remozio.android.enrollment
 
 import java.io.IOException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -24,6 +29,21 @@ class PairingConnectionFailureTest {
         val incomplete = connecting.connectionFailed(refusal, isRePair = true, cleanupSucceeded = false)
         assertEquals(PairingPhase.FAILED, incomplete.phase)
         assertTrue(incomplete.mayHaveSavedSetup)
+    }
+
+    @Test fun routeDeadlineUsesOrdinaryConnectionFailure() = runTest {
+        val failure = assertFailsWith<IOException> {
+            awaitPairingRoute { withTimeout(1) { awaitCancellation() } }
+        }
+        val state = connecting.connectionFailed(failure, isRePair = false, cleanupSucceeded = true)
+        assertEquals(PairingPhase.FAILED, state.phase)
+        assertFalse(state.mayHaveSavedSetup)
+    }
+
+    @Test fun callerDeadlineStillCancelsTheAttempt() = runTest {
+        assertFailsWith<TimeoutCancellationException> {
+            withTimeout(1) { awaitPairingRoute { awaitCancellation() } }
+        }
     }
 
     @Test fun pendingAndExpiredRePairKeepTheirOwnStates() {

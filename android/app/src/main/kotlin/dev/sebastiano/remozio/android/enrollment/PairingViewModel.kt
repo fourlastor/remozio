@@ -1,6 +1,8 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import android.content.pm.ApplicationInfo
 import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import dev.sebastiano.remozio.android.RemozioApplication
@@ -119,6 +121,9 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
+                if ((app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    Log.w("RemozioPairing", "Connection failed at ${owner.connectStage.name}")
+                }
                 val result = app.retirePairing(owner).await()
                 if (attempt === owner) {
                     if (result.isSuccess) attempt = null
