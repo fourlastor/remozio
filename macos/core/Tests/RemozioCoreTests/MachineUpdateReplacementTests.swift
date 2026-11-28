@@ -5735,19 +5735,23 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let changed = try InstallationInventory(macID: inventory.macID, installationID: inventory.installationID,
                 revision: inventory.revision, bundlePath: inventory.bundlePath, releaseDigest: inventory.releaseDigest,
                 accounts: inventory.accounts, services: inventory.services + [extra], formatVersion: inventory.formatVersion)
-            try injectReaderInventory(changed, files: f.fixture.files)
-            let machine = f.fixture.machine
-            var writes = 0
-            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
-            XCTAssertThrowsError(try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
+            let files = f.fixture.files
+            try injectReaderInventory(changed, files: files)
+            XCTAssertThrowsError(try files.store.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
                 XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
             }
+            // A corrupt frame retires the connection. Exercise the writer on a fresh connection.
+            try files.reopen()
+            let machine = files.store
+            var writes = 0
+            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
             XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: enrolled, inputs: inputs,
                 candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Foreign inventory delta") }) {
                     XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
                 }
             XCTAssertEqual(writes, 0)
-            XCTAssertEqual(try machine.inventory(), changed)
+            try files.reopen()
+            XCTAssertEqual(try files.store.inventory(), changed)
         }
     }
 
