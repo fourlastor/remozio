@@ -87,7 +87,7 @@ struct RuntimeRetainedSetupActivationPlan: CustomStringConvertible, CustomDebugS
         try .init(retaining: self, account: account, initialization: initialization, inventory: inventory, clients: clients)
     }
     /// Adds proposed declarations only. No store write or job registration occurs here.
-    func enrolledInventory(_ inventory: InstallationInventory) throws -> InstallationInventory {
+    func enrolledInventory(_ inventory: InstallationInventory, revision: Data? = nil) throws -> InstallationInventory {
         let services = reference.services
         guard inventory.macID == services.macID, inventory.installationID == services.installationID,
               inventory.releaseDigest == retainedSetupBinding.installedReleaseDigest, inventory.bundlePath == bundlePath else {
@@ -109,7 +109,7 @@ struct RuntimeRetainedSetupActivationPlan: CustomStringConvertible, CustomDebugS
                 declarations.append(job.declaration)
             }
         }
-        return try .init(macID: inventory.macID, installationID: inventory.installationID, revision: inventory.revision,
+        return try .init(macID: inventory.macID, installationID: inventory.installationID, revision: revision ?? inventory.revision,
             bundlePath: inventory.bundlePath, releaseDigest: inventory.releaseDigest,
             accounts: inventory.accounts.contains(account) ? inventory.accounts : inventory.accounts + [account],
             services: declarations, formatVersion: inventory.formatVersion)
