@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioCore
 
 @main
@@ -11,19 +12,29 @@ struct SetupMain {
               ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
             fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
         }
+        let packageOperation = PackageBootstrap.Operation(rawValue: CommandLine.arguments[1])
         // Exit 77 refuses a caller outside the Root account.
-        guard getuid() == 0, geteuid() == 0 else { fail("Setup startup requires the Root account.", code: EX_NOPERM) }
+        guard getuid() == 0, geteuid() == 0 else {
+            if let packageOperation { reportPackageFailure(packageOperation, stage: .callerIdentity) }
+            fail("Setup startup requires the Root account.", code: EX_NOPERM)
+        }
         // Exit 78 reports configuration or startup failure.
-        if ["--prepare-package", "--inspect-package", "--ensure-app-entry"].contains(CommandLine.arguments[1]) {
+        if let packageOperation {
+            let profile: PackageBootstrapProfile
+            do { profile = try PackageBootstrapProfile(argument: CommandLine.arguments[2]) }
+            catch {
+                reportPackageFailure(packageOperation, stage: .profileArgument)
+                failPackage()
+            }
+            func report(_ stage: PackageBootstrap.FailureStage) { reportPackageFailure(packageOperation, stage: stage) }
             do {
-                let profile = try PackageBootstrapProfile(argument: CommandLine.arguments[2])
-                switch CommandLine.arguments[1] {
-                case "--prepare-package": try PackageBootstrap.preparePayload(profile)
-                case "--inspect-package": print(try PackageBootstrap.inspectInstalled(profile).rawValue)
-                default: try PackageBootstrap.ensureApplicationEntry(profile)
+                switch packageOperation {
+                case .prepare: try PackageBootstrap.preparePayload(profile, onFailure: report)
+                case .inspect: print(try PackageBootstrap.inspectInstalled(profile, onFailure: report).rawValue)
+                case .ensureEntry: try PackageBootstrap.ensureApplicationEntry(profile, onFailure: report)
                 }
                 return
-            } catch { fail("Package preparation refused or failed. Existing code and setup state were not replaced.", code: EX_CONFIG) }
+            } catch { failPackage() }
         }
         if CommandLine.arguments[1] == "--disable-pairing-v2" {
             do {
@@ -74,6 +85,18 @@ struct SetupMain {
             throw failure
         }
     }
+    private static let packageLog = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller", category: "package-bootstrap")
+
+    private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage) {
+        let message = operation.failureMessage(stage: stage)
+        packageLog.error("\(message, privacy: .public)")
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+    }
+
+    private static func failPackage() -> Never {
+        fail("Package preparation refused or failed. Existing code and setup state were not replaced.", code: EX_CONFIG)
+    }
+
     private static func fail(_ message: String, code: Int32) -> Never {
         FileHandle.standardError.write(Data((message + "\n").utf8)); exit(code)
     }
