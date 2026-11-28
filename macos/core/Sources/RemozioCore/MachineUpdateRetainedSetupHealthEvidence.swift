@@ -122,6 +122,18 @@ enum MachineUpdateRetainedSetupHealthEvidence {
         return try Challenge(nonce: nonce, requirement: expected).encoded
     }
 
+    /// Signs only the activation domain, using the signing operation held by the selected service.
+    static func answerActivation(_ request: Data, expected: Requirement, sign: (Data) throws -> Data) throws -> Data {
+        try requireActivation(expected)
+        let challenge = try Challenge.decode(request)
+        guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
+        let signature = try sign(challenge.signedBytes)
+        guard signature.count == 64 else { throw MachineUpdateRoleChallengeError.invalidSignature }
+        let bytes = try reply(request: request, signature: signature)
+        try authenticateReply(bytes, challenge: challenge)
+        return bytes
+    }
+
     static func verifyActivationReply(request: Data, response: Data, expected: Requirement) throws {
         try requireActivation(expected)
         let challenge = try Challenge.decode(request)

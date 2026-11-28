@@ -13,8 +13,9 @@ enum MachineUpdateRetainedSetupHealthStage: Equatable, Sendable {
 struct MachineUpdateRetainedSetupHealthPin: Sendable {
     typealias Requirement = MachineUpdateRetainedSetupHealthEvidence.Requirement
     let requirement: Requirement
-    let declaration: InstallationService
-    let executablePath: String
+    let job: InstalledAccountJobManifest
+    var declaration: InstallationService { job.declaration }
+    var executablePath: String { job.executablePath }
     let policy: XPCPeerPolicy
 
     init(requirement: Requirement, job: InstalledAccountJobManifest) throws {
@@ -29,8 +30,7 @@ struct MachineUpdateRetainedSetupHealthPin: Sendable {
         policy = try XPCPeerPolicy(teamID: code.teamID, componentIdentifier: code.identifier,
             approvedCodeDirectoryHashes: [code.codeDirectoryHash], expectedUserID: declaration.executionUID)
         self.requirement = requirement
-        self.declaration = declaration
-        executablePath = job.executablePath
+        self.job = job
     }
 }
 

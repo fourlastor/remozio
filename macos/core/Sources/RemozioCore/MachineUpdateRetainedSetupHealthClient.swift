@@ -13,7 +13,7 @@ struct MachineUpdateRetainedSetupHealthPeer: Equatable, Sendable {
 /// A driver authenticates the peer's code policy, exact job, and process incarnation on its one connection.
 /// It enforces the exchange deadline and retires the connection on loss or cancellation.
 protocol MachineUpdateRetainedSetupHealthConnection: AnyObject, Sendable {
-    func authenticate(_ pin: MachineUpdateRetainedSetupHealthPin) async throws -> MachineUpdateRetainedSetupHealthPeer
+    func authenticate(_ pin: MachineUpdateRetainedSetupHealthPin, until deadline: ContinuousClock.Instant) async throws -> MachineUpdateRetainedSetupHealthPeer
     func exchange(_ request: Data, until deadline: ContinuousClock.Instant) async throws -> Data
     func close()
 }
@@ -44,7 +44,7 @@ actor MachineUpdateRetainedSetupHealthClient {
         try Task.checkCancellation()
         let deadline = now().advanced(by: .seconds(5))
         try requireReadScope()
-        let peer = try await connection.authenticate(pin)
+        let peer = try await connection.authenticate(pin, until: deadline)
         guard peer.declaration == pin.declaration, peer.executablePath == pin.executablePath,
               peer.code == pin.requirement.code else { throw XPCPeerPolicyError.wrongPeer }
         try requireCurrent(until: deadline)
@@ -54,7 +54,7 @@ actor MachineUpdateRetainedSetupHealthClient {
         let request = try MachineUpdateRetainedSetupHealthEvidence.activationChallenge(nonce: nonce, expected: pin.requirement)
         let response = try await connection.exchange(request, until: deadline)
         try requireCurrent(until: deadline)
-        guard try await connection.authenticate(pin) == peer else { throw XPCPeerPolicyError.wrongPeer }
+        guard try await connection.authenticate(pin, until: deadline) == peer else { throw XPCPeerPolicyError.wrongPeer }
         try MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply(request: request, response: response,
             expected: pin.requirement)
         try requireCurrent(until: deadline)

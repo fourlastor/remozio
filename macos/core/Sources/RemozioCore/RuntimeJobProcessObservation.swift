@@ -60,6 +60,12 @@ final class RuntimeJobProcessObservation: RuntimeJobExitWitness, @unchecked Send
               audit_token_to_euid(sample.token) == expectedUID, audit_token_to_ruid(sample.token) == expectedUID,
               sample.parentPID == expectedParent, sample.path == expectedPath else { throw RuntimeActivationError.changedScope }
     }
+    func retainedSetupIdentity() throws -> RetainedSetupProcessIdentity {
+        guard try !hasExited(), let identity = RetainedSetupProcessIdentity(auditedPeer: token),
+              try !hasExited() else { throw RuntimeActivationError.changedScope }
+        return identity
+    }
+
     func hasExited() throws -> Bool {
         guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
         return try observerLock.withLock {
