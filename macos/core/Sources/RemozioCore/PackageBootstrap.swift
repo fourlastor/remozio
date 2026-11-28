@@ -41,6 +41,49 @@ public struct PackageBootstrapProfile: Equatable, Sendable {
 /// Explicit package operations only. They grant no enrollment, execution or service registration.
 public enum PackageBootstrap {
     public enum Plan: String, Equatable, Sendable { case bootstrap, retained }
+
+    public enum Operation: String {
+        case prepare = "--prepare-package"
+        case inspect = "--inspect-package"
+        case ensureEntry = "--ensure-app-entry"
+
+        public func failureMessage(stage: FailureStage) -> String {
+            let label: String
+            switch self {
+            case .prepare: label = "package_prepare_failed"
+            case .inspect: label = "package_inspect_failed"
+            case .ensureEntry: label = "package_ensure_entry_failed"
+            }
+            return "\(label) stage=\(stage.rawValue)"
+        }
+    }
+
+    public enum FailureStage: String {
+        case profileArgument = "profile_argument"
+        case callerIdentity = "caller_identity"
+        case applicationEntry = "application_entry"
+        case sharedDirectory = "shared_directory"
+        case freshState = "fresh_state"
+        case payloadDirectory = "payload_directory"
+        case payloadState = "payload_state"
+        case destinationLease = "destination_lease"
+        case installedTree = "installed_tree"
+        case signedRelease = "signed_release"
+        case profilePins = "profile_pins"
+        case installedState = "installed_state"
+        case sharedDirectoryRecheck = "shared_directory_recheck"
+        case destinationLeaseRecheck = "destination_lease_recheck"
+        case installedTreeRecheck = "installed_tree_recheck"
+        case signedReleaseRecheck = "signed_release_recheck"
+        case profilePinsRecheck = "profile_pins_recheck"
+    }
+
+    private static func atStage<Value>(_ stage: FailureStage, onFailure: (FailureStage) -> Void,
+        _ body: () throws -> Value) throws -> Value {
+        do { return try body() }
+        catch { onFailure(stage); throw error }
+    }
+
     private static var sharedPath: String {
         URL(fileURLWithPath: AdministrativeSetupConfiguration.startupPath).deletingLastPathComponent().path
     }
@@ -52,16 +95,21 @@ public enum PackageBootstrap {
     }
     /// The native package authorization covers this temporary helper and its pinned profile.
     /// This mode does not relax the installed service's protected-path startup checks.
-    public static func preparePayload(_ profile: PackageBootstrapProfile) throws {
-        try verifyCaller(profile)
-        try inspectEntry(parent: "/Applications", owner: 0)
-        let shared = try ProtectedSetupDirectory.createOrOpen(path: sharedPath, visibility: .sharedMetadata)
+    public static func preparePayload(_ profile: PackageBootstrapProfile,
+        onFailure: (FailureStage) -> Void = { _ in }) throws {
+        try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try atStage(.applicationEntry, onFailure: onFailure) { try inspectEntry(parent: "/Applications", owner: 0) }
+        let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
+            try ProtectedSetupDirectory.createOrOpen(path: sharedPath, visibility: .sharedMetadata)
+        }
         defer { shared.close() }
-        try requireFreshState(shared)
+        try atStage(.freshState, onFailure: onFailure) { try requireFreshState(shared) }
         let appsPath = URL(fileURLWithPath: MachineBootstrap.bundlePath).deletingLastPathComponent().path
-        let applications = try ProtectedSetupDirectory.createOrOpen(path: appsPath, visibility: .sharedMetadata)
+        let applications = try atStage(.payloadDirectory, onFailure: onFailure) {
+            try ProtectedSetupDirectory.createOrOpen(path: appsPath, visibility: .sharedMetadata)
+        }
         defer { applications.close() }
-        try preparePayload(shared: shared, applications: applications)
+        try atStage(.payloadState, onFailure: onFailure) { try preparePayload(shared: shared, applications: applications) }
     }
     static func requireFreshState(_ shared: ProtectedSetupDirectory) throws {
         try shared.withDirectory { fd in
@@ -82,29 +130,45 @@ public enum PackageBootstrap {
             try shared.validate()
         }
     }
-    public static func inspectInstalled(_ profile: PackageBootstrapProfile) throws -> Plan {
-        try verifyCaller(profile)
-        try inspectEntry(parent: "/Applications", owner: 0)
-        return try withInstalled(profile) { shared, release, _ in
-            try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
-                machinePath: MachineBootstrap.machineDirectory, release: release)
+    public static func inspectInstalled(_ profile: PackageBootstrapProfile,
+        onFailure: (FailureStage) -> Void = { _ in }) throws -> Plan {
+        try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try atStage(.applicationEntry, onFailure: onFailure) { try inspectEntry(parent: "/Applications", owner: 0) }
+        return try withInstalled(profile, onFailure: onFailure) { shared, release, _ in
+            try atStage(.installedState, onFailure: onFailure) {
+                try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
+                    machinePath: MachineBootstrap.machineDirectory, release: release)
+            }
         }
     }
-    private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
-                                        body: (ProtectedSetupDirectory, SignedReleaseEvidence, ReleaseDestinationLease) throws -> T) throws -> T {
+    private static func withInstalled<T>(_ profile: PackageBootstrapProfile, onFailure: (FailureStage) -> Void,
+        body: (ProtectedSetupDirectory, SignedReleaseEvidence, ReleaseDestinationLease) throws -> T) throws -> T {
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
-        let placement = try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
+        let placement = try atStage(.destinationLease, onFailure: onFailure) {
+            try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
+        }
         defer { placement.close() }
-        _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: profile.teamID, appIdentifier: "dev.sebastiano.remozio.macos")
-        try profile.validate(release)
-        let shared = try ProtectedSetupDirectory(anchor: "/", relativePath: String(sharedPath.dropFirst()), owner: 0,
-            visibility: .sharedMetadata, createIfMissing: false)
+        _ = try atStage(.installedTree, onFailure: onFailure) {
+            try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+        }
+        func inspectRelease() throws -> SignedReleaseEvidence {
+            try SignedReleaseInspection.inspect(bundle, teamID: profile.teamID, appIdentifier: "dev.sebastiano.remozio.macos")
+        }
+        let release = try atStage(.signedRelease, onFailure: onFailure, inspectRelease)
+        try atStage(.profilePins, onFailure: onFailure) { try profile.validate(release) }
+        let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
+            try ProtectedSetupDirectory(anchor: "/", relativePath: String(sharedPath.dropFirst()), owner: 0,
+                visibility: .sharedMetadata, createIfMissing: false)
+        }
         defer { shared.close() }
         let value = try body(shared, release, placement)
-        try shared.validate(); try placement.validate()
-        _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
-        try profile.validate(SignedReleaseInspection.inspect(bundle, teamID: profile.teamID, appIdentifier: "dev.sebastiano.remozio.macos"))
+        try atStage(.sharedDirectoryRecheck, onFailure: onFailure) { try shared.validate() }
+        try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
+        _ = try atStage(.installedTreeRecheck, onFailure: onFailure) {
+            try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+        }
+        let rechecked = try atStage(.signedReleaseRecheck, onFailure: onFailure, inspectRelease)
+        try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(rechecked) }
         return value
     }
     // Ordinary-owner fixtures inspect real private state. They do not establish package authorization or signatures.
@@ -152,12 +216,19 @@ public enum PackageBootstrap {
     }
 
     /// Creates a non-authoritative Applications shortcut without replacing any existing entry.
-    public static func ensureApplicationEntry(_ profile: PackageBootstrapProfile) throws {
-        try verifyCaller(profile)
-        try withInstalled(profile) { shared, release, placement in
-            guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
-                machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else { throw PackageBootstrapError.invalidState }
-            try publishEntry(parent: "/Applications", owner: 0, staging: placement)
+    public static func ensureApplicationEntry(_ profile: PackageBootstrapProfile,
+        onFailure: (FailureStage) -> Void = { _ in }) throws {
+        try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try withInstalled(profile, onFailure: onFailure) { shared, release, placement in
+            try atStage(.installedState, onFailure: onFailure) {
+                guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
+                    machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else {
+                    throw PackageBootstrapError.invalidState
+                }
+            }
+            try atStage(.applicationEntry, onFailure: onFailure) {
+                try publishEntry(parent: "/Applications", owner: 0, staging: placement)
+            }
         }
     }
     // Ordinary-owner fixtures use their protected destination as the staging directory.
