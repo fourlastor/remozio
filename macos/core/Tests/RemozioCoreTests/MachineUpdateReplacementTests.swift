@@ -5669,10 +5669,28 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 let freshMachine = f.fixture.machine
                 let enrolled = try freshMachine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
                 try enrolled.requireInventoryEnrollment(plan, from: before)
+                let claims = try freshMachine.retainedSetupCompatibilityOwners(expected: enrolled.runtime.setup.source, candidate: candidate)
+                let owners = Dictionary(uniqueKeysWithValues: claims.map { ($0.ownerUID,
+                    LocalAccountIdentity(uid: $0.ownerUID, primaryGroupID: getgid(), directoryID: $0.directoryID)) })
+                func read(_ activation: MachineUpdateRetainedSetupActivationSnapshot) throws
+                    -> (activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs) {
+                    try MachineUpdateRetainedSetupRuntimeNativeContext.readInventoryCustodyFrame(activation: activation,
+                        inputs: inputs, candidate: candidate, openMachine: {
+                            try f.fixture.files.reopen(); return f.fixture.machine
+                        }, lookupOwner: { uid in
+                            if uid == f.owner.uid { return f.owner }
+                            return try XCTUnwrap(owners[uid])
+                        })
+                }
+                XCTAssertThrowsError(try read(before)) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+                let recovered = try read(enrolled)
+                try recovered.activation.requireSame(as: enrolled)
+                try f.fixture.files.reopen()
+                let reopened = f.fixture.machine
                 var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
                 var writes = 0
-                freshMachine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
-                let reconciled = try freshMachine.enrollRetainedSetupInventoryOwned(plan, expected: enrolled, inputs: inputs,
+                reopened.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+                let reconciled = try reopened.enrollRetainedSetupInventoryOwned(plan, expected: recovered.activation, inputs: recovered.inputs,
                     candidate: candidate, directory: directory, admission: admission) { stage, actual in
                         stages.append(stage)
                         try actual.requirePair(f.boundary())

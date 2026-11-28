@@ -191,14 +191,21 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
             try verification.verifyEntry(expected)
             return try withResources { _, _ in
                 try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
-                    let machine = try PreparationIntentStore(lease: InstallationStorageLease.acquire(directoryPath: MachineBootstrap.machineDirectory),
-                        macID: expected.runtime.preparation.macID, maximumRecords: 64, initialize: false, opening: opening)
-                    do { try machine.validateStorageLease(nativeDirectory: MachineBootstrap.machineDirectory); return machine }
-                    catch { try? machine.close(); throw error }
+                    try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(
+                        macID: expected.runtime.preparation.macID, opening: opening)
                 }, closing: closing, perform: perform)
             }
         }
     }
+    static func openNativeMachine(macID: Data, opening: PreparationIntentStore.Opening) throws -> PreparationIntentStore {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        let path = MachineBootstrap.machineDirectory
+        let machine = try PreparationIntentStore(lease: InstallationStorageLease.acquire(directoryPath: path),
+            macID: macID, maximumRecords: 64, initialize: false, opening: opening)
+        do { try machine.validateStorageLease(nativeDirectory: path); return machine }
+        catch { try? machine.close(); throw error }
+    }
+
     enum MachineClosing { case provider, owner }
     /// Owned machines exercise the same close path. This helper cannot construct a native context or approval.
     static func withOpenedMachine<Value>(open: () throws -> PreparationIntentStore, closing: MachineClosing = .provider,
@@ -231,8 +238,29 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
     /// Opens only real fixed Root resources. It cannot construct a verification context without A11d approval.
     static func withNativeCustody<Value>(machineDirectory: String, expected: Frame, candidate: SignedReleaseEvidence,
         retention: MachineUpdateRetainedSetupActivationSnapshot? = nil, perform: (NativeCustody) throws -> Value) throws -> Value {
+        try withCustody(machineDirectory: machineDirectory, runtime: expected.entry.runtime, candidate: candidate, fresh: { openMachine in
+            _ = try readCustodyFrame(expected: expected, candidate: candidate, retention: retention,
+                openMachine: openMachine, lookupOwner: LocalAccountDirectory.lookup)
+        }, perform: perform)
+    }
+
+    /// Uses the checked v6 row directly, including an exact already-enrolled result.
+    static func withInventoryCustody(activation: MachineUpdateRetainedSetupActivationSnapshot,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
+        perform: (NativeCustody) throws -> MachineUpdateRetainedSetupActivationSnapshot) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try withCustody(machineDirectory: MachineBootstrap.machineDirectory, runtime: activation.runtime,
+            candidate: candidate, fresh: { openMachine in
+                _ = try readInventoryCustodyFrame(activation: activation, inputs: inputs, candidate: candidate,
+                    openMachine: openMachine, lookupOwner: LocalAccountDirectory.lookup)
+            }, perform: perform)
+    }
+
+    private static func withCustody<Value>(machineDirectory: String, runtime: MachineUpdateStableRuntimePreparationSnapshot,
+        candidate: SignedReleaseEvidence, fresh: (() throws -> PreparationIntentStore) throws -> Void,
+        perform: (NativeCustody) throws -> Value) throws -> Value {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        let runtime = expected.entry.runtime, original = runtime.setup.source.actual
+        let original = runtime.setup.source.actual
         guard machineDirectory == MachineBootstrap.machineDirectory, original.inventory.bundlePath == MachineBootstrap.bundlePath,
               !original.candidate.selected, let initial = runtime.setup.account?.initialization, initial.complete,
               initial.macID == runtime.preparation.macID, initial.installationID == runtime.preparation.installationID,
@@ -240,16 +268,11 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
             throw MachineUpdateActivationError.wrongBoundary
         }
         try RuntimeRetainedSetupReleaseBinding.requireFormats(candidate)
-        try MachineUpdateRetainedSetupPolicyStorage.requireMaintenanceWriteFormats(expected.entry.runtime.setup.source.actual.schemaVersion, candidate: candidate)
-        func fresh() throws {
-            _ = try readCustodyFrame(expected: expected, candidate: candidate, retention: retention, openMachine: {
-                let machine = try PreparationIntentStore(lease: InstallationStorageLease.acquire(directoryPath: machineDirectory),
-                    macID: initial.macID, maximumRecords: 64, initialize: false, opening: .retainedPolicyVerification)
-                do { try machine.validateStorageLease(nativeDirectory: machineDirectory); return machine }
-                catch { try? machine.close(); throw error }
-            }, lookupOwner: LocalAccountDirectory.lookup)
+        try MachineUpdateRetainedSetupPolicyStorage.requireMaintenanceWriteFormats(original.schemaVersion, candidate: candidate)
+        func openMachine() throws -> PreparationIntentStore {
+            try openNativeMachine(macID: initial.macID, opening: .retainedPolicyVerification)
         }
-        try fresh()
+        try fresh(openMachine)
         let directory = try ReleaseDestinationLease.acquire(path: machineDirectory); defer { directory.close() }
         let admission = try UpdateOrdinaryAdmissionLease.open(machineDirectory: machineDirectory, expected: original.admission.machine)
         defer { admission.close() }
@@ -257,7 +280,7 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
         let placement = try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path); defer { placement.close() }
         _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
         let identity = try placement.preparationCopyIdentity(name: bundle.lastPathComponent)
-        try fresh()
+        try fresh(openMachine)
         let custody = NativeCustody(directory: directory, admission: admission) {
             guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
             try admission.validateMachineBoundary(directory: directory, expected: original.admission.machine)
@@ -274,34 +297,60 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
     static func readCustodyFrame(expected: Frame, candidate: SignedReleaseEvidence,
         retention: MachineUpdateRetainedSetupActivationSnapshot? = nil,
         openMachine: () throws -> PreparationIntentStore, lookupOwner: (UInt32) throws -> LocalAccountIdentity) throws -> Frame {
+        let owner = expected.entry.runtime.setup.owner
+        let (entry, inputs) = try readCustody(runtime: expected.entry.runtime, inputs: expected.inputs, candidate: candidate,
+            openMachine: openMachine, lookupOwner: lookupOwner) { machine in
+                let entry: Entry
+                if let retention {
+                    let actual = try machine.retainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+                    try actual.requireSame(as: retention)
+                    entry = try actual.retentionProposalEntry(candidate: candidate)
+                } else {
+                    entry = try machine.retainedSetupInitialRuntimeEntry(owner: owner, candidate: candidate)
+                }
+                try entry.requireSame(as: expected.entry)
+                return entry
+            }
+        return (entry, inputs)
+    }
+
+    /// Verifies a real typed snapshot before and after the import read. A completed CAS gets no initial-entry projection.
+    static func readInventoryCustodyFrame(activation: MachineUpdateRetainedSetupActivationSnapshot,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
+        openMachine: () throws -> PreparationIntentStore, lookupOwner: (UInt32) throws -> LocalAccountIdentity)
+        throws -> (activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs) {
+        try readCustody(runtime: activation.runtime, inputs: inputs, candidate: candidate,
+            openMachine: openMachine, lookupOwner: lookupOwner) { machine in
+                let actual = try machine.retainedSetupActivationSnapshot(owner: activation.runtime.setup.owner, candidate: candidate)
+                try actual.requireSame(as: activation)
+                guard let plan = actual.state.plan else { throw RuntimeActivationError.incomplete }
+                try actual.requireInventoryEnrollmentSource(plan)
+                return actual
+            }
+    }
+
+    private static func readCustody<Value>(runtime: MachineUpdateStableRuntimePreparationSnapshot,
+        inputs expected: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
+        openMachine: () throws -> PreparationIntentStore, lookupOwner: (UInt32) throws -> LocalAccountIdentity,
+        read: (PreparationIntentStore) throws -> Value) throws -> (Value, MachineUpdateRetainedSetupRuntimeInputs) {
         let machine = try openMachine()
         do {
             try machine.validateStorageLease()
-            let owner = expected.entry.runtime.setup.owner
-            func readEntry() throws -> Entry {
-                guard let retention else {
-                    return try machine.retainedSetupInitialRuntimeEntry(owner: owner, candidate: candidate)
-                }
-                let actual = try machine.retainedSetupActivationSnapshot(owner: owner, candidate: candidate)
-                try actual.requireSame(as: retention)
-                return try actual.retentionProposalEntry(candidate: candidate)
-            }
-            let actual = try readEntry()
-            try actual.requireSame(as: expected.entry)
-            try actual.runtime.setup.requireOwner(lookupOwner(actual.runtime.setup.owner.uid))
-            for claim in try machine.retainedSetupCompatibilityOwners(expected: actual.runtime.setup.source, candidate: candidate) {
+            let actual = try read(machine)
+            try runtime.setup.requireOwner(lookupOwner(runtime.setup.owner.uid))
+            for claim in try machine.retainedSetupCompatibilityOwners(expected: runtime.setup.source, candidate: candidate) {
                 try LocalAccountDirectory.validateOwnership(lookupOwner(claim.ownerUID), uid: claim.ownerUID, directoryID: claim.directoryID)
             }
             let inputs = try machine.withSharedImportJournal { journal in
                 if let journal { return try machine.withSharedImportSnapshot(journal: journal) { path, owner in
-                    try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: actual.runtime, journal: journal,
+                    try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: runtime, journal: journal,
                         verifyCurrent: { try machine.validateStorageLease() }, readRelay: { try .read($0, directory: path, owner: owner) })
                 } }
-                return try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: actual.runtime, journal: nil,
+                return try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: runtime, journal: nil,
                     verifyCurrent: { try machine.validateStorageLease() }, readRelay: { _ in throw SharedSetupImportError.wrongScope })
             }
-            try inputs.requireSame(as: expected.inputs)
-            try readEntry().requireSame(as: actual)
+            try inputs.requireSame(as: expected)
+            _ = try read(machine)
             try machine.close(); return (actual, inputs)
         } catch { try? machine.close(); throw error }
     }

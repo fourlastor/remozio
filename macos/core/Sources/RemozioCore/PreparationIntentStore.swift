@@ -5661,9 +5661,7 @@ public final class PreparationIntentStore {
         case .retainPlan:
             guard !account.inInventory else { throw RuntimeActivationError.incomplete }
         case .enrollInventory:
-            guard expected.state.plan != nil else { throw RuntimeActivationError.incomplete }
-            if account.inInventory { try expected.requireExactInventoryEnrollment(plan) }
-            else if inventory != plan.retainedSetupInventory { throw PreparationStoreError.staleRevision }
+            try expected.requireInventoryEnrollmentSource(plan)
         }
         try requireRetainedSetupPromotionWriterAvailable()
         let accountID = runtime.preparation.accountID
@@ -7995,23 +7993,6 @@ extension MachineUpdateRetainedSetupActivationCapture {
         expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot)
         throws -> MachineUpdateRetainedSetupActivationSnapshot {
         let plan = try capture(context: context, authority: authority, expected: expected, candidate: candidate, retention: retention)
-        return try writeNative(plan, mutation: .retainPlan, context: context, authority: authority, expected: expected,
-            candidate: candidate, retention: retention)
-    }
-
-    /// Enrolls a retained plan under the actual Setup and target pair custody. Native dispatch is a separate step.
-    static func enroll(context: Native.NativeContext, authority: Authority.HeldScope,
-        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot)
-        throws -> MachineUpdateRetainedSetupActivationSnapshot {
-        guard let plan = retention.state.plan else { throw RuntimeActivationError.incomplete }
-        try retention.retentionProposalEntry(candidate: candidate).requireSame(as: expected.entry)
-        return try writeNative(plan, mutation: .enrollInventory, context: context, authority: authority,
-            expected: expected, candidate: candidate, retention: retention)
-    }
-
-    private static func writeNative(_ plan: Plan, mutation: PreparationIntentStore.RetainedSetupActivationMutation,
-        context: Native.NativeContext, authority: Authority.HeldScope, expected: Frame, candidate: SignedReleaseEvidence,
-        retention: MachineUpdateRetainedSetupActivationSnapshot) throws -> MachineUpdateRetainedSetupActivationSnapshot {
         let runtime = expected.entry.runtime
         return try context.withResources { directory, admission in
             func verify() throws {
@@ -8025,7 +8006,7 @@ extension MachineUpdateRetainedSetupActivationCapture {
                 return try context.withMachine(expected: expected.entry, opening: .mutable) { machine in
                     let snapshot = try machine.retainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
                     try snapshot.requireSame(as: retention)
-                    return try machine.writeRetainedSetupActivationNative(plan, mutation: mutation, expected: snapshot, inputs: expected.inputs,
+                    return try machine.writeRetainedSetupActivationNative(plan, mutation: .retainPlan, expected: snapshot, inputs: expected.inputs,
                         candidate: candidate, directory: directory, admission: admission) { _, actual in
                             try Files.verifyActivity(activity, runtime: actual.runtime, verifyCurrent: verify)
                             try actual.validateRuntime(plan: plan, material: material, readPolicyBoundary: readBoundary,
@@ -8034,5 +8015,37 @@ extension MachineUpdateRetainedSetupActivationCapture {
                 }
             }
         }
+    }
+
+    /// Enrolls or reconciles the checked v6 snapshot under the real Setup and target-pair custody.
+    static func enroll(activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        guard let plan = activation.state.plan else { throw RuntimeActivationError.incomplete }
+        let runtime = activation.runtime
+        return try Authority.withInventoryEnrollmentScope(activation: activation, inputs: inputs, candidate: candidate,
+            currentAuthorityAccountID: currentAuthorityAccountID) { authority, custody in
+                try custody.withResources { directory, admission in
+                    func verify() throws {
+                        try authority.verifyRelease(runtime: runtime, candidate: candidate)
+                        try authority.verifyCode()
+                        try admission.validateMachineBoundary(directory: directory, expected: runtime.setup.source.actual.admission.machine)
+                    }
+                    return try Authority.withTargetPair(scope: authority, runtime: runtime, intent: activation.intent) { readBoundary in
+                        let material = try Files.readMaterial(runtime: runtime, verifyCurrent: verify)
+                        guard let activity = material.serviceActivity else { throw RuntimePreparationError.incomplete }
+                        return try Native.withOpenedMachine(open: {
+                            try verify()
+                            return try Native.openNativeMachine(macID: runtime.preparation.macID, opening: .mutable)
+                        }) { machine in
+                            try machine.writeRetainedSetupActivationNative(plan, mutation: .enrollInventory, expected: activation,
+                                inputs: inputs, candidate: candidate, directory: directory, admission: admission) { _, actual in
+                                    try Files.verifyActivity(activity, runtime: actual.runtime, verifyCurrent: verify)
+                                    try actual.validateRuntime(plan: plan, material: material, readPolicyBoundary: readBoundary,
+                                        candidate: candidate, verifyCurrent: verify, read: RuntimePublishedArtifactValidation.nativeRead)
+                                }
+                        }
+                    }
+                }
+            }
     }
 }

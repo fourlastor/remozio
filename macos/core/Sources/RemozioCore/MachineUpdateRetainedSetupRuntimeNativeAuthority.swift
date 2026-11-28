@@ -17,8 +17,8 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
         fileprivate let targetAccountID: Data
         private var current: Verify?
         private var checking = false
-        fileprivate init(policy: AuthorityCodePolicy, expected: Frame, candidate: SignedReleaseEvidence, current: @escaping Verify) {
-            self.policy = policy; self.candidate = candidate; targetAccountID = expected.entry.runtime.preparation.accountID; self.current = current
+        fileprivate init(policy: AuthorityCodePolicy, targetAccountID: Data, candidate: SignedReleaseEvidence, current: @escaping Verify) {
+            self.policy = policy; self.candidate = candidate; self.targetAccountID = targetAccountID; self.current = current
         }
         func requireActive() throws {
             guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else { throw JournalLeaseError.invalidated }
@@ -28,14 +28,17 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
             catch { expire(); throw error }
         }
         func verifyRelease(_ actual: Entry, candidate: SignedReleaseEvidence) throws {
+            try verifyRelease(runtime: actual.runtime, candidate: candidate)
+        }
+        func verifyRelease(runtime: MachineUpdateStableRuntimePreparationSnapshot, candidate: SignedReleaseEvidence) throws {
             try requireActive()
             do {
-                guard actual.runtime.preparation.accountID == targetAccountID,
+                guard runtime.preparation.accountID == targetAccountID,
                       try InstallationInventory.digest(candidate) == InstallationInventory.digest(self.candidate),
                       let app = policy.entries.first(where: { $0.role == .app && $0.active }) else { throw RuntimeActivationError.changedScope }
-                let bundle = URL(fileURLWithPath: actual.runtime.setup.source.actual.inventory.bundlePath)
+                let bundle = URL(fileURLWithPath: runtime.setup.source.actual.inventory.bundlePath)
                 let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-                try MachineUpdateRetainedSetupPolicyNativeContext.requireRelease(release, approvedRuntime: actual.runtime,
+                try MachineUpdateRetainedSetupPolicyNativeContext.requireRelease(release, approvedRuntime: runtime,
                     candidate: candidate, currentCodePolicy: policy)
                 try RuntimeRetainedSetupReleaseBinding.requireFormats(release); try requireActive()
             } catch { expire(); throw error }
@@ -66,27 +69,45 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         return try Native.withNativeCustody(machineDirectory: MachineBootstrap.machineDirectory, expected: expected,
             candidate: candidate, retention: retention) { custody in
-            let (initial, host) = try PolicyEntry.publishedAuthority(runtime: expected.entry.runtime, accountID: currentAuthorityAccountID)
-            let paths = try Support.Paths(accountID: initial.accountID, journalPath: initial.journalPath, continuityPath: initial.continuityPath)
-            let hostPath = try RuntimePreparationPaths(accountID: initial.accountID).privateDirectory + "/" + AdministrativeSetupPublication.File.commandHost.name
-            func published() throws {
-                try custody.requireActive()
-                guard try ProtectedServiceConfiguration.read(path: hostPath) == host.canonicalBytes else { throw RuntimeActivationError.changedScope }
-                try custody.requireActive()
-            }
-            return try withAuthorityPair(initial: initial, verifyCurrent: published, openStorage: {
-                try Support.openExistingStorage(initial: initial,
-                    openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory) },
-                    openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory, excludingDirectory: $0) })
-            }) { policy, current in
-                let scope = HeldScope(policy: policy, expected: expected, candidate: candidate, current: current)
-                defer { scope.expire() }
-                try scope.verifyRelease(expected.entry, candidate: candidate); try scope.verifyCode()
-                let result = try perform(scope, custody)
-                try scope.verifyRelease(expected.entry, candidate: candidate); try scope.verifyCode(); return result
-            }
+            try withCurrentAuthority(runtime: expected.entry.runtime, candidate: candidate,
+                currentAuthorityAccountID: currentAuthorityAccountID, custody: custody, perform: perform)
         }
     }
+
+    static func withInventoryEnrollmentScope(activation: MachineUpdateRetainedSetupActivationSnapshot,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data,
+        perform: (HeldScope, Native.NativeCustody) throws -> MachineUpdateRetainedSetupActivationSnapshot) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try Native.withInventoryCustody(activation: activation, inputs: inputs, candidate: candidate) { custody in
+            try withCurrentAuthority(runtime: activation.runtime, candidate: candidate,
+                currentAuthorityAccountID: currentAuthorityAccountID, custody: custody, perform: perform)
+        }
+    }
+
+    private static func withCurrentAuthority<Value>(runtime: MachineUpdateStableRuntimePreparationSnapshot,
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, custody: Native.NativeCustody,
+        perform: (HeldScope, Native.NativeCustody) throws -> Value) throws -> Value {
+        let (initial, host) = try PolicyEntry.publishedAuthority(runtime: runtime, accountID: currentAuthorityAccountID)
+        let paths = try Support.Paths(accountID: initial.accountID, journalPath: initial.journalPath, continuityPath: initial.continuityPath)
+        let hostPath = try RuntimePreparationPaths(accountID: initial.accountID).privateDirectory + "/" + AdministrativeSetupPublication.File.commandHost.name
+        func published() throws {
+            try custody.requireActive()
+            guard try ProtectedServiceConfiguration.read(path: hostPath) == host.canonicalBytes else { throw RuntimeActivationError.changedScope }
+            try custody.requireActive()
+        }
+        return try withAuthorityPair(initial: initial, verifyCurrent: published, openStorage: {
+            try Support.openExistingStorage(initial: initial,
+                openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory) },
+                openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory, excludingDirectory: $0) })
+        }) { policy, current in
+            let scope = HeldScope(policy: policy, targetAccountID: runtime.preparation.accountID, candidate: candidate, current: current)
+            defer { scope.expire() }
+            try scope.verifyRelease(runtime: runtime, candidate: candidate); try scope.verifyCode()
+            let result = try perform(scope, custody)
+            try scope.verifyRelease(runtime: runtime, candidate: candidate); try scope.verifyCode(); return result
+        }
+    }
+
     /// The stop owner lends its original pair. Recapture and native approval never reopen the current Authority stores.
     static func withMaintenanceScope<Value>(stop: RuntimeMaintenanceAuthorityStop, capture: RuntimeMaintenanceStopCapture,
         owner: SetupRetainedInvocation, expected: SetupAccountOwner.RetainedMaintenanceCapture,
@@ -106,7 +127,8 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
                     try pair.validate(); try custody.requireActive()
                     return try pair.maintenancePolicyBoundary(initialization: initial)
                 }) { policy, current in
-                    let scope = HeldScope(policy: policy, expected: actual.frame, candidate: candidate, current: current)
+                    let scope = HeldScope(policy: policy, targetAccountID: actual.binding.entry.runtime.preparation.accountID,
+                        candidate: candidate, current: current)
                     defer { scope.expire() }
                     try scope.verifyRelease(actual.binding.entry, candidate: candidate); try scope.verifyCode()
                     let value = try perform(scope, custody, actual.frame)
@@ -127,10 +149,15 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
     /// Call only after P04 closes its writer. The target pair stays read-only and cannot initialize or repair storage.
     static func withTargetPair<Value>(scope: HeldScope, expected: Entry,
         perform: (@escaping () throws -> Boundary) throws -> Value) throws -> Value {
+        try withTargetPair(scope: scope, runtime: expected.runtime, intent: expected.intent, perform: perform)
+    }
+
+    static func withTargetPair<Value>(scope: HeldScope, runtime: MachineUpdateStableRuntimePreparationSnapshot,
+        intent: MachineUpdateRetainedSetupPolicyIntentRecord?, perform: (@escaping () throws -> Boundary) throws -> Value) throws -> Value {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try scope.requireActive()
-        guard expected.runtime.preparation.accountID == scope.targetAccountID, let record = expected.intent, record.phase == .recorded,
-              let initial = expected.runtime.setup.account?.initialization else { throw RuntimePreparationError.incomplete }
+        guard runtime.preparation.accountID == scope.targetAccountID, let record = intent, record.phase == .recorded,
+              let initial = runtime.setup.account?.initialization else { throw RuntimePreparationError.incomplete }
         let paths = try Support.Paths(accountID: initial.accountID, journalPath: initial.journalPath, continuityPath: initial.continuityPath)
         return try Support.withReadOnlyPair(initial: initial, verifyCurrent: scope.requireActive, openStorage: {
             try Support.openExistingStorage(initial: initial,

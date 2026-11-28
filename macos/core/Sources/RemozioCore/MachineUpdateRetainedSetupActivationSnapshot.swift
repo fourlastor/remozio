@@ -167,6 +167,20 @@ struct MachineUpdateRetainedSetupActivationSnapshot: CustomStringConvertible, Cu
               try state.plan?.encoded == plan.encoded, try before.state.plan?.encoded == plan.encoded,
               !state.jobsRegistered, !before.state.jobsRegistered else { throw RuntimeActivationError.changedScope }
     }
+    func requireInventoryEnrollmentSource(_ plan: RuntimeRetainedSetupActivationPlan) throws {
+        guard runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion else {
+            throw PreparationStoreError.incompatibleStore
+        }
+        guard let account = runtime.setup.account, let retained = state.plan, !state.jobsRegistered else {
+            throw RuntimeActivationError.incomplete
+        }
+        guard try retained.encoded == plan.encoded else { throw RuntimeActivationError.conflictingPlan }
+        if account.inInventory { try requireExactInventoryEnrollment(plan) }
+        else if runtime.setup.source.actual.inventory != plan.retainedSetupInventory {
+            throw PreparationStoreError.staleRevision
+        }
+    }
+
     /// Accepts only the enrollment derived from the original inventory embedded in the retained plan.
     func requireExactInventoryEnrollment(_ plan: RuntimeRetainedSetupActivationPlan) throws {
         let current = runtime.setup.source.actual.inventory
