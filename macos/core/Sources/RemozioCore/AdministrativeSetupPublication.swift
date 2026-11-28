@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import RemozioProtocol
@@ -168,23 +169,47 @@ public enum AdministrativeSetupPublication {
             guard uid > 0, uid < UInt32.max else { throw AdministrativeSetupPublicationError.invalidArtifact }
         }
     }
+    /// Exact metadata for a retained activation leaf. Other publication paths keep their file type's policy.
+    struct RetainedActivationMetadata {
+        let group: gid_t
+
+        fileprivate func requireFile(_ file: File, owner: uid_t) throws {
+            guard owner != 0 || group == 0 else { throw JournalLeaseError.unsafeMetadata }
+            switch file {
+            case .commandHost: break
+            case .accountJob(let account, let role) where account.count == 16 && (role == .authority || role == .transport): break
+            default: throw AdministrativeSetupPublicationError.invalidArtifact
+            }
+        }
+
+        fileprivate func validate(_ info: stat, mode: mode_t) throws {
+            guard info.st_gid == group, info.st_mode & 0o7777 == mode, info.st_flags == 0 else {
+                throw JournalLeaseError.unsafeMetadata
+            }
+        }
+    }
+
     // Only typed setup operations select these fixed names. No public arbitrary-file publisher exists.
     static func publish(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
+                        retainedActivation: RetainedActivationMetadata? = nil,
                         verify: () throws -> Void = {}, verifyBoundary: () throws -> Void = {},
                         didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= file.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
         try file.validate()
+        try retainedActivation?.requireFile(file, owner: owner)
         let name = file.name, fileOwner = file.fileOwner(processOwner: owner)
+        let group = retainedActivation?.group ?? file.groupID
         let publish: (Int32) throws -> AdministrativeSetupPublicationResult = { parent in
             try verify()
             var existing = stat()
             if fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
-                try match(bytes, file: file, directory: directory, owner: owner)
+                try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
                 try verifyBoundary()
-                try synchronizeRetained(parent: parent, name: name, bytes: bytes, owner: fileOwner, mode: file.mode, group: file.groupID)
+                try synchronizeRetained(parent: parent, name: name, bytes: bytes, owner: fileOwner, mode: file.mode,
+                    group: group, retainedActivation: retainedActivation)
                 guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
-                try match(bytes, file: file, directory: directory, owner: owner)
+                try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
                 try verify(); try directory.validate(); try verifyBoundary()
                 return .retained
             }
@@ -216,7 +241,7 @@ public enum AdministrativeSetupPublication {
                 guard count > 0 else { throw JournalLeaseError.system(count == 0 ? EIO : errno) }
                 offset += count
             }
-            if let group = file.groupID {
+            if let group {
                 var current = stat()
                 guard fstat(fd, &current) == 0 else { throw JournalLeaseError.system(errno) }
                 if current.st_uid != fileOwner || current.st_gid != group {
@@ -231,19 +256,21 @@ public enum AdministrativeSetupPublication {
             guard staged.st_dev == named.st_dev, staged.st_ino == named.st_ino,
                   staged.st_size == bytes.count else { throw JournalLeaseError.identityChanged }
             guard staged.st_uid == fileOwner, staged.st_mode & 0o777 == file.mode,
-                  file.groupID == nil || staged.st_gid == file.groupID else { throw JournalLeaseError.unsafeMetadata }
+                  group == nil || staged.st_gid == group else { throw JournalLeaseError.unsafeMetadata }
+            try retainedActivation?.validate(staged, mode: file.mode)
             try ProtectedStorageMetadata.validate(fd, staged, directory: false, privateObject: file.mode == 0o600,
                 owner: fileOwner, ancestorOwner: owner)
             try directory.validate(); try didStage(.staged); try verify(); try directory.validate()
             try verifyBoundary(); try directory.validate()
-            try validateNamedFile(fd: fd, parent: parent, name: staging, bytes: bytes, owner: fileOwner, mode: file.mode, group: file.groupID)
+            try validateNamedFile(fd: fd, parent: parent, name: staging, bytes: bytes, owner: fileOwner, mode: file.mode,
+                group: group, retainedActivation: retainedActivation)
             guard renameatx_np(parent, staging, parent, name, UInt32(RENAME_EXCL)) == 0 else {
                 throw JournalLeaseError.system(errno)
             }
             published = true
             try didStage(.published)
             guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
-            try match(bytes, file: file, directory: directory, owner: owner)
+            try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
             try verify(); try directory.validate(); try verifyBoundary()
             return .created
         }
@@ -564,18 +591,40 @@ public enum AdministrativeSetupPublication {
         try verify(); try directory.validate()
     }
 
+    /// Hash the verified bytes read through the protected directory and held leaf descriptor.
+    static func retainedActivationDigest(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
+        metadata: RetainedActivationMetadata) throws -> Data {
+        guard getuid() == owner, geteuid() == owner, !bytes.isEmpty, bytes.count <= file.maximumBytes else {
+            throw JournalLeaseError.unsafeMetadata
+        }
+        try file.validate(); try metadata.requireFile(file, owner: owner)
+        func read(_ parent: Int32) throws -> Data {
+            let fd = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+            defer { _ = Darwin.close(fd) }
+            let actual = try validateNamedFile(fd: fd, parent: parent, name: file.name, bytes: bytes, owner: file.fileOwner(processOwner: owner),
+                mode: file.mode, group: metadata.group, retainedActivation: metadata)
+            return Data(SHA256.hash(data: actual))
+        }
+        if file.requiresSharedDirectory { return try directory.withSharedDirectory(read) }
+        return try directory.withDirectory(read)
+    }
+
     private static func synchronizeRetained(parent: Int32, name: String, bytes: Data, owner: uid_t,
-                                            mode: mode_t, group: gid_t?) throws {
+        mode: mode_t, group: gid_t?, retainedActivation: RetainedActivationMetadata? = nil) throws {
         let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         defer { _ = Darwin.close(fd) }
-        try validateNamedFile(fd: fd, parent: parent, name: name, bytes: bytes, owner: owner, mode: mode, group: group)
+        try validateNamedFile(fd: fd, parent: parent, name: name, bytes: bytes, owner: owner, mode: mode, group: group,
+            retainedActivation: retainedActivation)
         guard fsync(fd) == 0 else { throw JournalLeaseError.system(errno) }
-        try validateNamedFile(fd: fd, parent: parent, name: name, bytes: bytes, owner: owner, mode: mode, group: group)
+        try validateNamedFile(fd: fd, parent: parent, name: name, bytes: bytes, owner: owner, mode: mode, group: group,
+            retainedActivation: retainedActivation)
     }
 
+    @discardableResult
     private static func validateNamedFile(fd: Int32, parent: Int32, name: String, bytes: Data, owner: uid_t,
-                                          mode: mode_t, group: gid_t?) throws {
+        mode: mode_t, group: gid_t?, retainedActivation: RetainedActivationMetadata? = nil) throws -> Data {
         var before = stat(), named = stat()
         guard fstat(fd, &before) == 0, fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw JournalLeaseError.system(errno)
@@ -583,6 +632,7 @@ public enum AdministrativeSetupPublication {
         guard before.st_dev == named.st_dev, before.st_ino == named.st_ino,
               before.st_size == bytes.count else { throw JournalLeaseError.identityChanged }
         guard before.st_mode & 0o777 == mode, group == nil || before.st_gid == group else { throw JournalLeaseError.unsafeMetadata }
+        try retainedActivation?.validate(before, mode: mode)
         try ProtectedStorageMetadata.validate(fd, before, directory: false, privateObject: mode == 0o600, owner: owner, ancestorOwner: owner)
         var retained = Data(count: bytes.count), offset = 0
         while offset < retained.count {
@@ -601,10 +651,13 @@ public enum AdministrativeSetupPublication {
         guard fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
               named.st_dev == after.st_dev, named.st_ino == after.st_ino else { throw JournalLeaseError.identityChanged }
         guard after.st_mode & 0o777 == mode, group == nil || after.st_gid == group else { throw JournalLeaseError.unsafeMetadata }
+        try retainedActivation?.validate(after, mode: mode)
         try ProtectedStorageMetadata.validate(fd, after, directory: false, privateObject: mode == 0o600, owner: owner, ancestorOwner: owner)
+        return retained
     }
 
-    private static func match(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t) throws {
+    private static func match(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
+        retainedActivation: RetainedActivationMetadata? = nil) throws {
         try directory.validate()
         let retained: Data
         if case .auditUpgradeGraph(let id, let digest) = file {
@@ -619,7 +672,8 @@ public enum AdministrativeSetupPublication {
             guard fd >= 0 else { throw JournalLeaseError.system(errno) }
             defer { _ = Darwin.close(fd) }
             try validateNamedFile(fd: fd, parent: parent, name: file.name, bytes: bytes,
-                owner: file.fileOwner(processOwner: owner), mode: file.mode, group: file.groupID)
+                owner: file.fileOwner(processOwner: owner), mode: file.mode, group: retainedActivation?.group ?? file.groupID,
+                retainedActivation: retainedActivation)
         }
         try directory.validate()
     }

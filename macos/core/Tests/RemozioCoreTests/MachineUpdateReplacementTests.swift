@@ -5550,6 +5550,260 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    private func withRetainedActivationOutputDirectories(
+        _ body: (ProtectedSetupDirectory, ProtectedSetupDirectory) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-retained-activation-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        guard chmod(root.path, 0o755) == 0 else { throw JournalLeaseError.system(errno) }
+        let privateState = try ProtectedSetupDirectory(anchor: root.path, relativePath: "Private", owner: getuid())
+        defer { privateState.close() }
+        let jobs = try ProtectedSetupDirectory(anchor: root.path, relativePath: "Jobs", owner: getuid(), visibility: .sharedMetadata)
+        defer { jobs.close() }
+        try body(privateState, jobs)
+    }
+
+    private func publishRetainedActivationFiles(_ f: RetainedSelectionFixture,
+        expected: MachineUpdateRetainedSetupActivationSnapshot, privateState: ProtectedSetupDirectory,
+        jobs: ProtectedSetupDirectory, readSnapshot: (() throws -> MachineUpdateRetainedSetupActivationSnapshot)? = nil,
+        didStage: (MachineUpdateRetainedSetupActivationPublication.Stage) throws -> Void = { _ in }) throws {
+        let candidate = f.fixture.candidate
+        let result = try MachineUpdateRetainedSetupActivationPublication.publishOwned(expected: expected, candidate: candidate,
+            material: f.material, privateState: privateState, jobs: jobs, group: getegid(),
+            readSnapshot: readSnapshot ?? { try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate) },
+            readPair: f.boundary, verifyActivity: { XCTAssertEqual($0, f.material.serviceActivity) },
+            readArtifact: f.read, didStage: didStage)
+        try result.requireSame(as: expected)
+        try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: expected)
+    }
+
+    private func retainedActivationOutputFiles(_ plan: RuntimeRetainedSetupActivationPlan,
+        privateState: ProtectedSetupDirectory, jobs: ProtectedSetupDirectory) -> [(URL, Data, mode_t)] {
+        func url(_ directory: ProtectedSetupDirectory, _ name: String) -> URL {
+            URL(fileURLWithPath: directory.path).appendingPathComponent(name)
+        }
+        return [(url(privateState, "command-host.cbor"), plan.host.canonicalBytes, 0o600),
+                (url(jobs, URL(fileURLWithPath: plan.authorityJob.path).lastPathComponent), plan.authorityJob.bytes, 0o644),
+                (url(jobs, URL(fileURLWithPath: plan.transportJob.path).lastPathComponent), plan.transportJob.bytes, 0o644)]
+    }
+
+    private func retainedActivationOutputStat(_ url: URL) throws -> stat {
+        var value = stat()
+        guard lstat(url.path, &value) == 0 else { throw JournalLeaseError.system(errno) }
+        return value
+    }
+
+    func testRetainedActivationFilesRecoverCommittedEnrollmentAndPreserveExactReplay() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let candidate = f.fixture.candidate
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: before, privateState: privateState, jobs: jobs))
+                XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationPublication.publishNative(expected: before,
+                    inputs: inputs, candidate: candidate, currentAuthorityAccountID: plan.accountID)) {
+                    XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+                }
+                XCTAssertTrue(files.allSatisfy { !FileManager.default.fileExists(atPath: $0.0.path) })
+                XCTAssertThrowsError(try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                    candidate: candidate, directory: directory, admission: admission) { stage, _ in
+                        if stage == .afterCommit { throw ReplacementFixtureError.injected }
+                    }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                try f.fixture.files.reopen()
+                let enrolled = try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+                try enrolled.requireInventoryEnrollment(plan, from: before)
+                try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs)
+                let identities = try files.map { try retainedActivationOutputStat($0.0).st_ino }
+                try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs)
+                for (index, file) in files.enumerated() {
+                    let (url, bytes, mode) = file
+                    let info = try retainedActivationOutputStat(url)
+                    XCTAssertEqual(try Data(contentsOf: url), bytes)
+                    XCTAssertEqual(info.st_ino, identities[index]); XCTAssertEqual(info.st_uid, getuid())
+                    XCTAssertEqual(info.st_gid, getegid()); XCTAssertEqual(info.st_mode & 0o7777, mode)
+                    XCTAssertEqual(info.st_flags, 0); XCTAssertEqual(info.st_nlink, 1)
+                }
+            }
+        }
+    }
+
+    private func checkRetainedActivationFilesResume(
+        afterInterrupting fault: MachineUpdateRetainedSetupActivationPublication.Stage) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs,
+                    didStage: { stage in
+                        switch (fault, stage) {
+                        case let (.leaf(expected, .staged), .leaf(actual, .staged)) where expected == actual: throw ReplacementFixtureError.injected
+                        case let (.leaf(expected, .published), .leaf(actual, .published)) where expected == actual: throw ReplacementFixtureError.injected
+                        case (.beforeReadback, .beforeReadback): throw ReplacementFixtureError.injected
+                        default: break
+                        }
+                    })) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
+                let previous = files.map { try? retainedActivationOutputStat($0.0).st_ino }
+                let count: Int
+                switch fault {
+                case .leaf(let index, .staged): count = index
+                case .leaf(let index, .published): count = index + 1
+                case .beforeReadback: count = 3
+                }
+                XCTAssertEqual(previous.map { $0 != nil }, (0..<3).map { $0 < count })
+                try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs)
+                for (index, file) in files.enumerated() {
+                    XCTAssertEqual(try Data(contentsOf: file.0), file.1)
+                    if let id = previous[index] { XCTAssertEqual(try retainedActivationOutputStat(file.0).st_ino, id) }
+                }
+            }
+        }
+    }
+
+    func testRetainedActivationFilesResumeBeforeCommandHostRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(0, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterCommandHostRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(0, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeAuthorityJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(1, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterAuthorityJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(1, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeTransportJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(2, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterTransportJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(2, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeFinalReadback() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .beforeReadback)
+    }
+
+    private enum RetainedActivationFileSubstitution { case symlink, hardlink, directory, bytes, mode, flags, group }
+
+    private func checkRetainedActivationFileRefusal(_ fault: RetainedActivationFileSubstitution, alternateGroup: gid_t? = nil) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                let (url, bytes, mode) = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)[2]
+                let source = url.deletingLastPathComponent().appendingPathComponent("Other")
+                switch fault {
+                case .symlink, .hardlink:
+                    try bytes.write(to: source)
+                    XCTAssertEqual(chmod(source.path, mode), 0)
+                    if fault == .symlink { XCTAssertEqual(symlink(source.path, url.path), 0) }
+                    else { XCTAssertEqual(link(source.path, url.path), 0) }
+                case .directory:
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                case .bytes, .mode, .flags, .group:
+                    try (fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes).write(to: url)
+                    XCTAssertEqual(chmod(url.path, fault == .mode ? 0o600 : mode), 0)
+                    let group = fault == .group ? try XCTUnwrap(alternateGroup) : getegid()
+                    XCTAssertEqual(chown(url.path, getuid(), group), 0)
+                    if fault == .flags { XCTAssertEqual(chflags(url.path, UInt32(UF_NODUMP)), 0) }
+                }
+                let original = try retainedActivationOutputStat(url)
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs))
+                let actual = try retainedActivationOutputStat(url)
+                XCTAssertEqual(actual.st_ino, original.st_ino); XCTAssertEqual(actual.st_mode, original.st_mode)
+                XCTAssertEqual(actual.st_flags, original.st_flags); XCTAssertEqual(actual.st_gid, original.st_gid)
+                if fault != .directory {
+                    XCTAssertEqual(try Data(contentsOf: url), fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes)
+                }
+            }
+        }
+    }
+
+    func testRetainedActivationFilesRetainExistingSymlinkOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.symlink)
+    }
+
+    func testRetainedActivationFilesRetainExistingHardLinkOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.hardlink)
+    }
+
+    func testRetainedActivationFilesRetainExistingDirectoryOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.directory)
+    }
+
+    func testRetainedActivationFilesRetainExistingForeignBytesOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.bytes)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongModeOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.mode)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongFlagsOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.flags)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongGroupOnRefusal() throws {
+        let groupCount = getgroups(0, nil)
+        var groups = [gid_t](repeating: 0, count: Int(max(groupCount, 0)))
+        let alternate = groups.withUnsafeMutableBufferPointer { buffer in
+            getgroups(groupCount, buffer.baseAddress) == groupCount ? buffer.first(where: { $0 != getegid() }) : nil
+        }
+        guard let alternate else {
+            print("Retained activation file group mismatch not exercised: no second group in the owned fixture.")
+            return
+        }
+        try checkRetainedActivationFileRefusal(.group, alternateGroup: alternate)
+    }
+
+    func testRetainedActivationFilesRejectScopeDriftDuringPublicationAndReadback() throws {
+        for atReadback in [false, true] {
+            try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+                let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                    candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+                try withRetainedActivationOutputDirectories { privateState, jobs in
+                    var changed = false
+                    XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs,
+                        readSnapshot: { changed ? before : enrolled }, didStage: { stage in
+                            switch stage {
+                            case .beforeReadback where atReadback: changed = true
+                            case .leaf(0, .published) where !atReadback: changed = true
+                            default: break
+                            }
+                        }))
+                    XCTAssertTrue(changed)
+                    let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
+                    XCTAssertEqual(files.map { FileManager.default.fileExists(atPath: $0.0.path) }, [true, atReadback, atReadback])
+                }
+            }
+        }
+    }
+
+    func testRetainedActivationFilesRecheckAllLeavesBeforeReturning() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
+                let first = files[0].0
+                var changed: ino_t?
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs,
+                    didStage: { stage in
+                        guard case .beforeReadback = stage else { return }
+                        changed = try retainedActivationOutputStat(first).st_ino
+                        XCTAssertEqual(chmod(first.path, 0o644), 0)
+                    })) { XCTAssertEqual($0 as? JournalLeaseError, .unsafeMetadata) }
+                XCTAssertEqual(try retainedActivationOutputStat(first).st_ino, try XCTUnwrap(changed))
+                XCTAssertEqual(try retainedActivationOutputStat(first).st_mode & 0o7777, 0o644)
+                XCTAssertEqual(try Data(contentsOf: first), files[0].1)
+            }
+        }
+    }
+
     func testRetainedInventoryCASAppendsOnlyTheBoundAccountAndJobs() throws {
         try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
             let machine = f.fixture.machine, candidate = f.fixture.candidate
