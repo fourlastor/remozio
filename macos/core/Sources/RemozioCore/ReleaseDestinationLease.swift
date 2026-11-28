@@ -94,6 +94,13 @@ public final class ReleaseDestinationLease {
         }
         return try withDirectory(inspect)
     }
+    func snapshotInstalledApplication(name: String, limits: ReleaseCopyLimits = try! .init()) throws -> ProtectedReleaseTreeInspection.Snapshot {
+        guard name.hasSuffix(".app") else { throw ReleaseCopyError.invalidInput }
+        return try withDirectory {
+            try ProtectedReleaseTreeInspection.snapshotInstalledApplication(parent: $0, name: name, owner: owner, limits: limits)
+        }
+    }
+
     func inspectPackageInstalledApplication(name: String, limits: ReleaseCopyLimits = try! .init(),
         onFailure: (InstalledTreeFailure) -> Void, onRetry: (InstalledTreeFailure, Int) -> Void) throws -> ReleaseCopyCounts {
         guard name.hasSuffix(".app") else { throw ReleaseCopyError.invalidInput }

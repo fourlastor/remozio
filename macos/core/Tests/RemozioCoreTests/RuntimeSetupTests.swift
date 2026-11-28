@@ -40,14 +40,15 @@ final class RuntimeSetupTests: XCTestCase {
         deinit { directory.close(); try? machine.close() }
         var state: RuntimePreparationState { get throws { try machine.runtimePreparation(accountID: account.accountID) } }
         func prepare(_ expected: RuntimePreparationState, verify: @escaping () throws -> Void = {},
-                     writeCommandFile: Bool = false,
+                     verifyBoundary: () throws -> Void = {}, writeCommandFile: Bool = false,
+                     publishFixtureFiles: (Data, () throws -> Void) throws -> Void = { _, _ in },
                      stage: (RuntimePublicationController.Stage) throws -> Void = { _ in }) throws -> RuntimePreparationState {
             try RuntimePublicationController.prepare(machine: machine, account: account, expected: expected,
-                verifyCurrent: verify, verifyServices: { services in XCTAssertEqual(services, self.plan) },
+                verifyCurrent: verify, verifyBoundary: verifyBoundary, verifyServices: { services in XCTAssertEqual(services, self.plan) },
                 verifyAuthority: { XCTAssertEqual($0.authorityPublicKey, self.account.authorityPublicKey) },
                 restoreMaterial: { services, reference, check in
                     try RuntimeMaterialPreparation.restoreOrCreate(directory: self.directory, owner: getuid(), account: self.account,
-                        services: services, expected: reference, verifyCurrent: check, make: {
+                        services: services, expected: reference, verifyCurrent: check, verifyBoundary: verifyBoundary, make: {
                             self.creations += 1
                             let now = Date()
                             return try .create(services: services, notValidBefore: now.addingTimeInterval(-60), notValidAfter: now.addingTimeInterval(600))
@@ -57,6 +58,9 @@ final class RuntimeSetupTests: XCTestCase {
                     XCTAssertEqual(bundle.transport.transport.identityPublicKeyInfo, material.transportPublicKeyInfo)
                     XCTAssertEqual(bundle.command.presence.pairing?.transportPublicKey, try material.reference.transportPublicKeyX963)
                     XCTAssertEqual(bundle.frontendClient.serviceName, bundle.command.serviceName)
+                    try withoutActuallyEscaping(check) { scopedCheck in
+                        try publishFixtureFiles(bundle.command.canonicalBytes, scopedCheck)
+                    }
                     if writeCommandFile {
                         _ = try AdministrativeSetupPublication.publish(bundle.command.canonicalBytes, file: .commandConfiguration,
                             directory: self.directory, owner: getuid(), verify: check)
@@ -73,6 +77,62 @@ final class RuntimeSetupTests: XCTestCase {
                 })
         }
     }
+    func testSignedRuntimeChecksScaleWithDurableFilesAndStayOutOfLeafCallbacks() throws {
+        var currentsByStage: [[Int]] = []
+        var walksByStage: [[Int]] = []
+        for fileCount in [1, 8] {
+            let fixture = try fixture()
+            let inventory = try XCTUnwrap(fixture.machine.inventory())
+            let bundle = fixture.f.root.appendingPathComponent("release/Fixture.app")
+            try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+            let lease = try ReleaseDestinationLease(anchor: fixture.f.root.path,
+                relativeDirectory: "release", owner: getuid())
+            defer { lease.close() }
+            let host = RuntimePublicationController.HostCheck()
+            var signed = 0, currents = 0, walks = 0
+            var checkpointCounts: [Int] = []
+            var currentCounts: [Int] = []
+            var walkCounts: [Int] = []
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                if kind.isCurrent { currents += 1 }
+                try host.verify(inventory: inventory, kind: kind, snapshot: {
+                    walks += 1
+                    return try lease.snapshotInstalledApplication(name: "Fixture.app")
+                }, verifySigned: { signed += 1 }, verifyExecutable: {})
+            }
+            try verify(.boundary)
+            let state = try fixture.prepare(fixture.state, verify: { try verify(.current) },
+                verifyBoundary: { try verify(.boundary) }, publishFixtureFiles: { bytes, check in
+                    for index in 0..<fileCount {
+                        let before = signed
+                        for _ in 0..<11 { try check() }
+                        XCTAssertEqual(signed, before)
+                        let directory = try ProtectedSetupDirectory(anchor: fixture.f.root.path,
+                            relativePath: "leaf-\(index)", owner: getuid())
+                        defer { directory.close() }
+                        _ = try AdministrativeSetupPublication.publish(bytes, file: .commandConfiguration, directory: directory,
+                            owner: getuid(), verify: check, verifyBoundary: { try verify(.boundary) })
+                        XCTAssertEqual(signed, before + 2)
+                    }
+                }, stage: { _ in
+                    checkpointCounts.append(signed)
+                    currentCounts.append(currents)
+                    walkCounts.append(walks)
+                })
+            XCTAssertTrue(state.configurationPublished)
+            XCTAssertEqual(checkpointCounts, [3, 5, 5 + 2 * fileCount, 9 + 2 * fileCount])
+            XCTAssertEqual(walkCounts, zip(currentCounts, checkpointCounts).map { current, signed in current + 2 * signed })
+            try verify(.boundary)
+            XCTAssertEqual(signed, 10 + 2 * fileCount)
+            XCTAssertEqual(walks, currents + 2 * signed)
+            currentsByStage.append(currentCounts + [currents])
+            walksByStage.append(walkCounts + [walks])
+        }
+        // Each new file adds eleven nested callbacks, three publication callbacks, and two signed checks.
+        XCTAssertEqual(zip(currentsByStage[1], currentsByStage[0]).map { eight, one in eight - one }, [0, 0, 98, 98, 98])
+        XCTAssertEqual(zip(walksByStage[1], walksByStage[0]).map { eight, one in eight - one }, [0, 0, 126, 126, 126])
+    }
+
     private func fixture(pairingPolicy: SetupPairingPolicy = .disabled) throws -> Fixture {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
         return try .init(pairingPolicy: pairingPolicy)

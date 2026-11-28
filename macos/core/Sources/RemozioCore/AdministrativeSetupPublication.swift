@@ -170,7 +170,8 @@ public enum AdministrativeSetupPublication {
     }
     // Only typed setup operations select these fixed names. No public arbitrary-file publisher exists.
     static func publish(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
-                        verify: () throws -> Void = {}, didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+                        verify: () throws -> Void = {}, verifyBoundary: () throws -> Void = {},
+                        didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= file.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
         try file.validate()
@@ -180,10 +181,11 @@ public enum AdministrativeSetupPublication {
             var existing = stat()
             if fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
                 try match(bytes, file: file, directory: directory, owner: owner)
+                try verifyBoundary()
                 try synchronizeRetained(parent: parent, name: name, bytes: bytes, owner: fileOwner, mode: file.mode, group: file.groupID)
                 guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
                 try match(bytes, file: file, directory: directory, owner: owner)
-                try verify(); try directory.validate()
+                try verify(); try directory.validate(); try verifyBoundary()
                 return .retained
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
@@ -233,6 +235,7 @@ public enum AdministrativeSetupPublication {
             try ProtectedStorageMetadata.validate(fd, staged, directory: false, privateObject: file.mode == 0o600,
                 owner: fileOwner, ancestorOwner: owner)
             try directory.validate(); try didStage(.staged); try verify(); try directory.validate()
+            try verifyBoundary(); try directory.validate()
             try validateNamedFile(fd: fd, parent: parent, name: staging, bytes: bytes, owner: fileOwner, mode: file.mode, group: file.groupID)
             guard renameatx_np(parent, staging, parent, name, UInt32(RENAME_EXCL)) == 0 else {
                 throw JournalLeaseError.system(errno)
@@ -241,7 +244,7 @@ public enum AdministrativeSetupPublication {
             try didStage(.published)
             guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
             try match(bytes, file: file, directory: directory, owner: owner)
-            try verify(); try directory.validate()
+            try verify(); try directory.validate(); try verifyBoundary()
             return .created
         }
         if file.requiresSharedDirectory { return try directory.withSharedDirectory(publish) }

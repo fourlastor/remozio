@@ -5,15 +5,19 @@ import Foundation
 enum CopiedReleaseMetadata {
     enum Context { case copiedObject, installedApplicationRoot }
     static func validate(_ fd: Int32, _ info: stat, context: Context = .copiedObject) throws {
+        _ = try checkedAttributeNames(fd, info, context: context)
+    }
+
+    static func checkedAttributeNames(_ fd: Int32, _ info: stat, context: Context) throws -> Set<String> {
         guard info.st_flags == 0 else { throw JournalLeaseError.unsafeMetadata }
         var allowed: Set<String> = ["com.apple.provenance"]
         if context == .installedApplicationRoot {
             guard info.st_mode & S_IFMT == S_IFDIR else { throw JournalLeaseError.unsafeMetadata }
             allowed.insert("com.apple.macl")
         }
-        guard try attributeNames(fd).isSubset(of: allowed) else {
-            throw JournalLeaseError.unsafeMetadata
-        }
+        let names = try attributeNames(fd)
+        guard names.isSubset(of: allowed) else { throw JournalLeaseError.unsafeMetadata }
+        return names
     }
 
     private static func attributeNames(_ fd: Int32) throws -> Set<String> {

@@ -61,22 +61,22 @@ final class SharedSetupImportedActivationTests: XCTestCase {
             let journal = try journal(); defer { try? journal.close() }; retained = try journal.advance(retained, to: .gatewayPrepared)
         }
         var operations: RuntimeActivationOperations {
-            .init(prepare: { plan, account, initial, inventory, verify in
+            .init(prepare: { plan, account, initial, inventory, verify, boundary in
                 self.preparations += 1; try self.onPrepare?(); try verify()
                 let actual = try plan.configurationBundle(account: account, initialization: initial, inventory: inventory)
                 try RuntimePublishedArtifactValidation.validate(bundle: actual, material: self.f.material, verifyCurrent: verify, read: { artifact in
                     let name = SHA256.hash(data: Data(artifact.path.utf8)).map { String(format: "%02x", $0) }.joined()
                     return try ProtectedServiceConfiguration.read(anchor: self.artifactDirectory.path, relativePath: name, owner: getuid())
                 })
-                try RuntimeActivationFiles.publish(plan: plan, privateState: self.privateState, jobs: self.jobs, owner: getuid(), verifyCurrent: verify)
-            }, validate: { plan, _, _, _, verify in
+                try RuntimeActivationFiles.publish(plan: plan, privateState: self.privateState, jobs: self.jobs, owner: getuid(), verifyCurrent: verify, verifyBoundary: boundary)
+            }, validate: { plan, _, _, _, verify, _ in
                 try AdministrativeSetupPublication.validateRetained(plan.host.canonicalBytes, file: .commandHost,
                     directory: self.privateState, owner: getuid(), verify: verify)
                 for job in [plan.authorityJob, plan.transportJob] {
                     try AdministrativeSetupPublication.validateRetained(job.bytes, file: .accountJob(accountID: plan.accountID, role: job.declaration.role),
                         directory: self.jobs, owner: getuid(), verify: verify)
                 }
-            }, register: { job, verify in
+            }, register: { job, verify, _ in
                 try verify(); self.registrations += 1; self.labels.insert(job.declaration.label); try self.onRegister?(); try verify()
             }, didStage: { _ in })
         }
