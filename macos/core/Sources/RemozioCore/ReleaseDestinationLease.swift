@@ -85,11 +85,14 @@ public final class ReleaseDestinationLease {
     func inspectCopiedTree(name: String, limits: ReleaseCopyLimits = try! .init()) throws -> ReleaseCopyCounts {
         try withDirectory { try ProtectedReleaseTreeInspection.inspect(parent: $0, name: name, owner: owner, limits: limits) }
     }
-    func inspectInstalledApplication(name: String, limits: ReleaseCopyLimits = try! .init()) throws -> ReleaseCopyCounts {
+    func inspectInstalledApplication(name: String, limits: ReleaseCopyLimits = try! .init(),
+        onFailure: ((InstalledTreeFailure) -> Void)? = nil) throws -> ReleaseCopyCounts {
         guard name.hasSuffix(".app") else { throw ReleaseCopyError.invalidInput }
-        return try withDirectory {
-            try ProtectedReleaseTreeInspection.inspect(parent: $0, name: name, owner: owner, limits: limits, installedApplication: true)
+        let inspect = { (parent: Int32) in
+            try ProtectedReleaseTreeInspection.inspect(parent: parent, name: name, owner: self.owner, limits: limits,
+                installedApplication: true, onFailure: onFailure)
         }
+        return try withDirectory(inspect)
     }
     func preparationAncestry() throws -> [PreparationFileIdentity] {
         try validate()

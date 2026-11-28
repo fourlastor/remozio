@@ -27,11 +27,16 @@ struct SetupMain {
                 failPackage()
             }
             func report(_ stage: PackageBootstrap.FailureStage) { reportPackageFailure(packageOperation, stage: stage) }
+            func reportTree(_ stage: PackageBootstrap.FailureStage, _ detail: InstalledTreeFailure) {
+                reportPackageFailure(packageOperation, stage: stage, treeFailure: detail)
+            }
             do {
                 switch packageOperation {
                 case .prepare: try PackageBootstrap.preparePayload(profile, onFailure: report)
-                case .inspect: print(try PackageBootstrap.inspectInstalled(profile, onFailure: report).rawValue)
-                case .ensureEntry: try PackageBootstrap.ensureApplicationEntry(profile, onFailure: report)
+                case .inspect:
+                    print(try PackageBootstrap.inspectInstalled(profile, onTreeFailure: reportTree, onFailure: report).rawValue)
+                case .ensureEntry:
+                    try PackageBootstrap.ensureApplicationEntry(profile, onTreeFailure: reportTree, onFailure: report)
                 }
                 return
             } catch { failPackage() }
@@ -87,8 +92,9 @@ struct SetupMain {
     }
     private static let packageLog = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller", category: "package-bootstrap")
 
-    private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage) {
-        let message = operation.failureMessage(stage: stage)
+    private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage,
+        treeFailure: InstalledTreeFailure? = nil) {
+        let message = operation.failureMessage(stage: stage, treeFailure: treeFailure)
         packageLog.error("\(message, privacy: .public)")
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }

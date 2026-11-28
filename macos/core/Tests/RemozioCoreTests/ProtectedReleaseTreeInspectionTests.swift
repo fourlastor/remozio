@@ -155,6 +155,28 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             }
         }
     }
+    func testInstalledTreeReportsAFileFlagRefusalAndKeepsCleanWalksSilent() throws {
+        try fixture { copy, lease in
+            var failures: [InstalledTreeFailure] = []
+            _ = try lease.inspectInstalledApplication(name: "Fixture.app", onFailure: { failures.append($0) })
+            XCTAssertTrue(failures.isEmpty)
+
+            try descriptor(copy.appendingPathComponent("file")) { fd in
+                guard fchflags(fd, UInt32(UF_NODUMP)) == 0 else { throw JournalLeaseError.system(errno) }
+                defer { XCTAssertEqual(fchflags(fd, 0), 0) }
+                XCTAssertThrowsError(try lease.inspectInstalledApplication(name: "Fixture.app", onFailure: { failures.append($0) })) {
+                    XCTAssertEqual($0 as? JournalLeaseError, .unsafeMetadata)
+                }
+            }
+
+            XCTAssertEqual(failures.count, 1)
+            let failure = try XCTUnwrap(failures.first)
+            XCTAssertEqual(failure.point, .descriptorOpen)
+            XCTAssertEqual(failure.field, .flags)
+            XCTAssertEqual(failure.object, .file)
+        }
+    }
+
     func testInvalidMetadataDescriptorCannotBecomeAnEmptyInventory() {
         XCTAssertThrowsError(try CopiedReleaseMetadata.validate(-1, stat())) {
             XCTAssertEqual($0 as? JournalLeaseError, .system(EBADF))
