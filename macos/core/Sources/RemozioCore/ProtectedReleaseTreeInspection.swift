@@ -14,6 +14,7 @@ public struct InstalledTreeFailure {
         case mode, links, owner, size, flags, mtime, ctime
         case storageMetadata = "storage_metadata"
         case xattrNames = "xattr_names"
+        case retryDeadline = "retry_deadline"
     }
     enum Object: String { case root, dir, file }
 
@@ -26,21 +27,47 @@ public struct InstalledTreeFailure {
 enum ProtectedReleaseTreeInspection {
     static func inspect(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits, installedApplication: Bool = false,
         onFailure: ((InstalledTreeFailure) -> Void)? = nil) throws -> ReleaseCopyCounts {
+        var originalRoot: stat?
         let walker = Walker(owner: owner, limits: limits, installedApplication: installedApplication, onFailure: onFailure)
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
-              !name.utf8.contains(0), name.utf8.count <= 255 else {
-            throw walker.failure(.descriptorOpen, .name, .root, ReleaseCopyError.invalidInput)
+        return try walker.inspectRoot(parent: parent, name: name, originalRoot: &originalRoot)
+    }
+
+    /// Only package inspection replays a walk. Each replay must pass every existing check.
+    static func inspectPackage(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits,
+        verifyPlacement: () throws -> Void,
+        onFailure: (InstalledTreeFailure) -> Void, onRetry: (InstalledTreeFailure, Int) -> Void,
+        visitOwnedObject: ((Int32, InstalledTreeFailure.Object) throws -> Void)? = nil) throws -> ReleaseCopyCounts {
+        guard visitOwnedObject == nil || (getuid() != 0 && getuid() == geteuid() && owner == geteuid()) else {
+            throw JournalLeaseError.unsafeMetadata
         }
-        let before = try walker.named(parent, name, at: .descriptorOpen, object: .root)
-        let root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard root >= 0 else {
-            throw walker.failure(.descriptorOpen, .open, .root, JournalLeaseError.system(errno))
+        let deadline = ContinuousClock.now + .seconds(2)
+        var originalRoot: stat?
+        var retries = 0
+
+        while true {
+            var detail: InstalledTreeFailure?
+            let walker = Walker(owner: owner, limits: limits, installedApplication: true, onFailure: { detail = $0 },
+                deadline: retries == 0 ? nil : deadline, visitOwnedObject: visitOwnedObject)
+            do {
+                if retries != 0 { try verifyPlacement() }
+                return try walker.inspectRoot(parent: parent, name: name, originalRoot: &originalRoot)
+            } catch {
+                guard let detail else { throw error }
+                let pauseMilliseconds: Int64 = retries == 0 ? 250 : 750
+                guard detail.object == .root, detail.field == .ctime, retries < 2,
+                      ContinuousClock.now + .milliseconds(pauseMilliseconds) < deadline else {
+                    onFailure(detail)
+                    throw error
+                }
+                Thread.sleep(forTimeInterval: Double(pauseMilliseconds) / 1_000)
+                guard ContinuousClock.now < deadline else {
+                    onFailure(detail)
+                    throw error
+                }
+                retries += 1
+                onRetry(detail, retries)
+            }
         }
-        defer { Darwin.close(root) }
-        try walker.inspect(fd: root, before: before, directory: true, depth: 0)
-        try walker.requireStable(before, walker.named(parent, name, at: .nameAfterWalk, object: .root),
-            at: .nameAfterWalk, object: .root)
-        return walker.counts
     }
 
     private final class Walker {
@@ -49,13 +76,47 @@ enum ProtectedReleaseTreeInspection {
         var counts = ReleaseCopyCounts()
         let installedApplication: Bool
         let onFailure: ((InstalledTreeFailure) -> Void)?
+        let deadline: ContinuousClock.Instant?
+        let visitOwnedObject: ((Int32, InstalledTreeFailure.Object) throws -> Void)?
 
         init(owner: uid_t, limits: ReleaseCopyLimits, installedApplication: Bool,
-            onFailure: ((InstalledTreeFailure) -> Void)?) {
+            onFailure: ((InstalledTreeFailure) -> Void)?, deadline: ContinuousClock.Instant? = nil,
+            visitOwnedObject: ((Int32, InstalledTreeFailure.Object) throws -> Void)? = nil) {
             self.owner = owner
             self.limits = limits
             self.installedApplication = installedApplication
             self.onFailure = onFailure
+            self.deadline = deadline
+            self.visitOwnedObject = visitOwnedObject
+        }
+
+        func inspectRoot(parent: Int32, name: String, originalRoot: inout stat?) throws -> ReleaseCopyCounts {
+            try requireTime(at: .descriptorOpen, object: .root)
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+                  !name.utf8.contains(0), name.utf8.count <= 255 else {
+                throw failure(.descriptorOpen, .name, .root, ReleaseCopyError.invalidInput)
+            }
+            let before = try named(parent, name, at: .descriptorOpen, object: .root)
+            if let originalRoot {
+                // A replay may start with a new ctime, but all other fields must match the original root.
+                if let field = Self.firstDifference(originalRoot, before), field != .ctime {
+                    throw failure(.descriptorOpen, field, .root, JournalLeaseError.identityChanged)
+                }
+            } else { originalRoot = before }
+            let root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard root >= 0 else { throw failure(.descriptorOpen, .open, .root, JournalLeaseError.system(errno)) }
+            defer { Darwin.close(root) }
+            try inspect(fd: root, before: before, directory: true, depth: 0)
+            try requireStable(before, named(parent, name, at: .nameAfterWalk, object: .root),
+                at: .nameAfterWalk, object: .root)
+            try requireTime(at: .nameAfterWalk, object: .root)
+            return counts
+        }
+
+        private func requireTime(at point: InstalledTreeFailure.Point, object: InstalledTreeFailure.Object) throws {
+            if let deadline, ContinuousClock.now >= deadline {
+                throw failure(point, .retryDeadline, object, ReleaseCopyError.limit)
+            }
         }
 
         func failure(_ point: InstalledTreeFailure.Point, _ field: InstalledTreeFailure.Field,
@@ -66,6 +127,7 @@ enum ProtectedReleaseTreeInspection {
 
         func inspect(fd: Int32, before: stat, directory: Bool, depth: Int) throws {
             let object: InstalledTreeFailure.Object = directory ? (depth == 0 ? .root : .dir) : .file
+            try requireTime(at: .descriptorOpen, object: object)
             guard depth <= limits.depth else { throw failure(.descriptorOpen, .limit, object, ReleaseCopyError.limit) }
             let held = try status(fd, at: .descriptorOpen, object: object)
             try requireStable(before, held, at: .descriptorOpen, object: object)
@@ -74,6 +136,7 @@ enum ProtectedReleaseTreeInspection {
             try validateStorage(fd, held, directory: directory, at: .descriptorOpen, object: object)
             try validateCopied(fd, status(fd, at: .descriptorOpen, object: object), context: context,
                 at: .descriptorOpen, object: object)
+            try visitOwnedObject?(fd, object)
             if directory {
                 let duplicate = dup(fd)
                 guard duplicate >= 0 else { throw failure(.descent, .open, object, JournalLeaseError.system(errno)) }
@@ -83,6 +146,7 @@ enum ProtectedReleaseTreeInspection {
                 }
                 defer { closedir(stream) }
                 while true {
+                    try requireTime(at: .descent, object: object)
                     errno = 0
                     guard let entry = readdir(stream) else {
                         guard errno == 0 else { throw failure(.descent, .entries, object, JournalLeaseError.system(errno)) }

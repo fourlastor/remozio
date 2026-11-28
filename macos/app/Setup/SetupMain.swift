@@ -30,13 +30,18 @@ struct SetupMain {
             func reportTree(_ stage: PackageBootstrap.FailureStage, _ detail: InstalledTreeFailure) {
                 reportPackageFailure(packageOperation, stage: stage, treeFailure: detail)
             }
+            func reportTreeRetry(_ stage: PackageBootstrap.FailureStage, _ detail: InstalledTreeFailure, _ attempt: Int) {
+                logPackageMessage(PackageBootstrap.installedTreeRetryMessage(stage: stage, failure: detail, attempt: attempt))
+            }
             do {
                 switch packageOperation {
                 case .prepare: try PackageBootstrap.preparePayload(profile, onFailure: report)
                 case .inspect:
-                    print(try PackageBootstrap.inspectInstalled(profile, onTreeFailure: reportTree, onFailure: report).rawValue)
+                    print(try PackageBootstrap.inspectInstalled(profile, onTreeFailure: reportTree,
+                        onTreeRetry: reportTreeRetry, onFailure: report).rawValue)
                 case .ensureEntry:
-                    try PackageBootstrap.ensureApplicationEntry(profile, onTreeFailure: reportTree, onFailure: report)
+                    try PackageBootstrap.ensureApplicationEntry(profile, onTreeFailure: reportTree,
+                        onTreeRetry: reportTreeRetry, onFailure: report)
                 }
                 return
             } catch { failPackage() }
@@ -94,7 +99,10 @@ struct SetupMain {
 
     private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage,
         treeFailure: InstalledTreeFailure? = nil) {
-        let message = operation.failureMessage(stage: stage, treeFailure: treeFailure)
+        logPackageMessage(operation.failureMessage(stage: stage, treeFailure: treeFailure))
+    }
+
+    private static func logPackageMessage(_ message: String) {
         packageLog.error("\(message, privacy: .public)")
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
