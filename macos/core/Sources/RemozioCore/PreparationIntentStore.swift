@@ -7820,8 +7820,9 @@ extension MachineUpdateRetainedSetupActivationCapture {
     /// The future Setup sequence can retain the exact proposal under the same native custody.
     /// This entry publishes no activation files and enrolls or registers no job.
     static func retain(context: Native.NativeContext, authority: Authority.HeldScope,
-        expected: Frame, candidate: SignedReleaseEvidence) throws -> MachineUpdateRetainedSetupActivationSnapshot {
-        let plan = try capture(context: context, authority: authority, expected: expected, candidate: candidate)
+        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot)
+        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        let plan = try capture(context: context, authority: authority, expected: expected, candidate: candidate, retention: retention)
         let runtime = expected.entry.runtime
         return try context.withResources { directory, admission in
             func verify() throws {
@@ -7834,10 +7835,7 @@ extension MachineUpdateRetainedSetupActivationCapture {
                 guard let activity = material.serviceActivity else { throw RuntimePreparationError.incomplete }
                 return try context.withMachine(expected: expected.entry, opening: .mutable) { machine in
                     let snapshot = try machine.retainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
-                    try snapshot.runtime.requireSame(as: runtime)
-                    guard snapshot.intent == expected.entry.intent, snapshot.state.plan == nil else {
-                        throw PreparationStoreError.staleRevision
-                    }
+                    try snapshot.requireSame(as: retention)
                     return try machine.retainRetainedSetupActivationNative(plan, expected: snapshot, inputs: expected.inputs,
                         candidate: candidate, directory: directory, admission: admission) { _, actual in
                             try Files.verifyActivity(activity, runtime: actual.runtime, verifyCurrent: verify)

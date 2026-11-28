@@ -13,7 +13,7 @@ enum MachineUpdateRetainedSetupActivationCapture {
     typealias UsePair = ((ReadBoundary) throws -> Plan) throws -> Plan
 
     static func capture(context: Native.NativeContext, authority: Authority.HeldScope,
-        expected: Frame, candidate: SignedReleaseEvidence) throws -> Plan {
+        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot? = nil) throws -> Plan {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let runtime = expected.entry.runtime
         return try context.withResources { directory, admission in
@@ -22,9 +22,9 @@ enum MachineUpdateRetainedSetupActivationCapture {
                 try admission.validateMachineBoundary(directory: directory,
                     expected: runtime.setup.source.actual.admission.machine)
             }
-            return try propose(expected: expected, candidate: candidate, verifyCurrent: verify, readFrame: {
+            return try propose(expected: expected, candidate: candidate, retention: retention, verifyCurrent: verify, readFrame: {
                 try context.withMachine(expected: expected.entry, opening: .retainedPolicyVerification, closing: .owner) { machine in
-                    try Native.readCustodyFrame(expected: expected, candidate: candidate,
+                    try Native.readCustodyFrame(expected: expected, candidate: candidate, retention: retention,
                         openMachine: { machine }, lookupOwner: LocalAccountDirectory.lookup)
                 }
             }, usePair: { body in
@@ -36,7 +36,8 @@ enum MachineUpdateRetainedSetupActivationCapture {
     }
 
     /// Owned controls exercise the same read sequence. Machine reads finish before the pair opens and resume after it closes.
-    static func propose(expected: Frame, candidate: SignedReleaseEvidence, verifyCurrent: @escaping () throws -> Void,
+    static func propose(expected: Frame, candidate: SignedReleaseEvidence,
+        retention: MachineUpdateRetainedSetupActivationSnapshot? = nil, verifyCurrent: @escaping () throws -> Void,
         readFrame: () throws -> Frame, usePair: UsePair, readMaterial: @escaping () throws -> RuntimePreparationMaterial,
         verifyActivity: @escaping (ServiceReleaseActivityReference) throws -> Void,
         readArtifact: @escaping (RuntimePublishedArtifactValidation.Artifact) throws -> Data) throws -> Plan {
@@ -52,6 +53,7 @@ enum MachineUpdateRetainedSetupActivationCapture {
         }
         try Plan.requireFormats(candidate)
         try expected.inputs.requireSource(runtime)
+        try retention?.retentionProposalEntry(candidate: candidate).requireSame(as: expected.entry)
 
         func requireFrame() throws {
             try verifyCurrent()
@@ -77,6 +79,7 @@ enum MachineUpdateRetainedSetupActivationCapture {
                 verifyCurrent: verifyCurrent, read: readArtifact)
             let result = try Plan.retainingRetainedSetup(snapshot: snapshot, selection: selected,
                 current: before, candidate: candidate)
+            try retention?.requirePlan(result, candidate: candidate)
             guard try readMaterial().encoded == material.encoded, try read() == before else {
                 throw PreparationStoreError.staleRevision
             }

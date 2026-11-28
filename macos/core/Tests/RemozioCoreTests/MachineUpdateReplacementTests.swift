@@ -5315,6 +5315,60 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    func testRetainedActivationRetryRebuildsCommittedPlanAfterReadbackFailure() throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            typealias Capture = MachineUpdateRetainedSetupActivationCapture
+            let candidate = f.fixture.candidate
+            XCTAssertThrowsError(try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, _ in
+                    if stage == .afterCommit { throw ReplacementFixtureError.injected }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+
+            try f.fixture.files.reopen()
+            let machine = f.fixture.machine
+            let committed = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            try committed.requireRetention(plan, from: before)
+            let entry = try committed.retentionProposalEntry(candidate: candidate)
+            let expected: Capture.Frame = (entry, inputs)
+            let claims = try machine.retainedSetupCompatibilityOwners(expected: entry.runtime.setup.source, candidate: candidate)
+            let owners = Dictionary(uniqueKeysWithValues: claims.map { ($0.ownerUID,
+                LocalAccountIdentity(uid: $0.ownerUID, primaryGroupID: getgid(), directoryID: $0.directoryID)) })
+            try machine.close()
+
+            func readFrame(_ retention: MachineUpdateRetainedSetupActivationSnapshot?) throws -> Capture.Frame {
+                try Capture.Native.readCustodyFrame(expected: expected, candidate: candidate, retention: retention, openMachine: {
+                    try f.fixture.files.reopen(); return f.fixture.machine
+                }, lookupOwner: { uid in
+                    if uid == f.owner.uid { return f.owner }
+                    return try XCTUnwrap(owners[uid])
+                })
+            }
+            XCTAssertThrowsError(try readFrame(nil))
+            XCTAssertThrowsError(try readFrame(before)) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+
+            var pairReads = 0
+            let rebuilt = try Capture.propose(expected: expected, candidate: candidate, retention: committed,
+                verifyCurrent: {}, readFrame: { try readFrame(committed) }, usePair: { body in
+                    try body { pairReads += 1; return try f.boundary() }
+                }, readMaterial: { f.material }, verifyActivity: {
+                    XCTAssertEqual($0, f.material.serviceActivity)
+                }, readArtifact: f.read)
+            XCTAssertGreaterThan(pairReads, 1)
+            XCTAssertEqual(try rebuilt.encoded, try plan.encoded)
+
+            try f.fixture.files.reopen()
+            var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            let same = try f.fixture.machine.retainRetainedSetupActivationOwned(rebuilt, expected: committed, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    stages.append(stage)
+                    try actual.validateRuntime(plan: rebuilt, material: f.material, readPolicyBoundary: f.boundary,
+                        candidate: candidate, verifyCurrent: {}, read: f.read)
+                }
+            XCTAssertEqual(stages, [.beforeTransaction])
+            try same.requireSame(as: committed)
+        }
+    }
+
     func testRetainedSelectionProposalKeepsTheTypedV6BoundaryAndDoesNotWriteMetadata() throws {
         try withRetainedSelectionFixture { f in
             let selected = try f.capture(), before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)

@@ -40,6 +40,17 @@ struct MachineUpdateRetainedSetupActivationSnapshot: CustomStringConvertible, Cu
         if schema >= 28 { try MachineUpdateRetainedSetupPromotionReadyStorage.requireReaderFormats(candidate) }
         if schema >= 29 { try RuntimeMaintenanceWindowStorage.requireReaderFormats(candidate) }
     }
+    /// Supplies the policy operands for rebuilding the plan. The activation snapshot still owns the stored state.
+    func retentionProposalEntry(candidate: SignedReleaseEvidence) throws -> MachineUpdateRetainedSetupInitialRuntimeEntry {
+        guard runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion else {
+            throw PreparationStoreError.incompatibleStore
+        }
+        guard runtime.setup.account?.inInventory == false, !state.jobsRegistered else {
+            throw RuntimeActivationError.changedScope
+        }
+        return try .init(runtime: runtime, activation: .init(plan: nil, jobsRegistered: false),
+            intent: intent, candidate: candidate)
+    }
     /// Reuses reader declarations for this validated snapshot. It accepts no unchecked schema operand.
     func requireCompletionReaderFormats(candidate: SignedReleaseEvidence) throws {
         try Self.requireDeclaredSchema(runtime.setup.source.actual.schemaVersion, candidate: candidate)
