@@ -149,9 +149,7 @@ struct MachineUpdateRetainedSetupActivationSnapshot: CustomStringConvertible, Cu
         let actual = setup.source.actual, prior = previous.source.actual
         try setup.requireOwner(previous.owner)
         let proposed = try plan.enrolledInventory(prior.inventory)
-        let inventory = try InstallationInventory(macID: proposed.macID, installationID: proposed.installationID,
-            revision: actual.inventory.revision, bundlePath: proposed.bundlePath, releaseDigest: proposed.releaseDigest,
-            accounts: proposed.accounts, services: proposed.services, formatVersion: proposed.formatVersion)
+        let inventory = try plan.enrolledInventory(prior.inventory, revision: actual.inventory.revision)
         guard intent == before.intent, previous.account?.inInventory == false, setup.account?.inInventory == true,
               proposed != prior.inventory, actual.inventory == inventory, actual.inventory.revision != prior.inventory.revision,
               actual.schemaVersion == prior.schemaVersion, actual.activation == prior.activation, actual.admission == prior.admission,
@@ -168,6 +166,30 @@ struct MachineUpdateRetainedSetupActivationSnapshot: CustomStringConvertible, Cu
               setup.source.accounts.filter({ $0.accountID != plan.accountID }) == previous.source.accounts.filter({ $0.accountID != plan.accountID }),
               try state.plan?.encoded == plan.encoded, try before.state.plan?.encoded == plan.encoded,
               !state.jobsRegistered, !before.state.jobsRegistered else { throw RuntimeActivationError.changedScope }
+    }
+    func requireInventoryEnrollmentSource(_ plan: RuntimeRetainedSetupActivationPlan) throws {
+        guard runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion else {
+            throw PreparationStoreError.incompatibleStore
+        }
+        guard let account = runtime.setup.account, let retained = state.plan, !state.jobsRegistered else {
+            throw RuntimeActivationError.incomplete
+        }
+        guard try retained.encoded == plan.encoded else { throw RuntimeActivationError.conflictingPlan }
+        if account.inInventory { try requireExactInventoryEnrollment(plan) }
+        else if runtime.setup.source.actual.inventory != plan.retainedSetupInventory {
+            throw PreparationStoreError.staleRevision
+        }
+    }
+
+    /// Accepts only the enrollment derived from the original inventory embedded in the retained plan.
+    func requireExactInventoryEnrollment(_ plan: RuntimeRetainedSetupActivationPlan) throws {
+        let current = runtime.setup.source.actual.inventory
+        let original = plan.retainedSetupInventory
+        guard runtime.setup.account?.inInventory == true, !state.jobsRegistered,
+              try state.plan?.encoded == plan.encoded, current.revision != original.revision,
+              try plan.enrolledInventory(original, revision: current.revision) == current else {
+            throw PreparationStoreError.staleRevision
+        }
     }
     /// Checks one historical registration marker. It grants no floor or ordinary startup authority.
     func requireRegistrationMarker(_ plan: RuntimeRetainedSetupActivationPlan, from before: Self) throws {

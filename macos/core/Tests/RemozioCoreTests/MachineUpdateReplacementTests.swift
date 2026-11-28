@@ -108,6 +108,8 @@ private final class MachineReplacementFixture {
             }
             if maintenanceWriterFormats {
                 for role in [AuthorityCodeRole.authority, .setupController] {
+                    requiredFormats.append(try .init(role: role, name: "authority.installation-inventory", readVersions: [1, 2],
+                        writeVersions: role == .setupController ? [1, 2] : []))
                     requiredFormats.append(try .init(role: role, name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [3]))
                     for kind in [AuthorityMaintenanceUnboundRequest.Kind.release, .gate] {
                         requiredFormats.append(try .init(role: role, name: kind.rawValue, readVersions: [1], writeVersions: [1]))
@@ -5533,6 +5535,223 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 }
             XCTAssertEqual(stages, [.beforeTransaction])
             try same.requireSame(as: committed)
+        }
+    }
+
+    private func withRetainedInventoryWriterFixture(
+        _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
+            MachineUpdateRetainedSetupRuntimeInputs, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            let retained = try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, actual in
+                    try actual.requirePair(f.boundary())
+                }
+            try body(f, retained, plan, inputs, directory, admission)
+        }
+    }
+
+    func testRetainedInventoryCASAppendsOnlyTheBoundAccountAndJobs() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            let windows = try machine.runtimeMaintenanceStartupWindows(candidate: candidate)
+            var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            let enrolled = try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, current in
+                    stages.append(stage)
+                    try current.validateRuntime(plan: plan, material: f.material, readPolicyBoundary: f.boundary,
+                        candidate: candidate, verifyCurrent: {}, read: f.read)
+                }
+            XCTAssertEqual(stages, [.beforeTransaction, .inTransaction, .afterMutation, .afterCommit])
+            try enrolled.requireInventoryEnrollment(plan, from: before)
+            try enrolled.requireExactInventoryEnrollment(plan)
+            XCTAssertEqual(try machine.runtimeMaintenanceStartupWindows(candidate: candidate), windows)
+            XCTAssertThrowsError(try machine.writeInventory(enrolled.runtime.setup.source.actual.inventory,
+                expectedRevision: enrolled.runtime.setup.source.actual.inventory.revision)) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
+                }
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: enrolled)
+        }
+    }
+
+    func testRetainedInventoryCASRefusesBeforeMutationWithoutAPlanOrAtAnEarlierSchema() throws {
+        for schema29 in [false, true] {
+            try withRetainedActivationWriterFixture(schema29: schema29) { f, before, plan, inputs, directory, admission in
+                XCTAssertThrowsError(try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                    candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in
+                        XCTFail("Invalid schema or absent plan reached the owner callback")
+                    }) {
+                        if schema29 { XCTAssertEqual($0 as? RuntimeActivationError, .incomplete) }
+                        else { XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore) }
+                    }
+                try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: f.fixture.candidate)
+                    .requireSame(as: before)
+            }
+        }
+    }
+
+    func testRetainedInventoryCASRefusesWithoutTheSetupInventoryWriterDeclaration() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let original = f.fixture.candidate
+            let components = try original.manifest.components.map { component in
+                guard component.role == .setupController else { return component }
+                let formats = try component.formats.map { format in
+                    guard format.name == "authority.installation-inventory" else { return format }
+                    return try ReleaseFormat(name: format.name, readers: format.readers, writers: [])
+                }
+                return try ReleaseComponent(role: component.role, identifier: component.identifier, generation: component.generation,
+                    relativePath: component.relativePath, codeDirectoryHash: component.codeDirectoryHash, build: component.build,
+                    teamID: component.teamID, formats: formats, requests: component.requests)
+            }
+            let missingWriter = try SignedReleaseEvidence(manifest: .init(release: original.manifest.release, build: original.manifest.build,
+                components: components, dependencies: original.manifest.dependencies), codeDirectoryHashes: original.codeDirectoryHashes,
+                dependencyCodeDirectoryHashes: original.dependencyCodeDirectoryHashes)
+            let machine = f.fixture.machine
+            var reads: [PreparationIntentStore.InitialRuntimeRead] = []
+            machine.observeStoreRead = { reads.append($0) }
+            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: missingWriter, directory: directory, admission: admission) { _, _ in XCTFail("Undeclared writer") }) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore)
+                }
+            XCTAssertTrue(reads.isEmpty)
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: original).requireSame(as: before)
+        }
+    }
+
+    func testRetainedInventoryCASRollsBackAtEachBoundaryBeforeCommit() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            typealias Stage = PreparationIntentStore.CompletionIntentStorageStage
+            let candidate = f.fixture.candidate
+            let boundaries: [Stage?] = [.beforeTransaction, .inTransaction, .afterMutation, nil]
+            for boundary in boundaries {
+                let machine = f.fixture.machine
+                var stages: [Stage] = []
+                var preCommit = false
+                var reads: [PreparationIntentStore.InitialRuntimeRead] = []
+                machine.observeStoreRead = { reads.append($0) }
+                XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                    candidate: candidate, directory: directory, admission: admission, beforeCommit: {
+                        preCommit = true
+                        if boundary == nil { throw ReplacementFixtureError.injected }
+                    }) { stage, actual in
+                        stages.append(stage)
+                        if stage == .afterMutation { try actual.requireInventoryEnrollment(plan, from: before) }
+                        if stage == boundary { throw ReplacementFixtureError.injected }
+                    }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                XCTAssertFalse(stages.contains(.afterCommit))
+                XCTAssertEqual(preCommit, boundary == nil)
+                if boundary == .beforeTransaction { XCTAssertFalse(reads.contains(.writeTransaction)) }
+                try f.fixture.files.reopen()
+                try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+            }
+        }
+    }
+
+    func testRetainedInventoryCASReadsBackAnExactEnrollmentAfterPostCommitFailure() throws {
+        for failAfterCommit in [false, true] {
+            try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+                let candidate = f.fixture.candidate
+                if !failAfterCommit { try f.fixture.files.reopen(hook: { throw ReplacementFixtureError.injected }) }
+                let machine = f.fixture.machine
+                var didReadback = false
+                XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                    candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                        if stage == .afterCommit {
+                            didReadback = true
+                            try actual.requireInventoryEnrollment(plan, from: before)
+                            if failAfterCommit { throw ReplacementFixtureError.injected }
+                        }
+                    }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                XCTAssertEqual(didReadback, failAfterCommit)
+                XCTAssertThrowsError(try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .unavailable)
+                }
+                try f.fixture.files.reopen()
+                let freshMachine = f.fixture.machine
+                let enrolled = try freshMachine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+                try enrolled.requireInventoryEnrollment(plan, from: before)
+                let claims = try freshMachine.retainedSetupCompatibilityOwners(expected: enrolled.runtime.setup.source, candidate: candidate)
+                let owners = Dictionary(uniqueKeysWithValues: claims.map { ($0.ownerUID,
+                    LocalAccountIdentity(uid: $0.ownerUID, primaryGroupID: getgid(), directoryID: $0.directoryID)) })
+                func read(_ activation: MachineUpdateRetainedSetupActivationSnapshot) throws
+                    -> (activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs) {
+                    try MachineUpdateRetainedSetupRuntimeNativeContext.readInventoryCustodyFrame(activation: activation,
+                        inputs: inputs, candidate: candidate, openMachine: {
+                            try f.fixture.files.reopen(); return f.fixture.machine
+                        }, lookupOwner: { uid in
+                            if uid == f.owner.uid { return f.owner }
+                            return try XCTUnwrap(owners[uid])
+                        })
+                }
+                XCTAssertThrowsError(try read(before)) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+                let recovered = try read(enrolled)
+                try recovered.activation.requireSame(as: enrolled)
+                try f.fixture.files.reopen()
+                let reopened = f.fixture.machine
+                var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+                var writes = 0
+                reopened.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+                let reconciled = try reopened.enrollRetainedSetupInventoryOwned(plan, expected: recovered.activation, inputs: recovered.inputs,
+                    candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                        stages.append(stage)
+                        try actual.requirePair(f.boundary())
+                    }
+                XCTAssertEqual(stages, [.beforeTransaction])
+                XCTAssertEqual(writes, 0)
+                try reconciled.requireSame(as: enrolled)
+            }
+        }
+    }
+
+    func testRetainedInventoryCASRejectsARevisionChangedByASeparateConnection() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let files = f.fixture.files, candidate = f.fixture.candidate
+            try files.reopen()
+            let committed = try files.store.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            try committed.requireInventoryEnrollment(plan, from: before)
+            try files.reopen()
+            let machine = files.store
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: committed)
+            var writes = 0
+            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Stale inventory CAS") }) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                }
+            XCTAssertEqual(writes, 0)
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: committed)
+        }
+    }
+
+    func testRetainedInventoryCASRefusesEnrollmentWithAnAdditionalDeclaration() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let candidate = f.fixture.candidate
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            let inventory = enrolled.runtime.setup.source.actual.inventory
+            let app = try XCTUnwrap(candidate.manifest.components.first { $0.role == .app })
+            let extra = try InstallationService(role: .app, kind: .mainApp, domainUID: f.owner.uid, executionUID: f.owner.uid,
+                label: app.identifier, plistName: nil, accountID: plan.accountID)
+            let changed = try InstallationInventory(macID: inventory.macID, installationID: inventory.installationID,
+                revision: inventory.revision, bundlePath: inventory.bundlePath, releaseDigest: inventory.releaseDigest,
+                accounts: inventory.accounts, services: inventory.services + [extra], formatVersion: inventory.formatVersion)
+            let files = f.fixture.files
+            try injectReaderInventory(changed, files: files)
+            XCTAssertThrowsError(try files.store.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+            // A corrupt frame retires the connection. Exercise the writer on a fresh connection.
+            try files.reopen()
+            let machine = files.store
+            var writes = 0
+            machine.observeStoreRead = { if $0 == .writeTransaction { writes += 1 } }
+            XCTAssertThrowsError(try machine.enrollRetainedSetupInventoryOwned(plan, expected: enrolled, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in XCTFail("Foreign inventory delta") }) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+                }
+            XCTAssertEqual(writes, 0)
+            try files.reopen()
+            XCTAssertEqual(try files.store.inventory(), changed)
         }
     }
 
