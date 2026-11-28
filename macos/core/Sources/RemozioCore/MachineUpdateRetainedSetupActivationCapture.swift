@@ -36,10 +36,10 @@ enum MachineUpdateRetainedSetupActivationCapture {
     }
 
     /// Owned controls exercise the same read sequence. Machine reads finish before the pair opens and resume after it closes.
-    static func propose(expected: Frame, candidate: SignedReleaseEvidence, verifyCurrent: () throws -> Void,
-        readFrame: () throws -> Frame, usePair: UsePair, readMaterial: () throws -> RuntimePreparationMaterial,
-        verifyActivity: (ServiceReleaseActivityReference) throws -> Void,
-        readArtifact: (RuntimePublishedArtifactValidation.Artifact) throws -> Data) throws -> Plan {
+    static func propose(expected: Frame, candidate: SignedReleaseEvidence, verifyCurrent: @escaping () throws -> Void,
+        readFrame: () throws -> Frame, usePair: UsePair, readMaterial: @escaping () throws -> RuntimePreparationMaterial,
+        verifyActivity: @escaping (ServiceReleaseActivityReference) throws -> Void,
+        readArtifact: @escaping (RuntimePublishedArtifactValidation.Artifact) throws -> Data) throws -> Plan {
         let runtime = expected.entry.runtime
         guard runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion else {
             throw PreparationStoreError.incompatibleStore
