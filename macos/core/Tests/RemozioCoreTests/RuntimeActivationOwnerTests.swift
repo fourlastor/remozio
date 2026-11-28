@@ -81,7 +81,17 @@ final class RuntimeActivationOwnerTests: XCTestCase {
         var stageSignatures: [Int] = []
         let operations = h.operations
         let observed = RuntimeActivationOperations(prepare: operations.prepare, validate: operations.validate,
-            register: operations.register, didStage: { stage in
+            register: { job, verify, boundary in
+                try RuntimeJobRegistration.reconcile(job: job, verifyCurrent: verify, verifyBoundary: boundary,
+                    requireMaintenanceOpen: { selected in
+                        try RuntimeMaintenanceBootstrapGuard.requireOpen(selected, installationID: h.f.account.installationID,
+                            openMachine: { try h.f.f.open() }, verifyConfiguration: {})
+                    }, inspect: {
+                        h.bootstrapLabels.contains(job.declaration.label) ? .matching : .absent
+                    }, bootstrap: {
+                        try operations.register(job, verify, {})
+                    })
+            }, didStage: { stage in
                 stageSignatures.append(signed)
                 try operations.didStage(stage)
             })
