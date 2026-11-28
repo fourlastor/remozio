@@ -5240,7 +5240,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let after = try machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
             XCTAssertEqual(after.inventory, enrolled)
             XCTAssertEqual(try after.installed.inventory(), before.inventory)
-            XCTAssertEqual(try after.seal.encoded, before.seal.encoded)
+            XCTAssertEqual(try after.seal.encoded, try before.seal.encoded)
             XCTAssertFalse(transactions.contains(.writeTransaction))
             try machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate).requireSame(as: after)
         }
