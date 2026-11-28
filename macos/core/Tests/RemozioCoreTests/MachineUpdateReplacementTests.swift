@@ -5115,6 +5115,55 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    func testRetainedActivationCaptureRejectsDriftOnTheFinalPairRead() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            let reference = try f.material.reference, now = Date()
+            let differentMaterial = try RuntimePreparationMaterial.create(services: f.material.services,
+                notValidBefore: now.addingTimeInterval(-60), notValidAfter: now.addingTimeInterval(600),
+                serviceActivity: reference.serviceActivity, auditDeliveryVersion: reference.auditDeliveryVersion)
+            let differentPair = AuthorityJournal.MachineUpdatePolicyBoundary(macID: f.current.macID,
+                accountID: f.current.accountID, policy: .init(revision: UUID(), policy: f.current.policy.policy,
+                    roleRevisions: f.current.policy.roleRevisions), checkpoint: f.current.checkpoint)
+            for changesMaterial in [true, false] {
+                var materialReads = 0
+                XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                    candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                    readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { body in
+                        try body {
+                            if !changesMaterial, materialReads == 2 { return differentPair }
+                            return try f.boundary()
+                        }
+                    }, readMaterial: {
+                        materialReads += 1
+                        return changesMaterial && materialReads == 2 ? differentMaterial : f.material
+                    }, verifyActivity: { _ in }, readArtifact: f.read)) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                }
+                XCTAssertEqual(materialReads, 2)
+            }
+        }
+    }
+
+    func testRetainedActivationCaptureRefusesASecondPairCallback() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            var materialReads = 0
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { body in
+                    _ = try body(f.boundary)
+                    return try body(f.boundary)
+                }, readMaterial: {
+                    materialReads += 1
+                    return f.material
+                }, verifyActivity: { _ in }, readArtifact: f.read)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+            }
+            XCTAssertEqual(materialReads, 2)
+        }
+    }
+
     func testRetainedSelectionProposalKeepsTheTypedV6BoundaryAndDoesNotWriteMetadata() throws {
         try withRetainedSelectionFixture { f in
             let selected = try f.capture(), before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
