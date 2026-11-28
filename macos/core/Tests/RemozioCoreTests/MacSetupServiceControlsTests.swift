@@ -29,6 +29,32 @@ final class MacSetupServiceControlsTests: XCTestCase {
         XCTAssertEqual(driver.registrations, 0)
         XCTAssertNil(subject.operation)
     }
+    func testNotFoundCanRegisterOnlyAfterManifestVerificationAndBeforeRegistration() {
+        XCTAssertEqual(MacSetupServiceStatus.state(.notFound, manifestVerified: false), .notFound)
+        XCTAssertEqual(MacSetupServiceStatus.state(.notFound, manifestVerified: true), .notRegistered)
+        XCTAssertEqual(MacSetupServiceStatus.state(.notFound, manifestVerified: true, registrationAttempted: true), .notFound)
+    }
+
+    @MainActor func testEnableRegistersOnceFromNotRegistered() async {
+        let driver = SetupRegistrationDriver()
+        let subject = MacSetupServiceControls(driver: driver)
+        driver.registration = { driver.value = .enabled; return driver.value }
+        await subject.enable()
+        XCTAssertEqual(subject.state, .enabled)
+        XCTAssertNil(subject.notice)
+        XCTAssertEqual(driver.registrations, 1)
+    }
+
+    @MainActor func testNotFoundAfterRegistrationReportsFailureWithoutRetry() async {
+        let driver = SetupRegistrationDriver()
+        let subject = MacSetupServiceControls(driver: driver)
+        driver.registration = { MacSetupServiceStatus.state(.notFound, manifestVerified: true, registrationAttempted: true) }
+        await subject.enable()
+        XCTAssertEqual(subject.state, .notFound)
+        XCTAssertEqual(subject.notice, .registrationFailed)
+        XCTAssertEqual(driver.registrations, 1)
+    }
+
     @MainActor func testApprovalPendingIsRetainedWithoutRepeatedRegistration() async {
         let driver = SetupRegistrationDriver(), subject: MacSetupServiceControls
         subject = MacSetupServiceControls(driver: driver)
