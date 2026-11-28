@@ -3737,7 +3737,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withUnpublishedActivationReadFixture(policySourceFormats: Bool = false, completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withUnpublishedActivationReadFixture(policySourceFormats: Bool = false, completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+        releasingRestartAdmission: Bool = false,
         unchangedCodeGenerations: Bool = false,
         didPrepareMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
@@ -3745,7 +3746,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         var retained: AccountPreparationIntent?
         try withFinishingFixture(stableFormats: true, policyReaderFormats: policySourceFormats,
             completionReaderFormats: completionReaderFormats, promotionReaderFormats: completionReaderFormats,
-            readinessReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, retainedPolicySourceFormats: policySourceFormats, promotionProposalFormats: promotionProposalFormats,
+            readinessReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: policySourceFormats, promotionProposalFormats: promotionProposalFormats,
             unchangedCodeGenerations: unchangedCodeGenerations, beforeActivation: {
                 retained = try self.prepareSecondForeground($0, didPrepareMaterial: didPrepareMaterial).account
                 try additionalBeforeActivation($0)
@@ -3758,6 +3759,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 directory: fixture.directory, loan: loan) { try MachineUpdateInstalledReadinessPlan(scope: $0, candidate: fixture.candidate) }
             _ = try fixture.machine.commitStableMachineUpdate(expected: plan, candidate: fixture.candidate,
                 directory: fixture.directory, loan: loan) { _, _ in }
+            if releasingRestartAdmission { loan.close(); fixture.restart.close() }
             try body(fixture, owner, fixture.machine.retainedSetupPolicyMaterial(owner: owner, candidate: fixture.candidate))
         }
     }
@@ -4076,12 +4078,13 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedPolicySourceFixture(recorded: Bool = false, completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withRetainedPolicySourceFixture(recorded: Bool = false, completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+        releasingRestartAdmission: Bool = false,
         didPrepareMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (CompletionFixture, LocalAccountIdentity, MachineUpdateRetainedSetupActivationSource,
             MachineUpdateRetainedSetupPolicySnapshot, AuthorityJournal.MachineUpdatePolicyBoundary) throws -> Void) throws {
-        try withUnpublishedActivationReadFixture(policySourceFormats: true, completionReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, promotionProposalFormats: promotionProposalFormats, didPrepareMaterial: didPrepareMaterial, additionalBeforeActivation: additionalBeforeActivation) { fixture, owner, material in
+        try withUnpublishedActivationReadFixture(policySourceFormats: true, completionReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: didPrepareMaterial, additionalBeforeActivation: additionalBeforeActivation) { fixture, owner, material in
             try withRetainedPolicyAfterStable(fixture: fixture, owner: owner, material: material,
                 recorded: recorded, body)
         }
@@ -4758,11 +4761,12 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedSelectionFixture(completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withRetainedSelectionFixture(completionReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+        releasingRestartAdmission: Bool = false,
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (RetainedSelectionFixture) throws -> Void) throws {
         var material: RuntimePreparationMaterial?
-        try withRetainedPolicySourceFixture(recorded: true, completionReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, promotionProposalFormats: promotionProposalFormats, didPrepareMaterial: { material = $0 }, additionalBeforeActivation: additionalBeforeActivation) {
+        try withRetainedPolicySourceFixture(recorded: true, completionReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: { material = $0 }, additionalBeforeActivation: additionalBeforeActivation) {
             fixture, owner, _, unpublished, current in
             try withRetainedSelectionAfterPolicy(fixture: fixture, owner: owner, unpublished: unpublished,
                 current: current, retainedMaterial: XCTUnwrap(material), body)
@@ -5027,8 +5031,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
         return (entry, inputs)
     }
 
-    private func withRetainedActivationCaptureFixture(_ body: (RetainedSelectionFixture) throws -> Void) throws {
-        try withRetainedSelectionFixture(completionReaderFormats: true, maintenanceReaderFormats: true) { f in
+    private func withRetainedActivationCaptureFixture(maintenanceWriterFormats: Bool = false, releasingRestartAdmission: Bool = false, _ body: (RetainedSelectionFixture) throws -> Void) throws {
+        try withRetainedSelectionFixture(completionReaderFormats: true, maintenanceReaderFormats: true, maintenanceWriterFormats: maintenanceWriterFormats, releasingRestartAdmission: releasingRestartAdmission) { f in
             try f.fixture.machine.close()
             for sql in [MachineUpdateRetainedSetupCompletionStorage.createSQL, MachineUpdateRetainedSetupPromotionStorage.createSQL,
                         MachineUpdateRetainedSetupPromotionReadyStorage.createSQL, RuntimeMaintenanceWindowStorage.createSQL,
@@ -5112,6 +5116,256 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 readArtifact: { _ in throw ReplacementFixtureError.injected })) {
                 XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
             }
+        }
+    }
+
+    func testRetainedActivationCaptureRejectsDriftOnTheFinalPairRead() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            let reference = try f.material.reference, now = Date()
+            let differentMaterial = try RuntimePreparationMaterial.create(services: f.material.services,
+                notValidBefore: now.addingTimeInterval(-60), notValidAfter: now.addingTimeInterval(600),
+                serviceActivity: reference.serviceActivity, auditDeliveryVersion: reference.auditDeliveryVersion)
+            let differentPair = AuthorityJournal.MachineUpdatePolicyBoundary(macID: f.current.macID,
+                accountID: f.current.accountID, policy: .init(revision: UUID(), policy: f.current.policy.policy,
+                    roleRevisions: f.current.policy.roleRevisions), checkpoint: f.current.checkpoint)
+            for changesMaterial in [true, false] {
+                var materialReads = 0
+                XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                    candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                    readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { body in
+                        try body {
+                            if !changesMaterial, materialReads == 2 { return differentPair }
+                            return try f.boundary()
+                        }
+                    }, readMaterial: {
+                        materialReads += 1
+                        return changesMaterial && materialReads == 2 ? differentMaterial : f.material
+                    }, verifyActivity: { _ in }, readArtifact: f.read)) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                }
+                XCTAssertEqual(materialReads, 2)
+            }
+        }
+    }
+
+    func testRetainedActivationCaptureRefusesASecondPairCallback() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            var materialReads = 0
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { body in
+                    _ = try body(f.boundary)
+                    return try body(f.boundary)
+                }, readMaterial: {
+                    materialReads += 1
+                    return f.material
+                }, verifyActivity: { _ in }, readArtifact: f.read)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+            }
+            XCTAssertEqual(materialReads, 2)
+        }
+    }
+
+    private func withRetainedActivationWriterFixture(schema29: Bool = true, writerFormats: Bool = true,
+        _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
+            MachineUpdateRetainedSetupRuntimeInputs, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
+        func run(_ f: RetainedSelectionFixture) throws {
+            let candidate = f.fixture.candidate
+            let frame = try retainedActivationCaptureFrame(f)
+            let snapshot = try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            let policy = try XCTUnwrap(frame.entry.policy)
+            let selected = try RuntimeRetainedSetupPublishedSelection.capture(snapshot: policy, readPolicyBoundary: f.boundary,
+                material: f.material, candidate: candidate, currentCodePolicy: f.current.policy.policy,
+                verifyCurrent: f.verifyMarker, read: f.read)
+            let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: policy,
+                selection: selected, current: f.current, candidate: candidate)
+            let anchor = f.fixture.files.f.f.root.path
+            let expected = snapshot.runtime.setup.source.actual.admission.machine
+            let activity = try ReleaseActivityBarrier(directory: .init(anchor: anchor, relativeDirectory: "machine", owner: getuid()), owner: getuid())
+            let gate = try UpdateAdmissionBarrier(directory: .init(anchor: anchor, relativeDirectory: "machine", owner: getuid()),
+                owner: getuid(), expected: expected)
+            let directory = try ReleaseDestinationLease(anchor: anchor, relativeDirectory: "machine", owner: getuid())
+            defer { directory.close() }
+            let admission = try UpdateOrdinaryAdmissionLease(activity: activity, admission: gate, directory: directory, expected: expected)
+            defer { admission.close() }
+            try body(f, snapshot, plan, frame.inputs, directory, admission)
+        }
+        if schema29 {
+            try withRetainedActivationCaptureFixture(maintenanceWriterFormats: writerFormats, releasingRestartAdmission: true, run)
+        } else {
+            try withRetainedSelectionFixture(releasingRestartAdmission: true, run)
+        }
+    }
+
+    func testRetainedActivationWriterInsertsOnlyThePlannedRowAndReadsExactRetries() throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            let priorWindows = try machine.runtimeMaintenanceStartupWindows(candidate: candidate)
+            var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            let retained = try machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    stages.append(stage)
+                    try actual.requirePair(f.boundary())
+                    XCTAssertFalse(actual.state.jobsRegistered)
+                }
+            XCTAssertEqual(stages, [.beforeTransaction, .inTransaction, .afterMutation, .afterCommit])
+            try retained.requireRetention(plan, from: before)
+            XCTAssertEqual(retained.runtime.setup.source.actual.schemaVersion, 29)
+            XCTAssertEqual(retained.runtime.setup.source.actual.inventory, before.runtime.setup.source.actual.inventory)
+            XCTAssertEqual(try machine.runtimeMaintenanceStartupWindows(candidate: candidate), priorWindows)
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: retained)
+            stages.removeAll()
+            let same = try machine.retainRetainedSetupActivationOwned(plan, expected: retained, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    stages.append(stage); try actual.requirePair(f.boundary())
+                }
+            XCTAssertEqual(stages, [.beforeTransaction])
+            try same.requireSame(as: retained)
+        }
+    }
+
+    func testRetainedActivationWriterRefusesAnEarlierSchemaBeforeOwnerCallbacks() throws {
+        try withRetainedActivationWriterFixture(schema29: false) { f, before, plan, inputs, directory, admission in
+            XCTAssertThrowsError(try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before,
+                inputs: inputs, candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in
+                    XCTFail("An earlier schema must refuse before owner callbacks")
+                }) { XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore) }
+            try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: f.fixture.candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedActivationWriterRequiresSetupSchemaDeclaration() throws {
+        try withRetainedActivationWriterFixture(writerFormats: false) { f, before, plan, inputs, directory, admission in
+            XCTAssertThrowsError(try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before,
+                inputs: inputs, candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in
+                    XCTFail("An undeclared writer must refuse before owner callbacks")
+                }) { XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore) }
+            try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: f.fixture.candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedActivationWriterRefusesAnUnsettledWindowForItsTarget() throws {
+        try withRetainedActivationWriterFixture { f, initial, plan, inputs, directory, admission in
+            let candidate = f.fixture.candidate, runtime = initial.runtime
+            let prepared = runtime.setup.source.preparations
+            let authority = try XCTUnwrap(prepared.first { $0.accountID == f.fixture.boundary.accountID })
+            func account(_ preparation: AccountPreparationIntent) throws -> RuntimeMaintenanceWindowRecord.Account {
+                var directoryID = preparation.directoryID.uuid
+                let bytes = withUnsafeBytes(of: &directoryID) { Data($0) }
+                return try .init(accountID: preparation.accountID, ownerUID: preparation.ownerUID, directoryID: bytes)
+            }
+            let digest = Data(repeating: 71, count: 32)
+            let actual = runtime.setup.source.actual
+            let scope = try RuntimeMaintenanceWindowRecord.Scope(macID: runtime.preparation.macID,
+                installationID: runtime.preparation.installationID, authority: account(authority), target: account(runtime.preparation),
+                releaseDigest: actual.inventory.releaseDigest, candidateDigest: digest, authorityPolicyDigest: digest,
+                operationDigest: digest, restorationDigest: digest, mutationFootprintDigest: digest,
+                authorityGrantDigest: digest, targetConsentDigest: digest, administratorIntentDigest: digest)
+            let window = try RuntimeMaintenanceWindowRecord(id: Data(repeating: 72, count: 16),
+                revision: Data(repeating: 73, count: 16), purpose: .retainedRuntime, scope: scope,
+                phase: .executing, operation: .unknown, service: .stopped)
+            func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+            let values = "X'\(hex(scope.authority.accountID))',X'\(hex(window.id))',X'\(hex(window.revision))',5,X'\(try hex(window.encoded))'"
+            try f.fixture.machine.close()
+            try f.fixture.files.sql("INSERT INTO runtime_maintenance_windows_v1 VALUES(\(values))")
+            try f.fixture.files.reopen()
+            let machine = f.fixture.machine
+            let expected = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            XCTAssertThrowsError(try machine.retainRetainedSetupActivationOwned(plan, expected: expected, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in
+                    XCTFail("An unsettled window must refuse before owner callbacks")
+                }) { XCTAssertEqual($0 as? RuntimeActivationError, .maintenancePending) }
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: expected)
+            XCTAssertEqual(try machine.runtimeMaintenanceStartupWindows(candidate: candidate), [window])
+        }
+    }
+
+    func testRetainedActivationWriterRollsBackWhenOwnerRefusesTheNewRow() throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    if stage == .afterMutation {
+                        try actual.requireRetention(plan, from: before)
+                        throw ReplacementFixtureError.injected
+                    }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedActivationWriterRetiresConnectionWhenCommittedReadbackFails() throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    if stage == .afterCommit {
+                        try actual.requireRetention(plan, from: before)
+                        throw ReplacementFixtureError.injected
+                    }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            XCTAssertThrowsError(try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .unavailable)
+            }
+            try f.fixture.files.reopen()
+            let committed = try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            try committed.requireRetention(plan, from: before)
+        }
+    }
+
+    func testRetainedActivationRetryRebuildsCommittedPlanAfterReadbackFailure() throws {
+        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+            typealias Capture = MachineUpdateRetainedSetupActivationCapture
+            let candidate = f.fixture.candidate
+            XCTAssertThrowsError(try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, _ in
+                    if stage == .afterCommit { throw ReplacementFixtureError.injected }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+
+            try f.fixture.files.reopen()
+            let machine = f.fixture.machine
+            let committed = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            try committed.requireRetention(plan, from: before)
+            let entry = try committed.retentionProposalEntry(candidate: candidate)
+            let expected: Capture.Frame = (entry, inputs)
+            let claims = try machine.retainedSetupCompatibilityOwners(expected: entry.runtime.setup.source, candidate: candidate)
+            let owners = Dictionary(uniqueKeysWithValues: claims.map { ($0.ownerUID,
+                LocalAccountIdentity(uid: $0.ownerUID, primaryGroupID: getgid(), directoryID: $0.directoryID)) })
+            try machine.close()
+
+            func readFrame(_ retention: MachineUpdateRetainedSetupActivationSnapshot?) throws -> Capture.Frame {
+                try Capture.Native.readCustodyFrame(expected: expected, candidate: candidate, retention: retention, openMachine: {
+                    try f.fixture.files.reopen(); return f.fixture.machine
+                }, lookupOwner: { uid in
+                    if uid == f.owner.uid { return f.owner }
+                    return try XCTUnwrap(owners[uid])
+                })
+            }
+            XCTAssertThrowsError(try readFrame(nil))
+            XCTAssertThrowsError(try readFrame(before)) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+
+            var pairReads = 0
+            let rebuilt = try Capture.propose(expected: expected, candidate: candidate, retention: committed,
+                verifyCurrent: {}, readFrame: { try readFrame(committed) }, usePair: { body in
+                    try body { pairReads += 1; return try f.boundary() }
+                }, readMaterial: { f.material }, verifyActivity: {
+                    XCTAssertEqual($0, f.material.serviceActivity)
+                }, readArtifact: f.read)
+            XCTAssertGreaterThan(pairReads, 1)
+            XCTAssertEqual(try rebuilt.encoded, try plan.encoded)
+
+            try f.fixture.files.reopen()
+            var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            let same = try f.fixture.machine.retainRetainedSetupActivationOwned(rebuilt, expected: committed, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    stages.append(stage)
+                    try actual.validateRuntime(plan: rebuilt, material: f.material, readPolicyBoundary: f.boundary,
+                        candidate: candidate, verifyCurrent: {}, read: f.read)
+                }
+            XCTAssertEqual(stages, [.beforeTransaction])
+            try same.requireSame(as: committed)
         }
     }
 

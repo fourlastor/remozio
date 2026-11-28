@@ -596,8 +596,8 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             if role in (2, 8):
-                versions = [1, 2, 3, 4, 5]
-                self.assertEqual(declarations[name], {0: name, 1: versions + [6], 2: versions if role == 8 else [], 3: {}})
+                versions = [1, 2, 3, 4, 5, 6]
+                self.assertEqual(declarations[name], {0: name, 1: versions, 2: versions if role == 8 else [], 3: {}})
             else:
                 self.assertNotIn(name, declarations)
 
@@ -773,7 +773,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, declarations)
 
-    def test_typed_activation_reader_does_not_enable_the_future_writer(self):
+    def test_typed_activation_version_has_only_the_setup_writer(self):
         source = (ROOT / 'macos/core/Sources/RemozioCore/RuntimeRetainedSetupActivationArchive.swift').read_text()
         match = re.search(r'static let formatVersion: UInt64 = ([0-9]+)', source)
         self.assertIsNotNone(match)
@@ -782,7 +782,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
             name = 'runtime.activation-plan'
             if role in (2, 8):
                 self.assertEqual(declarations[name],
-                                 {0: name, 1: [1, 2, 3, 4, 5, 6], 2: [1, 2, 3, 4, 5] if role == 8 else [], 3: {}})
+                                 {0: name, 1: [1, 2, 3, 4, 5, 6], 2: [1, 2, 3, 4, 5, 6] if role == 8 else [], 3: {}})
             else:
                 self.assertNotIn(name, declarations)
 

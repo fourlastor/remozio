@@ -155,7 +155,7 @@ def declarations(role):
             ('runtime.gateway-settings-fence', [1, 2], []),
             ('gateway.gateway-settings-control', [1, 2], [1, 2]),
             ('transport.pairing-config', [1, 2], [])],
-        8: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5]),
+        8: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]),
             ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], [1]),
             ('runtime.gateway-settings-fence', [1, 2], [1]),
             ('transport.pairing-config', [1, 2], [1, 2]), ('gateway.service-config', [1, 2], [1, 2])],

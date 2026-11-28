@@ -61,9 +61,11 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
         fileprivate func expire() { current = nil }
     }
     static func withNativeScope<Value>(expected: Frame, candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data,
+        retention: MachineUpdateRetainedSetupActivationSnapshot? = nil,
         perform: (HeldScope, Native.NativeCustody) throws -> Value) throws -> Value {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        return try Native.withNativeCustody(machineDirectory: MachineBootstrap.machineDirectory, expected: expected, candidate: candidate) { custody in
+        return try Native.withNativeCustody(machineDirectory: MachineBootstrap.machineDirectory, expected: expected,
+            candidate: candidate, retention: retention) { custody in
             let (initial, host) = try PolicyEntry.publishedAuthority(runtime: expected.entry.runtime, accountID: currentAuthorityAccountID)
             let paths = try Support.Paths(accountID: initial.accountID, journalPath: initial.journalPath, continuityPath: initial.continuityPath)
             let hostPath = try RuntimePreparationPaths(accountID: initial.accountID).privateDirectory + "/" + AdministrativeSetupPublication.File.commandHost.name
