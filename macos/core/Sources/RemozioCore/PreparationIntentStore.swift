@@ -5649,8 +5649,9 @@ public final class PreparationIntentStore {
                     let record = sharedImport?.records.first { $0.accountID == account }
                     guard (sharedImport != nil) == inputs.journalPresent else { throw SharedSetupImportError.staleRevision }
                     if let intent = inputs.intent {
+                        let intentDigest = MachineUpdateActivationRecord.digest(try intent.bytes)
                         guard let record, record.operationID == intent.operationID, record.revision == intent.revision,
-                              record.phase == intent.phase.rawValue, record.digest == MachineUpdateActivationRecord.digest(intent.bytes),
+                              record.phase == intent.phase.rawValue, record.digest == intentDigest,
                               record.relay == inputs.relay?.snapshot else { throw SharedSetupImportError.staleRevision }
                     } else if record != nil { throw SharedSetupImportError.staleRevision }
 
