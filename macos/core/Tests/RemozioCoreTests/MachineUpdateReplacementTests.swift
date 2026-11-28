@@ -5626,86 +5626,138 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    func testRetainedActivationFilesResumeAtEachExclusivePublicationBoundary() throws {
-        typealias Stage = MachineUpdateRetainedSetupActivationPublication.Stage
-        let faults: [Stage] = (0..<3).flatMap { [Stage.leaf($0, .staged), .leaf($0, .published)] } + [.beforeReadback]
-        for fault in faults {
-            try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
-                let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
-                    candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
-                try withRetainedActivationOutputDirectories { privateState, jobs in
-                    XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs,
-                        didStage: { stage in
-                            switch (fault, stage) {
-                            case let (.leaf(expected, .staged), .leaf(actual, .staged)) where expected == actual: throw ReplacementFixtureError.injected
-                            case let (.leaf(expected, .published), .leaf(actual, .published)) where expected == actual: throw ReplacementFixtureError.injected
-                            case (.beforeReadback, .beforeReadback): throw ReplacementFixtureError.injected
-                            default: break
-                            }
-                        })) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
-                    let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
-                    let previous = files.map { try? retainedActivationOutputStat($0.0).st_ino }
-                    let count: Int
-                    switch fault {
-                    case .leaf(let index, .staged): count = index
-                    case .leaf(let index, .published): count = index + 1
-                    case .beforeReadback: count = 3
-                    }
-                    XCTAssertEqual(previous.map { $0 != nil }, (0..<3).map { $0 < count })
-                    try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs)
-                    for (index, file) in files.enumerated() {
-                        XCTAssertEqual(try Data(contentsOf: file.0), file.1)
-                        if let id = previous[index] { XCTAssertEqual(try retainedActivationOutputStat(file.0).st_ino, id) }
-                    }
+    private func checkRetainedActivationFilesResume(
+        afterInterrupting fault: MachineUpdateRetainedSetupActivationPublication.Stage) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs,
+                    didStage: { stage in
+                        switch (fault, stage) {
+                        case let (.leaf(expected, .staged), .leaf(actual, .staged)) where expected == actual: throw ReplacementFixtureError.injected
+                        case let (.leaf(expected, .published), .leaf(actual, .published)) where expected == actual: throw ReplacementFixtureError.injected
+                        case (.beforeReadback, .beforeReadback): throw ReplacementFixtureError.injected
+                        default: break
+                        }
+                    })) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                let files = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)
+                let previous = files.map { try? retainedActivationOutputStat($0.0).st_ino }
+                let count: Int
+                switch fault {
+                case .leaf(let index, .staged): count = index
+                case .leaf(let index, .published): count = index + 1
+                case .beforeReadback: count = 3
+                }
+                XCTAssertEqual(previous.map { $0 != nil }, (0..<3).map { $0 < count })
+                try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs)
+                for (index, file) in files.enumerated() {
+                    XCTAssertEqual(try Data(contentsOf: file.0), file.1)
+                    if let id = previous[index] { XCTAssertEqual(try retainedActivationOutputStat(file.0).st_ino, id) }
                 }
             }
         }
     }
 
-    func testRetainedActivationFilesRejectExistingSubstitutionsWithoutReplacingThem() throws {
-        enum Fault: CaseIterable { case symlink, hardlink, directory, bytes, mode, flags, group }
+    func testRetainedActivationFilesResumeBeforeCommandHostRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(0, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterCommandHostRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(0, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeAuthorityJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(1, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterAuthorityJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(1, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeTransportJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(2, .staged))
+    }
+
+    func testRetainedActivationFilesResumeAfterTransportJobRename() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .leaf(2, .published))
+    }
+
+    func testRetainedActivationFilesResumeBeforeFinalReadback() throws {
+        try checkRetainedActivationFilesResume(afterInterrupting: .beforeReadback)
+    }
+
+    private enum RetainedActivationFileSubstitution { case symlink, hardlink, directory, bytes, mode, flags, group }
+
+    private func checkRetainedActivationFileRefusal(_ fault: RetainedActivationFileSubstitution, alternateGroup: gid_t? = nil) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
+            try withRetainedActivationOutputDirectories { privateState, jobs in
+                let (url, bytes, mode) = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)[2]
+                let source = url.deletingLastPathComponent().appendingPathComponent("Other")
+                switch fault {
+                case .symlink, .hardlink:
+                    try bytes.write(to: source)
+                    XCTAssertEqual(chmod(source.path, mode), 0)
+                    if fault == .symlink { XCTAssertEqual(symlink(source.path, url.path), 0) }
+                    else { XCTAssertEqual(link(source.path, url.path), 0) }
+                case .directory:
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                case .bytes, .mode, .flags, .group:
+                    try (fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes).write(to: url)
+                    XCTAssertEqual(chmod(url.path, fault == .mode ? 0o600 : mode), 0)
+                    let group = fault == .group ? try XCTUnwrap(alternateGroup) : getegid()
+                    XCTAssertEqual(chown(url.path, getuid(), group), 0)
+                    if fault == .flags { XCTAssertEqual(chflags(url.path, UInt32(UF_NODUMP)), 0) }
+                }
+                let original = try retainedActivationOutputStat(url)
+                XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs))
+                let actual = try retainedActivationOutputStat(url)
+                XCTAssertEqual(actual.st_ino, original.st_ino); XCTAssertEqual(actual.st_mode, original.st_mode)
+                XCTAssertEqual(actual.st_flags, original.st_flags); XCTAssertEqual(actual.st_gid, original.st_gid)
+                if fault != .directory {
+                    XCTAssertEqual(try Data(contentsOf: url), fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes)
+                }
+            }
+        }
+    }
+
+    func testRetainedActivationFilesRetainExistingSymlinkOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.symlink)
+    }
+
+    func testRetainedActivationFilesRetainExistingHardLinkOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.hardlink)
+    }
+
+    func testRetainedActivationFilesRetainExistingDirectoryOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.directory)
+    }
+
+    func testRetainedActivationFilesRetainExistingForeignBytesOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.bytes)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongModeOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.mode)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongFlagsOnRefusal() throws {
+        try checkRetainedActivationFileRefusal(.flags)
+    }
+
+    func testRetainedActivationFilesRetainExistingWrongGroupOnRefusal() throws {
         let groupCount = getgroups(0, nil)
         var groups = [gid_t](repeating: 0, count: Int(max(groupCount, 0)))
         let alternate = groups.withUnsafeMutableBufferPointer { buffer in
             getgroups(groupCount, buffer.baseAddress) == groupCount ? buffer.first(where: { $0 != getegid() }) : nil
         }
-        if alternate == nil {
+        guard let alternate else {
             print("Retained activation file group mismatch not exercised: no second group in the owned fixture.")
+            return
         }
-        for fault in Fault.allCases {
-            if fault == .group && alternate == nil { continue }
-            try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
-                let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
-                    candidate: f.fixture.candidate, directory: directory, admission: admission) { _, _ in }
-                try withRetainedActivationOutputDirectories { privateState, jobs in
-                    let (url, bytes, mode) = retainedActivationOutputFiles(plan, privateState: privateState, jobs: jobs)[2]
-                    let source = url.deletingLastPathComponent().appendingPathComponent("Other")
-                    switch fault {
-                    case .symlink, .hardlink:
-                        try bytes.write(to: source)
-                        XCTAssertEqual(chmod(source.path, mode), 0)
-                        if fault == .symlink { XCTAssertEqual(symlink(source.path, url.path), 0) }
-                        else { XCTAssertEqual(link(source.path, url.path), 0) }
-                    case .directory:
-                        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-                    case .bytes, .mode, .flags, .group:
-                        try (fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes).write(to: url)
-                        XCTAssertEqual(chmod(url.path, fault == .mode ? 0o600 : mode), 0)
-                        let group = fault == .group ? try XCTUnwrap(alternate) : getegid()
-                        XCTAssertEqual(chown(url.path, getuid(), group), 0)
-                        if fault == .flags { XCTAssertEqual(chflags(url.path, UInt32(UF_NODUMP)), 0) }
-                    }
-                    let original = try retainedActivationOutputStat(url)
-                    XCTAssertThrowsError(try publishRetainedActivationFiles(f, expected: enrolled, privateState: privateState, jobs: jobs))
-                    let actual = try retainedActivationOutputStat(url)
-                    XCTAssertEqual(actual.st_ino, original.st_ino); XCTAssertEqual(actual.st_mode, original.st_mode)
-                    XCTAssertEqual(actual.st_flags, original.st_flags); XCTAssertEqual(actual.st_gid, original.st_gid)
-                    if fault != .directory {
-                        XCTAssertEqual(try Data(contentsOf: url), fault == .bytes ? Data(repeating: 0, count: bytes.count) : bytes)
-                    }
-                }
-            }
-        }
+        try checkRetainedActivationFileRefusal(.group, alternateGroup: alternate)
     }
 
     func testRetainedActivationFilesRejectScopeDriftDuringPublicationAndReadback() throws {
