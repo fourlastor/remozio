@@ -4134,8 +4134,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
         try fixture.machine.close()
         if empty.activation.runtime.setup.source.actual.schemaVersion == 24 {
             try fixture.files.sql(MachineUpdateRetainedSetupPolicyStorage.createSQL)
+            try fixture.files.sql("PRAGMA user_version=25")
         }
-        try fixture.files.sql("PRAGMA user_version=25")
         try fixture.files.sql("INSERT INTO retained_setup_policy_intents_v1 VALUES(X'\(hex(account))',X'\(id)',X'\(revision)',X'\(bytes)')")
         try fixture.files.reopen()
         let snapshot = try fixture.machine.retainedSetupPolicySnapshot(owner: owner, candidate: fixture.candidate)
@@ -5031,8 +5031,12 @@ final class MachineUpdateReplacementTests: XCTestCase {
         return (entry, inputs)
     }
 
-    private func withRetainedActivationCaptureFixture(maintenanceWriterFormats: Bool = false, releasingRestartAdmission: Bool = false, _ body: (RetainedSelectionFixture) throws -> Void) throws {
-        try withRetainedSelectionFixture(completionReaderFormats: true, maintenanceReaderFormats: true, maintenanceWriterFormats: maintenanceWriterFormats, releasingRestartAdmission: releasingRestartAdmission) { f in
+    private func withRetainedActivationCaptureFixture(maintenanceWriterFormats: Bool = false, releasingRestartAdmission: Bool = false,
+        additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
+        _ body: (RetainedSelectionFixture) throws -> Void) throws {
+        try withRetainedSelectionFixture(completionReaderFormats: true, maintenanceReaderFormats: true,
+            maintenanceWriterFormats: maintenanceWriterFormats, releasingRestartAdmission: releasingRestartAdmission,
+            additionalBeforeActivation: additionalBeforeActivation) { f in
             try f.fixture.machine.close()
             for sql in [MachineUpdateRetainedSetupCompletionStorage.createSQL, MachineUpdateRetainedSetupPromotionStorage.createSQL,
                         MachineUpdateRetainedSetupPromotionReadyStorage.createSQL, RuntimeMaintenanceWindowStorage.createSQL,
@@ -5196,6 +5200,169 @@ final class MachineUpdateReplacementTests: XCTestCase {
             try withRetainedActivationCaptureFixture(maintenanceWriterFormats: writerFormats, releasingRestartAdmission: true, run)
         } else {
             try withRetainedSelectionFixture(releasingRestartAdmission: true, run)
+        }
+    }
+
+    private func retainInventoryReaderPlan(_ f: RetainedSelectionFixture) throws -> RuntimeRetainedSetupActivationPlan {
+        let candidate = f.fixture.candidate
+        let selected = try f.capture()
+        let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: f.snapshot,
+            selection: selected, current: f.current, candidate: candidate)
+        try injectRetainedActivationRow(f, bytes: plan.encoded, materialID: plan.reference.materialID)
+        return plan
+    }
+
+    private func inventoryReaderEnrollment(_ plan: RuntimeRetainedSetupActivationPlan, revision: UInt8) throws -> InstallationInventory {
+        let proposal = try plan.enrolledInventory(plan.retainedSetupInventory)
+        return try .init(macID: proposal.macID, installationID: proposal.installationID, revision: Data(repeating: revision, count: 16),
+            bundlePath: proposal.bundlePath, releaseDigest: proposal.releaseDigest, accounts: proposal.accounts,
+            services: proposal.services, formatVersion: proposal.formatVersion)
+    }
+
+    private func injectReaderInventory(_ inventory: InstallationInventory, files: UpdateCandidateStorageFixture) throws {
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        try files.store.close()
+        try files.sql("UPDATE installation_inventory_v1 SET revision=X'\(hex(inventory.revision))',record=X'\(hex(inventory.canonicalBytes))' WHERE id=1")
+        try files.reopen()
+    }
+
+    func testStableRetainedInventoryReadsZeroAndOneEnrollmentWithoutWrites() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
+            let plan = try retainInventoryReaderPlan(f)
+            let pending = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
+            XCTAssertEqual(pending.inventory, before.inventory)
+            let enrolled = try inventoryReaderEnrollment(plan, revision: 81)
+            try injectReaderInventory(enrolled, files: f.fixture.files)
+            var transactions: [PreparationIntentStore.InitialRuntimeRead] = []
+            let machine = f.fixture.machine
+            machine.observeStoreRead = { transactions.append($0) }
+            let after = try machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
+            XCTAssertEqual(after.inventory, enrolled)
+            XCTAssertEqual(try after.installed.inventory(), before.inventory)
+            XCTAssertEqual(try after.seal.encoded, before.seal.encoded)
+            XCTAssertFalse(transactions.contains(.writeTransaction))
+            try machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate).requireSame(as: after)
+        }
+    }
+
+    private func checkTwoRetainedInventoryPlans(enrollFirstBeforeSecond: Bool) throws {
+        var extra: AccountPreparationIntent?, extraMaterial: RuntimePreparationMaterial?
+        try withRetainedActivationCaptureFixture(additionalBeforeActivation: { files in
+            extra = try self.prepareSecondForeground(files, offset: 1001, firstServiceUID: 20004,
+                didPrepareMaterial: { extraMaterial = $0 }).account
+        }) { first in
+            let plan = try retainInventoryReaderPlan(first)
+            let one = try inventoryReaderEnrollment(plan, revision: 82)
+            let f = first.fixture, candidate = f.candidate
+            if enrollFirstBeforeSecond { try injectReaderInventory(one, files: f.files) }
+            let account = try XCTUnwrap(extra)
+            let owner = LocalAccountIdentity(uid: account.ownerUID, primaryGroupID: getgid(), directoryID: account.directoryID)
+            let preparation = try f.machine.retainedSetupPolicyMaterial(owner: owner, candidate: candidate)
+            try withRetainedPolicyAfterStable(fixture: f, owner: owner, material: preparation, recorded: true) {
+                fixture, owner, _, unpublished, current in
+                try withRetainedSelectionAfterPolicy(fixture: fixture, owner: owner, unpublished: unpublished,
+                    current: current, retainedMaterial: XCTUnwrap(extraMaterial)) { second in
+                    let pending = try retainInventoryReaderPlan(second)
+                    XCTAssertEqual(pending.retainedSetupInventory, enrollFirstBeforeSecond ? one : plan.retainedSetupInventory)
+                    let live = enrollFirstBeforeSecond ? try inventoryReaderEnrollment(pending, revision: 83) : one
+                    try injectReaderInventory(live, files: f.files)
+                    let snapshot = try f.machine.stableMachineUpdateSnapshot(candidate: candidate)
+                    XCTAssertEqual(snapshot.inventory, live)
+                    XCTAssertEqual(try snapshot.installed.inventory(), plan.retainedSetupInventory)
+                    XCTAssertEqual(snapshot.inventory.accounts.contains(where: { $0.accountID == pending.accountID }),
+                        enrollFirstBeforeSecond)
+                }
+            }
+        }
+    }
+
+    func testStableRetainedInventoryReadsTwoChainedEnrollments() throws {
+        try checkTwoRetainedInventoryPlans(enrollFirstBeforeSecond: true)
+    }
+
+    func testStableRetainedInventoryIgnoresAnotherPendingPlan() throws {
+        try checkTwoRetainedInventoryPlans(enrollFirstBeforeSecond: false)
+    }
+
+    private enum ReaderInventoryChange { case missingPlan, changedJob, nonDerivedInput, partialEnrollment }
+
+    private func checkRetainedInventoryRefuses(_ change: ReaderInventoryChange) throws {
+        try withRetainedActivationCaptureFixture { f in
+            let plan = try retainInventoryReaderPlan(f)
+            let enrolled = try inventoryReaderEnrollment(plan, revision: 84)
+            var accounts = enrolled.accounts, services = enrolled.services
+            switch change {
+            case .missingPlan:
+                let id = Data(repeating: 0xDF, count: 16)
+                accounts.append(try .init(accountID: id, ownerUID: 65001))
+            case .changedJob:
+                let index = try XCTUnwrap(services.firstIndex(of: plan.transportJob.declaration))
+                let job = services[index]
+                services[index] = try .init(role: job.role, kind: job.kind, domainUID: job.domainUID, executionUID: job.executionUID,
+                    label: job.label + ".different", plistName: job.plistName, accountID: job.accountID)
+            case .nonDerivedInput:
+                let archive = plan.archive, before = archive.inventory
+                let different = try InstallationInventory(macID: before.macID, installationID: before.installationID,
+                    revision: Data(repeating: 85, count: 16), bundlePath: before.bundlePath, releaseDigest: before.releaseDigest,
+                    accounts: before.accounts, services: before.services, formatVersion: before.formatVersion)
+                let bad = try RuntimeRetainedSetupActivationArchive(reference: archive.reference, bundlePath: archive.bundlePath,
+                    host: archive.host, transport: archive.transport, gatewaySettingsHost: archive.gatewaySettingsHost,
+                    phoneRoutingVersion: archive.phoneRoutingVersion, phoneAuditVersion: archive.phoneAuditVersion,
+                    phoneUpdateSchedulingVersion: archive.phoneUpdateSchedulingVersion, binding: archive.binding, inventory: different)
+                try injectRetainedActivationRow(f, bytes: bad.encoded, materialID: plan.reference.materialID)
+            case .partialEnrollment:
+                services.removeAll { $0 == plan.transportJob.declaration }
+            }
+            let live = try InstallationInventory(macID: enrolled.macID, installationID: enrolled.installationID,
+                revision: enrolled.revision, bundlePath: enrolled.bundlePath, releaseDigest: enrolled.releaseDigest,
+                accounts: accounts, services: services, formatVersion: enrolled.formatVersion)
+            try injectReaderInventory(live, files: f.fixture.files)
+            XCTAssertThrowsError(try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+        }
+    }
+
+    func testStableRetainedInventoryRejectsAnAccountWithoutV6() throws {
+        try checkRetainedInventoryRefuses(.missingPlan)
+    }
+
+    func testStableRetainedInventoryRejectsAChangedJobDeclaration() throws {
+        try checkRetainedInventoryRefuses(.changedJob)
+    }
+
+    func testStableRetainedInventoryRejectsAPlanWithNonDerivedInput() throws {
+        try checkRetainedInventoryRefuses(.nonDerivedInput)
+    }
+
+    func testStableRetainedInventoryRejectsPartialEnrollment() throws {
+        try checkRetainedInventoryRefuses(.partialEnrollment)
+    }
+
+    func testStableRetainedInventoryRejectsAChainWithoutTheSealedAnchor() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let plan = try retainInventoryReaderPlan(f)
+            let enrolled = try inventoryReaderEnrollment(plan, revision: 86)
+            let archived = plan.retainedSetupInventory
+            let wrongAnchor = try InstallationInventory(macID: archived.macID, installationID: archived.installationID,
+                revision: Data(repeating: 87, count: 16), bundlePath: archived.bundlePath, releaseDigest: archived.releaseDigest,
+                accounts: archived.accounts, services: archived.services, formatVersion: archived.formatVersion)
+            XCTAssertThrowsError(try PreparationIntentStore.requireRetainedInventoryChain(enrolled, from: archived) { account in
+                XCTAssertEqual(account.accountID, plan.accountID)
+                return (wrongAnchor, try plan.enrolledInventory(wrongAnchor))
+            }) { XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord) }
+        }
+    }
+
+    func testStableRetainedInventoryRejectsEnrollmentBeforeSchema29() throws {
+        try withRetainedSelectionFixture { f in
+            let plan = try retainInventoryReaderPlan(f)
+            let enrolled = try inventoryReaderEnrollment(plan, revision: 88)
+            try injectReaderInventory(enrolled, files: f.fixture.files)
+            XCTAssertThrowsError(try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
         }
     }
 

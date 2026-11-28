@@ -6003,12 +6003,17 @@ public final class PreparationIntentStore {
         }
         let seal = try loadStableReleaseRecord()
         guard activation == seal.completed else { throw PreparationStoreError.corruptRecord }
-        try requireFinishingActivation(seal.finishing, inventory: inventory, candidate: candidate, admission: admission, schema: schema)
         let (header, rows) = try loadInstalledReleaseRows()
         let installed = try MachineUpdateInstalledReleaseEpoch.Archive.decode(record: header.encoded, artifacts: rows, candidate: release, caches: epochCaches)
-        guard try installed.inventory() == inventory else { throw PreparationStoreError.corruptRecord }
-        try seal.requireCurrentInventory(inventory, epoch: installed, candidate: release)
+        let archived = try installed.inventory()
+        try requireFinishingActivation(seal.finishing, inventory: archived, candidate: candidate, admission: admission, schema: schema)
+        guard schema >= 29 || inventory == archived else { throw PreparationStoreError.corruptRecord }
+        if inventory == archived { try seal.requireCurrentInventory(inventory, epoch: installed, candidate: release) }
         let policies = hasRetainedPolicy ? try loadRetainedSetupPolicyIntents(installationID: inventory.installationID) : []
+        if inventory != archived {
+            try requireRetainedInventoryAdditions(inventory, from: archived, seal: seal, installed: installed,
+                policies: policies, candidate: release)
+        }
         let completion = hasRetainedCompletion
             ? try loadRetainedSetupCompletionIntents(installationID: inventory.installationID, policies: policies) : []
         let promotions = hasRetainedPromotion
@@ -6021,6 +6026,95 @@ public final class PreparationIntentStore {
         let windows = schema >= 29 ? try loadRuntimeMaintenanceWindows() : []
         if schema >= 29 { try RuntimeMaintenanceWindowStorage.requireReaderFormats(release, recordVersions: Set(windows.map(\.formatVersion))) }
         return (snapshot, completion, promotions, ready, windows)
+    }
+
+    private func requireRetainedInventoryAdditions(_ inventory: InstallationInventory, from archived: InstallationInventory,
+        seal: MachineUpdateStableReleaseRecord, installed: MachineUpdateInstalledReleaseEpoch.Archive,
+        policies: [MachineUpdateRetainedSetupPolicyIntentRecord], candidate: SignedReleaseEvidence) throws {
+        let originalAccounts = try installed.completionIntent().record.accounts
+        let configuredAccounts = try installed.configuration().record.accounts
+        let sealDigest = try MachineUpdateActivationRecord.digest(seal.encoded)
+        try Self.requireRetainedInventoryChain(inventory, from: archived) { account in
+            let id = account.accountID, owner = account.ownerUID
+            let state = try loadRetainedSetupActivation(accountID: id)
+            let material = try loadRuntimePreparation(accountID: id)
+            let services = try loadServiceAccountPlan(accountID: id)
+            guard let plan = state.plan, material.configurationPublished, let reference = material.reference,
+                  services.complete, let servicePlan = services.plan, servicePlan == reference.services,
+                  let preparation = try loadAccountPreparation(ownerUID: owner), preparation.accountID == id,
+                  let initial = try loadInitialization(accountID: id),
+                  let original = originalAccounts.first(where: { $0.accountID == id && $0.ownerUID == owner }),
+                  !original.inInventory, original.policyRecordID == nil, original.policyRecordDigest == nil,
+                  configuredAccounts.contains(where: {
+                      $0.accountID == id && $0.ownerUID == owner && $0.sourceDigest == original.sourceDigest && !$0.configurationPublished
+                  }),
+                  let intent = policies.first(where: { $0.accountID == id && $0.ownerUID == owner && $0.phase == .recorded }),
+                  let committedPolicy = intent.committedPolicy, let committedCheckpoint = intent.committedCheckpoint else {
+                throw PreparationStoreError.corruptRecord
+            }
+            let before = plan.retainedSetupInventory, binding = plan.retainedSetupBinding
+            try RuntimeRetainedSetupActivationPlan.requireFormats(candidate)
+            try plan.requireConfigurationScope(account: preparation, initialization: initial, inventory: before)
+            try plan.host.validateRelease(candidate, bundlePath: inventory.bundlePath)
+            try intent.requireCandidate(candidate)
+            let startup = try committedPolicy.snapshot(), sourcePolicy = try intent.sourcePolicy.snapshot()
+            let checkpoint = try ContinuityCheckpoint.decode(intent.sourceCheckpoint)
+            guard sourcePolicy.policy == (try preparation.initialAuthority.codePolicy), checkpoint == initial.checkpoint,
+                  intent.installedReleaseDigest == before.releaseDigest else { throw PreparationStoreError.corruptRecord }
+            let policy = try MachineUpdatePolicyPlan(source: sourcePolicy, candidate: candidate)
+            let digest = try MachineUpdateRetainedSetupActivationSource.scopeDigest(inventory: before, seal: seal,
+                original: original, preparation: preparation, initialization: initial, services: servicePlan,
+                reference: reference, policy: policy, checkpoint: checkpoint)
+            func hash(_ bytes: Data) -> Data { MachineUpdateActivationRecord.digest(bytes) }
+            guard plan.reference == reference, binding.retainedSourceDigest == digest, intent.sourceDigest == digest,
+                  binding.stableSealDigest == sealDigest, binding.installedEpochDigest == seal.installedRecordDigest,
+                  binding.sealedInventoryDigest == seal.initialInventoryDigest, binding.sourceAccountDigest == original.sourceDigest,
+                  binding.activationAttempt == seal.finishing.attemptID, binding.updateID == seal.finishing.updateID,
+                  binding.candidateDigest == seal.finishing.candidateDigest, binding.admissionDigest == seal.finishing.admissionDigest,
+                  binding.initializationDigest == intent.initializationDigest, try binding.policyIntentDigest == hash(intent.encoded),
+                  try binding.sourcePolicyDigest == hash(policy.source.storedBytes), binding.sourceCheckpointDigest == hash(intent.sourceCheckpoint),
+                  binding.startupPolicyDigest == hash(intent.startupPolicy), try binding.startupPolicySnapshotDigest == hash(startup.storedBytes),
+                  binding.startupCheckpointDigest == hash(committedCheckpoint), binding.completionPolicyDigest == hash(intent.completionPolicy) else {
+                throw PreparationStoreError.corruptRecord
+            }
+            return (before, try plan.enrolledInventory(before))
+        }
+        try seal.requireCurrentInventory(inventory, epoch: installed, candidate: candidate)
+    }
+
+    /// Each step proves one complete enrollment. Pending plans outside the added accounts do not participate.
+    static func requireRetainedInventoryChain(_ inventory: InstallationInventory, from archived: InstallationInventory,
+        loadStep: (InstallationAccount) throws -> (before: InstallationInventory, after: InstallationInventory)) throws {
+        if inventory == archived { return }
+        let originalIDs = Set(archived.accounts.map(\.accountID))
+        let additions = inventory.accounts.filter { !originalIDs.contains($0.accountID) }
+        guard !additions.isEmpty, archived.accounts.count + additions.count == inventory.accounts.count else {
+            throw PreparationStoreError.corruptRecord
+        }
+        var steps: [Int: (before: InstallationInventory, after: InstallationInventory)] = [:]
+        for account in additions {
+            let step: (before: InstallationInventory, after: InstallationInventory)
+            do { step = try loadStep(account) }
+            catch PreparationStoreError.storage(let result) { throw PreparationStoreError.storage(result) }
+            catch { throw PreparationStoreError.corruptRecord }
+            guard step.after.accounts.count == step.before.accounts.count + 1,
+                  !step.before.accounts.contains(account), step.after.accounts.contains(account),
+                  steps.updateValue(step, forKey: step.before.accounts.count) == nil else {
+                throw PreparationStoreError.corruptRecord
+            }
+        }
+        var current = inventory
+        for count in (archived.accounts.count..<inventory.accounts.count).reversed() {
+            guard let step = steps[count], step.before.revision != current.revision,
+                  step.after.macID == current.macID, step.after.installationID == current.installationID,
+                  step.after.formatVersion == current.formatVersion, step.after.bundlePath == current.bundlePath,
+                  step.after.releaseDigest == current.releaseDigest,
+                  step.after.accounts == current.accounts, step.after.services == current.services else {
+                throw PreparationStoreError.corruptRecord
+            }
+            current = step.before
+        }
+        guard current == archived else { throw PreparationStoreError.corruptRecord }
     }
 
     /// Issued only after the real window writer confirms its commit and every unrelated row.

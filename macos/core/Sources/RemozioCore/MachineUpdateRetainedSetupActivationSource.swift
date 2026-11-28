@@ -34,17 +34,9 @@ struct MachineUpdateRetainedSetupPolicyMaterial {
               checkpoint == initialization.checkpoint,
               policy.releaseDigest == actual.inventory.releaseDigest,
               preparation.releaseDigest != policy.releaseDigest else { throw RuntimeActivationError.changedScope }
-        let limits = try CBORLimits(maxBytes: 1_048_576, maxDepth: 3, maxItems: 40)
-        let bytes = try DeterministicCBOR.encode(.map([
-            0: .text("remozio/retained-setup-activation-source/v2"),
-            1: .bytes(actual.inventory.canonicalBytes), 2: .bytes(actual.seal.encoded),
-            3: .bytes(original.sourceDigest), 4: .bytes(preparation.bytes),
-            5: .bytes(initialization.bytes), 6: .bytes(runtime.plan.encoded), 7: .bytes(reference.encoded),
-            8: .bytes(policy.source.storedBytes), 9: .bytes(checkpoint.bytes),
-            10: .bytes(policy.startupPolicy.bytes), 11: .bytes(policy.completionPolicy.bytes),
-            12: .text(policy.source.revision.uuidString.lowercased())
-        ]), limits: limits)
-        return MachineUpdateActivationRecord.digest(bytes)
+        return try MachineUpdateRetainedSetupActivationSource.scopeDigest(inventory: actual.inventory, seal: actual.seal,
+            original: original, preparation: preparation, initialization: initialization, services: runtime.plan,
+            reference: reference, policy: policy, checkpoint: checkpoint)
     }
 
     func requireSame(as other: Self) throws {
@@ -108,15 +100,25 @@ struct MachineUpdateRetainedSetupActivationSource: CustomStringConvertible, Cust
         let policy = try MachineUpdatePolicyPlan(source: sourcePolicy, candidate: candidate)
         guard policy.releaseDigest == actual.inventory.releaseDigest,
               preparation.releaseDigest != policy.releaseDigest else { throw RuntimeActivationError.changedScope }
+        return try scopeDigest(inventory: observedInventory, seal: actual.seal, original: original,
+            preparation: preparation, initialization: initialization, services: runtime.plan, reference: reference,
+            policy: policy, checkpoint: sourceCheckpoint)
+    }
+
+    /// Encodes the same recorded source for retention and for read-only inventory validation.
+    static func scopeDigest(inventory: InstallationInventory, seal: MachineUpdateStableReleaseRecord,
+        original: MachineUpdateCompletionIntentRecord.Account, preparation: AccountPreparationIntent,
+        initialization: AuthorityInitializationIntent, services: ServiceAccountPlan, reference: RuntimeMaterialReference,
+        policy: MachineUpdatePolicyPlan, checkpoint: ContinuityCheckpoint) throws -> Data {
         let limits = try CBORLimits(maxBytes: 1_048_576, maxDepth: 3, maxItems: 40)
         let bytes = try DeterministicCBOR.encode(.map([
             0: .text("remozio/retained-setup-activation-source/v2"),
-            1: .bytes(observedInventory.canonicalBytes), 2: .bytes(actual.seal.encoded),
+            1: .bytes(inventory.canonicalBytes), 2: .bytes(seal.encoded),
             3: .bytes(original.sourceDigest), 4: .bytes(preparation.bytes),
-            5: .bytes(initialization.bytes), 6: .bytes(runtime.plan.encoded), 7: .bytes(reference.encoded),
-            8: .bytes(sourcePolicy.storedBytes), 9: .bytes(sourceCheckpoint.bytes),
+            5: .bytes(initialization.bytes), 6: .bytes(services.encoded), 7: .bytes(reference.encoded),
+            8: .bytes(policy.source.storedBytes), 9: .bytes(checkpoint.bytes),
             10: .bytes(policy.startupPolicy.bytes), 11: .bytes(policy.completionPolicy.bytes),
-            12: .text(sourcePolicy.revision.uuidString.lowercased())
+            12: .text(policy.source.revision.uuidString.lowercased())
         ]), limits: limits)
         return MachineUpdateActivationRecord.digest(bytes)
     }

@@ -109,6 +109,27 @@ final class RetainedSetupPolicyTransitionWriterTests: XCTestCase {
         }
     }
 
+    func testRetainedInventoryScopeMatchesTheRecordedPolicyWriterDigest() throws {
+        try fixture(noPolicyChange: true) { f in
+            let writing = try prepare(f).preparingWrite(expected: f.source)
+            _ = try begin(f, writing)
+            guard case .recorded(let recorded) = try writing.reconciling(f.source.accountPolicy) else {
+                return XCTFail("The actual policy boundary must produce a recorded proposal")
+            }
+            _ = try record(f, recorded)
+            let saved = try XCTUnwrap(snapshot(f).intent)
+            XCTAssertEqual(saved.phase, .recorded)
+
+            let runtime = f.source.runtime
+            let actual = runtime.setup.source.actual
+            let digest = try MachineUpdateRetainedSetupActivationSource.scopeDigest(inventory: actual.inventory,
+                seal: actual.seal, original: f.source.original, preparation: runtime.preparation,
+                initialization: XCTUnwrap(runtime.setup.account?.initialization), services: runtime.plan,
+                reference: XCTUnwrap(runtime.state.reference), policy: f.source.policy, checkpoint: f.source.accountPolicy.checkpoint)
+            XCTAssertEqual(digest, saved.sourceDigest)
+        }
+    }
+
     func testActualNoOpBoundaryCanBeRecordedWithoutAnotherFirstWriteUse() throws {
         try fixture(noPolicyChange: true) { f in
             let prepared = try prepare(f), writing = try prepared.preparingWrite(expected: f.source)
