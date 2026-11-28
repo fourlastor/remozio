@@ -7,7 +7,8 @@ import RemozioProtocol
 enum RuntimePublicationController {
     enum Stage { case materialRestored, referenceRetained, filesPublished, completed }
 
-    /// The owner creates this check for one operation while it holds release activity.
+    /// The Setup owner holds its lock and release activity for this operation. This type is not thread-safe.
+    /// Protected placement excludes ordinary writers. Privileged MAP_SHARED writes can defer timestamp updates.
     final class HostCheck {
         enum Kind {
             case current, boundary
