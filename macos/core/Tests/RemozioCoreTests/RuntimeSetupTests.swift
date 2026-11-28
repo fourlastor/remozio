@@ -58,7 +58,9 @@ final class RuntimeSetupTests: XCTestCase {
                     XCTAssertEqual(bundle.transport.transport.identityPublicKeyInfo, material.transportPublicKeyInfo)
                     XCTAssertEqual(bundle.command.presence.pairing?.transportPublicKey, try material.reference.transportPublicKeyX963)
                     XCTAssertEqual(bundle.frontendClient.serviceName, bundle.command.serviceName)
-                    try publishFixtureFiles(bundle.command.canonicalBytes, check)
+                    try withoutActuallyEscaping(check) { scopedCheck in
+                        try publishFixtureFiles(bundle.command.canonicalBytes, scopedCheck)
+                    }
                     if writeCommandFile {
                         _ = try AdministrativeSetupPublication.publish(bundle.command.canonicalBytes, file: .commandConfiguration,
                             directory: self.directory, owner: getuid(), verify: check)
