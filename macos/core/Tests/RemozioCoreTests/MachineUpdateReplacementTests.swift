@@ -5019,6 +5019,102 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    private func retainedActivationCaptureFrame(_ f: RetainedSelectionFixture) throws
+        -> PreparationIntentStore.RetainedImportFrame {
+        let entry = try f.fixture.machine.retainedSetupInitialRuntimeEntry(owner: f.owner, candidate: f.fixture.candidate)
+        let inputs = try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: entry.runtime, journal: nil,
+            verifyCurrent: { try f.fixture.machine.validateStorageLease() }, readRelay: { _ in throw SharedSetupImportError.wrongScope })
+        return (entry, inputs)
+    }
+
+    private func withRetainedActivationCaptureFixture(_ body: (RetainedSelectionFixture) throws -> Void) throws {
+        try withRetainedSelectionFixture(completionReaderFormats: true, maintenanceReaderFormats: true) { f in
+            try f.fixture.machine.close()
+            for sql in [MachineUpdateRetainedSetupCompletionStorage.createSQL, MachineUpdateRetainedSetupPromotionStorage.createSQL,
+                        MachineUpdateRetainedSetupPromotionReadyStorage.createSQL, RuntimeMaintenanceWindowStorage.createSQL,
+                        "PRAGMA user_version=29"] {
+                try f.fixture.files.sql(sql)
+            }
+            try f.fixture.files.reopen()
+            try body(f)
+        }
+    }
+
+    func testRetainedActivationCaptureComparesFramesOutsideThePairAndLeavesRowsUnchanged() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let candidate = f.fixture.candidate
+            let expected = try retainedActivationCaptureFrame(f)
+            let before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: candidate)
+            var events: [String] = []
+            let plan = try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected, candidate: candidate,
+                verifyCurrent: f.verifyMarker, readFrame: {
+                    events.append("machine")
+                    return try self.retainedActivationCaptureFrame(f)
+                }, usePair: { body in
+                    events.append("pair open")
+                    defer { events.append("pair close") }
+                    return try body(f.boundary)
+                }, readMaterial: { f.material }, verifyActivity: { activity in
+                    XCTAssertEqual(activity, f.material.serviceActivity)
+                }, readArtifact: f.read)
+            XCTAssertEqual(events, ["machine", "pair open", "pair close", "machine"])
+            XCTAssertEqual(plan.formatVersion, 6)
+            XCTAssertEqual(plan.accountID, expected.entry.runtime.preparation.accountID)
+            XCTAssertEqual(plan.retainedSetupInventory, expected.entry.runtime.setup.source.actual.inventory)
+            XCTAssertEqual(plan.host.command.canonicalBytes, f.bundle.command.canonicalBytes)
+            XCTAssertEqual(plan.transport.canonicalBytes, f.bundle.transport.canonicalBytes)
+            try f.fixture.machine.stableMachineUpdateSnapshot(candidate: candidate).requireSame(as: before)
+            let stored = try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            XCTAssertNil(stored.state.plan)
+            XCTAssertFalse(stored.state.jobsRegistered)
+        }
+    }
+
+    func testRetainedActivationCaptureRefusesEarlierSchemaBeforeProvidersRun() throws {
+        try withRetainedSelectionFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                candidate: f.fixture.candidate, verifyCurrent: { XCTFail("Schema must be checked first") },
+                readFrame: { throw ReplacementFixtureError.injected }, usePair: { _ in throw ReplacementFixtureError.injected },
+                readMaterial: { throw ReplacementFixtureError.injected }, verifyActivity: { _ in throw ReplacementFixtureError.injected },
+                readArtifact: { _ in throw ReplacementFixtureError.injected })) {
+                XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore)
+            }
+        }
+    }
+
+    func testRetainedActivationCaptureRefusesFileDriftBeforeReturningAPlan() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { try $0(f.boundary) },
+                readMaterial: { f.material }, verifyActivity: { _ in }, readArtifact: { artifact in
+                    let bytes = try f.read(artifact)
+                    return artifact.path == f.bundle.paths.transportIdentity && !artifact.bytes.isEmpty ? bytes + Data([0]) : bytes
+                })) { XCTAssertEqual($0 as? AdministrativeSetupPublicationError, .conflictingConfiguration) }
+        }
+    }
+
+    func testRetainedActivationCaptureRefusesAPlanReturnedWithoutThePairCallback() throws {
+        try withRetainedActivationCaptureFixture { f in
+            let expected = try retainedActivationCaptureFrame(f)
+            let snapshot = try XCTUnwrap(expected.entry.policy)
+            let selected = try RuntimeRetainedSetupPublishedSelection.capture(snapshot: snapshot,
+                readPolicyBoundary: f.boundary, material: f.material, candidate: f.fixture.candidate,
+                currentCodePolicy: f.current.policy.policy, verifyCurrent: f.verifyMarker, read: f.read)
+            let valid = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: snapshot,
+                selection: selected, current: f.current, candidate: f.fixture.candidate)
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupActivationCapture.propose(expected: expected,
+                candidate: f.fixture.candidate, verifyCurrent: f.verifyMarker,
+                readFrame: { try self.retainedActivationCaptureFrame(f) }, usePair: { _ in valid },
+                readMaterial: { throw ReplacementFixtureError.injected }, verifyActivity: { _ in throw ReplacementFixtureError.injected },
+                readArtifact: { _ in throw ReplacementFixtureError.injected })) {
+                XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+            }
+        }
+    }
+
     func testRetainedSelectionProposalKeepsTheTypedV6BoundaryAndDoesNotWriteMetadata() throws {
         try withRetainedSelectionFixture { f in
             let selected = try f.capture(), before = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: f.fixture.candidate)
