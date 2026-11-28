@@ -101,10 +101,10 @@ enum RuntimeJobRegistration {
         }
     }
 
-    static func ensure(_ job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void) throws {
+    static func ensure(_ job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {}) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job) { verifyAdmission in
-            try reconcile(job: job, verifyCurrent: verifyCurrent, requireMaintenanceOpen: { _ in try verifyAdmission() },
+            try reconcile(job: job, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary, requireMaintenanceOpen: { _ in try verifyAdmission() },
                 inspect: { try inspect(job) }, bootstrap: {
                     _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
                 })
@@ -199,24 +199,24 @@ enum RuntimeJobRegistration {
         return try LaunchdJobObservation.decode(result.output, target: target).matches(job) ? .matching : .conflicting
     }
     static func reconcile(job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void,
-        requireMaintenanceOpen: (InstalledAccountJobManifest) throws -> Void,
+        verifyBoundary: () throws -> Void = {}, requireMaintenanceOpen: (InstalledAccountJobManifest) throws -> Void,
         inspect: () throws -> Observation, bootstrap: () throws -> Void) throws {
         func verify() throws { try verifyCurrent(); try requireMaintenanceOpen(job); try verifyCurrent() }
-        try reconcile(verifyCurrent: verify, inspect: inspect, bootstrap: bootstrap)
+        try reconcile(verifyCurrent: verify, inspect: inspect, bootstrap: bootstrap, verifyBoundary: verifyBoundary)
     }
     // Sequencing fixtures do not prove system-domain admission or the loaded process's identity.
     static func reconcile(verifyCurrent: () throws -> Void, inspect: () throws -> Observation,
-                          bootstrap: () throws -> Void) throws {
+                          bootstrap: () throws -> Void, verifyBoundary: () throws -> Void = {}) throws {
         try verifyCurrent()
         switch try inspect() {
         case .matching: try verifyCurrent(); return
         case .conflicting: throw RuntimeActivationError.conflictingPlan
         case .absent: break
         }
-        try verifyCurrent()
+        try verifyBoundary(); try verifyCurrent()
         // A failed or timed-out call can still have registered the exact job. Reconcile without replacing it.
         do { try bootstrap() } catch { }
-        try verifyCurrent()
+        try verifyBoundary(); try verifyCurrent()
         switch try inspect() {
         case .matching: try verifyCurrent()
         case .conflicting: throw RuntimeActivationError.conflictingPlan

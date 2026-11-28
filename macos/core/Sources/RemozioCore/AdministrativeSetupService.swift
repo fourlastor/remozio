@@ -176,6 +176,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         // A concurrent release change can refuse startup; the lifecycle then retires for a fresh process.
         private func checkedStartup() throws -> SignedReleaseEvidence {
             try validateProtectedPlacement()
+            return try inspectSignedStartup()
+        }
+        private func inspectSignedStartup() throws -> SignedReleaseEvidence {
             let app = configuration.codePolicy.entries.first { $0.role == .app }!
             let current = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
             try configuration.validate(release: current)
@@ -187,12 +190,15 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             try validateRunningExecutable()
         }
         private func validateProtectedPlacement() throws {
+            try validateSetupConfiguration()
+            _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+        }
+        private func validateSetupConfiguration() throws {
             try processLease.validate()
             guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
             guard try AdministrativeSetupConfiguration.load(path: configurationPath).canonicalBytes == configuration.canonicalBytes else {
                 throw AdministrativeSetupServiceError.changedConfiguration
             }
-            _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
         }
         private func validateRunningExecutable() throws {
             try DynamicCodeValidation.validateSelf(requirement: requirement)
@@ -202,6 +208,18 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         func verifyHost(_ inventory: InstallationInventory) throws {
             let inspected = try checkedStartup()
             try verifyInventoryHost(inventory, release: inspected)
+        }
+        /// Called with the setup owner and release activity held for one runtime-files operation.
+        private func makeRuntimeFileHostCheck() -> (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void {
+            let check = RuntimePublicationController.HostCheck()
+            return { inventory, kind in
+                try check.verify(inventory: inventory, kind: kind, snapshot: {
+                    try self.validateSetupConfiguration()
+                    return try self.placement.snapshotInstalledApplication(name: self.bundle.lastPathComponent)
+                }, verifySigned: {
+                    try self.verifyInventoryHost(inventory, release: self.inspectSignedStartup())
+                }, verifyExecutable: self.validateRunningExecutable)
+            }
         }
         func checkHost() throws -> AdministrativeSetupLifecycle.HostCheck {
             let inspected = try checkedStartup()
@@ -234,20 +252,23 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.macID)
             }, expectedReleaseDigest: configuration.releaseDigest,
                 resume: { try AuthorityAccountInitialization.resume(machine: $0, expected: $1) }, verifyHost: verifyHost,
-                accountCodePolicy: configuration.codePolicy, pairingPolicy: configuration.pairingPolicy, prepareRuntime: { machine, account, expected, accepted, verify in
-                    let enabled = try GatewaySettingsNativeSupport.serviceActivityEnabled(reference: expected.reference, mode: nativeMode)
-                    return try RuntimePublicationController.prepare(machine: machine, account: account, expected: expected,
-                        fileCustodyAccepted: accepted, serviceActivityEnabled: enabled, selectAuditDelivery: { reference in
-                            try RuntimeAuditDeliverySupport.selectedVersion(reference: reference, release: release, policy: configuration.codePolicy)
-                        }, verifyCurrent: verify)
-                }, releaseActivity: activity,
+                accountCodePolicy: configuration.codePolicy, pairingPolicy: configuration.pairingPolicy,
+                releaseActivity: activity,
                 gatewayJournalOperation: .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID),
                 gatewayActivationOperation: nativeMode == .native
                     ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil,
                 gatewaySettingsOperation: nativeMode == .native
                     ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil,
                 importedGatewayOperation: nativeMode == .native
-                    ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil)
+                    ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil,
+                makeRuntimeHostCheck: makeRuntimeFileHostCheck,
+                runtimeFilePreparation: .init(prepare: { machine, account, expected, accepted, verify, boundary in
+                    let enabled = try GatewaySettingsNativeSupport.serviceActivityEnabled(reference: expected.reference, mode: nativeMode)
+                    return try RuntimePublicationController.prepare(machine: machine, account: account, expected: expected,
+                        fileCustodyAccepted: accepted, serviceActivityEnabled: enabled, selectAuditDelivery: { reference in
+                            try RuntimeAuditDeliverySupport.selectedVersion(reference: reference, release: release, policy: configuration.codePolicy)
+                        }, verifyBoundary: boundary, verifyCurrent: verify)
+                }))
 
         }
         func prepare(checkedHost: AdministrativeSetupLifecycle.HostCheck, signal: @escaping @Sendable () -> Void) async throws -> AdministrativeSetupLifecycle.Runtime {

@@ -28,13 +28,13 @@ final class RuntimeActivationOwnerTests: XCTestCase {
             let machine = try f.f.open(); defer { try? machine.close() }; return try body(machine)
         }
         var operations: RuntimeActivationOperations {
-            .init(prepare: { plan, _, _, _, verify in
+            .init(prepare: { plan, _, _, _, verify, boundary in
                 self.prepares += 1
                 XCTAssertEqual(try plan.encoded, try self.f.plan.encoded)
                 XCTAssertThrowsError(try self.f.f.open()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
                 try RuntimeActivationFiles.publish(plan: plan, privateState: self.privateState, jobs: self.jobs,
-                    owner: getuid(), verifyCurrent: verify)
-            }, validate: { plan, _, _, _, verify in
+                    owner: getuid(), verifyCurrent: verify, verifyBoundary: boundary)
+            }, validate: { plan, _, _, _, verify, _ in
                 XCTAssertThrowsError(try self.f.f.open()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
                 try AdministrativeSetupPublication.validateRetained(plan.host.canonicalBytes, file: .commandHost,
                     directory: self.privateState, owner: getuid(), verify: verify)
@@ -43,31 +43,99 @@ final class RuntimeActivationOwnerTests: XCTestCase {
                         file: .accountJob(accountID: plan.accountID, role: job.declaration.role), directory: self.jobs,
                         owner: getuid(), verify: verify)
                 }
-            }, register: { job, verify in
+            }, register: { job, verify, boundary in
                 try verify()
                 // A separate real writer must be available before any registration call, including verification callbacks.
                 try self.withMachine { machine in
                     let inventory = try XCTUnwrap(machine.inventory())
                     XCTAssertTrue(inventory.services.contains(job.declaration))
                 }
+                try boundary()
                 try self.observeRegistration?()
+                try verify()
                 self.registrations += 1; self.bootstrapLabels.insert(job.declaration.label)
                 if self.rejectNextRegistration { self.rejectNextRegistration = false; throw Interrupted() }
-                try verify()
+                try boundary(); try verify()
             }, didStage: { if $0 == self.stoppedAt { throw Interrupted() } })
         }
-        func owner(open: (() throws -> PreparationIntentStore)? = nil, activity: ReleaseActivityBarrier? = nil, activation: RuntimeActivationOperations? = nil) throws -> SetupAccountOwner {
+        func owner(open: (() throws -> PreparationIntentStore)? = nil, activity: ReleaseActivityBarrier? = nil,
+                   activation: RuntimeActivationOperations? = nil,
+                   makeHostCheck: (() -> SetupAccountOwner.RuntimeHostCheck)? = nil) throws -> SetupAccountOwner {
             try .init(openMachine: open ?? { try self.f.f.open() }, expectedReleaseDigest: f.f.release,
                 resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.f.policy,
                 lookupAccount: { uid in
                     guard uid == self.f.f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return self.f.f.identity
-                }, activationOperations: activation ?? operations, releaseActivity: activity)
+                }, activationOperations: activation ?? operations, releaseActivity: activity, makeRuntimeHostCheck: makeHostCheck)
         }
     }
     private func harness() throws -> Harness {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned SQLite/files and logical registration only") }
         return try .init()
     }
+    func testActivationPinsTheCommittedInventoryAndCountsSignedChecksByStage() throws {
+        let h = try harness()
+        let lease = try makeReleasePlacement(h)
+        defer { lease.close() }
+        let host = RuntimePublicationController.HostCheck()
+        var signed = 0, transitions = 0, currents = 0, walks = 0
+        var stageSignatures: [Int] = []
+        let operations = h.operations
+        let observed = RuntimeActivationOperations(prepare: operations.prepare, validate: operations.validate,
+            register: operations.register, didStage: { stage in
+                stageSignatures.append(signed)
+                try operations.didStage(stage)
+            })
+        let owner = try h.owner(activation: observed, makeHostCheck: { { inventory, kind in
+            if case .enrollmentCommit = kind { transitions += 1 }
+            if kind.isCurrent { currents += 1 }
+            try host.verify(inventory: inventory, kind: kind, snapshot: {
+                walks += 1
+                return try lease.snapshotInstalledApplication(name: "Fixture.app")
+            }, verifySigned: { signed += 1 }, verifyExecutable: {})
+        } })
+        defer { try? owner.close() }
+        let before = try XCTUnwrap(owner.activationProgress(callerUID: getuid()))
+        XCTAssertTrue(try owner.resumeActivation(callerUID: getuid(), expected: before).jobsRegistered)
+        XCTAssertEqual(stageSignatures, [3, 9, 11, 13, 15, 17])
+        XCTAssertEqual(transitions, 1)
+        XCTAssertGreaterThan(currents, signed)
+        XCTAssertEqual(walks, currents + 2 * signed)
+    }
+
+    func testActivationRejectsInventoryWrittenByAnotherOwnerDuringRegistration() throws {
+        let h = try harness()
+        let lease = try makeReleasePlacement(h)
+        defer { lease.close() }
+        let host = RuntimePublicationController.HostCheck()
+        var foreignWrites = 0
+        h.observeRegistration = {
+            try h.withMachine { machine in
+                let inventory = try XCTUnwrap(machine.inventory())
+                let foreign = try machine.writeInventory(inventory, expectedRevision: inventory.revision)
+                XCTAssertNotEqual(foreign.revision, inventory.revision)
+                foreignWrites += 1
+            }
+        }
+        let owner = try h.owner(makeHostCheck: { { inventory, kind in
+            try host.verify(inventory: inventory, kind: kind,
+                snapshot: { try lease.snapshotInstalledApplication(name: "Fixture.app") }, verifySigned: {}, verifyExecutable: {})
+        } })
+        defer { try? owner.close() }
+        let before = try XCTUnwrap(owner.activationProgress(callerUID: getuid()))
+        XCTAssertThrowsError(try owner.resumeActivation(callerUID: getuid(), expected: before)) {
+            XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+        }
+        XCTAssertEqual(foreignWrites, 1)
+        XCTAssertEqual(h.registrations, 0)
+        XCTAssertFalse(try h.withMachine { try $0.runtimeActivation(accountID: h.f.account.accountID).jobsRegistered })
+    }
+
+    private func makeReleasePlacement(_ h: Harness) throws -> ReleaseDestinationLease {
+        let bundle = h.f.f.root.appendingPathComponent("release/Fixture.app")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        return try ReleaseDestinationLease(anchor: h.f.f.root.path, relativeDirectory: "release", owner: getuid())
+    }
+
     func testReleaseActivitySpansRegistrationWithoutRetainingTheMachineWriter() throws {
         for interrupted in [false, true] {
             let h = try harness(), activity = try ReleaseActivityFixture(), installer = try activity.open()
@@ -235,8 +303,8 @@ final class RuntimeActivationOwnerTests: XCTestCase {
 
     func testRetainedOwnerRefusesActivationBeforeAnyPreparationOrRegistrationCallback() throws {
         let h = try harness(), machine = try h.f.f.open(); var callbacks = 0
-        let forbidden = RuntimeActivationOperations(prepare: { _, _, _, _, _ in callbacks += 1; XCTFail() },
-            validate: { _, _, _, _, _ in callbacks += 1; XCTFail() }, register: { _, _ in callbacks += 1; XCTFail() },
+        let forbidden = RuntimeActivationOperations(prepare: { _, _, _, _, _, _ in callbacks += 1; XCTFail() },
+            validate: { _, _, _, _, _, _ in callbacks += 1; XCTFail() }, register: { _, _, _ in callbacks += 1; XCTFail() },
             didStage: { _ in callbacks += 1; XCTFail() })
         let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: h.f.f.release,
             resume: { _, _ in throw Interrupted() }, accountCodePolicy: h.f.f.policy,
@@ -261,14 +329,14 @@ final class RuntimeActivationOwnerTests: XCTestCase {
             nativeCallbacks += 1
         }
         let operations = RuntimeActivationOperations(prepare: underlying.prepare, validate: underlying.validate,
-            register: { job, verifyCurrent in
-                try RuntimeJobRegistration.reconcile(job: job, verifyCurrent: verifyCurrent, requireMaintenanceOpen: { selected in
+            register: { job, verifyCurrent, boundary in
+                try RuntimeJobRegistration.reconcile(job: job, verifyCurrent: verifyCurrent, verifyBoundary: boundary, requireMaintenanceOpen: { selected in
                     try RuntimeMaintenanceBootstrapGuard.requireOpen(selected, installationID: h.f.account.installationID,
                         openMachine: { guardReads += 1; return try h.f.f.open() }, verifyConfiguration: {})
                 }, inspect: {
                     try otherWriter(job); return registered.contains(job.declaration.label) ? .matching : .absent
                 }, bootstrap: {
-                    try otherWriter(job); try underlying.register(job, verifyCurrent); registered.insert(job.declaration.label)
+                    try otherWriter(job); try underlying.register(job, verifyCurrent, {}); registered.insert(job.declaration.label)
                 })
             }, didStage: underlying.didStage)
         let owner = try h.owner(activation: operations); defer { try? owner.close() }

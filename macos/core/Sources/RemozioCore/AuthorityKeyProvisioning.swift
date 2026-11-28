@@ -25,7 +25,8 @@ public enum AuthorityKeyProvisioning {
     /// The directory must already be Root-private. Existing or prepared keys are never replaced.
     /// Supply the retained public pin for an established identity.
     public static func restoreOrCreate(directoryPath: String, macID: Data, accountID: Data,
-                                       expectedPublicKey: Data? = nil) throws -> AuthorityKeyProvisioningResult {
+                                       expectedPublicKey: Data? = nil,
+                                       verifyPublication: () throws -> Void = {}) throws -> AuthorityKeyProvisioningResult {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard directoryPath.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
         guard macID.count == 16, accountID.count == 16,
@@ -36,7 +37,7 @@ public enum AuthorityKeyProvisioning {
         defer { storage.close() }
         let record = try storage.restoreOrCreate(macID: macID, accountID: accountID, expectedPublicKey: expectedPublicKey,
             create: { try createHardwareRecord(macID: macID, accountID: accountID) },
-            verify: { try $0.verifyProvisioningHardware() })
+            verify: { try $0.verifyProvisioningHardware() }, verifyPublication: verifyPublication)
         return AuthorityKeyProvisioningResult(record)
     }
 
@@ -180,7 +181,7 @@ final class AuthorityKeyProvisioningStorage {
     }
     func restoreOrCreate(macID: Data, accountID: Data, expectedPublicKey: Data? = nil,
                          create: () throws -> AuthoritySigningKeyRecord,
-                         verify: (AuthoritySigningKeyRecord) throws -> Void,
+                         verify: (AuthoritySigningKeyRecord) throws -> Void, verifyPublication: () throws -> Void = {},
                          didStage: (Stage) throws -> Void = { _ in }) throws -> AuthoritySigningKeyRecord {
         guard macID.count == 16, accountID.count == 16,
               expectedPublicKey == nil || (try? P256.Signing.PublicKey(x963Representation: expectedPublicKey!)) != nil else {
@@ -201,13 +202,14 @@ final class AuthorityKeyProvisioningStorage {
             guard expectedPublicKey == nil else { throw AuthorityKeyProvisioningError.missingExistingKey }
             record = try create(); try verifyScoped(record); try prepare(record)
         }
-        try verifyScoped(record); try didStage(.prepared); try validate()
+        try verifyScoped(record); try didStage(.prepared); try verifyPublication(); try validate()
         guard try read(Self.pendingName)?.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
         guard renameatx_np(directoryFD, Self.pendingName, directoryFD, Self.recordName, UInt32(RENAME_EXCL)) == 0 else {
             throw JournalLeaseError.system(errno)
         }
         try didStage(.published); try validate(); try sync(directoryFD); try validate()
         guard let retained = try read(Self.recordName), try retained.encode() == record.encode() else { throw JournalLeaseError.identityChanged }
+        try verifyPublication()
         return retained
     }
 }

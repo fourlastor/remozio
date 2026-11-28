@@ -5,15 +5,15 @@ import Foundation
 enum RuntimeActivationFiles {
     static func prepare(plan: RuntimeActivationPlan, account: AccountPreparationIntent,
                         initialization: AuthorityInitializationIntent, inventory: InstallationInventory,
-                        verifyCurrent: () throws -> Void) throws {
+                        verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {}) throws {
         try access(plan: plan, account: account, initialization: initialization, inventory: inventory,
-            publishNew: true, verifyCurrent: verifyCurrent)
+            publishNew: true, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
     }
     static func validate(plan: RuntimeActivationPlan, account: AccountPreparationIntent,
                          initialization: AuthorityInitializationIntent, inventory: InstallationInventory,
-                         verifyCurrent: () throws -> Void) throws {
+                         verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {}) throws {
         try access(plan: plan, account: account, initialization: initialization, inventory: inventory,
-            publishNew: false, verifyCurrent: verifyCurrent)
+            publishNew: false, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
     }
     static func validateCommand(derived: AuthorityCommandStartupConfiguration, retained: AuthorityCommandStartupConfiguration,
         readIntent: () throws -> Data?) throws {
@@ -25,7 +25,7 @@ enum RuntimeActivationFiles {
 
     private static func access(plan: RuntimeActivationPlan, account: AccountPreparationIntent,
                                initialization: AuthorityInitializationIntent, inventory: InstallationInventory,
-                               publishNew: Bool, verifyCurrent: () throws -> Void) throws {
+                               publishNew: Bool, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try verifyCurrent(); try plan.validate(account: account, reference: plan.reference)
         let bundle = try plan.configurationBundle(account: account, initialization: initialization, inventory: inventory)
@@ -42,7 +42,8 @@ enum RuntimeActivationFiles {
         }
         try verifyServices()
         _ = try AuthorityKeyProvisioning.restoreOrCreate(directoryPath: bundle.paths.authorityDirectory + "/Key",
-            macID: account.macID, accountID: account.accountID, expectedPublicKey: plan.reference.services.authorityPublicKey)
+            macID: account.macID, accountID: account.accountID, expectedPublicKey: plan.reference.services.authorityPublicKey,
+            verifyPublication: verifyBoundary)
         var directories: [ProtectedSetupDirectory] = []
         defer { for directory in directories.reversed() { directory.close() } }
         func existing(_ path: String, _ visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
@@ -71,9 +72,12 @@ enum RuntimeActivationFiles {
         try retained(bundle.frontendClient.canonicalBytes, .frontendClient(ownerUID: account.ownerUID), global)
         let jobs: ProtectedSetupDirectory
         if publishNew {
+            try verifyBoundary()
             jobs = try ProtectedSetupDirectory.createOrOpen(path: InstalledAccountJobManifest.directory, visibility: .sharedMetadata)
             directories.append(jobs)
-            try publish(plan: plan, privateState: privateState, jobs: jobs, owner: 0, verifyCurrent: verifyCurrent)
+            try verifyBoundary()
+            try publish(plan: plan, privateState: privateState, jobs: jobs, owner: 0,
+                verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         } else { jobs = try existing(InstalledAccountJobManifest.directory, .sharedMetadata) }
         try retained(plan.host.canonicalBytes, .commandHost, privateState)
         for job in [plan.authorityJob, plan.transportJob] {
@@ -84,15 +88,15 @@ enum RuntimeActivationFiles {
     }
     // Actual owned-file fixtures do not prove native service UID access, Root placement or registration.
     static func publish(plan: RuntimeActivationPlan, privateState: ProtectedSetupDirectory, jobs: ProtectedSetupDirectory,
-                        owner: uid_t, verifyCurrent: () throws -> Void,
+                        owner: uid_t, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {},
                         didPublish: (Int) throws -> Void = { _ in }) throws {
         try verifyCurrent()
         _ = try AdministrativeSetupPublication.publish(plan.host.canonicalBytes, file: .commandHost,
-            directory: privateState, owner: owner, verify: verifyCurrent)
+            directory: privateState, owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary)
         try didPublish(0)
         for (index, job) in [plan.authorityJob, plan.transportJob].enumerated() {
             _ = try AdministrativeSetupPublication.publish(job.bytes, file: .accountJob(accountID: plan.accountID, role: job.declaration.role),
-                directory: jobs, owner: owner, verify: verifyCurrent)
+                directory: jobs, owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary)
             try didPublish(index + 1)
         }
         try verifyCurrent(); try privateState.validate(); try jobs.validate()
@@ -101,13 +105,16 @@ enum RuntimeActivationFiles {
 
 struct RuntimeActivationOperations {
     enum Stage { case intentRetained, filesPublished, inventoryEnrolled, authorityRegistered, transportRegistered, completed }
-    let prepare: (RuntimeActivationPlan, AccountPreparationIntent, AuthorityInitializationIntent, InstallationInventory, () throws -> Void) throws -> Void
-    let validate: (RuntimeActivationPlan, AccountPreparationIntent, AuthorityInitializationIntent, InstallationInventory, () throws -> Void) throws -> Void
-    let register: (InstalledAccountJobManifest, () throws -> Void) throws -> Void
+    typealias Verify = () throws -> Void
+    let prepare: (RuntimeActivationPlan, AccountPreparationIntent, AuthorityInitializationIntent, InstallationInventory, Verify, Verify) throws -> Void
+    let validate: (RuntimeActivationPlan, AccountPreparationIntent, AuthorityInitializationIntent, InstallationInventory, Verify, Verify) throws -> Void
+    let register: (InstalledAccountJobManifest, Verify, Verify) throws -> Void
     let didStage: (Stage) throws -> Void
     static var native: Self {
-        .init(prepare: { try RuntimeActivationFiles.prepare(plan: $0, account: $1, initialization: $2, inventory: $3, verifyCurrent: $4) },
-            validate: { try RuntimeActivationFiles.validate(plan: $0, account: $1, initialization: $2, inventory: $3, verifyCurrent: $4) },
-            register: { try RuntimeJobRegistration.ensure($0, verifyCurrent: $1) }, didStage: { _ in })
+        .init(prepare: { try RuntimeActivationFiles.prepare(plan: $0, account: $1, initialization: $2, inventory: $3,
+                verifyCurrent: $4, verifyBoundary: $5) },
+            validate: { try RuntimeActivationFiles.validate(plan: $0, account: $1, initialization: $2, inventory: $3,
+                verifyCurrent: $4, verifyBoundary: $5) },
+            register: { try RuntimeJobRegistration.ensure($0, verifyCurrent: $1, verifyBoundary: $2) }, didStage: { _ in })
     }
 }

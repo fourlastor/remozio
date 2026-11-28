@@ -25,6 +25,32 @@ public struct InstalledTreeFailure {
 
 /// Checks every copied object. This check grants no installation or activation authority.
 enum ProtectedReleaseTreeInspection {
+    struct Snapshot: Equatable {
+        fileprivate struct Entry: Equatable {
+            let info: stat
+            let attributes: Set<String>
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                Walker.firstDifference(lhs.info, rhs.info) == nil && lhs.attributes == rhs.attributes
+            }
+        }
+
+        fileprivate let entries: [[UInt8]: Entry]
+
+        func matchesExceptForRootAttributes(_ other: Self) -> Bool {
+            guard let root = entries[[]], let otherRoot = other.entries[[]], entries.count == other.entries.count,
+                  Walker.firstDifference(root.info, otherRoot.info, compareChangeTime: false) == nil else { return false }
+            return entries.allSatisfy { path, entry in path.isEmpty || other.entries[path] == entry }
+        }
+    }
+
+    static func snapshotInstalledApplication(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits) throws -> Snapshot {
+        var originalRoot: stat?
+        let walker = Walker(owner: owner, limits: limits, installedApplication: true, onFailure: nil)
+        _ = try walker.inspectRoot(parent: parent, name: name, originalRoot: &originalRoot, snapshotPath: [])
+        return Snapshot(entries: walker.snapshotEntries)
+    }
+
     static func inspect(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits, installedApplication: Bool = false,
         onFailure: ((InstalledTreeFailure) -> Void)? = nil) throws -> ReleaseCopyCounts {
         var originalRoot: stat?
@@ -74,6 +100,7 @@ enum ProtectedReleaseTreeInspection {
         let owner: uid_t
         let limits: ReleaseCopyLimits
         var counts = ReleaseCopyCounts()
+        var snapshotEntries: [[UInt8]: Snapshot.Entry] = [:]
         let installedApplication: Bool
         let onFailure: ((InstalledTreeFailure) -> Void)?
         let deadline: ContinuousClock.Instant?
@@ -90,7 +117,7 @@ enum ProtectedReleaseTreeInspection {
             self.visitOwnedObject = visitOwnedObject
         }
 
-        func inspectRoot(parent: Int32, name: String, originalRoot: inout stat?) throws -> ReleaseCopyCounts {
+        func inspectRoot(parent: Int32, name: String, originalRoot: inout stat?, snapshotPath: [UInt8]? = nil) throws -> ReleaseCopyCounts {
             try requireTime(at: .descriptorOpen, object: .root)
             guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
                   !name.utf8.contains(0), name.utf8.count <= 255 else {
@@ -106,7 +133,7 @@ enum ProtectedReleaseTreeInspection {
             let root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard root >= 0 else { throw failure(.descriptorOpen, .open, .root, JournalLeaseError.system(errno)) }
             defer { Darwin.close(root) }
-            try inspect(fd: root, before: before, directory: true, depth: 0)
+            try inspect(fd: root, before: before, directory: true, depth: 0, snapshotPath: snapshotPath)
             try requireStable(before, named(parent, name, at: .nameAfterWalk, object: .root),
                 at: .nameAfterWalk, object: .root)
             try requireTime(at: .nameAfterWalk, object: .root)
@@ -125,7 +152,7 @@ enum ProtectedReleaseTreeInspection {
             return error
         }
 
-        func inspect(fd: Int32, before: stat, directory: Bool, depth: Int) throws {
+        func inspect(fd: Int32, before: stat, directory: Bool, depth: Int, snapshotPath: [UInt8]?) throws {
             let object: InstalledTreeFailure.Object = directory ? (depth == 0 ? .root : .dir) : .file
             try requireTime(at: .descriptorOpen, object: object)
             guard depth <= limits.depth else { throw failure(.descriptorOpen, .limit, object, ReleaseCopyError.limit) }
@@ -134,7 +161,7 @@ enum ProtectedReleaseTreeInspection {
             let context: CopiedReleaseMetadata.Context = installedApplication && object == .root
                 ? .installedApplicationRoot : .copiedObject
             try validateStorage(fd, held, directory: directory, at: .descriptorOpen, object: object)
-            try validateCopied(fd, status(fd, at: .descriptorOpen, object: object), context: context,
+            let attributes = try validateCopied(fd, status(fd, at: .descriptorOpen, object: object), context: context,
                 at: .descriptorOpen, object: object)
             try visitOwnedObject?(fd, object)
             if directory {
@@ -159,6 +186,7 @@ enum ProtectedReleaseTreeInspection {
                     if name == "." || name == ".." { continue }
                     counts.entries += 1
                     guard counts.entries <= limits.entries else { throw failure(.descent, .limit, object, ReleaseCopyError.limit) }
+                    let childPath = snapshotPath.map { $0 + [47] + Array(name.utf8) }
                     let child = try named(fd, name, at: .descent, object: object)
                     let type = child.st_mode & S_IFMT
                     let childObject: InstalledTreeFailure.Object = type == S_IFDIR ? .dir : .file
@@ -180,8 +208,9 @@ enum ProtectedReleaseTreeInspection {
                         defer { Darwin.close(linkFD) }
                         let held = try status(linkFD, at: .descriptorOpen, object: .file)
                         try requireStable(child, held, at: .descriptorOpen, object: .file)
-                        try validateCopied(linkFD, held, context: .copiedObject, at: .descent, object: .file)
+                        let attributes = try validateCopied(linkFD, held, context: .copiedObject, at: .descent, object: .file)
                         try requireStable(held, status(linkFD, at: .descent, object: .file), at: .descent, object: .file)
+                        if let childPath { snapshotEntries[childPath] = .init(info: held, attributes: attributes) }
                         counts.links += 1
                     } else {
                         guard type == S_IFDIR || type == S_IFREG else {
@@ -194,7 +223,8 @@ enum ProtectedReleaseTreeInspection {
                             throw failure(.descriptorOpen, .open, childObject, JournalLeaseError.system(errno))
                         }
                         do {
-                            try inspect(fd: next, before: child, directory: isDirectory, depth: depth + (isDirectory ? 1 : 0))
+                            try inspect(fd: next, before: child, directory: isDirectory, depth: depth + (isDirectory ? 1 : 0),
+                                snapshotPath: childPath)
                         } catch { Darwin.close(next); throw error }
                         Darwin.close(next)
                     }
@@ -210,7 +240,15 @@ enum ProtectedReleaseTreeInspection {
             try requireStable(held, status(fd, at: .descent, object: object), at: .descent, object: object)
             try validateStorage(fd, status(fd, at: .descent, object: object), directory: directory,
                 at: .descent, object: object)
-            try validateCopied(fd, status(fd, at: .descent, object: object), context: context, at: .descent, object: object)
+            let checkedAttributes = try validateCopied(fd, status(fd, at: .descent, object: object),
+                context: context, at: .descent, object: object)
+            if let snapshotPath {
+                guard attributes == checkedAttributes else {
+                    throw failure(.descent, .xattrNames, object, JournalLeaseError.identityChanged)
+                }
+                try requireStable(held, status(fd, at: .descent, object: object), at: .descent, object: object)
+                snapshotEntries[snapshotPath] = .init(info: held, attributes: attributes)
+            }
         }
 
         func named(_ parent: Int32, _ name: String, at point: InstalledTreeFailure.Point,
@@ -234,7 +272,7 @@ enum ProtectedReleaseTreeInspection {
             throw failure(point, field, object, JournalLeaseError.identityChanged)
         }
 
-        private static func firstDifference(_ a: stat, _ b: stat) -> InstalledTreeFailure.Field? {
+        static func firstDifference(_ a: stat, _ b: stat, compareChangeTime: Bool = true) -> InstalledTreeFailure.Field? {
             if a.st_dev != b.st_dev || a.st_ino != b.st_ino { return .deviceInode }
             if a.st_mode != b.st_mode { return .mode }
             if a.st_nlink != b.st_nlink { return .links }
@@ -242,7 +280,9 @@ enum ProtectedReleaseTreeInspection {
             if a.st_size != b.st_size { return .size }
             if a.st_flags != b.st_flags { return .flags }
             if a.st_mtimespec.tv_sec != b.st_mtimespec.tv_sec || a.st_mtimespec.tv_nsec != b.st_mtimespec.tv_nsec { return .mtime }
-            if a.st_ctimespec.tv_sec != b.st_ctimespec.tv_sec || a.st_ctimespec.tv_nsec != b.st_ctimespec.tv_nsec { return .ctime }
+            if compareChangeTime && (a.st_ctimespec.tv_sec != b.st_ctimespec.tv_sec || a.st_ctimespec.tv_nsec != b.st_ctimespec.tv_nsec) {
+                return .ctime
+            }
             return nil
         }
 
@@ -255,8 +295,8 @@ enum ProtectedReleaseTreeInspection {
         }
 
         private func validateCopied(_ fd: Int32, _ info: stat, context: CopiedReleaseMetadata.Context,
-            at point: InstalledTreeFailure.Point, object: InstalledTreeFailure.Object) throws {
-            do { try CopiedReleaseMetadata.validate(fd, info, context: context) }
+            at point: InstalledTreeFailure.Point, object: InstalledTreeFailure.Object) throws -> Set<String> {
+            do { return try CopiedReleaseMetadata.checkedAttributeNames(fd, info, context: context) }
             catch {
                 let field: InstalledTreeFailure.Field
                 if info.st_flags != 0 { field = .flags }

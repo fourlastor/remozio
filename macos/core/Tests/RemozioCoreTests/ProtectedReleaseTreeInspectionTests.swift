@@ -28,6 +28,78 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             XCTAssertEqual(value.links, 1); XCTAssertEqual(value.bytes, 7)
         }
     }
+    func testRuntimeHostCheckRejectsInPlaceChangeToNestedFile() throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
+        let account = try AccountPreparationFixture()
+        let machine = try account.open(initialize: true)
+        defer { try? machine.close() }
+        let inventory = try XCTUnwrap(machine.inventory())
+        try fixture { copy, lease in
+            let file = copy.appendingPathComponent("nested/file")
+            XCTAssertEqual(chmod(file.path, 0o644), 0)
+            let check = RuntimePublicationController.HostCheck()
+            var signedInspections = 0
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try check.verify(inventory: inventory, kind: kind, snapshot: {
+                    try lease.snapshotInstalledApplication(name: "Fixture.app")
+                }, verifySigned: { signedInspections += 1 }, verifyExecutable: {})
+            }
+            try verify(.boundary)
+            try verify(.current)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            var before = stat(), after = stat()
+            XCTAssertEqual(fstat(handle.fileDescriptor, &before), 0)
+            try handle.write(contentsOf: Data("def".utf8))
+            XCTAssertEqual(fstat(handle.fileDescriptor, &after), 0)
+            XCTAssertEqual(before.st_dev, after.st_dev)
+            XCTAssertEqual(before.st_ino, after.st_ino)
+            XCTAssertEqual(before.st_size, after.st_size)
+            XCTAssertThrowsError(try verify(.current)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertEqual(signedInspections, 1)
+        }
+    }
+
+    func testRuntimeHostCheckRepinsAllowedRootAttributeBeforeRejectingChildChange() throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
+        let account = try AccountPreparationFixture()
+        let machine = try account.open(initialize: true)
+        defer { try? machine.close() }
+        let inventory = try XCTUnwrap(machine.inventory())
+        try fixture { copy, lease in
+            let child = copy.appendingPathComponent("nested/file")
+            XCTAssertEqual(chmod(child.path, 0o644), 0)
+            let check = RuntimePublicationController.HostCheck()
+            var signatures = 0, walks = 0
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try check.verify(inventory: inventory, kind: kind, snapshot: {
+                    walks += 1
+                    return try lease.snapshotInstalledApplication(name: "Fixture.app")
+                }, verifySigned: { signatures += 1 }, verifyExecutable: {})
+            }
+            try verify(.boundary)
+            let signed = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+            XCTAssertNotEqual(try lease.snapshotInstalledApplication(name: "Fixture.app"), signed)
+            try verify(.current)
+            XCTAssertEqual(signatures, 2)
+            XCTAssertEqual(walks, 4)
+            try verify(.current)
+            XCTAssertEqual(signatures, 2)
+            XCTAssertEqual(walks, 5)
+            let handle = try FileHandle(forWritingTo: child)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data("def".utf8))
+            XCTAssertThrowsError(try verify(.current)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertEqual(signatures, 2)
+            XCTAssertEqual(walks, 6)
+        }
+    }
+
     func testWritableCopiedFileIsRejected() throws {
         try fixture { copy, lease in
             XCTAssertEqual(chmod(copy.appendingPathComponent("file").path, 0o666), 0)

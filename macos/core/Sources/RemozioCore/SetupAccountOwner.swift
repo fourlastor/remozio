@@ -59,6 +59,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let prepareAccount: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent
     private let prepareServices: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State
     private let prepareRuntime: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState
+    typealias RuntimeHostCheck = (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void
+    private let makeRuntimeHostCheck: (() -> RuntimeHostCheck)?
+    struct RuntimeFilePreparation {
+        let prepare: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool,
+            () throws -> Void, () throws -> Void) throws -> RuntimePreparationState
+    }
+    private let runtimeFilePreparation: RuntimeFilePreparation?
     private let activationOperations: RuntimeActivationOperations
     private let asynchronousWork = SetupOwnerAsyncWork()
     private let setupReplyWork = SetupOwnerAsyncWork()
@@ -112,10 +119,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
          gatewaySettingsOperation: GatewaySetupSettingsOperations? = nil,
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations? = nil,
          verifyAccountStartup: @escaping (Data, Data) throws -> Void = { _, _ in },
+         makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
+         runtimeFilePreparation: RuntimeFilePreparation? = nil,
          auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
         try self.init(machines: .scoped(openMachine), expectedReleaseDigest: expectedReleaseDigest, resume: resume, verifyHost: verifyHost,
             accountCodePolicy: accountCodePolicy, pairingPolicy: pairingPolicy, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation, verifyAccountStartup: verifyAccountStartup,
-            auditUpgradeCleanup: auditUpgradeCleanup)
+            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, auditUpgradeCleanup: auditUpgradeCleanup)
     }
     // Logical endpoint fixtures retain actual protected storage. They do not prove production lease lifetime.
     convenience init(machine: PreparationIntentStore, expectedReleaseDigest: Data,
@@ -147,7 +156,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
          activationOperations: RuntimeActivationOperations, releaseActivity: ReleaseActivityBarrier?,
          gatewayJournalOperation: GatewaySetupJournalOperations?, gatewayActivationOperation: GatewaySetupActivationOperations?, gatewaySettingsOperation: GatewaySetupSettingsOperations?,
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations?, verifyAccountStartup: @escaping (Data, Data) throws -> Void,
+         makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
+         runtimeFilePreparation: RuntimeFilePreparation? = nil,
          auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
+        self.makeRuntimeHostCheck = makeRuntimeHostCheck
+        self.runtimeFilePreparation = runtimeFilePreparation
         self.verifyAccountStartup = verifyAccountStartup
         self.auditUpgradeCleanup = auditUpgradeCleanup
         self.releaseActivity = releaseActivity; self.gatewayJournalOperation = gatewayJournalOperation
@@ -1377,16 +1390,28 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let host = makeRuntimeHostCheck?()
+            func verifyBoundary() throws {
+                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
+                    runtimeHostCheck: host.map { check in { try check($0, .boundary) } })
+            }
+            func verifyCurrent() throws {
+                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
+                    runtimeHostCheck: host.map { check in { try check($0, .current) } })
+            }
+            try verifyBoundary()
             let services = try machine.serviceAccountPlan(accountID: account.accountID)
             let state = try machine.runtimePreparation(accountID: account.accountID)
             guard try SetupRuntimeProgress(account: account, services: services, state: state) == expected else {
                 throw AdministrativeSetupError.staleProgress
             }
-            let result = try prepareRuntime(machine, account, state, fileCustodyAccepted, {
-                try self.verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            })
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let result: RuntimePreparationState
+            if let runtimeFilePreparation {
+                result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, verifyCurrent, verifyBoundary)
+            } else {
+                result = try prepareRuntime(machine, account, state, fileCustodyAccepted, verifyCurrent)
+            }
+            try verifyBoundary()
             let progress = try SetupRuntimeProgress(account: account, services: services, state: result)
             try progress.validateCompletion(of: expected)
             return progress
@@ -2874,20 +2899,24 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
             let activity = try releaseActivity?.acquireShared()
             defer { activity?.close() }
+            let host = makeRuntimeHostCheck?()
+            func verifyHost(_ kind: RuntimePublicationController.HostCheck.Kind) -> ((InstallationInventory) throws -> Void)? {
+                host.map { check in { try check($0, kind) } }
+            }
             // Activity spans both writer scopes and native registration between them.
             // No native command runs within this first machine-writer scope.
             let context = try machines.useActivation { machine -> (AccountPreparationIntent, AuthorityInitializationIntent, RuntimeActivationPlan, SharedSetupImportIntent?) in
                 guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                     throw AdministrativeSetupError.wrongAccount
                 }
-                try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+                let inventory = try verifyEnrollment(account, callerUID: callerUID, machine: machine,
+                    runtimeHostCheck: verifyHost(.boundary))
                 let runtime = try machine.runtimePreparation(accountID: account.accountID)
                 let state = try machine.runtimeActivation(accountID: account.accountID)
                 guard try SetupActivationProgress(account: account, runtime: runtime, state: state) == expected,
                       let initial = try machine.initialization(accountID: account.accountID), initial.complete else {
                     throw AdministrativeSetupError.staleProgress
                 }
-                let inventory = try currentInventory(machine)
                 let imported = try SharedSetupImportActivationScope.current(machine: machine, account: account)
                 let relayPlan = try imported.flatMap { try machine.sharedImportRelayPlan(expected: $0) }
                 let selectedRelease: SignedReleaseEvidence?
@@ -2900,36 +2929,45 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 } else { selectedRelease = nil }
                 let plan = try state.plan ?? RuntimeActivationPlan(account: account, initialization: initial,
                     runtime: runtime, inventory: inventory, gatewaySettingsRelease: selectedRelease, importIntent: imported, relayPlan: relayPlan)
-                try machine.retainRuntimeActivation(plan); try activationOperations.didStage(.intentRetained)
-                func verify() throws {
-                    _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID, enrolled: false, expectedImport: imported)
+                _ = try currentInventory(machine, runtimeHostCheck: verifyHost(.boundary))
+                try machine.retainRuntimeActivation(plan)
+                func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                    _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan,
+                        callerUID: callerUID, enrolled: false, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
                 }
-                try verify()
-                try activationOperations.prepare(plan, account, initial, inventory, verify)
-                try activationOperations.didStage(.filesPublished); try verify()
-                _ = try machine.enrollRuntimeActivation(plan)
+                try verify(.boundary); try activationOperations.didStage(.intentRetained)
+                try verify(.current)
+                try activationOperations.prepare(plan, account, initial, inventory, { try verify(.current) }, { try verify(.boundary) })
+                try activationOperations.didStage(.filesPublished); try verify(.boundary)
+                let committed = try machine.enrollRuntimeActivation(plan)
+                _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID,
+                    enrolled: true, expectedImport: imported, runtimeHostCheck: verifyHost(.enrollmentCommit(previous: inventory, committed: committed)))
                 try activationOperations.didStage(.inventoryEnrolled)
-                _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID, enrolled: true, expectedImport: imported)
                 return (account, initial, plan, imported)
             }
             let (account, initial, plan, imported) = context
-            func verifyReady() throws {
+            func verifyEnrolled(_ machine: PreparationIntentStore, _ kind: RuntimePublicationController.HostCheck.Kind) throws -> InstallationInventory {
+                try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID,
+                    enrolled: true, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
+            }
+            func verifyReady(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
                 try machines.useActivation { machine in
-                    let inventory = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID, enrolled: true, expectedImport: imported)
-                    try activationOperations.validate(plan, account, initial, inventory, {
-                        _ = try self.verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID, enrolled: true, expectedImport: imported)
-                    })
+                    let inventory = try verifyEnrolled(machine, kind)
+                    try activationOperations.validate(plan, account, initial, inventory,
+                        { _ = try verifyEnrolled(machine, .current) }, { _ = try verifyEnrolled(machine, .boundary) })
                 }
             }
-            try verifyReady()
+            try verifyReady(.current)
             for (index, job) in [plan.authorityJob, plan.transportJob].enumerated() {
-                try activationOperations.register(job, verifyReady)
+                try activationOperations.register(job, { try verifyReady(.current) }, { try verifyReady(.boundary) })
                 try activationOperations.didStage(index == 0 ? .authorityRegistered : .transportRegistered)
-                try verifyReady()
+                try verifyReady(.current)
             }
             return try machines.useActivation { machine in
-                _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID, enrolled: true, expectedImport: imported)
-                try machine.markRuntimeJobsRegistered(plan); try activationOperations.didStage(.completed)
+                _ = try verifyEnrolled(machine, .boundary)
+                try machine.markRuntimeJobsRegistered(plan)
+                _ = try verifyEnrolled(machine, .boundary)
+                try activationOperations.didStage(.completed)
                 let value = try SetupActivationProgress(account: account, runtime: machine.runtimePreparation(accountID: account.accountID),
                     state: machine.runtimeActivation(accountID: account.accountID))
                 try value.validateCompletion(of: expected); return value
@@ -2938,8 +2976,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
     private func verifyActivation(machine: PreparationIntentStore, account: AccountPreparationIntent,
                                   initialization: AuthorityInitializationIntent, plan: RuntimeActivationPlan,
-                                  callerUID: uid_t, enrolled: Bool, expectedImport: SharedSetupImportIntent?) throws -> InstallationInventory {
-        try verifyEnrollment(account, callerUID: callerUID, machine: machine); try machine.validateAccountPreparation(account)
+                                  callerUID: uid_t, enrolled: Bool, expectedImport: SharedSetupImportIntent?,
+                                  runtimeHostCheck: ((InstallationInventory) throws -> Void)?) throws -> InstallationInventory {
+        let inventory = try verifyEnrollment(account, callerUID: callerUID, machine: machine, runtimeHostCheck: runtimeHostCheck)
+        try machine.validateAccountPreparation(account)
         let runtime = try machine.runtimePreparation(accountID: account.accountID)
         let services = try machine.serviceAccountPlan(accountID: account.accountID)
         guard services.complete, services.plan == plan.reference.services,
@@ -2948,15 +2988,17 @@ public final class SetupAccountOwner: @unchecked Sendable {
               let retained = try machine.runtimeActivation(accountID: account.accountID).plan,
               try retained.encoded == plan.encoded else { throw RuntimeActivationError.changedScope }
         try plan.validate(account: account, reference: plan.reference)
-        let inventory = try currentInventory(machine), desired = try plan.enrolledInventory(inventory)
+        let desired = try plan.enrolledInventory(inventory)
         guard !enrolled || desired == inventory else { throw RuntimeActivationError.incomplete }
         try SharedSetupImportActivationScope.verify(machine: machine, account: account, initialization: initialization,
             plan: plan, inventory: inventory, expected: expectedImport)
         return inventory
     }
-    private func verifyEnrollment(_ value: AccountPreparationIntent, callerUID: uid_t, machine: PreparationIntentStore) throws {
+    @discardableResult
+    private func verifyEnrollment(_ value: AccountPreparationIntent, callerUID: uid_t, machine: PreparationIntentStore,
+        runtimeHostCheck: ((InstallationInventory) throws -> Void)? = nil) throws -> InstallationInventory {
         guard value.ownerUID == callerUID else { throw AdministrativeSetupError.wrongAccount }
-        let inventory = try currentInventory(machine)
+        let inventory = try currentInventory(machine, runtimeHostCheck: runtimeHostCheck)
         guard value.macID == inventory.macID, value.installationID == inventory.installationID,
               value.releaseDigest == inventory.releaseDigest,
               let accountCodePolicy, try value.initialAuthority.codePolicy.bytes == accountCodePolicy.bytes else {
@@ -2964,6 +3006,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
         try LocalAccountDirectory.validateOwnership(lookupAccount(callerUID), uid: callerUID, directoryID: value.directoryID)
         try verifyAccountStartup(value.macID, value.accountID)
+        return inventory
     }
     private static func initialAuthority(macID: Data, accountID: Data, codePolicy: AuthorityCodePolicy) throws -> AuthorityJournalInitialization {
         let limits = try CBORLimits(maxBytes: 16384, maxDepth: 8, maxItems: 512)
@@ -2975,10 +3018,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
         return .init(descriptor: descriptor, codePolicy: codePolicy, capabilities: .init(contracts: [contract: []]),
             allowedContracts: [contract], installCommandReplay: true)
     }
-    private func currentInventory(_ machine: PreparationIntentStore, checkedHost: AdministrativeSetupLifecycle.HostCheck? = nil) throws -> InstallationInventory {
+    private func currentInventory(_ machine: PreparationIntentStore, checkedHost: AdministrativeSetupLifecycle.HostCheck? = nil,
+        runtimeHostCheck: ((InstallationInventory) throws -> Void)? = nil) throws -> InstallationInventory {
         try releaseActivity?.validate()
         guard !closed, let inventory = try machine.inventory() else { throw AdministrativeSetupError.unavailable }
-        if let checkedHost { try checkedHost.verifyInventory(inventory) }
+        if let runtimeHostCheck { try runtimeHostCheck(inventory) }
+        else if let checkedHost { try checkedHost.verifyInventory(inventory) }
         else { try verifyHost(inventory) }
         guard inventory.installationID == installationID, inventory.releaseDigest == expectedReleaseDigest else {
             throw AdministrativeSetupError.changedInstallation
