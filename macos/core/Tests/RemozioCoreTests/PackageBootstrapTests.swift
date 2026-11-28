@@ -276,6 +276,11 @@ final class PackageBootstrapTests: XCTestCase {
             "package_inspect_failed stage=destination_lease")
         XCTAssertEqual(PackageBootstrap.Operation.ensureEntry.failureMessage(stage: .installedTreeRecheck),
             "package_ensure_entry_failed stage=installed_tree_recheck")
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .installedTree, treeFailure: detail),
+            "package_inspect_failed stage=installed_tree reason=descent.ctime object=root")
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .destinationLease, treeFailure: detail),
+            "package_inspect_failed stage=destination_lease")
     }
 
     func testPublicPackageOperationsRejectOrdinaryUserBeforeProtectedPaths() throws {

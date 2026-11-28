@@ -155,6 +155,138 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             }
         }
     }
+    func testInstalledTreeReportsAFileFlagRefusalAndKeepsCleanWalksSilent() throws {
+        try fixture { copy, lease in
+            var failures: [InstalledTreeFailure] = []
+            _ = try lease.inspectInstalledApplication(name: "Fixture.app", onFailure: { failures.append($0) })
+            XCTAssertTrue(failures.isEmpty)
+
+            try descriptor(copy.appendingPathComponent("file")) { fd in
+                guard fchflags(fd, UInt32(UF_NODUMP)) == 0 else { throw JournalLeaseError.system(errno) }
+                defer { XCTAssertEqual(fchflags(fd, 0), 0) }
+                XCTAssertThrowsError(try lease.inspectInstalledApplication(name: "Fixture.app", onFailure: { failures.append($0) })) {
+                    XCTAssertEqual($0 as? JournalLeaseError, .unsafeMetadata)
+                }
+            }
+
+            XCTAssertEqual(failures.count, 1)
+            let failure = try XCTUnwrap(failures.first)
+            XCTAssertEqual(failure.point, .descriptorOpen)
+            XCTAssertEqual(failure.field, .flags)
+            XCTAssertEqual(failure.object, .file)
+        }
+    }
+
+    private func inspectPackage(_ lease: ReleaseDestinationLease, onFailure: (InstalledTreeFailure) -> Void,
+        onRetry: (InstalledTreeFailure, Int) -> Void,
+        visit: @escaping (Int32, InstalledTreeFailure.Object) throws -> Void) throws -> ReleaseCopyCounts {
+        guard getuid() != 0 else { throw XCTSkip("Owned tree mutation requires an ordinary user") }
+        return try lease.withDirectory { parent in
+            try ProtectedReleaseTreeInspection.inspectPackage(parent: parent, name: "Fixture.app", owner: geteuid(),
+                limits: .init(), verifyPlacement: lease.validate, onFailure: onFailure, onRetry: onRetry, visitOwnedObject: visit)
+        }
+    }
+
+    func testPackageInspectionFullyReplaysAfterAllowedRootAttributeChanges() throws {
+        try fixture { _, lease in
+            var roots = 0, files = 0
+            var retries: [String] = []
+            let counts = try inspectPackage(lease, onFailure: { _ in XCTFail("Unexpected terminal refusal") },
+                onRetry: { failure, attempt in
+                    retries.append(PackageBootstrap.installedTreeRetryMessage(stage: .installedTree, failure: failure, attempt: attempt))
+                }, visit: { fd, object in
+                    if object == .file { files += 1 }
+                    if object == .root {
+                        roots += 1
+                        if roots == 1 { try self.attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+                    }
+                })
+            XCTAssertEqual(roots, 2)
+            XCTAssertEqual(files, 4)
+            XCTAssertEqual(counts.entries, 4)
+            XCTAssertEqual(retries, ["package_inspect_retry stage=installed_tree reason=descent.ctime object=root attempt=1"])
+        }
+    }
+
+    func testPackageInspectionDoesNotReplayAChildCTimeChange() throws {
+        try fixture { _, lease in
+            var detail: InstalledTreeFailure?
+            var attempts = 0
+            XCTAssertThrowsError(try inspectPackage(lease, onFailure: { detail = $0 },
+                onRetry: { _, _ in attempts += 1 }, visit: { fd, object in
+                    guard object == .file else { return }
+                    var status = stat()
+                    guard fstat(fd, &status) == 0, fchmod(fd, 0o600) == 0,
+                          fchmod(fd, status.st_mode & 0o777) == 0 else { throw JournalLeaseError.system(errno) }
+                })) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+            XCTAssertEqual(detail?.point, .descent)
+            XCTAssertEqual(detail?.field, .ctime)
+            XCTAssertEqual(detail?.object, .file)
+            XCTAssertEqual(attempts, 0)
+        }
+    }
+
+    func testPackageInspectionDoesNotReplayARootModeChange() throws {
+        try fixture { _, lease in
+            var detail: InstalledTreeFailure?
+            var attempts = 0
+            XCTAssertThrowsError(try inspectPackage(lease, onFailure: { detail = $0 },
+                onRetry: { _, _ in attempts += 1 }, visit: { fd, object in
+                    guard object == .root else { return }
+                    guard fchmod(fd, 0o700) == 0 else { throw JournalLeaseError.system(errno) }
+                })) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+            XCTAssertEqual(detail?.point, .descent)
+            XCTAssertEqual(detail?.field, .mode)
+            XCTAssertEqual(detail?.object, .root)
+            XCTAssertEqual(attempts, 0)
+        }
+    }
+
+    func testPackageInspectionStopsAfterTwoRootCTimeReplays() throws {
+        try fixture { _, lease in
+            var roots: UInt8 = 0
+            var retries: [Int] = []
+            var detail: InstalledTreeFailure?
+            XCTAssertThrowsError(try inspectPackage(lease, onFailure: { detail = $0 },
+                onRetry: { _, attempt in retries.append(attempt) }, visit: { fd, object in
+                    guard object == .root else { return }
+                    roots += 1
+                    try self.attribute(fd, "com.apple.macl", Data(repeating: roots, count: 72))
+                })) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+            XCTAssertEqual(roots, 3)
+            XCTAssertEqual(retries, [1, 2])
+            XCTAssertEqual(detail?.point, .descent)
+            XCTAssertEqual(detail?.field, .ctime)
+            XCTAssertEqual(detail?.object, .root)
+        }
+    }
+
+    func testPackageInspectionRejectsAReplacementRootBeforeReplaying() throws {
+        try fixture { copy, lease in
+            var roots = 0
+            var retries: [Int] = []
+            var detail: InstalledTreeFailure?
+            XCTAssertThrowsError(try inspectPackage(lease, onFailure: { detail = $0 },
+                onRetry: { _, attempt in
+                    retries.append(attempt)
+                    do {
+                        try FileManager.default.moveItem(at: copy,
+                            to: copy.deletingLastPathComponent().appendingPathComponent("Previous.app"))
+                        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+                    } catch { XCTFail("Could not replace the fixture root: \(error)") }
+                }, visit: { fd, object in
+                    guard object == .root else { return }
+                    roots += 1
+                    try self.attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72))
+                })) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+            XCTAssertEqual(roots, 1)
+            XCTAssertEqual(retries, [1])
+            XCTAssertEqual(detail?.point, .descriptorOpen)
+            XCTAssertEqual(detail?.field, .deviceInode)
+            XCTAssertEqual(detail?.object, .root)
+        }
+    }
+
     func testInvalidMetadataDescriptorCannotBecomeAnEmptyInventory() {
         XCTAssertThrowsError(try CopiedReleaseMetadata.validate(-1, stat())) {
             XCTAssertEqual($0 as? JournalLeaseError, .system(EBADF))

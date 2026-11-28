@@ -47,15 +47,21 @@ public enum PackageBootstrap {
         case inspect = "--inspect-package"
         case ensureEntry = "--ensure-app-entry"
 
-        public func failureMessage(stage: FailureStage) -> String {
+        public func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil) -> String {
             let label: String
             switch self {
             case .prepare: label = "package_prepare_failed"
             case .inspect: label = "package_inspect_failed"
             case .ensureEntry: label = "package_ensure_entry_failed"
             }
-            return "\(label) stage=\(stage.rawValue)"
+            let message = "\(label) stage=\(stage.rawValue)"
+            guard let treeFailure, stage == .installedTree || stage == .installedTreeRecheck else { return message }
+            return message + " reason=\(treeFailure.point.rawValue).\(treeFailure.field.rawValue) object=\(treeFailure.object.rawValue)"
         }
+    }
+
+    public static func installedTreeRetryMessage(stage: FailureStage, failure: InstalledTreeFailure, attempt: Int) -> String {
+        "package_inspect_retry stage=\(stage.rawValue) reason=\(failure.point.rawValue).\(failure.field.rawValue) object=\(failure.object.rawValue) attempt=\(attempt)"
     }
 
     public enum FailureStage: String {
@@ -131,26 +137,39 @@ public enum PackageBootstrap {
         }
     }
     public static func inspectInstalled(_ profile: PackageBootstrapProfile,
+        onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)? = nil,
+        onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)? = nil,
         onFailure: (FailureStage) -> Void = { _ in }) throws -> Plan {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
         try atStage(.applicationEntry, onFailure: onFailure) { try inspectEntry(parent: "/Applications", owner: 0) }
-        return try withInstalled(profile, onFailure: onFailure) { shared, release, _ in
+        return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: onTreeRetry, onFailure: onFailure) { shared, release, _ in
             try atStage(.installedState, onFailure: onFailure) {
                 try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
                     machinePath: MachineBootstrap.machineDirectory, release: release)
             }
         }
     }
-    private static func withInstalled<T>(_ profile: PackageBootstrapProfile, onFailure: (FailureStage) -> Void,
+    private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
+        onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)?,
+        onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, onFailure: (FailureStage) -> Void,
         body: (ProtectedSetupDirectory, SignedReleaseEvidence, ReleaseDestinationLease) throws -> T) throws -> T {
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
         let placement = try atStage(.destinationLease, onFailure: onFailure) {
             try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
         }
         defer { placement.close() }
-        _ = try atStage(.installedTree, onFailure: onFailure) {
-            try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+        func inspectTree(_ stage: FailureStage) throws {
+            var detail: InstalledTreeFailure?
+            do {
+                _ = try placement.inspectPackageInstalledApplication(name: bundle.lastPathComponent,
+                    onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) })
+            } catch {
+                if let onTreeFailure, let detail { onTreeFailure(stage, detail) }
+                else { onFailure(stage) }
+                throw error
+            }
         }
+        try inspectTree(.installedTree)
         func inspectRelease() throws -> SignedReleaseEvidence {
             try SignedReleaseInspection.inspect(bundle, teamID: profile.teamID, appIdentifier: "dev.sebastiano.remozio.macos")
         }
@@ -164,9 +183,7 @@ public enum PackageBootstrap {
         let value = try body(shared, release, placement)
         try atStage(.sharedDirectoryRecheck, onFailure: onFailure) { try shared.validate() }
         try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
-        _ = try atStage(.installedTreeRecheck, onFailure: onFailure) {
-            try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
-        }
+        try inspectTree(.installedTreeRecheck)
         let rechecked = try atStage(.signedReleaseRecheck, onFailure: onFailure, inspectRelease)
         try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(rechecked) }
         return value
@@ -217,9 +234,11 @@ public enum PackageBootstrap {
 
     /// Creates a non-authoritative Applications shortcut without replacing any existing entry.
     public static func ensureApplicationEntry(_ profile: PackageBootstrapProfile,
+        onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)? = nil,
+        onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)? = nil,
         onFailure: (FailureStage) -> Void = { _ in }) throws {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
-        try withInstalled(profile, onFailure: onFailure) { shared, release, placement in
+        try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: onTreeRetry, onFailure: onFailure) { shared, release, placement in
             try atStage(.installedState, onFailure: onFailure) {
                 guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
                     machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else {
