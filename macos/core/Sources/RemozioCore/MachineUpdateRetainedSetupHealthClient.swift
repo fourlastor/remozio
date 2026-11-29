@@ -70,16 +70,20 @@ actor MachineUpdateRetainedSetupHealthClient {
         guard peer.declaration == pin.declaration, peer.executablePath == pin.executablePath,
               peer.code == pin.requirement.code else { throw XPCPeerPolicyError.wrongPeer }
         try requireCurrent(until: deadline)
-        var nonce = Data(count: 32)
-        let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
-        guard status == errSecSuccess else { throw MachineUpdateRoleChallengeError.randomFailure }
-        let request = try challenge(nonce, pin.requirement)
+        let request = try challenge(Self.makeNonce(), pin.requirement)
         let response = try await connection.exchange(request, until: deadline)
         try requireCurrent(until: deadline)
         guard try await connection.authenticate(pin, until: deadline) == peer else { throw XPCPeerPolicyError.wrongPeer }
         try verify(request, response, pin.requirement)
         try requireCurrent(until: deadline)
         return peer
+    }
+
+    static func makeNonce() throws -> Data {
+        var nonce = Data(count: 32)
+        let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw MachineUpdateRoleChallengeError.randomFailure }
+        return nonce
     }
 
     private func requireCurrent(until deadline: ContinuousClock.Instant) throws {

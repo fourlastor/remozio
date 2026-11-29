@@ -120,6 +120,26 @@ final class RetainedSetupHealthTranscriptTests: XCTestCase {
     }
     #endif
 
+    func testAuthoritySigningDomainInventoryKeepsLiteralPrefixesDisjoint() throws {
+        // This is the literal-prefix portion of the signer audit in PR 1104.
+        let domains = [
+            Evidence.activationSigningDomain,
+            Evidence.completionSigningDomain,
+            MachineUpdateRoleChallengeSession.replySigningDomain,
+            AuthoritySigningKeyRecord.provisioningSigningDomain,
+        ]
+        XCTAssertEqual(Evidence.completionSigningDomain, Data("Remozio/RetainedSetupCompletionHealthReply/v1\0".utf8))
+        for (index, first) in domains.enumerated() {
+            XCTAssertEqual(first.last, 0)
+            let leading = try XCTUnwrap(first.first)
+            XCTAssertFalse((0xA0...0xBF).contains(leading), "Canonical CBOR signing inputs start with a map header")
+            for second in domains.dropFirst(index + 1) {
+                XCTAssertFalse(first.starts(with: second))
+                XCTAssertFalse(second.starts(with: first))
+            }
+        }
+    }
+
     private func verifyRoot(_ pair: (Data, Packet, Evidence.Requirement, Evidence.Requirement)) throws {
         try Evidence.verifyJointRootReply(request: pair.0, response: pair.1.rootReply, expected: pair.2,
             transportDigest: Packet.transportDigest(request: pair.1.transportRequest, reply: pair.1.transportReply))

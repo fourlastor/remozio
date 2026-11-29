@@ -9,6 +9,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
     private let verifyInvocation: () throws -> Void
     private let validateScope: () throws -> Void
     private let answer: (Data) throws -> Data
+    private let verifyAnswer: (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void
     private let onHandshake: @Sendable () -> Void
     private let onDrained: @Sendable () -> Void
     private var state = State.new
@@ -19,7 +20,8 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         onHandshake: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {},
         onDrained: @escaping @Sendable () -> Void = {}) throws -> Self {
         let expected = pin.requirement
-        guard expected.role == .authority, expected.binding.macID == signer.macID,
+        guard expected.role == .authority, expected.completionBoundaryDigest == nil, expected.promotionDigest == nil,
+              expected.binding.macID == signer.macID,
               expected.binding.accountID == signer.accountID, expected.publicKey == signer.publicKey else {
             throw MachineUpdateRoleChallengeError.changedScope
         }
@@ -35,7 +37,9 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         onHandshake: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {},
         onDrained: @escaping @Sendable () -> Void = {}) throws -> Self {
         let expected = pin.requirement
-        guard expected.role == .transport else { throw MachineUpdateRoleChallengeError.changedScope }
+        guard expected.role == .transport, expected.completionBoundaryDigest == nil, expected.promotionDigest == nil else {
+            throw MachineUpdateRoleChallengeError.changedScope
+        }
         return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope,
             onHandshake: onHandshake, onClose: onClose, onDrained: onDrained, answer: { bytes in
             try identity.answerRetainedSetupActivation(bytes, expected: expected, publicKeyInfo: publicKeyInfo,
@@ -43,9 +47,25 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         })
     }
 
+    /// A separate read-only completion endpoint. Its caller owns listener registration and service lifetime.
+    static func completionAuthority(connection: NSXPCConnection, scope: NativeRetainedSetupCompletionHealthScope,
+        signer: EnclaveAuthorityRequestSigner, onHandshake: @escaping @Sendable () -> Void,
+        onClose: @escaping @Sendable () -> Void) throws -> Self {
+        let expected = scope.pin.requirement
+        try scope.requireCurrent()
+        try Evidence.requireCompletion(expected)
+        guard expected.binding.macID == signer.macID, expected.binding.accountID == signer.accountID,
+              expected.publicKey == signer.publicKey else { throw MachineUpdateRoleChallengeError.changedScope }
+        return try native(connection: connection, pin: scope.pin, setup: scope.setup, validateScope: scope.requireCurrent,
+            onHandshake: onHandshake, onClose: onClose, onDrained: {}, verifyAnswer: Evidence.verifyCompletionReply,
+            answer: { try Evidence.answerCompletion($0, expected: expected, sign: signer.sign) })
+    }
+
     private static func native(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
         validateScope: @escaping @Sendable () throws -> Void, onHandshake: @escaping @Sendable () -> Void,
         onClose: @escaping @Sendable () -> Void, onDrained: @escaping @Sendable () -> Void,
+        verifyAnswer: @escaping (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void =
+            MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply,
         answer: @escaping (Data) throws -> Data) throws -> Self {
         guard setup.role == .setupController, setup.active else { throw XPCPeerPolicyError.wrongPeer }
         try validateScope()
@@ -54,7 +74,8 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         policy.configure(connection)
         let peer = XPCInvocationGuard(connection: connection, policy: policy)
         let endpoint = Self(pin: pin, verifyInvocation: { _ = try peer.verifyInvocation() },
-            validateScope: validateScope, onHandshake: onHandshake, onDrained: onDrained, answer: answer)
+            validateScope: validateScope, onHandshake: onHandshake, onDrained: onDrained,
+            verifyAnswer: verifyAnswer, answer: answer)
         try peer.observeConnectionLifetime { [weak endpoint] in endpoint?.connectionDidClose(); onClose() }
         endpoint.exportHealth(on: connection)
         return endpoint
@@ -68,11 +89,15 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
     /// Owned checks cover the protocol without assuming native peer authentication.
     init(pin: MachineUpdateRetainedSetupHealthPin, verifyInvocation: @escaping () throws -> Void,
         validateScope: @escaping () throws -> Void, onHandshake: @escaping @Sendable () -> Void = {},
-        onDrained: @escaping @Sendable () -> Void = {}, answer: @escaping (Data) throws -> Data) {
+        onDrained: @escaping @Sendable () -> Void = {},
+        verifyAnswer: @escaping (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void =
+            MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply,
+        answer: @escaping (Data) throws -> Data) {
         self.pin = pin
         self.verifyInvocation = verifyInvocation
         self.validateScope = validateScope
         self.answer = answer
+        self.verifyAnswer = verifyAnswer
         self.onHandshake = onHandshake
         self.onDrained = onDrained
         super.init()
@@ -106,7 +131,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
                     throw MachineUpdateRoleChallengeError.changedScope
                 }
                 let bytes = try answer(payload)
-                try Evidence.verifyActivationReply(request: payload, response: bytes, expected: expected)
+                try verifyAnswer(payload, bytes, expected)
                 try verifyInvocation()
                 try validateScope()
                 guard state == .checking else { throw MachineUpdateRoleChallengeError.unavailable }
