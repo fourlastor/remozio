@@ -1,8 +1,31 @@
 import Darwin
 import Foundation
+import Synchronization
 
-/// A process selects the retained path once. Ownership of health never opens command or policy-write admission.
+/// A process selects the retained path once. Health holds shared release activity until exit to protect activation.
+/// Ordinary startup releases shared activity after the command receive right is checked in.
 public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
+    /// Keeps the health lease until retirement and releases the ordinary lease at command check-in.
+    final class StartupActivity: Sendable {
+        private let registered: Bool
+        private let token: Mutex<ReleaseActivityToken?>
+
+        init(token: ReleaseActivityToken, registered: Bool) {
+            self.registered = registered
+            self.token = Mutex(token)
+        }
+
+        func validate() throws { try token.withLock { try $0?.validate() } }
+
+        func didTakeCommandReceiveRight() {
+            guard registered else { return }
+            token.withLock { held in
+                held?.close()
+                held = nil
+            }
+        }
+    }
+
     private typealias Snapshot = MachineUpdateRetainedSetupActivationSnapshot
     private let configuration: InstalledAuthorityCommandConfiguration
     private let configurationPath: String
@@ -14,7 +37,7 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
     private let release: SignedReleaseEvidence
     private let placement: ReleaseDestinationLease
     private let bundleIdentity: PreparationFileIdentity
-    private let activity: ReleaseActivityToken
+    private let activity: StartupActivity
     private let process: RuntimeJobProcessObservation
     private let lock = NSLock()
 
@@ -75,11 +98,11 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         self.release = release
         self.placement = placement
         self.bundleIdentity = bundleIdentity
-        self.activity = activity
+        self.activity = .init(token: activity, registered: snapshot.state.jobsRegistered)
         self.process = process
     }
 
-    deinit { activity.close(); placement.close() }
+    deinit { placement.close() }
 
     /// File and metadata checks shared by the native entry and owned scope tests.
     static func requireSelection(configuration: InstalledAuthorityCommandConfiguration, scope: RetainedSetupTransportStartupScope,
@@ -125,6 +148,8 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         try validate()
         return current.state
     }
+
+    func didTakeCommandReceiveRight() { activity.didTakeCommandReceiveRight() }
 
     func makeStartupView() throws -> MachineUpdateConsumerHealthXPCListener {
         try MachineUpdateConsumerHealthXPCListener(retainedStartupView: scope, job: plan.authorityJob,

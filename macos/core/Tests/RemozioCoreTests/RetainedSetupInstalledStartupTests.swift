@@ -75,6 +75,31 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
         }
     }
 
+    func testRegisteredAuthorityReleasesSharedActivityAtCommandCheckIn() throws {
+        let fixture = try ReleaseActivityFixture(), authority = try fixture.open(), updater = try fixture.open()
+        let activity = try RetainedSetupAuthorityStartup.StartupActivity(token: authority.acquireShared(), registered: true)
+        try activity.validate()
+        XCTAssertThrowsError(try updater.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+        activity.didTakeCommandReceiveRight()
+        let update = try updater.acquireExclusive()
+        defer { update.close() }
+        try update.validateExclusive()
+        XCTAssertNoThrow(try activity.validate())
+    }
+
+    func testHealthAuthorityKeepsSharedActivityUntilRetirement() throws {
+        let fixture = try ReleaseActivityFixture(), authority = try fixture.open(), updater = try fixture.open()
+        var activity: RetainedSetupAuthorityStartup.StartupActivity? =
+            try .init(token: authority.acquireShared(), registered: false)
+        try XCTUnwrap(activity).validate()
+        activity?.didTakeCommandReceiveRight()
+        XCTAssertThrowsError(try updater.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+        activity = nil
+        let update = try updater.acquireExclusive()
+        defer { update.close() }
+        try update.validateExclusive()
+    }
+
     func testEnrollmentWriterStillRefusesAnAlreadyRegisteredPlan() throws {
         try MachineUpdateReplacementTests.withRegisteredRetainedAuthorityStartupFixture { snapshot, plan, _ in
             XCTAssertThrowsError(try snapshot.requireInventoryEnrollmentSource(plan)) {

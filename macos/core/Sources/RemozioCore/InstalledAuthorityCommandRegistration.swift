@@ -248,6 +248,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             }
             taken = true
             startupActivity?.close(); startupActivity = nil
+            retainedStartup?.didTakeCommandReceiveRight()
             return port
         }
     }
