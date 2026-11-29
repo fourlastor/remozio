@@ -148,7 +148,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: [1, 2], 2: [], 3: {}})
                 preparation = by_name['authority.installation-preparation']
                 self.assertIn(26, preparation[1])
                 self.assertNotIn(26, preparation[2])
@@ -794,10 +794,10 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
                              {0: 'authority.retained-setup-policy-intent', 1: [2], 2: [2], 3: {}})
             self.assertEqual(by_role[role]['authority.installation-preparation'][3],
                              {1: 2, 24: 25} if role == 2 else {24: 25, 28: 29})
-            for name, version in (('authority.retained-setup-completion-intent', 1),
-                                  ('authority.retained-setup-promotion-intent', 1),
-                                  ('authority.retained-setup-promotion-ready', 1)):
-                self.assertEqual(by_role[role][name], {0: name, 1: [version], 2: [], 3: {}})
+            for name, readers in (('authority.retained-setup-completion-intent', [1, 2]),
+                                  ('authority.retained-setup-promotion-intent', [1]),
+                                  ('authority.retained-setup-promotion-ready', [1])):
+                self.assertEqual(by_role[role][name], {0: name, 1: readers, 2: [], 3: {}})
         for declarations in by_role.values():
             self.assertNotIn('authority.installed-readiness', declarations)
             for name, declaration in declarations.items():

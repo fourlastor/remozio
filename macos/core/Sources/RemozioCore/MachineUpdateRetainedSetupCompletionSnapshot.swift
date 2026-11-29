@@ -18,6 +18,8 @@ struct MachineUpdateRetainedSetupCompletionSnapshot {
               activation.state.plan != nil else { throw RuntimeActivationError.incomplete }
         if let intent {
             guard [MachineUpdateRetainedSetupCompletionStorage.schemaVersion, MachineUpdateRetainedSetupPromotionStorage.schemaVersion, MachineUpdateRetainedSetupPromotionReadyStorage.schemaVersion, RuntimeMaintenanceWindowStorage.schemaVersion].contains(schema) else { throw PreparationStoreError.staleRevision }
+            try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(candidate, schema: schema,
+                recordVersions: [intent.formatVersion])
             try intent.requireSnapshot(activation, candidate: candidate)
         }
         self.activation = activation; self.intent = intent
@@ -99,6 +101,7 @@ struct MachineUpdateRetainedSetupCompletionSnapshot {
                   intent.formatVersion == previous.formatVersion, intent.startupIntent == previous.startupIntent,
                   intent.binding == previous.binding, intent.activationPlanDigest == previous.activationPlanDigest,
                   intent.inventoryDigest == previous.inventoryDigest,
+                  previous.phase != .writing || intent.writingIncarnation == previous.writingIncarnation,
                   intent.phase.rawValue > previous.phase.rawValue else { throw PreparationStoreError.staleRevision }
         }
     }

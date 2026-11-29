@@ -10,6 +10,8 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
     typealias StoredPolicy = MachineUpdatePolicyIntentRecord.StoredPolicy
     static let formatName = "authority.retained-setup-completion-intent"
     static let currentFormatVersion: UInt64 = 1
+    static let incarnationFormatVersion: UInt64 = 2
+    static let supportedReaderVersions: Set<UInt64> = [currentFormatVersion, incarnationFormatVersion]
     static let maximumBytes = 262144
     let formatVersion: UInt64
     let id: UUID
@@ -19,24 +21,27 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
     let activationPlanDigest: Data
     let inventoryDigest: Data
     let phase: Phase
+    let writingIncarnation: RetainedSetupProcessIdentity?
     let committedPolicy: StoredPolicy?
     let committedCheckpoint: Data?
     var description: String { "MachineUpdateRetainedSetupCompletionIntentRecord(redacted)" }
     var debugDescription: String { description }
 
-    private init(id: UUID, revision: UUID, startupIntent: MachineUpdateRetainedSetupPolicyIntentRecord,
-        binding: RuntimeRetainedSetupReleaseBinding, activationPlanDigest: Data, inventoryDigest: Data,
-        phase: Phase, committedPolicy: StoredPolicy?, committedCheckpoint: Data?) throws {
-        formatVersion = Self.currentFormatVersion; self.id = id; self.revision = revision
+    private init(formatVersion: UInt64 = MachineUpdateRetainedSetupCompletionIntentRecord.currentFormatVersion, id: UUID, revision: UUID,
+        startupIntent: MachineUpdateRetainedSetupPolicyIntentRecord, binding: RuntimeRetainedSetupReleaseBinding,
+        activationPlanDigest: Data, inventoryDigest: Data, phase: Phase,
+        writingIncarnation: RetainedSetupProcessIdentity? = nil, committedPolicy: StoredPolicy?, committedCheckpoint: Data?) throws {
+        self.formatVersion = formatVersion; self.id = id; self.revision = revision
         self.startupIntent = startupIntent; self.binding = binding
         self.activationPlanDigest = activationPlanDigest; self.inventoryDigest = inventoryDigest
-        self.phase = phase; self.committedPolicy = committedPolicy; self.committedCheckpoint = committedCheckpoint
+        self.phase = phase; self.writingIncarnation = writingIncarnation
+        self.committedPolicy = committedPolicy; self.committedCheckpoint = committedCheckpoint
         _ = try encoded
     }
     private func advanced(to phase: Phase, policy: StoredPolicy? = nil, checkpoint: Data? = nil) throws -> Self {
-        try .init(id: id, revision: UUID(), startupIntent: startupIntent, binding: binding,
+        try .init(formatVersion: formatVersion, id: id, revision: UUID(), startupIntent: startupIntent, binding: binding,
             activationPlanDigest: activationPlanDigest, inventoryDigest: inventoryDigest, phase: phase,
-            committedPolicy: policy, committedCheckpoint: checkpoint)
+            writingIncarnation: writingIncarnation, committedPolicy: policy, committedCheckpoint: checkpoint)
     }
     /// Proposes metadata values only. The owner must separately retain the proposal and prove live health.
     init(snapshot: MachineUpdateRetainedSetupActivationSnapshot,
@@ -81,7 +86,8 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
     }
     /// The machine owner must persist this proposal before the separate account write.
     func preparingWrite(expected: AuthorityJournal.MachineUpdatePolicyBoundary) throws -> Self {
-        try validate(); guard phase == .prepared else { throw PreparationStoreError.invalidTransition }
+        try validate()
+        guard phase == .prepared, formatVersion == Self.currentFormatVersion else { throw PreparationStoreError.invalidTransition }
         try requireSource(expected); return try advanced(to: .writing)
     }
     /// Proposes a separate completion receipt. The immutable startup receipt remains exact.
@@ -114,7 +120,8 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
         guard id == previous.id, revision != previous.revision, formatVersion == previous.formatVersion,
               startupIntent == previous.startupIntent, binding == previous.binding,
               activationPlanDigest == previous.activationPlanDigest, inventoryDigest == previous.inventoryDigest,
-              previous.phase == .prepared && phase == .writing || previous.phase == .writing && phase == .recorded else {
+              previous.phase == .prepared && phase == .writing ||
+                  previous.phase == .writing && phase == .recorded && writingIncarnation == previous.writingIncarnation else {
             throw PreparationStoreError.invalidTransition
         }
     }
@@ -125,7 +132,9 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
     }
     private func validate() throws {
         _ = try startupIntent.encoded; _ = try binding.encoded
-        guard formatVersion == Self.currentFormatVersion, startupIntent.phase == .recorded,
+        let requiresIncarnation = formatVersion == Self.incarnationFormatVersion && phase != .prepared
+        guard Self.supportedReaderVersions.contains(formatVersion), (writingIncarnation != nil) == requiresIncarnation,
+              startupIntent.phase == .recorded,
               activationPlanDigest.count == 32, inventoryDigest.count == 32,
               binding.macID == startupIntent.macID, binding.installationID == startupIntent.installationID,
               binding.accountID == startupIntent.accountID, binding.ownerUID == startupIntent.ownerUID,

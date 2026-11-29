@@ -6151,6 +6151,8 @@ public final class PreparationIntentStore {
         }
         let completion = hasRetainedCompletion
             ? try loadRetainedSetupCompletionIntents(installationID: inventory.installationID, policies: policies) : []
+        try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(release, schema: schema,
+            recordVersions: Set(completion.map(\.formatVersion)))
         let promotions = hasRetainedPromotion
             ? try loadRetainedSetupPromotionIntents(installationID: inventory.installationID, completion: completion) : []
         let ready = hasRetainedReady

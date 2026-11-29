@@ -39,6 +39,7 @@ enum RetainedSetupJobReadiness {
             serviceName: GatewaySettingsConsumerRole.transport.recoveryServiceName(accountID: accountID), pin: scope.transport)
         let reply = Reply<Void>()
         try verify()
+        // The Setup worker keeps its thread-bound scope. It checks the scope while waiting and before accepting the results.
         let worker = Task.detached {
             let authorityClient = MachineUpdateRetainedSetupHealthClient(pin: scope.authority, connection: authority, requireReadScope: {})
             let transportClient = MachineUpdateRetainedSetupHealthClient(pin: scope.transport, connection: transport, requireReadScope: {})

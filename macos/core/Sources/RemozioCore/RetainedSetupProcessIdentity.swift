@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import RemozioMach
 
-/// Process fields for a retained Setup marker. The caller supplies the kernel audit token from the authenticated peer.
-struct RetainedSetupProcessIdentity: Equatable, Sendable {
+/// Process fields for a retained Setup marker. Live proofs use an authenticated kernel audit token.
+struct RetainedSetupProcessIdentity: Codable, Equatable, Sendable {
     let bootSessionID: UUID
     let processID: pid_t
     let processVersion: UInt32
@@ -34,11 +34,29 @@ struct RetainedSetupProcessIdentity: Equatable, Sendable {
     }
 
     init?(auditedPeer: audit_token_t, bootSessionID: UUID?) {
-        let processID = audit_token_to_pid(auditedPeer)
-        guard processID > 1, let bootSessionID, bootSessionID != Self.zeroBootSessionID else { return nil }
+        guard let bootSessionID else { return nil }
+        self.init(bootSessionID: bootSessionID, processID: audit_token_to_pid(auditedPeer),
+            processVersion: UInt32(bitPattern: audit_token_to_pidversion(auditedPeer)))
+    }
+
+    private init?(bootSessionID: UUID, processID: pid_t, processVersion: UInt32) {
+        guard processID > 1, bootSessionID != Self.zeroBootSessionID else { return nil }
         self.bootSessionID = bootSessionID
         self.processID = processID
-        processVersion = UInt32(bitPattern: audit_token_to_pidversion(auditedPeer))
+        self.processVersion = processVersion
+    }
+
+    private enum CodingKeys: String, CodingKey { case bootSessionID, processID, processVersion }
+
+    /// Decoding reconstructs historical fields only. It does not authenticate a process or prove exit.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        guard let identity = try Self(bootSessionID: fields.decode(UUID.self, forKey: .bootSessionID),
+            processID: fields.decode(pid_t.self, forKey: .processID),
+            processVersion: fields.decode(UInt32.self, forKey: .processVersion)) else {
+            throw PreparationStoreError.corruptRecord
+        }
+        self = identity
     }
 
     func observeExit(until deadline: ContinuousClock.Instant) -> ExitObservation {
