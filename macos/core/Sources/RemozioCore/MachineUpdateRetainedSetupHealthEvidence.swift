@@ -103,7 +103,7 @@ enum MachineUpdateRetainedSetupHealthEvidence {
             throw MachineUpdateRoleChallengeError.invalidSignature
         }
     }
-    private static let activationSigningDomain = Data("Remozio/RetainedSetupHealthReply/v1\0".utf8)
+    static let activationSigningDomain = Data("Remozio/RetainedSetupHealthReply/v1\0".utf8)
 
     private static func authenticateReply(_ bytes: Data, challenge: Challenge,
         domain: Data = activationSigningDomain) throws {
@@ -144,23 +144,21 @@ enum MachineUpdateRetainedSetupHealthEvidence {
         try authenticateReply(response, challenge: challenge)
     }
 
-    #if DEBUG
-    private static let completionSigningDomain = Data("Remozio/RetainedSetupCompletionHealthReply/v1\0".utf8)
+    static let completionSigningDomain = Data("Remozio/RetainedSetupCompletionHealthReply/v1\0".utf8)
 
-    static func requireOwnedCompletion(_ requirement: Requirement) throws {
-        try RuntimeMaintenanceOwnedControl.require()
+    static func requireCompletion(_ requirement: Requirement) throws {
         try requirement.validate()
         guard requirement.role == .authority, requirement.completionBoundaryDigest != nil,
               requirement.promotionDigest == nil else { throw MachineUpdateRoleChallengeError.changedScope }
     }
 
-    static func completionChallengeOwned(nonce: Data, expected: Requirement) throws -> Data {
-        try requireOwnedCompletion(expected)
+    static func completionChallenge(nonce: Data, expected: Requirement) throws -> Data {
+        try requireCompletion(expected)
         return try Challenge(nonce: nonce, requirement: expected).encoded
     }
 
-    static func answerCompletionOwned(_ request: Data, expected: Requirement, sign: (Data) throws -> Data) throws -> Data {
-        try requireOwnedCompletion(expected)
+    static func answerCompletion(_ request: Data, expected: Requirement, sign: (Data) throws -> Data) throws -> Data {
+        try requireCompletion(expected)
         let challenge = try Challenge.decode(request)
         guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
         let signature = try sign(completionSigningDomain + request)
@@ -170,11 +168,31 @@ enum MachineUpdateRetainedSetupHealthEvidence {
         return bytes
     }
 
-    static func verifyCompletionReplyOwned(request: Data, response: Data, expected: Requirement) throws {
-        try requireOwnedCompletion(expected)
+    static func verifyCompletionReply(request: Data, response: Data, expected: Requirement) throws {
+        try requireCompletion(expected)
         let challenge = try Challenge.decode(request)
         guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
         try authenticateReply(response, challenge: challenge, domain: completionSigningDomain)
+    }
+    #if DEBUG
+    static func requireOwnedCompletion(_ requirement: Requirement) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try requireCompletion(requirement)
+    }
+
+    static func completionChallengeOwned(nonce: Data, expected: Requirement) throws -> Data {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try completionChallenge(nonce: nonce, expected: expected)
+    }
+
+    static func answerCompletionOwned(_ request: Data, expected: Requirement, sign: (Data) throws -> Data) throws -> Data {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try answerCompletion(request, expected: expected, sign: sign)
+    }
+
+    static func verifyCompletionReplyOwned(request: Data, response: Data, expected: Requirement) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try verifyCompletionReply(request: request, response: response, expected: expected)
     }
     #endif
 

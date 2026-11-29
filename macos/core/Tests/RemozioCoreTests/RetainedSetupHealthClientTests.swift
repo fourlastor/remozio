@@ -197,6 +197,48 @@ final class RetainedSetupHealthClientTests: XCTestCase {
         return EndpointWire(endpoint: endpoint, stall: stall, onStall: onStall)
     }
 
+    #if DEBUG
+    func testOwnedCompletionDriverCannotLendANativeProof() async throws {
+        let f = try Fixture(completion: true)
+        let endpoint = RetainedSetupHealthXPCEndpoint(pin: f.pin, verifyInvocation: {}, validateScope: {},
+            verifyAnswer: Evidence.verifyCompletionReply,
+            answer: { try Evidence.answerCompletion($0, expected: f.pin.requirement, sign: {
+                try f.key.signature(for: $0).rawRepresentation
+            }) })
+        let wire = EndpointWire(endpoint: endpoint)
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        do {
+            try await driver.withCompletionProof { _ in XCTFail("An owned driver supplied a native proof") }
+            XCTFail("An owned driver entered the native path")
+        } catch { XCTAssertEqual(error as? JournalLeaseError, .invalidated) }
+        XCTAssertEqual(wire.requests, 0)
+        _ = try await Client(pin: f.pin, connection: driver, requireReadScope: {}).checkCompletionOwned()
+        XCTAssertEqual(wire.requests, 1)
+        XCTAssertTrue(wire.isClosed)
+    }
+
+    func testActivationEndpointRefusesACompletionTranscriptBeforeSigning() async throws {
+        let f = try Fixture(completion: true)
+        let endpoint = RetainedSetupHealthXPCEndpoint(pin: f.pin, verifyInvocation: {}, validateScope: {},
+            answer: { request in
+                try Evidence.answerActivation(request, expected: f.pin.requirement) { _ in
+                    XCTFail("Activation signed a completion transcript")
+                    return Data()
+                }
+            })
+        let wire = EndpointWire(endpoint: endpoint)
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        do {
+            _ = try await Client(pin: f.pin, connection: driver, requireReadScope: {}).checkCompletionOwned()
+            XCTFail("Activation answered a completion challenge")
+        } catch { XCTAssertEqual(error as? MachineUpdateConsumerHealthChannelError, .invalidReply) }
+        XCTAssertEqual(wire.requests, 1)
+        XCTAssertTrue(wire.isClosed)
+    }
+    #endif
+
     func testNativeDriverCompletesAuthorityEndpointExchange() async throws {
         let f = try Fixture()
         let wire = wire(f)

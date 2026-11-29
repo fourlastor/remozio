@@ -7154,6 +7154,56 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
     #endif
 
+    #if DEBUG
+    func testRetainedCompletionNativeHealthScopeRefusesAnOrdinaryOwner() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, _, _ in
+            let candidate = f.fixture.candidate
+            let expected = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
+                intent: prepared, candidate: candidate)
+            XCTAssertThrowsError(try NativeRetainedSetupCompletionHealthScope.capture(expected: expected, candidate: candidate)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+            }
+            try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedCompletionEndpointRefusesToSignWhileTheAccountPairIsHeld() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, _, _ in
+            let candidate = f.fixture.candidate
+            let pair = try f.boundary()
+            let expected = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
+                intent: prepared, candidate: candidate)
+            let pin = try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: expected,
+                pair: pair, candidate: candidate)
+            try f.journal.close()
+            func open() throws -> AuthorityJournal {
+                try f.fixture.openPolicyPair(readOnly: true, accountID: prepared.binding.accountID)
+            }
+            func verify() throws {
+                try RetainedSetupAuthorityStartup.withHealthPair(open: open, verify: { journal in
+                    try prepared.requireSource(journal.captureRetainedSetupPolicyBoundary(expected: f.initialization))
+                }) { _ in }
+            }
+            var signAttempts = 0
+            let endpoint = RetainedSetupHealthXPCEndpoint(pin: pin, verifyInvocation: {}, validateScope: verify,
+                verifyAnswer: MachineUpdateRetainedSetupHealthEvidence.verifyCompletionReply, answer: { _ in
+                    signAttempts += 1
+                    throw ReplacementFixtureError.signature
+                })
+            endpoint.healthHello { version, bytes in XCTAssertEqual(version, 1); XCTAssertNotNil(bytes) }
+            let holdingPair = try f.fixture.openPolicyPair(readOnly: false, accountID: prepared.binding.accountID)
+            defer { try? holdingPair.close() }
+            XCTAssertThrowsError(try open()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
+            let request = try MachineUpdateRetainedSetupHealthEvidence.completionChallenge(
+                nonce: Data(repeating: 1, count: 32), expected: pin.requirement)
+            endpoint.checkUpdateHealth(request) { XCTAssertNil($0) }
+            XCTAssertEqual(signAttempts, 0)
+            try holdingPair.close()
+            XCTAssertNoThrow(try verify())
+        }
+    }
+    #endif
+
     func testRetainedCompletionV2ReadsActualSchema29WithoutMutation() throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { f, expected in
             let machine = f.fixture.machine, candidate = f.fixture.candidate

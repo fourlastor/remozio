@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// The driver owns one connection. This file does not start or register the installed endpoints.
 final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealthConnection, Sendable {
@@ -11,8 +12,22 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
     private let wire: any MachineUpdateConsumerHealthDriver
     private let operation: Operation
     private let inspect: @Sendable (ContinuousClock.Instant) throws -> Peer
+    private let completionScope: NativeRetainedSetupCompletionHealthScope?
+    private let completionUsed = Mutex(false)
 
-    init(serviceName: String, pin: MachineUpdateRetainedSetupHealthPin) throws {
+    convenience init(serviceName: String, pin: MachineUpdateRetainedSetupHealthPin) throws {
+        try self.init(serviceName: serviceName, pin: pin, completionScope: nil)
+    }
+
+    convenience init(completion scope: NativeRetainedSetupCompletionHealthScope) throws {
+        let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: scope.pin.requirement.binding.accountID)
+        guard scope.pin.job.machServices.contains(name) else { throw XPCPeerPolicyError.wrongPeer }
+        try scope.requireCurrent()
+        try self.init(serviceName: name, pin: scope.pin, completionScope: scope)
+    }
+
+    private init(serviceName: String, pin: MachineUpdateRetainedSetupHealthPin,
+        completionScope: NativeRetainedSetupCompletionHealthScope?) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let paths = try RuntimePreparationPaths(accountID: pin.requirement.binding.accountID)
         guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
@@ -25,6 +40,7 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
         let observation = NativeObservation(connection: connection, pin: pin)
         self.pin = pin
         self.wire = wire
+        self.completionScope = completionScope
         operation = Operation(wire: wire)
         inspect = { try observation.inspect(until: $0) }
     }
@@ -64,6 +80,7 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
         self.pin = pin
         self.wire = wire
         self.inspect = inspect
+        completionScope = nil
         operation = Operation(wire: wire)
     }
 
@@ -96,6 +113,36 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
         }
         guard case .reply(let bytes) = result else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
         return bytes
+    }
+
+    /// Lends one native proof while the signed connection remains current. Fixture drivers cannot use this path.
+    func withCompletionProof<Value: Sendable>(
+        _ body: @Sendable (NativeRetainedSetupCompletionHealthProof) async throws -> Value) async throws -> Value {
+        guard let scope = completionScope else { throw JournalLeaseError.invalidated }
+        guard completionUsed.withLock({ used in
+            guard !used else { return false }
+            used = true; return true
+        }) else { throw MachineUpdateRoleChallengeError.unavailable }
+        defer { close() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        try Task.checkCancellation(); try scope.requireCurrent()
+        let before = try await authenticate(pin, until: deadline)
+        try scope.requireCurrent()
+        let request = try MachineUpdateRetainedSetupHealthEvidence.completionChallenge(
+            nonce: MachineUpdateRetainedSetupHealthClient.makeNonce(), expected: pin.requirement)
+        let reply = try await exchange(request, until: deadline)
+        try MachineUpdateRetainedSetupHealthEvidence.verifyCompletionReply(request: request, response: reply, expected: pin.requirement)
+        guard try await authenticate(pin, until: deadline) == before else { throw XPCPeerPolicyError.wrongPeer }
+        let proof = NativeRetainedSetupCompletionHealthProof(peer: before, requirement: pin.requirement, deadline: deadline) {
+            try scope.requireCurrent()
+            try self.wire.requirePeer()
+            guard try self.inspect(deadline) == before else { throw XPCPeerPolicyError.wrongPeer }
+            try self.wire.requirePeer()
+        }
+        defer { proof.expire() }
+        try proof.requireCurrent()
+        let result = try await body(proof)
+        try proof.requireCurrent(); return result
     }
 
     func close() {
@@ -190,4 +237,33 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
             pending?.continuation.resume(throwing: error)
         }
     }
+}
+
+/// A live read proof. It neither owns the connection nor authorizes a write.
+final class NativeRetainedSetupCompletionHealthProof: Sendable {
+    private let active = Mutex(true)
+    private let deadline: ContinuousClock.Instant
+    private let peer: MachineUpdateRetainedSetupHealthPeer
+    private let verify: @Sendable () throws -> Void
+    let requirement: MachineUpdateRetainedSetupHealthEvidence.Requirement
+
+    fileprivate init(peer: MachineUpdateRetainedSetupHealthPeer,
+        requirement: MachineUpdateRetainedSetupHealthEvidence.Requirement, deadline: ContinuousClock.Instant,
+        verify: @escaping @Sendable () throws -> Void) {
+        self.peer = peer; self.requirement = requirement; self.deadline = deadline; self.verify = verify
+    }
+
+    func currentIncarnation() throws -> RetainedSetupProcessIdentity {
+        try requireCurrent(); return peer.process
+    }
+
+    fileprivate func requireCurrent() throws {
+        try Task.checkCancellation()
+        guard active.withLock({ $0 }), ContinuousClock.now < deadline else { throw JournalLeaseError.invalidated }
+        try verify()
+        try Task.checkCancellation()
+        guard active.withLock({ $0 }), ContinuousClock.now < deadline else { throw JournalLeaseError.invalidated }
+    }
+
+    fileprivate func expire() { active.withLock { $0 = false } }
 }

@@ -18,6 +18,7 @@ struct MachineUpdateAuthenticatedRoleReply: Sendable {
 
 /// One challenge per instance. Closing or attempting verification consumes the challenge, including a failed attempt.
 final class MachineUpdateRoleChallengeSession: @unchecked Sendable {
+    static let replySigningDomain = Data("Remozio/MachineUpdateRoleReply/v1\0".utf8)
     typealias Requirement = MachineUpdateRestartHealthPlan.Requirement
     private enum State { case issued, verifying, consumed, closed }
     private let lock = NSLock()
@@ -146,7 +147,7 @@ final class MachineUpdateRoleChallengeSession: @unchecked Sendable {
             try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("machine-update-role-challenge"),
                 2: .bytes(nonce), 3: .bytes(scope)]), limits: Self.limits)
         } }
-        var signedBytes: Data { get throws { Data("Remozio/MachineUpdateRoleReply/v1\0".utf8) + (try encoded) } }
+        var signedBytes: Data { get throws { MachineUpdateRoleChallengeSession.replySigningDomain + (try encoded) } }
         static func decode(_ bytes: Data, expected: Requirement) throws -> Self {
             let value = try decode(bytes)
             guard value.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }

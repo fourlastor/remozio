@@ -63,6 +63,18 @@ private struct RetainedSetupHealthEndpointBuilder: MachineUpdateConsumerHealthEn
     }
 }
 
+private struct RetainedSetupCompletionHealthEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
+    let scope: NativeRetainedSetupCompletionHealthScope
+    let signer: EnclaveAuthorityRequestSigner
+
+    func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
+        onHandshake: @escaping @Sendable () -> Void,
+        onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
+        try RetainedSetupHealthXPCEndpoint.completionAuthority(connection: connection, scope: scope, signer: signer,
+            onHandshake: onHandshake, onClose: onClose)
+    }
+}
+
 private struct RetainedSetupStartupViewEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
     let scope: RetainedSetupTransportStartupScope
     let job: InstalledAccountJobManifest
@@ -161,6 +173,22 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
         let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: pin.requirement.binding.accountID)
         try self.init(retained: pin, setup: setup, serviceName: name, key: .authority(signer, sign: sign),
             verifyCurrent: verifyCurrent, onDrained: onDrained)
+    }
+
+    /// Startup selects at most one listener for this per-account address in a process.
+    /// Completion uses its own endpoint and transcript at the address shared with activation health.
+    convenience init(retainedCompletion scope: NativeRetainedSetupCompletionHealthScope, signer: EnclaveAuthorityRequestSigner) throws {
+        try scope.requireCurrent()
+        let pin = scope.pin
+        let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: pin.requirement.binding.accountID)
+        guard pin.job.machServices.contains(name) else { throw XPCPeerPolicyError.wrongPeer }
+        let setup = scope.setup
+        let policy = try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
+            approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
+        let listener = NSXPCListener(machServiceName: name)
+        policy.configure(listener)
+        try self.init(listener: listener, builder: RetainedSetupCompletionHealthEndpointBuilder(scope: scope, signer: signer),
+            maximumConnections: 1, verifyCurrent: scope.requireCurrent)
     }
 
     private convenience init(retained pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
