@@ -189,7 +189,7 @@ final class AuditUpgradeSetupEndpointTests: XCTestCase {
         f.probe.releaseAllowed = false
         f.endpoint.auditUpgradeHello { XCTAssertEqual($0, 0) }
         XCTAssertEqual(f.probe.imports, 0); XCTAssertEqual(f.probe.opens, 0); XCTAssertEqual(f.probe.invalidations, 1)
-        XCTAssertEqual(AdministrativeSetupInterface.supportedVersions, Set(UInt64(1)...11).union([13]))
+        XCTAssertEqual(AdministrativeSetupInterface.supportedVersions, Set(UInt64(1)...11).union([13, 14]))
         XCTAssertEqual(AdministrativeSetupInterface.orphanRecoveryVersion, 13)
         XCTAssertFalse(AdministrativeSetupInterface.supportedVersions.contains(12))
     }

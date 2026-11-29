@@ -1205,6 +1205,61 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
 
+    func retainedActivationRelease() throws -> SignedReleaseEvidence {
+        try lock.withLock {
+            guard getpid() == processID, !closed, !closing, let candidate = retainedApplicabilityRelease else {
+                throw AdministrativeSetupError.unavailable
+            }
+            return candidate
+        }
+    }
+
+    func retainedActivationFrame(peer: XPCPeerCredentials, incarnation: UUID, policy: XPCPeerPolicy,
+        candidate: SignedReleaseEvidence, admission: SetupOwnerAsyncWork.Token? = nil,
+        verify: () throws -> Void) throws -> SetupRetainedActivationDispatcher.Frame? {
+        try withMachine(admission: admission) { machine in
+            func current() throws {
+                try verify()
+                try machine.validateStorageLease()
+            }
+            try current()
+            _ = try currentInventory(machine)
+            let state = try machine.retainedSetupCallerState(candidate: candidate)
+            guard let target = try state.activationTarget(peerUID: peer.userID) else {
+                try current()
+                return nil
+            }
+            let targetOwner = try lookupAccount(target.ownerUID)
+            let entry = try machine.retainedSetupInitialRuntimeEntry(owner: targetOwner, candidate: candidate)
+            let binding = try SetupRetainedCallerBinding.resolve(state: state, peer: peer, incarnation: incarnation,
+                accepted: policy, entry: entry, purpose: .activation, lookup: lookupAccount)
+            let (_, host) = try MachineUpdateRetainedSetupPolicyNativeEntry.publishedAuthority(
+                runtime: entry.runtime, accountID: binding.authorityAccountID)
+            let path = try RuntimePreparationPaths(accountID: binding.authorityAccountID).privateDirectory
+                + "/" + AdministrativeSetupPublication.File.commandHost.name
+            guard try ProtectedServiceConfiguration.read(path: path) == host.canonicalBytes else {
+                throw AdministrativeSetupError.wrongAccount
+            }
+            try SetupRetainedActivationContract.validate(candidate, policy: host.codePolicy)
+            let inputs = try maintenanceInputs(machine: machine, entry: entry, current: current)
+            let activation = try machine.retainedSetupActivationSnapshot(owner: targetOwner, candidate: candidate)
+            let completion = try activation.state.jobsRegistered
+                ? machine.retainedSetupCompletionSnapshot(owner: targetOwner, candidate: candidate) : nil
+            let promotion = try completion?.intent?.phase == .recorded
+                ? machine.retainedSetupPromotionSnapshot(owner: targetOwner, candidate: candidate) : nil
+            if let completion { try completion.activation.requireSame(as: activation) }
+            if let promotion { guard promotion.completion.intent == completion?.intent else {
+                throw PreparationStoreError.staleRevision
+            } }
+            try binding.requireCapturedState(machine.retainedSetupCallerState(candidate: candidate),
+                entry: machine.retainedSetupInitialRuntimeEntry(owner: targetOwner, candidate: candidate))
+            try activation.requireCurrent(machine: machine, candidate: candidate)
+            try current()
+            return .init(binding: binding, inputs: inputs, activation: activation,
+                completion: completion?.intent, promotion: promotion?.intent)
+        }
+    }
+
     /// Actual initial choices only. This value is neither a native grant nor an alternative caller resolver.
     struct RetainedMaintenanceCapture {
         let binding: SetupRetainedCallerBinding

@@ -3,6 +3,8 @@ import Foundation
 /// Protected selection metadata only. Dispatch still needs invocation rights, reservation and native custody.
 struct SetupRetainedCallerBinding: CustomStringConvertible, CustomDebugStringConvertible {
     typealias Source = MachineUpdateStableRuntimeSource
+    enum Purpose { case runtimePreparation, activation }
+
     struct Runtime: Equatable {
         let accountID: Data
         let state: RuntimePreparationState
@@ -14,13 +16,18 @@ struct SetupRetainedCallerBinding: CustomStringConvertible, CustomDebugStringCon
         let runtimes: [Runtime]
         let sharedImport: SharedSetupImportCompatibilitySnapshot?
 
-        func target(peerUID: UInt32) throws -> Source.Account {
-            guard peerUID > 0, peerUID < UInt32.max,
-                  source.actual.inventory.accounts.filter({ $0.ownerUID == peerUID }).count == 1,
+        private func currentAccount(peerUID: UInt32) throws -> InstallationAccount {
+            let matches = source.actual.inventory.accounts.filter { $0.ownerUID == peerUID }
+            guard peerUID > 0, peerUID < UInt32.max, matches.count == 1, let current = matches.first,
                   runtimes.count == source.accounts.count,
                   Set(runtimes.map(\.accountID)) == Set(source.accounts.map(\.accountID)) else {
                 throw AdministrativeSetupError.wrongAccount
             }
+            return current
+        }
+
+        func target(peerUID: UInt32) throws -> Source.Account {
+            let current = try currentAccount(peerUID: peerUID)
             let pending = source.accounts.filter { account in
                 guard account.origin == .retained, !account.inInventory else { return false }
                 let runtime = runtimes.first { $0.accountID == account.accountID }
@@ -30,10 +37,25 @@ struct SetupRetainedCallerBinding: CustomStringConvertible, CustomDebugStringCon
                 return runtime?.state.configurationPublished != true || pendingImport
             }
             guard pending.count == 1, let target = pending.first, target.ownerUID != peerUID,
-                  let current = source.actual.inventory.accounts.first(where: { $0.ownerUID == peerUID }),
                   target.accountID != current.accountID else { throw AdministrativeSetupError.wrongAccount }
             return target
         }
+
+        func activationTarget(peerUID: UInt32) throws -> Source.Account? {
+            let current = try currentAccount(peerUID: peerUID)
+            let eligible = source.accounts.filter { account in
+                guard account.origin == .retained, account.accountID != current.accountID,
+                      runtimes.first(where: { $0.accountID == account.accountID })?.state.configurationPublished == true else {
+                    return false
+                }
+                return sharedImport?.records.contains {
+                    $0.accountID == account.accountID && $0.phase == SharedSetupImportIntent.Phase.retained.rawValue
+                } != true
+            }
+            guard eligible.count <= 1 else { throw AdministrativeSetupError.wrongAccount }
+            return eligible.first
+        }
+
         func requireSame(as other: Self) throws {
             try source.requireSame(as: other.source)
             guard runtimes == other.runtimes, sharedImport == other.sharedImport else { throw PreparationStoreError.staleRevision }
@@ -62,9 +84,22 @@ struct SetupRetainedCallerBinding: CustomStringConvertible, CustomDebugStringCon
 
     /// Owned controls exercise selection only. These values cannot create a native approval or invocation scope.
     static func resolve(state: State, peer: XPCPeerCredentials, incarnation: UUID, accepted: XPCPeerPolicy,
-        entry: MachineUpdateRetainedSetupInitialRuntimeEntry,
+        entry: MachineUpdateRetainedSetupInitialRuntimeEntry, purpose: Purpose = .runtimePreparation,
         lookup: (UInt32) throws -> LocalAccountIdentity) throws -> Self {
-        let target = try state.target(peerUID: peer.userID)
+        let target: Source.Account
+        switch purpose {
+        case .runtimePreparation:
+            target = try state.target(peerUID: peer.userID)
+            guard !entry.activation.jobsRegistered, entry.activation.plan == nil else {
+                throw AdministrativeSetupError.wrongAccount
+            }
+        case .activation:
+            guard let selected = try state.activationTarget(peerUID: peer.userID),
+                  entry.runtime.state.configurationPublished, entry.intent?.phase == .recorded else {
+                throw RuntimeActivationError.incomplete
+            }
+            target = selected
+        }
         try entry.runtime.setup.source.requireSame(as: state.source)
         guard peer.processID > 0, accepted.expectedUserID == peer.userID,
               accepted.expectedAuditSessionID == nil || accepted.expectedAuditSessionID == peer.auditSessionID,
@@ -72,8 +107,7 @@ struct SetupRetainedCallerBinding: CustomStringConvertible, CustomDebugStringCon
               let current = state.source.accounts.first(where: { $0.accountID == member.accountID }),
               let preparation = current.preparation, preparation.storagePrepared,
               target.accountID == entry.runtime.preparation.accountID,
-              target.preparation == entry.runtime.preparation,
-              !entry.activation.jobsRegistered, entry.activation.plan == nil else {
+              target.preparation == entry.runtime.preparation else {
             throw AdministrativeSetupError.wrongAccount
         }
         let owner = try lookup(peer.userID), targetOwner = try lookup(target.ownerUID)

@@ -17,7 +17,8 @@ public enum AdministrativeSetupInterface {
     public static let auditUpgradeVersion: UInt64 = 11
     public static let retainedRuntimeVersion: UInt64 = 12
     public static let orphanRecoveryVersion: UInt64 = SetupOrphanRecoveryWire.ipcVersion
-    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, gatewayVersion, gatewayActivationVersion, gatewaySettingsVersion, portableImportVersion, portableImportRecoveryVersion, auditUpgradeVersion, orphanRecoveryVersion]
+    public static let retainedActivationVersion: UInt64 = 14
+    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, gatewayVersion, gatewayActivationVersion, gatewaySettingsVersion, portableImportVersion, portableImportRecoveryVersion, auditUpgradeVersion, orphanRecoveryVersion, retainedActivationVersion]
 }
 
 /// Versioned local setup interface. Authenticate the chosen hello before sending an external authorization form.
@@ -63,7 +64,7 @@ public enum AdministrativeSetupInterface {
 /// One authenticated local app connection. A shared owner serializes every machine-store operation.
 /// The listener exports `AdministrativeSetupConnectionFacade`, which builds this endpoint through `openNormal` on the first
 /// normal hello. The public initializer keeps the earlier direct export for fixtures and peers that build it themselves.
-public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, @unchecked Sendable {
+public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let owner: SetupAccountOwner
     private let verify: () throws -> uid_t
@@ -71,6 +72,12 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let invalidate: () -> Void
     private let onHandshake: @Sendable () -> Void
     private let auditUpgradeOperations: SetupAuditUpgradeEndpointOperations?
+    private let retainedActivation: SetupRetainedActivationEndpointOperations?
+    private var retainedActivationReady = false
+    private var retainedActivationOffer: (SetupRetainedActivationContract.Progress, SetupRetainedActivationDispatcher.Frame)?
+    private var retainedActivationTask: Task<Void, Never>?
+    private var activeRetainedActivation: SetupRetainedActivationContract.Progress?
+    private var cancelRetainedActivation: (@Sendable () -> Void)?
     private var auditUpgradeReady = false
     private var ready = false
     private var enrollmentReady = false
@@ -120,22 +127,123 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         try owner.verifyCurrent()
         return .init(owner: owner, verify: { try invocation.verifyInvocation().userID },
             authorize: { try SetupAdministratorAuthorization.validate(externalForm: $0, invocation: invocation) },
-            invalidate: close, onHandshake: onHandshake, auditUpgradeOperations: try .native(owner: owner, invocation: invocation))
+            invalidate: close, onHandshake: onHandshake, auditUpgradeOperations: try .native(owner: owner, invocation: invocation),
+            retainedActivation: .native(owner: owner, connection: invocation))
     }
     // Fixtures prove sequencing and scoped storage only. Product callers cannot inject authorization or invocation checks.
     init(owner: SetupAccountOwner, verify: @escaping () throws -> uid_t,
          authorize: @escaping (Data) throws -> Void, invalidate: @escaping () -> Void,
-         onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil) {
+         onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil,
+         retainedActivation: SetupRetainedActivationEndpointOperations? = nil) {
+        self.retainedActivation = retainedActivation
         self.auditUpgradeOperations = auditUpgradeOperations
         self.owner = owner; self.verify = verify; self.authorize = authorize; self.invalidate = invalidate; self.onHandshake = onHandshake
     }
     public func close() {
-        let changed = lock.withLock { () -> (Bool, [Task<Void, Never>]) in
-            if closed { return (false, []) }; closed = true; ready = false
-            return (true, [asynchronousTask, auditUpgradeTask].compactMap { $0 })
+        let changed = lock.withLock { () -> (Bool, [Task<Void, Never>], (@Sendable () -> Void)?) in
+            if closed { return (false, [], nil) }
+            closed = true; ready = false
+            retainedActivationOffer = nil
+            activeRetainedActivation = nil
+            return (true, [asynchronousTask, auditUpgradeTask, retainedActivationTask].compactMap { $0 }, cancelRetainedActivation)
         }
+        changed.2?()
         for task in changed.1 { task.cancel() }
         if changed.0 { invalidate() }
+    }
+
+    public func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
+        do {
+            let completed = try operation(handshake: true) { _ in
+                guard let retainedActivation else { throw AdministrativeSetupError.unavailable }
+                try retainedActivation.requireRelease()
+                try owner.verifyCurrent()
+                ready = true
+                retainedActivationReady = true
+            }
+            defer { completed.activity?.close() }
+            onHandshake()
+            send { reply(SetupRetainedActivationContract.version) }
+        } catch { close(); reply(0) }
+    }
+
+    public func retainedActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            _ = try verify()
+            if let active = lock.withLock({ closed ? nil : activeRetainedActivation }) {
+                let bytes = try active.bytes
+                send { reply(bytes) }
+                return
+            }
+            let completed = try operation { _ in
+                guard retainedActivationReady, let retainedActivation else { throw AdministrativeSetupError.unavailable }
+                retainedActivationOffer = nil
+                let frame = try retainedActivation.capture()
+                let progress = try SetupRetainedActivationContract.Progress(requestID: Self.retainedActivationNonce(count: 16),
+                    token: Self.retainedActivationNonce(count: 32), phase: frame?.phase ?? .plan, state: frame?.state ?? .ineligible)
+                if let frame { retainedActivationOffer = (progress, frame) }
+                return try progress.bytes
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { reply(nil) }
+    }
+
+    public func performRetainedActivation(_ bytes: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        typealias Wire = SetupRetainedActivationContract
+        do {
+            _ = try verify()
+            let request = try Wire.Request.decode(bytes)
+            let refusal = try lock.withLock { () -> Wire.Refusal? in
+                guard !closed, !busy, ready, retainedActivationReady, let retainedActivation,
+                      authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                    throw AdministrativeSetupError.unavailable
+                }
+                guard let offer = retainedActivationOffer, offer.0 == request.expected else {
+                    return .stale
+                }
+                retainedActivationOffer = nil
+                guard let current = try retainedActivation.capture(),
+                      (try? current.requireSame(as: offer.1)) != nil else {
+                    return .stale
+                }
+                if let reason = SetupRetainedActivationDispatcher.refusal(for: request.action, phase: current.phase, state: current.state) {
+                    return reason
+                }
+                let active = try Wire.Progress(requestID: request.expected.requestID, token: request.expected.token,
+                    phase: current.phase, state: .inProgress)
+                let work: SetupRetainedActivationEndpointOperations.Work
+                do { work = try retainedActivation.open(request, current, authorization) }
+                catch PreparationStoreError.staleRevision { return .stale }
+                catch { return .unavailable }
+                activeRetainedActivation = active
+                busy = true
+                cancelRetainedActivation = work.cancel
+                retainedActivationTask = Task.detached { [self, work, reply] in
+                    work.run { [self] result in
+                        send { reply(try? result?.bytes) }
+                    }
+                    lock.withLock {
+                        activeRetainedActivation = nil
+                        cancelRetainedActivation = nil
+                        retainedActivationTask = nil
+                        busy = false
+                    }
+                }
+                return nil
+            }
+            if let refusal {
+                let result = try Wire.Result(progress: request.expected, refusal: refusal).bytes
+                send { reply(result) }
+            }
+        } catch { reply(nil) }
+    }
+
+    private static func retainedActivationNonce(count: Int) throws -> Data {
+        var bytes = Data(count: count)
+        let result = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        guard result == errSecSuccess else { throw AdministrativeSetupError.unavailable }
+        return bytes
     }
 
     public func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) {

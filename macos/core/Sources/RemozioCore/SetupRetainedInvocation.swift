@@ -158,6 +158,33 @@ final class SetupRetainedInvocation: @unchecked Sendable, CustomStringConvertibl
             return value
         }
     }
+    func bindActivation(_ expected: SetupRetainedActivationDispatcher.Frame, owner: SetupAccountOwner,
+        invocation: XPCInvocationGuard, candidate: SignedReleaseEvidence) throws {
+        try lock.withLock {
+            guard !active, !invoked, invocation.incarnation == incarnation else { throw XPCPeerPolicyError.wrongConnection }
+            active = true
+            defer { active = false }
+            try validateLifetime()
+            guard let frame = try owner.retainedActivationFrame(peer: peer, incarnation: incarnation, policy: acceptedPolicy,
+                candidate: candidate, admission: reservation.admission, verify: {
+                    guard try self.verifyPeer(invocation) == self.peer else { throw XPCPeerPolicyError.wrongPeer }
+                    try self.validateLifetime()
+                }) else { throw PreparationStoreError.staleRevision }
+            try frame.requireSame(as: expected)
+            try reservation.bind(frame.binding, invocation: self)
+        }
+    }
+
+    func activationFrame(owner: SetupAccountOwner, candidate: SignedReleaseEvidence,
+        scope: SetupRetainedInvocationContext.Scope) throws -> SetupRetainedActivationDispatcher.Frame {
+        try scope.verify()
+        guard let frame = try owner.retainedActivationFrame(peer: peer, incarnation: incarnation, policy: acceptedPolicy,
+            candidate: candidate, admission: reservation.admission, verify: scope.verify) else {
+            throw PreparationStoreError.staleRevision
+        }
+        return frame
+    }
+
     /// Fresh rights authorize metadata for this invocation. The real writer still proves storage and native ownership.
     func authorizedMaintenanceWindow(invocation: XPCInvocationGuard, expected: SetupAccountOwner.RetainedMaintenanceCapture,
         purpose: RuntimeMaintenanceWindowRecord.Purpose, candidate: SignedReleaseEvidence,
@@ -263,6 +290,8 @@ final class SetupRetainedInvocation: @unchecked Sendable, CustomStringConvertibl
             throw SetupAdministratorAuthorizationError.closed
         }
     }
+    func activationRightsState() -> RightsState { lock.withLock { rightsState() } }
+
     private func rightsState() -> RightsState {
         var cancelled = false, expired = false
         do { try cancellation.check() } catch { cancelled = true }

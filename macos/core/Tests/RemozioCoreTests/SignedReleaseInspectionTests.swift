@@ -38,11 +38,19 @@ final class SignedReleaseInspectionTests: XCTestCase {
             XCTAssertEqual(setup.relativePath, AdministrativeSetupConfiguration.executablePath)
             XCTAssertEqual(setup.codeDirectoryHash, evidence.codeDirectoryHashes[.setupController])
             XCTAssertEqual(setup.formats.first { $0.name == "setup.service-config" }?.readers, [1])
+            let activationFormats = [SetupRetainedActivationContract.Progress.formatName,
+                SetupRetainedActivationContract.Request.formatName, SetupRetainedActivationContract.Result.formatName]
             for role: AuthorityCodeRole in [.app, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let local = try XCTUnwrap(component.formats.first { $0.name == "setup.local-ipc" })
                 XCTAssertEqual(local.readers, AdministrativeSetupInterface.supportedVersions)
                 XCTAssertEqual(local.writers, AdministrativeSetupInterface.supportedVersions)
+                for name in activationFormats {
+                    let format = try XCTUnwrap(component.formats.first { $0.name == name })
+                    XCTAssertEqual(format.readers, [1])
+                    XCTAssertEqual(format.writers, [1])
+                    XCTAssertTrue(format.migrations.isEmpty)
+                }
                 let progress = try XCTUnwrap(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
                 XCTAssertEqual(progress.readers, SetupAuditUpgradeProgress.supportedVersions)
                 XCTAssertEqual(progress.writers, SetupAuditUpgradeProgress.supportedVersions)
@@ -50,6 +58,9 @@ final class SignedReleaseInspectionTests: XCTestCase {
             }
             for component in evidence.manifest.components where ![AuthorityCodeRole.app, .setupController].contains(component.role) {
                 XCTAssertNil(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
+                for name in activationFormats {
+                    XCTAssertNil(component.formats.first { $0.name == name })
+                }
             }
             let authority = try XCTUnwrap(evidence.manifest.components.first { $0.role == .authority })
             func formats(_ name: String) throws -> ReleaseFormat { try XCTUnwrap(authority.formats.first { $0.name == name }) }

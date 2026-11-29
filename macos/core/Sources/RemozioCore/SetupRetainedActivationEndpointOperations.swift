@@ -1,0 +1,65 @@
+import Foundation
+
+struct SetupRetainedActivationEndpointOperations {
+    typealias Dispatcher = SetupRetainedActivationDispatcher
+    typealias Wire = SetupRetainedActivationContract
+
+    struct Work: Sendable {
+        let cancel: @Sendable () -> Void
+        let run: @Sendable (@escaping @Sendable (Wire.Result?) -> Void) -> Void
+    }
+    let requireRelease: () throws -> Void
+    let capture: () throws -> Dispatcher.Frame?
+    let open: (Wire.Request, Dispatcher.Frame, Data) throws -> Work
+
+    static func native(owner: SetupAccountOwner, connection: XPCInvocationGuard) -> Self {
+        .init(requireRelease: {
+            try Wire.requireFormats(owner.retainedActivationRelease())
+        }, capture: {
+            let peer = try connection.verifyInvocation()
+            return try owner.retainedActivationFrame(peer: peer, incarnation: connection.incarnation,
+                policy: connection.acceptedPeerPolicy, candidate: owner.retainedActivationRelease()) {
+                    guard try connection.verifyInvocation() == peer else { throw XPCPeerPolicyError.wrongPeer }
+                }
+        }, open: { request, frame, externalForm in
+            let candidate = try owner.retainedActivationRelease()
+            let invocation = try SetupRetainedInvocation.open(owner: owner, invocation: connection, externalForm: externalForm)
+            do { try invocation.bindActivation(frame, owner: owner, invocation: connection, candidate: candidate) }
+            catch { try? invocation.close(); throw error }
+            let incarnation = connection.incarnation
+            return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: { reply in
+                defer { try? invocation.close() }
+                var observed = frame
+                func response(_ state: Wire.State, _ refusal: Wire.Refusal?, _ rights: SetupRetainedInvocation.RightsState) -> Wire.Result? {
+                    let progress = try? Wire.Progress(requestID: request.expected.requestID, token: request.expected.token,
+                        phase: observed.phase, state: state)
+                    return progress.flatMap {
+                        try? Wire.Result(progress: $0, refusal: refusal, cancelled: rights.cancelled, expired: rights.expired)
+                    }
+                }
+                do {
+                    try invocation.run(work: {
+                        try invocation.withWorkerContext { scope -> Wire.State in
+                            do {
+                                observed = try Dispatcher.run(request, expected: frame, owner: owner, candidate: candidate,
+                                    invocation: invocation, scope: scope)
+                                return .completed
+                            } catch {
+                                if let current = try? invocation.activationFrame(owner: owner, candidate: candidate, scope: scope),
+                                   (try? current.requireScope(of: frame)) != nil { observed = current }
+                                if error as? RuntimeActivationError == .completionIneligible { return .ineligible }
+                                try scope.verify()
+                                return .recoveryRequired
+                            }
+                        }
+                    }, reply: { state, rights in
+                        let settled: Wire.State = rights.cancelled || rights.expired ? .recoveryRequired : state
+                        reply(response(settled, settled == .completed ? nil : .unavailable, rights))
+                    })
+                } catch {
+                    reply(response(.recoveryRequired, .unavailable, invocation.activationRightsState()))
+                }
+            })
+        })
+    }
+}

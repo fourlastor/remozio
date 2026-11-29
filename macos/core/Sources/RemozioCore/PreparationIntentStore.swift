@@ -8454,12 +8454,14 @@ extension MachineUpdateRetainedSetupActivationCapture {
     /// The future Setup sequence can retain the exact proposal under the same native custody.
     /// This entry publishes no activation files and enrolls or registers no job.
     static func retain(context: Native.NativeContext, authority: Authority.HeldScope,
-        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot)
-        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot,
+        verifyInvocation: @escaping () throws -> Void = {}) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        try verifyInvocation()
         let plan = try capture(context: context, authority: authority, expected: expected, candidate: candidate, retention: retention)
         let runtime = expected.entry.runtime
         return try context.withResources { directory, admission in
             func verify() throws {
+                try verifyInvocation()
                 try context.verification.verifyFrame(expected)
                 try admission.validateMachineBoundary(directory: directory,
                     expected: runtime.setup.source.actual.admission.machine)
@@ -8483,13 +8485,16 @@ extension MachineUpdateRetainedSetupActivationCapture {
 
     /// Enrolls or reconciles the checked v6 snapshot under the real Setup and target-pair custody.
     static func enroll(activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
-        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, verifyInvocation: @escaping () throws -> Void = {})
+        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        try verifyInvocation()
         guard let plan = activation.state.plan else { throw RuntimeActivationError.incomplete }
         let runtime = activation.runtime
         return try Authority.withInventoryEnrollmentScope(activation: activation, inputs: inputs, candidate: candidate,
             currentAuthorityAccountID: currentAuthorityAccountID) { authority, custody in
                 try custody.withResources { directory, admission in
                     func verify() throws {
+                        try verifyInvocation()
                         try authority.verifyRelease(runtime: runtime, candidate: candidate)
                         try authority.verifyCode()
                         try admission.validateMachineBoundary(directory: directory, expected: runtime.setup.source.actual.admission.machine)

@@ -5067,6 +5067,33 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    static func withRetainedDispatcherFixture(_ body: (SetupAccountOwner, SetupRetainedActivationDispatcher.Frame) throws -> Void) throws {
+        let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
+            "testRetainedActivationCaptureComparesFramesOutsideThePairAndLeavesRowsUnchanged"))
+        try suite.withRetainedActivationCaptureFixture { fixture in
+            let machine = fixture.fixture.machine, candidate = fixture.fixture.candidate
+            let frame = try suite.retainedActivationCaptureFrame(fixture)
+            let state = try machine.retainedSetupCallerState(candidate: candidate)
+            let authority = try XCTUnwrap(state.source.actual.inventory.accounts.first)
+            let (_, host) = try MachineUpdateRetainedSetupPolicyNativeEntry.publishedAuthority(
+                runtime: frame.entry.runtime, accountID: authority.accountID)
+            let app = try XCTUnwrap(host.codePolicy.entries.first { $0.role == .app && $0.active })
+            let policy = try XPCPeerPolicy(teamID: app.teamID, componentIdentifier: app.identifier,
+                approvedCodeDirectoryHashes: [app.codeDirectoryHash], expectedUserID: authority.ownerUID)
+            let peer = XPCPeerCredentials(processID: getpid(), userID: authority.ownerUID, auditSessionID: 1)
+            let binding = try SetupRetainedCallerBinding.resolve(state: state, peer: peer, incarnation: UUID(),
+                accepted: policy, entry: frame.entry, purpose: .activation, lookup: { uid in
+                    let account = try XCTUnwrap(state.source.preparations.first { $0.ownerUID == uid })
+                    return .init(uid: uid, primaryGroupID: getgid(), directoryID: account.directoryID)
+                })
+            let snapshot = try machine.retainedSetupActivationSnapshot(owner: fixture.owner, candidate: candidate)
+            let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: InstallationInventory.digest(candidate),
+                resume: { _, value in value })
+            defer { try? owner.close() }
+            try body(owner, .init(binding: binding, inputs: frame.inputs, activation: snapshot, completion: nil, promotion: nil))
+        }
+    }
+
     func testRetainedActivationCaptureComparesFramesOutsideThePairAndLeavesRowsUnchanged() throws {
         try withRetainedActivationCaptureFixture { f in
             let candidate = f.fixture.candidate

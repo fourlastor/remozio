@@ -12,10 +12,22 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     private typealias Wire = SetupRetainedStatusWire
 
     /// Records every forwarded selector. Hellos answer 1 and data selectors answer one byte, so a forward is visible.
-    private final class Recorder: NSObject, SetupNormalEndpoint, @unchecked Sendable {
+    private final class Recorder: NSObject, SetupNormalEndpoint, RetainedActivationSetupXPCProtocol, @unchecked Sendable {
         let calls = Mutex<[String]>([]), closes = Mutex(0)
         private func record(_ name: String) { calls.withLock { $0.append(name) } }
         func close() { closes.withLock { $0 += 1 } }
+        func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
+            record("retainedActivationHelloWithReply:")
+            reply(AdministrativeSetupInterface.retainedActivationVersion)
+        }
+        func retainedActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
+            record("retainedActivationProgressWithReply:")
+            reply(Data([1]))
+        }
+        func performRetainedActivation(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+            record("performRetainedActivation:authorization:reply:")
+            reply(Data([1]))
+        }
         func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) { record("auditUpgradeHelloWithReply:"); reply(1) }
         func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) { record("auditUpgradeProgressWithReply:"); reply(Data([1])) }
         func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
@@ -143,7 +155,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     }
 
     /// Every exported normal selector, keyed by its Objective-C name. Hello selectors are the only ones that may open the lane.
-    private static let hellos: Set<String> = ["auditUpgradeHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
+    private static let hellos: Set<String> = ["retainedActivationHelloWithReply:", "auditUpgradeHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
         "gatewaySettingsHelloWithReply:", "gatewayActivationHelloWithReply:", "gatewayHelloWithReply:", "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
         "serviceAccountsHelloWithReply:", "enrollmentHelloWithReply:"]
     /// Returns (forwarded, repliedOnce): a nonzero hello or non-nil data reply means the recorder answered.
@@ -156,6 +168,9 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             { facade in let reply = Reply<Data?>(); call(facade, reply.callback); return (reply.only.map { $0 != nil } ?? false, reply.only != nil) }
         }
         return [
+            "retainedActivationHelloWithReply:": hello { $0.retainedActivationHello(reply: $1) },
+            "retainedActivationProgressWithReply:": data { $0.retainedActivationProgress(reply: $1) },
+            "performRetainedActivation:authorization:reply:": data { $0.performRetainedActivation(bytes, authorization: bytes, reply: $1) },
             "auditUpgradeHelloWithReply:": hello { $0.auditUpgradeHello(reply: $1) },
             "auditUpgradeProgressWithReply:": data { $0.auditUpgradeProgress(reply: $1) },
             "performAuditUpgrade:authorization:reply:": data { $0.performAuditUpgrade(bytes, authorization: bytes, reply: $1) },
