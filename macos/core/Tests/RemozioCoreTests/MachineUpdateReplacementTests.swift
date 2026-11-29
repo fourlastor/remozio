@@ -5804,6 +5804,162 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    private enum RegistrationFault { case none, jobDrift, plistDrift, lossAfterMarker }
+
+    private func checkRetainedJobRegistration(_ fault: RegistrationFault) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            typealias Registration = MachineUpdateRetainedSetupJobRegistration
+            let candidate = f.fixture.candidate
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, current in
+                    try current.requirePair(f.boundary())
+                }
+            try f.journal.close()
+            func openPair() throws -> AuthorityJournal {
+                try f.fixture.openPolicyPair(readOnly: true, accountID: plan.accountID)
+            }
+            func read() throws -> Registration.Snapshot {
+                try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            }
+            func verifyPair(_ journal: AuthorityJournal) throws {
+                try enrolled.requirePair(journal.captureRetainedSetupPolicyBoundary(expected: f.initialization))
+            }
+            let boot = UUID()
+            func process(_ pid: UInt32) throws -> RetainedSetupProcessIdentity {
+                try XCTUnwrap(.init(auditedPeer: audit_token_t(val: (0, 0, 0, 0, 0, pid, 0, 17)), bootSessionID: boot))
+            }
+            var processes: [AuthorityCodeRole: RetainedSetupProcessIdentity] = [.authority: try process(101), .transport: try process(102)]
+            var healthOwner: AuthorityJournal? = try openPair()
+            defer { try? healthOwner?.close() }
+            var events: [String] = [], inMarkerWrite = false, retired = false
+            var mustInterruptRestart = fault == .lossAfterMarker
+            let operations = Registration.Operations(verify: {}, read: read, readPlist: { job in
+                if inMarkerWrite, fault == .plistDrift, job.declaration.role == .transport { return job.bytes + Data([10]) }
+                return job.bytes
+            }, register: { job, current in
+                try current()
+                events.append(job.declaration.role == .authority ? "register Authority" : "register Transport")
+            }, inspect: { job in
+                inMarkerWrite && fault == .jobDrift && job.declaration.role == .transport ? .conflicting : .matching
+            }, authenticateHealth: { scope in
+                events.append("health")
+                XCTAssertEqual(scope.authority.requirement.activationPlanDigest, scope.transport.requirement.activationPlanDigest)
+                XCTAssertEqual(scope.authority.requirement.inventoryDigest, scope.transport.requirement.inventoryDigest)
+                try verifyPair(XCTUnwrap(healthOwner))
+            }, mark: { verifyJobs in
+                try read().requireSame(as: enrolled)
+                try verifyJobs()
+                try XCTUnwrap(healthOwner).close()
+                healthOwner = nil
+                processes.removeValue(forKey: .authority)
+                retired = true
+                let pair = try openPair()
+                defer { try? pair.close() }
+                let committed = try f.fixture.machine.registerRetainedSetupJobsOwned(plan, expected: enrolled, inputs: inputs,
+                    candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                        XCTAssertTrue(retired)
+                        try verifyPair(pair)
+                        if stage == .inTransaction { inMarkerWrite = true }
+                        try verifyJobs()
+                        if stage == .inTransaction || stage == .afterCommit {
+                            XCTAssertThrowsError(try openPair()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
+                            let root = f.fixture.files.f.f.root.path + "/"
+                            let continuity = (f.initialization.continuityPath as NSString).deletingLastPathComponent
+                            XCTAssertTrue(continuity.hasPrefix(root))
+                            XCTAssertThrowsError(try ProtectedContinuityLease(anchor: String(root.dropLast()),
+                                relativeDirectory: String(continuity.dropFirst(root.count)), owner: getuid())) {
+                                XCTAssertEqual($0 as? JournalLeaseError, .busy)
+                            }
+                        }
+                        if stage == .afterCommit { XCTAssertTrue(actual.state.jobsRegistered) }
+                    }
+                events.append("marker")
+                return committed
+            }, captureProcess: { processes[$0.requirement.role] }, kickstart: { job, current in
+                try current()
+                XCTAssertTrue(try read().state.jobsRegistered)
+                if mustInterruptRestart { mustInterruptRestart = false; throw ReplacementFixtureError.injected }
+                let authority = job.declaration.role == .authority
+                processes[job.declaration.role] = try process(authority ? 201 : 202)
+                events.append(authority ? "restart Authority" : "restart Transport")
+            }, ordinary: { pin, previous, verify in
+                try verify()
+                let process = try XCTUnwrap(processes[pin.requirement.role])
+                XCTAssertNotEqual(process, previous)
+                events.append(pin.requirement.role == .authority ? "ordinary Authority" : "ordinary Transport")
+                return process
+            })
+            let beforeMarker = ["register Authority", "register Transport", "health"]
+            let restarts = ["restart Authority", "restart Transport", "ordinary Authority", "ordinary Transport"]
+            switch fault {
+            case .none:
+                let result = try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations)
+                try result.requireRegistrationMarker(plan, from: enrolled)
+                XCTAssertEqual(events, beforeMarker + ["marker"] + restarts)
+                try read().requireSame(as: result)
+            case .jobDrift, .plistDrift:
+                XCTAssertThrowsError(try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations))
+                XCTAssertTrue(inMarkerWrite)
+                XCTAssertEqual(events, beforeMarker)
+                try read().requireSame(as: enrolled)
+            case .lossAfterMarker:
+                XCTAssertThrowsError(try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations)) {
+                    XCTAssertEqual($0 as? ReplacementFixtureError, .injected)
+                }
+                XCTAssertEqual(events, beforeMarker + ["marker"])
+                try f.fixture.machine.close()
+                try f.fixture.files.reopen()
+                let durable = try read()
+                try durable.requireRegistrationMarker(plan, from: enrolled)
+                let result = try Registration.runOwned(expected: durable, candidate: candidate, operations: operations)
+                try result.requireSame(as: durable)
+                XCTAssertEqual(events, beforeMarker + ["marker"] + restarts)
+            }
+        }
+    }
+
+    func testRetainedJobMarkerSucceedsAfterHealthRetiresAndKeepsBothStoreLocks() throws {
+        try checkRetainedJobRegistration(.none)
+    }
+
+    func testRetainedJobMarkerRefusesJobDriftAfterAuthenticatedHealth() throws {
+        try checkRetainedJobRegistration(.jobDrift)
+    }
+
+    func testRetainedJobMarkerRefusesPlistDriftAfterAuthenticatedHealth() throws {
+        try checkRetainedJobRegistration(.plistDrift)
+    }
+
+    func testRetainedJobRegistrationResumesFromMarkerAfterLossBeforeRestart() throws {
+        try checkRetainedJobRegistration(.lossAfterMarker)
+    }
+
+    func testRetainedAuthorityHealthRefusesBusyPairBeforeSigning() throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let candidate = f.fixture.candidate
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, current in
+                    try current.requirePair(f.boundary())
+                }
+            try f.journal.close()
+            func open() throws -> AuthorityJournal { try f.fixture.openPolicyPair(readOnly: true, accountID: plan.accountID) }
+            let pin = try MachineUpdateRetainedSetupHealthScope(snapshot: enrolled, candidate: candidate).authority
+            var signs = 0
+            let endpoint = RetainedSetupHealthXPCEndpoint(pin: pin, verifyInvocation: {}, validateScope: {
+                try RetainedSetupAuthorityStartup.withHealthPair(open: open, verify: { journal in
+                    try enrolled.requirePair(journal.captureRetainedSetupPolicyBoundary(expected: f.initialization))
+                }) { _ in }
+            }, answer: { _ in signs += 1; throw ReplacementFixtureError.signature })
+            endpoint.healthHello { version, bytes in XCTAssertEqual(version, 1); XCTAssertNotNil(bytes) }
+            let setup = try open()
+            defer { try? setup.close() }
+            let request = try MachineUpdateRetainedSetupHealthEvidence.activationChallenge(nonce: Data(repeating: 1, count: 32),
+                expected: pin.requirement)
+            endpoint.checkUpdateHealth(request) { XCTAssertNil($0) }
+            XCTAssertEqual(signs, 0)
+        }
+    }
+
     func testRetainedInventoryCASAppendsOnlyTheBoundAccountAndJobs() throws {
         try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
             let machine = f.fixture.machine, candidate = f.fixture.candidate

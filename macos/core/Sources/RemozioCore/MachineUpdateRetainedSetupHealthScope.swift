@@ -61,10 +61,16 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
     }
 
     init(snapshot: MachineUpdateRetainedSetupActivationSnapshot, candidate: SignedReleaseEvidence) throws {
+        guard !snapshot.state.jobsRegistered else { throw PreparationStoreError.staleRevision }
+        try self.init(registration: snapshot, candidate: candidate)
+    }
+
+    /// Setup verifies the same job and code pins after registration, when activation health cannot be selected.
+    init(registration snapshot: MachineUpdateRetainedSetupActivationSnapshot, candidate: SignedReleaseEvidence) throws {
         let actual = snapshot.runtime.setup.source.actual
         guard actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
               let plan = snapshot.state.plan else { throw RuntimeActivationError.incomplete }
-        try snapshot.requireExactInventoryEnrollment(plan)
+        try snapshot.requireExactEnrolledInventory(plan)
         let reference = plan.reference
         let authorityKey = reference.services.authorityPublicKey
         let transportKey = try reference.transportPublicKeyX963

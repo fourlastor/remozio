@@ -39,7 +39,7 @@ private struct NativeMachineUpdateAuthorityReadinessEndpointBuilder: MachineUpda
 /// Retained health uses the existing bounded listener and its independent endpoint protocol checks.
 private struct RetainedSetupHealthEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
     enum Key: Sendable {
-        case authority(EnclaveAuthorityRequestSigner)
+        case authority(EnclaveAuthorityRequestSigner, sign: @Sendable (Data) throws -> Data)
         case transport(MachineUpdateTransportHealthKey.LiveIdentity, publicKeyInfo: Data)
     }
     let pin: MachineUpdateRetainedSetupHealthPin
@@ -52,9 +52,9 @@ private struct RetainedSetupHealthEndpointBuilder: MachineUpdateConsumerHealthEn
         onHandshake: @escaping @Sendable () -> Void,
         onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
         switch key {
-        case .authority(let signer):
+        case .authority(let signer, let sign):
             try RetainedSetupHealthXPCEndpoint.authority(connection: connection, pin: pin, setup: setup,
-                signer: signer, validateScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose, onDrained: onDrained)
+                signer: signer, sign: sign, validateScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose, onDrained: onDrained)
         case .transport(let identity, let publicKeyInfo):
             try RetainedSetupHealthXPCEndpoint.transport(connection: connection, pin: pin, setup: setup,
                 identity: identity, publicKeyInfo: publicKeyInfo, validateScope: verifyCurrent,
@@ -156,10 +156,10 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
     }
 
     convenience init(retainedAuthority pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
-        signer: EnclaveAuthorityRequestSigner, verifyCurrent: @escaping @Sendable () throws -> Void,
-        onDrained: @escaping @Sendable () -> Void) throws {
+        signer: EnclaveAuthorityRequestSigner, sign: @escaping @Sendable (Data) throws -> Data,
+        verifyCurrent: @escaping @Sendable () throws -> Void, onDrained: @escaping @Sendable () -> Void) throws {
         let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: pin.requirement.binding.accountID)
-        try self.init(retained: pin, setup: setup, serviceName: name, key: .authority(signer),
+        try self.init(retained: pin, setup: setup, serviceName: name, key: .authority(signer, sign: sign),
             verifyCurrent: verifyCurrent, onDrained: onDrained)
     }
 

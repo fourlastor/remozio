@@ -161,6 +161,19 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         return try AuthorityRuntimeRunner(installedCommandConfigurationPath: configurationPath, retainedStartup: self, report: report)
     }
 
+    /// A health read acquires both leases without waiting and releases them before returning a reply.
+    static func withHealthPair<Value>(open: () throws -> AuthorityJournal,
+        verify: (AuthorityJournal) throws -> Void, perform: (AuthorityJournal) throws -> Value) throws -> Value {
+        let journal = try open()
+        do {
+            try verify(journal)
+            let result = try perform(journal)
+            try verify(journal)
+            try journal.close()
+            return result
+        } catch { try? journal.close(); throw error }
+    }
+
     /// The registered path leaves this entry before opening the retained key or the health listener.
     public func runIfActivationHealth() async throws -> Bool {
         guard !snapshot.state.jobsRegistered else { return false }
@@ -175,24 +188,30 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         }
         let journalPaths = try MachineUpdateRetainedSetupPromotionNativeSupport.Paths(accountID: initial.accountID,
             journalPath: initial.journalPath, continuityPath: initial.continuityPath)
-        let journal = try MachineUpdateRetainedSetupPolicyNativeEntry.openJournal(access: .readOnly, initial: initial,
-            openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: journalPaths.journalDirectory) },
-            openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: journalPaths.continuityDirectory, excludingDirectory: $0) },
-            verifySelf: { try AuthoritySelfValidation.validate(transaction: $0) })
-        defer { try? journal.close() }
-        let verifyHealth: @Sendable () throws -> Void = { [self] in
+        let openJournal: @Sendable () throws -> AuthorityJournal = {
+            try MachineUpdateRetainedSetupPolicyNativeEntry.openJournal(access: .readOnly, initial: initial,
+                openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: journalPaths.journalDirectory) },
+                openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: journalPaths.continuityDirectory, excludingDirectory: $0) },
+                verifySelf: { try AuthoritySelfValidation.validate(transaction: $0) })
+        }
+        let verifyPair: @Sendable (AuthorityJournal) throws -> Void = { [self] journal in
             try validate()
             try snapshot.requireSame(as: Self.readSnapshot(scope: scope, release: release))
             try snapshot.requirePair(journal.captureRetainedSetupPolicyBoundary(expected: initial))
             try validate()
         }
-        try verifyHealth()
+        let verifyHealth: @Sendable () throws -> Void = {
+            try Self.withHealthPair(open: openJournal, verify: verifyPair) { _ in }
+        }
         let request = configuration.command.presence.wake.request
-        let signer = try EnclaveAuthorityRequestSigner.load(path: request.keyRecordPath, configuration: request.service,
-            expectedPublicKey: pin.requirement.publicKey, journal: journal)
-        try verifyHealth()
+        let signer = try Self.withHealthPair(open: openJournal, verify: verifyPair) { journal in
+            try EnclaveAuthorityRequestSigner.load(path: request.keyRecordPath, configuration: request.service,
+                expectedPublicKey: pin.requirement.publicKey, journal: journal)
+        }
         let health = try MachineUpdateConsumerHealthXPCListener(retainedAuthority: pin, setup: setup, signer: signer,
-            verifyCurrent: verifyHealth, onDrained: lifetime.retireAfterCompletedSession)
+            sign: { bytes in
+                try Self.withHealthPair(open: openJournal, verify: verifyPair) { _ in try signer.sign(bytes) }
+            }, verifyCurrent: verifyHealth, onDrained: lifetime.retireAfterCompletedSession)
         do {
             try view.start(); try health.start(); lifetime.listenerReady()
             while !lifetime.shouldRetire() {
@@ -207,7 +226,6 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         view.close(); health.close()
         try await view.closeAndWait()
         try await health.closeAndWait()
-        try journal.close()
         return true
     }
 }

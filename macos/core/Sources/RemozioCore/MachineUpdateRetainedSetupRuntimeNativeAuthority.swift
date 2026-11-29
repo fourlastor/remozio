@@ -76,9 +76,10 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
 
     static func withInventoryEnrollmentScope(activation: MachineUpdateRetainedSetupActivationSnapshot,
         inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data,
-        perform: (HeldScope, Native.NativeCustody) throws -> MachineUpdateRetainedSetupActivationSnapshot) throws
+        exactEnrollment: Bool = false, perform: (HeldScope, Native.NativeCustody) throws -> MachineUpdateRetainedSetupActivationSnapshot) throws
         -> MachineUpdateRetainedSetupActivationSnapshot {
-        try Native.withInventoryCustody(activation: activation, inputs: inputs, candidate: candidate) { custody in
+        try Native.withInventoryCustody(activation: activation, inputs: inputs, candidate: candidate,
+            exactEnrollment: exactEnrollment) { custody in
             try withCurrentAuthority(runtime: activation.runtime, candidate: candidate,
                 currentAuthorityAccountID: currentAuthorityAccountID, custody: custody, perform: perform)
         }
@@ -153,16 +154,19 @@ enum MachineUpdateRetainedSetupRuntimeNativeAuthority {
     }
 
     static func withTargetPair<Value>(scope: HeldScope, runtime: MachineUpdateStableRuntimePreparationSnapshot,
-        intent: MachineUpdateRetainedSetupPolicyIntentRecord?, perform: (@escaping () throws -> Boundary) throws -> Value) throws -> Value {
+        intent: MachineUpdateRetainedSetupPolicyIntentRecord?, didAcquire: () -> Void = {},
+        perform: (@escaping () throws -> Boundary) throws -> Value) throws -> Value {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try scope.requireActive()
         guard runtime.preparation.accountID == scope.targetAccountID, let record = intent, record.phase == .recorded,
               let initial = runtime.setup.account?.initialization else { throw RuntimePreparationError.incomplete }
         let paths = try Support.Paths(accountID: initial.accountID, journalPath: initial.journalPath, continuityPath: initial.continuityPath)
         return try Support.withReadOnlyPair(initial: initial, verifyCurrent: scope.requireActive, openStorage: {
-            try Support.openExistingStorage(initial: initial,
+            let storage = try Support.openExistingStorage(initial: initial,
                 openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory) },
                 openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory, excludingDirectory: $0) })
+            didAcquire()
+            return storage
         }) { journal, current in
             func read() throws -> Boundary {
                 try current(); let pair = try journal.captureRetainedSetupPolicyBoundary(expected: initial)
