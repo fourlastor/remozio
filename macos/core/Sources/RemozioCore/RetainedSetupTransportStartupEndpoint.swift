@@ -12,7 +12,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
     private let classify: () throws -> RetainedSetupTransportStartupProjection
 
     static func native(connection: NSXPCConnection, scope: RetainedSetupTransportStartupScope,
-        authorityJob: InstalledAccountJobManifest, candidate: SignedReleaseEvidence,
+        authorityJob: InstalledAccountJobManifest, candidate: SignedReleaseEvidence, promotedOrdinary: Bool,
         requireReadScope: @escaping () throws -> Void, onHandshake: @escaping @Sendable () -> Void = {},
         onClose: @escaping @Sendable () -> Void = {}) throws -> RetainedSetupTransportStartupEndpoint {
         try requireReadScope()
@@ -40,12 +40,14 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
                   try guardScope.verifyInvocation() == peer else { throw XPCPeerPolicyError.wrongPeer }
         }, onHandshake: onHandshake, classify: {
             let owner = try LocalAccountDirectory.lookup(uid: scope.binding.ownerUID)
-            return try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
+            let projection = try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
                 try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: scope.binding.macID,
                     opening: .retainedPolicyVerification)
             }, perform: { machine in
                 try machine.retainedSetupTransportStartupProjection(scope: scope, owner: owner, candidate: candidate)
             })
+            if projection == .ordinary, scope.completedBinding != nil, !promotedOrdinary { return .promotionPending }
+            return projection
         })
         try guardScope.observeConnectionLifetime { [weak endpoint] in endpoint?.close(); onClose() }
         connection.exportedInterface = NSXPCInterface(with: RetainedSetupTransportStartupXPCProtocol.self)

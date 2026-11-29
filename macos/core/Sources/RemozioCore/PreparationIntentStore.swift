@@ -5221,6 +5221,15 @@ public final class PreparationIntentStore {
         try transaction(write: false) { try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate) }
     }
 
+    /// A retained account on the same release must use its protected startup route.
+    func hasRetainedSetupRoute(accountID: Data, releaseDigest: Data) throws -> Bool {
+        try transaction(write: false) {
+            guard try scalar("PRAGMA user_version") >= 25 else { return false }
+            let state = try loadRetainedSetupActivation(accountID: accountID)
+            return state.plan?.retainedSetupBinding.installedReleaseDigest == releaseDigest
+        }
+    }
+
     /// Observes the exact Transport startup state without a retained writer permit.
     func retainedSetupTransportStartupProjection(scope: RetainedSetupTransportStartupScope, owner: LocalAccountIdentity,
         candidate: SignedReleaseEvidence) throws -> RetainedSetupTransportStartupProjection {
@@ -5238,7 +5247,24 @@ public final class PreparationIntentStore {
             let state = try loadRetainedSetupActivation(accountID: scope.binding.accountID)
             guard let plan = state.plan else { throw RuntimeActivationError.incomplete }
             try scope.require(plan)
-            if state.jobsRegistered { return .ordinary }
+            if state.jobsRegistered {
+                let completion = try loadRetainedSetupCompletionSnapshot(owner: owner, candidate: candidate)
+                try completion.activation.state.requireSame(as: state)
+                guard let record = completion.intent else {
+                    guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
+                    return .ordinary
+                }
+                guard record.phase == .recorded else {
+                    guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
+                    return .promotionPending
+                }
+                let promotion = try loadRetainedSetupPromotionSnapshot(owner: owner, candidate: candidate)
+                try promotion.completion.requireSame(as: completion)
+                return try promotion.requireStartupInputs(scope: scope, authority: nil, verifySelected: {
+                    try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative($0)
+                }) ? .ordinary : .promotionPending
+            }
+            guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
             let current = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
             try current.state.requireSame(as: state)
             try current.requireExactInventoryEnrollment(plan)
@@ -5644,24 +5670,27 @@ public final class PreparationIntentStore {
         boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
         candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
         native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair? = nil,
+        observation: RuntimeRetainedSetupCompletionPublication.Observation? = nil,
         verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
         -> MachineUpdateRetainedSetupPromotionSnapshot {
         guard intent.phase == .prepared else { throw PreparationStoreError.invalidTransition }
         return try writeRetainedSetupPromotionIntent(intent, boundary: boundary, expected: expected, candidate: candidate,
-            directory: directory, admission: admission, native: native, retaining: true, observation: nil, verifyScoped: verifyScoped)
+            directory: directory, admission: admission, native: native, retaining: true, heldPair: heldPair, observation: observation, verifyScoped: verifyScoped)
     }
     /// Changes one adjacent phase. The file marker requires a fresh read-only observation.
     func changeRetainedSetupPromotionIntent(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
         boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
         candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
         native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair? = nil,
         observation: RuntimeRetainedSetupCompletionPublication.Observation? = nil,
         verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
         -> MachineUpdateRetainedSetupPromotionSnapshot {
         guard let previous = expected.intent, intent.phase != .prepared else { throw PreparationStoreError.invalidTransition }
         if previous != intent { try intent.requireTransition(from: previous) }
         return try writeRetainedSetupPromotionIntent(intent, boundary: boundary, expected: expected, candidate: candidate,
-            directory: directory, admission: admission, native: native, retaining: false, observation: observation, verifyScoped: verifyScoped)
+            directory: directory, admission: admission, native: native, retaining: false, heldPair: heldPair, observation: observation, verifyScoped: verifyScoped)
     }
     func requireRetainedSetupPromotionWriterAvailable() throws {
         guard retainedSetupActivationAuthorization == nil, runtimeMaintenanceAuthorization == nil,
@@ -5675,12 +5704,16 @@ public final class PreparationIntentStore {
         boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
         candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
         native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext, retaining: Bool,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair?,
         observation: RuntimeRetainedSetupCompletionPublication.Observation?,
         verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
         -> MachineUpdateRetainedSetupPromotionSnapshot {
         let schema = expected.completion.activation.runtime.setup.source.actual.schemaVersion
         try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(candidate, sourceSchema: schema,
             operation: retaining ? .retainPrepared : .changePhase)
+        guard (schema == RuntimeMaintenanceWindowStorage.schemaVersion) == (heldPair != nil) else {
+            throw PreparationStoreError.invalidTransition
+        }
         try intent.requireSource(expected.completion, current: boundary, candidate: candidate)
         _ = try intent.encoded
         try native.requireActive()
@@ -5712,6 +5745,36 @@ public final class PreparationIntentStore {
                         guard let initial = completion.activation.runtime.setup.account?.initialization else { throw RuntimeActivationError.incomplete }
                         let paths = try MachineUpdateRetainedSetupPromotionNativeSupport.Paths(accountID: initial.accountID,
                             journalPath: initial.journalPath, continuityPath: initial.continuityPath)
+                        func verifyPair(_ read: () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+                            current: () throws -> Void) throws {
+                            try MachineUpdateRetainedSetupPromotionSourceValidation.withPinnedPair(completion: completion,
+                                readPolicyBoundary: read, verifyCurrent: current) { pair, kind, pinned in
+                                    guard pair == boundary, kind == .recorded else { throw PreparationStoreError.staleRevision }
+                                    try verifyScoped(stage, actual)
+                                    try pinned()
+                                    try intent.requireSource(completion, current: pair, candidate: candidate)
+                                    if heldPair != nil || intent.phase == .filesPublished {
+                                        guard let observation else { throw RuntimeActivationError.incomplete }
+                                        let checked = RuntimeRetainedSetupCompletionPublication.Observation(verify: {
+                                            try pinned(); try observation.verify(); try pinned()
+                                        }, read: { artifact in
+                                            try pinned(); let bytes = try observation.read(artifact); try pinned(); return bytes
+                                        })
+                                        let expectedProgress: RuntimeRetainedSetupCompletionPublication.Progress =
+                                            intent.phase == .filesPublished ? .selected : .source
+                                        guard try intent.publication().progress(observation: checked) == expectedProgress else {
+                                            throw RuntimeActivationError.incomplete
+                                        }
+                                    }
+                                    try pinned()
+                                }
+                        }
+                        if let heldPair {
+                            try native.verify(completion)
+                            try verifyPair({ try heldPair.read(accountID: initial.accountID, native: native) },
+                                current: native.requireActive)
+                            return
+                        }
                         try MachineUpdateRetainedSetupPromotionNativeSupport.withReadOnlyPair(initial: initial,
                             verifyCurrent: { try native.verify(completion) }, openStorage: {
                                 try MachineUpdateRetainedSetupPromotionNativeSupport.openExistingStorage(initial: initial,
@@ -5719,25 +5782,7 @@ public final class PreparationIntentStore {
                                     openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory,
                                         excludingDirectory: $0) })
                             }) { journal, current in
-                                try MachineUpdateRetainedSetupPromotionSourceValidation.withPinnedPair(completion: completion,
-                                    readPolicyBoundary: { try journal.captureRetainedSetupPolicyBoundary(expected: initial) },
-                                    verifyCurrent: current) { pair, kind, pinned in
-                                        guard pair == boundary, kind == .recorded else { throw PreparationStoreError.staleRevision }
-                                        try verifyScoped(stage, actual); try pinned()
-                                        try intent.requireSource(completion, current: pair, candidate: candidate)
-                                        if intent.phase == .filesPublished {
-                                            guard let observation else { throw RuntimeActivationError.incomplete }
-                                            let checked = RuntimeRetainedSetupCompletionPublication.Observation(verify: {
-                                                try pinned(); try observation.verify(); try pinned()
-                                            }, read: { artifact in
-                                                try pinned(); let bytes = try observation.read(artifact); try pinned(); return bytes
-                                            })
-                                            guard try intent.publication().progress(observation: checked) == .selected else {
-                                                throw RuntimeActivationError.incomplete
-                                            }
-                                        }
-                                        try pinned()
-                                    }
+                                try verifyPair({ try journal.captureRetainedSetupPolicyBoundary(expected: initial) }, current: current)
                             }
                     }
                 }
@@ -5768,7 +5813,8 @@ public final class PreparationIntentStore {
         replacing previous: MachineUpdateRetainedSetupPromotionIntentRecord?) throws {
         let accountID = try intent.publication().configuration.archive.binding.startupBinding.accountID
         let encoded = try intent.encoded, schema = try scalar("PRAGMA user_version")
-        guard previous == nil && [Int64(26), 27, 28].contains(schema) || previous != nil && [Int64(27), 28].contains(schema) else {
+        guard (27...RuntimeMaintenanceWindowStorage.schemaVersion).contains(schema)
+                || schema == 26 && previous == nil else {
             throw PreparationStoreError.invalidTransition
         }
         try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
@@ -5790,10 +5836,12 @@ public final class PreparationIntentStore {
             } else {
                 guard let previous else { throw PreparationStoreError.staleRevision }
                 try intent.requireTransition(from: previous)
-                try statement("UPDATE retained_setup_promotion_intents_v1 SET revision=?,record=? WHERE account=? AND id=? AND revision=?") { row in
+                try statement("UPDATE retained_setup_promotion_intents_v1 SET revision=?,record=? WHERE account=? AND id=? AND revision=? AND record=?") { row in
                     try bind(bytes(intent.revision), column: 1, row: row); try bind(encoded, column: 2, row: row)
                     try bind(accountID, column: 3, row: row)
-                    try bind(bytes(previous.id), column: 4, row: row); try bind(bytes(previous.revision), column: 5, row: row)
+                    try bind(bytes(previous.id), column: 4, row: row)
+                    try bind(bytes(previous.revision), column: 5, row: row)
+                    try bind(try previous.encoded, column: 6, row: row)
                     guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
                 }
             }
@@ -8277,7 +8325,7 @@ public final class PreparationIntentStore {
                 _ = try stableReservation.capture(in: self)
             } else if let retainedSetupPromotion {
                 guard write, activationWrite, retainedSetupPromotionAuthorization === retainedSetupPromotion,
-                      [Int64(26), 27, 28].contains(try scalar("PRAGMA user_version")) else {
+                      (26...RuntimeMaintenanceWindowStorage.schemaVersion).contains(try scalar("PRAGMA user_version")) else {
                     throw PreparationStoreError.invalidTransition
                 }
                 _ = try retainedSetupPromotion.capture(in: self)

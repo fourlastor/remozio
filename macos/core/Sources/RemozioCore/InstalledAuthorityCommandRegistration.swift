@@ -148,8 +148,12 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try manifest.validate(ProtectedServiceConfiguration.readPublic(path: bundle.appendingPathComponent(
                 "Contents/Library/LaunchDaemons/" + configuration.plistName).path), inventory: inventory, release: release)
         case .systemAccount:
-            let retained = try retainedStartup?.registeredState(from: machine, candidate: release)
-            let manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path, retained: retained)
+            let manifest: InstalledAccountJobManifest
+            if let retainedStartup {
+                manifest = try retainedStartup.registeredJob(from: machine, candidate: release)
+            } else {
+                manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path)
+            }
             guard manifest.declaration == declaration, manifest.configurationPath == path else {
                 throw InstalledAuthorityCommandError.changedConfiguration
             }

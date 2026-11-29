@@ -22,7 +22,8 @@ struct MachineUpdateRetainedSetupPromotionIntentRecord: Equatable, Sendable, Cus
         snapshot: MachineUpdateRetainedSetupCompletionSnapshot,
         current: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence,
         id: UUID = UUID(), revision: UUID = UUID()) throws {
-        try MachineUpdateRetainedSetupPromotionStorage.requireProposalFormats(candidate)
+        try MachineUpdateRetainedSetupPromotionStorage.requireProposalFormats(candidate,
+            sourceSchema: snapshot.activation.runtime.setup.source.actual.schemaVersion)
         try publication.requireSourceForPublication(snapshot, current: current, candidate: candidate)
         try self.init(id: id, revision: revision, phase: .prepared, publicationBytes: publication.encoded,
             caches: .unshared())
@@ -56,7 +57,8 @@ struct MachineUpdateRetainedSetupPromotionIntentRecord: Equatable, Sendable, Cus
     }
     func requireSource(_ snapshot: MachineUpdateRetainedSetupCompletionSnapshot,
         current: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence) throws {
-        try MachineUpdateRetainedSetupPromotionStorage.requireProposalFormats(candidate)
+        try MachineUpdateRetainedSetupPromotionStorage.requireProposalFormats(candidate,
+            sourceSchema: snapshot.activation.runtime.setup.source.actual.schemaVersion)
         try requireSnapshot(snapshot, candidate: candidate)
         try publication().requireSourceForPublication(snapshot, current: current, candidate: candidate)
     }

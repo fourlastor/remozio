@@ -127,7 +127,15 @@ private final class MachineReplacementFixture {
                     readVersions: [28, 29], writeVersions: [29]), RetainedReleaseFormat(role: .setupController,
                     name: RuntimeMaintenanceWindowRecord.formatName, readVersions: [1, 2], writeVersions: [1, 2])]
             }
-            if promotionProposalFormats {
+            if promotionProposalFormats, !completionIncarnationReaders.isEmpty {
+                requiredFormats += try RuntimeRetainedSetupCompletionBinding.completedHostRequirements
+                for role in [AuthorityCodeRole.authority, .setupController] {
+                    requiredFormats.append(try .init(role: role, name: "authority.installation-preparation",
+                        readVersions: [27, 28, 29], writeVersions: role == .setupController ? [29] : []))
+                    requiredFormats.append(try .init(role: role, name: MachineUpdateRetainedSetupPromotionIntentRecord.formatName,
+                        readVersions: [1], writeVersions: role == .setupController ? [1] : []))
+                }
+            } else if promotionProposalFormats {
                 requiredFormats += try RuntimeRetainedSetupCompletionBinding.completedHostRequirements
                 for role in [AuthorityCodeRole.authority, .setupController] {
                     requiredFormats.append(try .init(role: role, name: "authority.installation-preparation",
@@ -5041,10 +5049,12 @@ final class MachineUpdateReplacementTests: XCTestCase {
 
     private func withRetainedActivationCaptureFixture(maintenanceWriterFormats: Bool = false, releasingRestartAdmission: Bool = false,
         completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [],
+        promotionProposalFormats: Bool = false,
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (RetainedSelectionFixture) throws -> Void) throws {
         try withRetainedSelectionFixture(completionReaderFormats: true, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters,
-            maintenanceReaderFormats: true, maintenanceWriterFormats: maintenanceWriterFormats, releasingRestartAdmission: releasingRestartAdmission,
+            maintenanceReaderFormats: true, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats,
+            releasingRestartAdmission: releasingRestartAdmission,
             additionalBeforeActivation: additionalBeforeActivation) { f in
             try f.fixture.machine.close()
             for sql in [MachineUpdateRetainedSetupCompletionStorage.createSQL, MachineUpdateRetainedSetupPromotionStorage.createSQL,
@@ -6690,10 +6700,11 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     private func withRetainedCompletionV2Store(readers: Set<AuthorityCodeRole>, insertWriting: Bool = true,
-        releasingRestartAdmission: Bool = false, writers: Set<AuthorityCodeRole> = [],
+        releasingRestartAdmission: Bool = false, writers: Set<AuthorityCodeRole> = [], promotionProposalFormats: Bool = false,
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Void) throws {
         try withRetainedActivationCaptureFixture(releasingRestartAdmission: releasingRestartAdmission,
-            completionIncarnationReaders: readers, completionIncarnationWriters: writers) { f in
+            completionIncarnationReaders: readers, completionIncarnationWriters: writers,
+            promotionProposalFormats: promotionProposalFormats) { f in
             let candidate = f.fixture.candidate
             let selected = try f.capture()
             let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: f.snapshot,
@@ -7506,8 +7517,204 @@ final class MachineUpdateReplacementTests: XCTestCase {
             XCTAssertThrowsError(try RetainedSetupAuthorityStartup.route(registered: false, intent: prepared))
             let boundary = try retainedCompletionBoundary(f, record: writing)
             let recorded = try retainedCompletionProposal(writing, boundary: boundary)
-            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: recorded), .ordinary)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: recorded), .promotionPending)
             try recorded.requireOrdinaryStartup(boundary)
+        }
+    }
+
+    private struct PromotionStartupFixture {
+        typealias Snapshot = MachineUpdateRetainedSetupPromotionSnapshot
+        typealias Intent = MachineUpdateRetainedSetupPromotionIntentRecord
+        let source: RetainedSelectionFixture
+        let absent: Snapshot
+        let plan: RuntimeRetainedSetupActivationPlan
+        let publication: RuntimeRetainedSetupCompletionPublication
+        let prepared: Intent
+        let publishing: Intent
+        let published: Intent
+        var candidate: SignedReleaseEvidence { source.fixture.candidate }
+
+        func snapshot(_ intent: Intent?) throws -> Snapshot {
+            try .init(completion: absent.completion, intent: intent, candidate: candidate)
+        }
+
+        func scope(selected: Bool) throws -> RetainedSetupTransportStartupScope {
+            let transport = selected ? publication.configuration.transport : plan.transport
+            return try XCTUnwrap(try RetainedSetupTransportStartupScope.select(XCTUnwrap(transport.settingsHost)))
+        }
+
+        func requireSelection(_ intent: Intent?, selectedAuthority: Bool, selectedTransport: Bool,
+            verify: (RuntimeRetainedSetupCompletionPublication) throws -> Void = { _ in XCTFail("Unexpected final file observation") }) throws -> Bool {
+            let host = selectedAuthority ? publication.configuration.host : plan.host
+            return try snapshot(intent).requireStartupInputs(scope: scope(selected: selectedTransport), authority: host, verifySelected: verify)
+        }
+    }
+
+    private func withPromotionStartupFixture(_ body: (PromotionStartupFixture) throws -> Void) throws {
+        try withRetainedCompletionV2Store(readers: [.authority, .setupController], insertWriting: false,
+            writers: [.setupController], promotionProposalFormats: true) { f, writing in
+                let current = try retainedCompletionBoundary(f, record: writing)
+                let recorded = try retainedCompletionProposal(writing, boundary: current)
+                try insertRetainedCompletionV2Fixture(f, record: recorded)
+                let candidate = f.fixture.candidate
+                let absent = try f.fixture.machine.retainedSetupPromotionSnapshot(owner: f.owner, candidate: candidate)
+                let plan = try XCTUnwrap(absent.completion.activation.state.plan)
+                let clients = RuntimeActivationClients(presence: f.bundle.presenceClient, pairing: f.bundle.pairingClient,
+                    frontend: f.bundle.frontendClient)
+                let configuration = try RuntimeRetainedSetupCompletionConfiguration(snapshot: absent.completion,
+                    current: current, candidate: candidate, clients: clients)
+                let publication = try RuntimeRetainedSetupCompletionPublication(configuration: configuration, sourceClients: clients)
+                let prepared = try MachineUpdateRetainedSetupPromotionIntentRecord(publication: publication,
+                    snapshot: absent.completion, current: current, candidate: candidate)
+                let publishing = try prepared.beginningPublication(snapshot: absent.completion, current: current, candidate: candidate)
+                let published = try publishing.recordingPublishedFiles(snapshot: absent.completion, current: current,
+                    candidate: candidate, observation: .init(verify: {}, read: { $0.selected }))
+                try body(.init(source: f, absent: absent, plan: plan, publication: publication, prepared: prepared,
+                    publishing: publishing, published: published))
+            }
+    }
+
+    func testRetainedPromotionSchema29RequiresExactWriterDeclarations() throws {
+        try withPromotionStartupFixture { f in
+            try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(f.candidate, sourceSchema: 29,
+                operation: .retainPrepared)
+            try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(f.candidate, sourceSchema: 29,
+                operation: .changePhase)
+            let packages: [(AuthorityCodeRole, String, UInt64)] = [
+                (.setupController, MachineUpdateRetainedSetupPromotionIntentRecord.formatName, 1),
+                (.setupController, MachineUpdateRetainedSetupCompletionIntentRecord.formatName, 2),
+                (.setupController, "authority.installation-preparation", 29),
+                (.setupController, "runtime.gateway-settings-consumer-host", 4)
+            ]
+            for (role, name, version) in packages {
+                let edited = try retainedPromotionCandidate(f.candidate, removing: role, name: name, version: version, writer: true)
+                XCTAssertThrowsError(try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(edited, sourceSchema: 29,
+                    operation: .changePhase))
+            }
+        }
+    }
+
+    func testRetainedPromotionMissingMarkerClosesBothStartupRoutes() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertNil(f.absent.intent)
+            XCTAssertFalse(try f.requireSelection(nil, selectedAuthority: false, selectedTransport: false))
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: f.absent.completion.intent), .promotionPending)
+        }
+    }
+
+    func testRetainedPromotionMissingMarkerRefusesSelectedBootstrap() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertThrowsError(try f.requireSelection(nil, selectedAuthority: true, selectedTransport: false))
+            XCTAssertThrowsError(try f.requireSelection(nil, selectedAuthority: false, selectedTransport: true))
+        }
+    }
+
+    func testRetainedPromotionPreparedAcceptsOnlySourceBootstrap() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertFalse(try f.requireSelection(f.prepared, selectedAuthority: false, selectedTransport: false))
+            XCTAssertThrowsError(try f.requireSelection(f.prepared, selectedAuthority: true, selectedTransport: true))
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: f.absent.completion.intent,
+                promotion: f.prepared), .promotionPending)
+        }
+    }
+
+    func testRetainedPromotionPublishingClosesOldAuthorityAndNewTransport() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertFalse(try f.requireSelection(f.publishing, selectedAuthority: false, selectedTransport: true))
+        }
+    }
+
+    func testRetainedPromotionPublishingClosesNewAuthorityAndOldTransport() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertFalse(try f.requireSelection(f.publishing, selectedAuthority: true, selectedTransport: false))
+        }
+    }
+
+    func testRetainedPromotionPublishingClosesAllSelectedFilesBeforeMarker() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertFalse(try f.requireSelection(f.publishing, selectedAuthority: true, selectedTransport: true))
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: f.absent.completion.intent,
+                promotion: f.publishing), .promotionPending)
+        }
+    }
+
+    func testRetainedPromotionPublishedSelectsOrdinaryAfterAllSixReadbacks() throws {
+        try withPromotionStartupFixture { f in
+            var read: [RuntimeRetainedSetupCompletionPublication.File] = []
+            XCTAssertTrue(try f.requireSelection(f.published, selectedAuthority: true, selectedTransport: true) { publication in
+                XCTAssertEqual(try publication.encoded, try f.publication.encoded)
+                XCTAssertEqual(try publication.progress(observation: .init(verify: {}, read: { artifact in
+                    read.append(artifact.kind)
+                    return artifact.selected
+                })), .selected)
+            })
+            XCTAssertEqual(read, RuntimeRetainedSetupCompletionPublication.File.allCases)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: f.absent.completion.intent,
+                promotion: f.published), .ordinary)
+        }
+    }
+
+    func testRetainedPromotionPublishedRefusesOldAuthorityConfiguration() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertThrowsError(try f.requireSelection(f.published, selectedAuthority: false, selectedTransport: true))
+        }
+    }
+
+    func testRetainedPromotionPublishedRefusesOldTransportConfiguration() throws {
+        try withPromotionStartupFixture { f in
+            XCTAssertThrowsError(try f.requireSelection(f.published, selectedAuthority: true, selectedTransport: false))
+        }
+    }
+
+    func testRetainedPromotionPublishedRefusesSelectedFileDrift() throws {
+        try withPromotionStartupFixture { f in
+            for kind in RuntimeRetainedSetupCompletionPublication.File.allCases {
+                XCTAssertThrowsError(try f.requireSelection(f.published, selectedAuthority: true, selectedTransport: true) { publication in
+                    _ = try publication.progress(observation: .init(verify: {}, read: { artifact in
+                        artifact.kind == kind ? Data() : artifact.selected
+                    }))
+                })
+            }
+        }
+    }
+
+    func testRetainedPromotionSelectedStartupChallengeRefusesTheSourceInput() throws {
+        try withPromotionStartupFixture { f in
+            let challenge = Data(repeating: 19, count: 32)
+            let old = try f.scope(selected: false), selected = try f.scope(selected: true)
+            let reply = try RetainedSetupTransportStartupProjection.ordinary.reply(scope: selected, challenge: challenge)
+            XCTAssertThrowsError(try RetainedSetupTransportStartupProjection.decodeReply(mode: reply.0, data: reply.1,
+                scope: old, challenge: challenge))
+        }
+    }
+
+    func testRetainedPromotionSchema29SQLStoresAllThreePhasesAndRollsBack() throws {
+        try withPromotionStartupFixture { f in
+            let machine = f.source.fixture.machine, account = f.plan.accountID
+            try machine.withOwnedRetainedSetupPromotionSQLFixture { table in
+                XCTAssertNil(try table.read(accountID: account))
+                try table.write(f.prepared)
+                XCTAssertEqual(try table.read(accountID: account), f.prepared)
+                try table.write(f.publishing, replacing: f.prepared)
+                XCTAssertEqual(try table.read(accountID: account), f.publishing)
+                try table.write(f.published, replacing: f.publishing)
+                XCTAssertEqual(try table.read(accountID: account), f.published)
+            }
+            try machine.retainedSetupPromotionSnapshot(owner: f.source.owner, candidate: f.candidate).requireSame(as: f.absent)
+        }
+    }
+
+    func testRetainedPromotionSchema29SQLRefusesDifferentPriorBytes() throws {
+        try withPromotionStartupFixture { f in
+            let machine = f.source.fixture.machine, account = f.plan.accountID
+            try machine.withOwnedRetainedSetupPromotionSQLFixture { table in
+                try table.write(f.prepared)
+                try table.replaceSyntheticBytesForBoundsTest(Data([0]), accountID: account)
+                XCTAssertThrowsError(try table.write(f.publishing, replacing: f.prepared)) {
+                    XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                }
+            }
+            try machine.retainedSetupPromotionSnapshot(owner: f.source.owner, candidate: f.candidate).requireSame(as: f.absent)
         }
     }
 

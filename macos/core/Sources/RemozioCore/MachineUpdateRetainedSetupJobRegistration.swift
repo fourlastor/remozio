@@ -33,7 +33,8 @@ enum MachineUpdateRetainedSetupJobRegistration {
     }
 
     private static func run(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations,
-        settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil) throws -> Snapshot {
+        settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil,
+        settlePromotion: ((Snapshot, RestartReadWindow, Verify) throws -> (Snapshot, published: Bool))? = nil) throws -> Snapshot {
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requirePlan(plan, candidate: candidate)
         try expected.requireExactEnrolledInventory(plan)
@@ -92,13 +93,19 @@ enum MachineUpdateRetainedSetupJobRegistration {
             registered = try settleCompletion(registered, activationProcess, restartWindow)
             try requireRegistered()
         }
-        let previous = try peers.map(operations.captureProcess)
+        var previous = try peers.map(operations.captureProcess)
+        if let settlePromotion {
+            let result = try settlePromotion(registered, restartWindow, exactJobs)
+            registered = result.0
+            if !result.published { previous = [nil, nil] }
+            try requireRegistered()
+        }
         if settleCompletion == nil {
             for peer in peers { try operations.kickstart(peer.job, restartWindow, requireRegistered) }
         }
         let ordinary = try peers.enumerated().map { index, peer in
             try requireRegistered()
-            let predecessor = peer.requirement.role == .transport ? previous[index] : activationProcess
+            let predecessor = settlePromotion != nil || peer.requirement.role == .transport ? previous[index] : activationProcess
             if settleCompletion != nil,
                let running = try operations.observeOrdinary?(peer, predecessor, restartWindow) {
                 return running
@@ -167,6 +174,10 @@ enum MachineUpdateRetainedSetupJobRegistration {
                         settleCompletion: { registered, predecessor, window in
                             try settleNativeCompletion(registered: registered, predecessor: predecessor, candidate: candidate,
                                 directory: directory, admission: admission, window: window, verify: verify)
+                        }, settlePromotion: { registered, window, verifyJobs in
+                            let result = try MachineUpdateRetainedSetupPromotion.publishNative(registered: registered,
+                                candidate: candidate, directory: directory, admission: admission, verify: window.check, verifyJobs: verifyJobs)
+                            return (result.0.completion.activation, result.published)
                         })
                 }
             }

@@ -53,7 +53,7 @@ enum MachineUpdateRetainedSetupPromotionCatalog {
                 throw PreparationStoreError.corruptRecord
             }
             let value = sqlite3_column_int64(row, 0)
-            guard [Int64(26), 27, 28].contains(value), try step(row) == SQLITE_DONE else {
+            guard (26...RuntimeMaintenanceWindowStorage.schemaVersion).contains(value), try step(row) == SQLITE_DONE else {
                 throw PreparationStoreError.incompatibleStore
             }
             return value

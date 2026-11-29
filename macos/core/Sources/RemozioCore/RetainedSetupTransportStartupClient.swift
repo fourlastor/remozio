@@ -24,6 +24,25 @@ enum RetainedSetupTransportStartupClient {
         return try .decodeReply(mode: raw, data: digest, scope: scope, challenge: challenge)
     }
 
+    /// A pending process polls only the signed read-only view. It cannot turn a later reply into an owner.
+    static func waitForPromotion(read: () async throws -> RetainedSetupTransportStartupProjection,
+        pause: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }) async throws {
+        while true {
+            try Task.checkCancellation()
+            do {
+                switch try await read() {
+                case .ordinary: return
+                case .promotionPending: break
+                case .activationHealth: throw GatewayPreparationError.changedScope
+                }
+            } catch let error as MachineUpdateConsumerHealthChannelError
+                    where error == .closed || error == .timedOut || error == .invalidReply {
+                // Authority may be retiring its pending process. The next request rechecks the new startup scope.
+            }
+            try await pause()
+        }
+    }
+
     private static func nativeRead(scope: RetainedSetupTransportStartupScope, challenge: Data,
         deadline: ContinuousClock.Instant) async throws -> Reply {
         let code = scope.authorityCode

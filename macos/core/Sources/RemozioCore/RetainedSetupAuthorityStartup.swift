@@ -26,10 +26,11 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         }
     }
 
-    enum Route: Equatable, Sendable { case activationHealth, completionHealth, completionRecovery, ordinary }
+    enum Route: Equatable, Sendable { case activationHealth, completionHealth, completionRecovery, promotionPending, ordinary }
     private typealias Snapshot = MachineUpdateRetainedSetupActivationSnapshot
     private let route: Route
     private let completion: MachineUpdateRetainedSetupCompletionSnapshot?
+    private let promotion: MachineUpdateRetainedSetupPromotionSnapshot?
     private let configuration: InstalledAuthorityCommandConfiguration
     private let configurationPath: String
     private let transportBytes: Data
@@ -52,7 +53,10 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         let transportPath = paths.transportConfiguration
         guard let transportBytes = try ProtectedServiceConfiguration.readOptionalPublic(path: transportPath),
               let host = try TransportPairingStartupConfiguration.decodeForReleaseArchive(transportBytes).settingsHost,
-              let scope = try RetainedSetupTransportStartupScope.select(host) else { return nil }
+              let scope = try RetainedSetupTransportStartupScope.select(host) else {
+            try requireNoRetainedRoute(configuration: configuration, path: path)
+            return nil
+        }
         guard configuration.machineDirectory == MachineBootstrap.machineDirectory,
               scope.binding.macID == configuration.command.macID,
               scope.binding.installationID == configuration.installationID,
@@ -74,17 +78,21 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
             do {
                 try activity.validate()
                 let snapshot = try readSnapshot(scope: scope, release: release)
-                let plan = try requireSelection(configuration: configuration, scope: scope, snapshot: snapshot, release: release,
-                    readJob: { try ProtectedServiceConfiguration.readPublic(path: $0) })
-                guard plan.authorityJob.configurationPath == path else { throw InstalledAuthorityCommandError.changedConfiguration }
                 let completion = try snapshot.state.jobsRegistered ? readCompletion(scope: scope, release: release) : nil
                 try completion?.activation.requireSame(as: snapshot)
-                let route = try Self.route(registered: snapshot.state.jobsRegistered, intent: completion?.intent)
+                let promotion = try completion?.intent?.phase == .recorded ? readPromotion(scope: scope, release: release) : nil
+                if let promotion, let completion { try promotion.completion.requireSame(as: completion) }
+                let plan = try requireSelection(configuration: configuration, scope: scope, snapshot: snapshot, release: release,
+                    promotion: promotion, verifySelected: { try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative($0) },
+                    readJob: { try ProtectedServiceConfiguration.readPublic(path: $0) })
+                guard plan.authorityJob.configurationPath == path else { throw InstalledAuthorityCommandError.changedConfiguration }
+                let route = try Self.route(registered: snapshot.state.jobsRegistered, intent: completion?.intent,
+                    promotion: promotion?.intent)
                 let process = try RetainedSetupTransportStartupEndpoint.observe(plan.authorityJob, code: scope.authorityCode, pid: getpid())
                 let selected = Self(configuration: configuration, configurationPath: path, transportBytes: transportBytes,
                     transportPath: transportPath, scope: scope, snapshot: snapshot, plan: plan, release: release,
                     placement: placement, bundleIdentity: bundleIdentity, activity: activity, process: process,
-                    route: route, completion: completion)
+                    route: route, completion: completion, promotion: promotion)
                 try selected.validate()
                 return selected
             } catch { activity.close(); throw error }
@@ -95,9 +103,10 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         transportPath: String, scope: RetainedSetupTransportStartupScope, snapshot: Snapshot,
         plan: RuntimeRetainedSetupActivationPlan, release: SignedReleaseEvidence, placement: ReleaseDestinationLease,
         bundleIdentity: PreparationFileIdentity, activity: ReleaseActivityToken, process: RuntimeJobProcessObservation,
-        route: Route, completion: MachineUpdateRetainedSetupCompletionSnapshot?) {
+        route: Route, completion: MachineUpdateRetainedSetupCompletionSnapshot?, promotion: MachineUpdateRetainedSetupPromotionSnapshot?) {
         self.route = route
         self.completion = completion
+        self.promotion = promotion
         self.configuration = configuration
         self.configurationPath = configurationPath
         self.transportBytes = transportBytes
@@ -117,11 +126,19 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
     /// File and metadata checks shared by the native entry and owned scope tests.
     static func requireSelection(configuration: InstalledAuthorityCommandConfiguration, scope: RetainedSetupTransportStartupScope,
         snapshot: MachineUpdateRetainedSetupActivationSnapshot, release: SignedReleaseEvidence,
+        promotion: MachineUpdateRetainedSetupPromotionSnapshot? = nil,
+        verifySelected: (RuntimeRetainedSetupCompletionPublication) throws -> Void = { _ in throw RuntimeActivationError.incomplete },
         readJob: (String) throws -> Data) throws -> RuntimeRetainedSetupActivationPlan {
-        guard let plan = snapshot.state.plan, plan.host.canonicalBytes == configuration.canonicalBytes else {
-            throw InstalledAuthorityCommandError.changedConfiguration
+        guard let plan = snapshot.state.plan else { throw InstalledAuthorityCommandError.changedConfiguration }
+        if let promotion {
+            try promotion.completion.activation.requireSame(as: snapshot)
+            _ = try promotion.requireStartupInputs(scope: scope, authority: configuration, verifySelected: verifySelected)
+        } else {
+            guard scope.completedBinding == nil, plan.host.canonicalBytes == configuration.canonicalBytes else {
+                throw InstalledAuthorityCommandError.changedConfiguration
+            }
+            try scope.require(plan)
         }
-        try scope.require(plan)
         try snapshot.requireExactEnrolledInventory(plan)
         let inventory = snapshot.runtime.setup.source.actual.inventory
         try plan.authorityJob.validate(readJob(plan.authorityJob.path), inventory: inventory, release: release)
@@ -129,7 +146,11 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
     }
 
     /// A process never selects ordinary service while a completion write is unresolved.
-    static func route(registered: Bool, intent: MachineUpdateRetainedSetupCompletionIntentRecord?) throws -> Route {
+    static func route(registered: Bool, intent: MachineUpdateRetainedSetupCompletionIntentRecord?,
+        promotion: MachineUpdateRetainedSetupPromotionIntentRecord? = nil) throws -> Route {
+        guard promotion == nil || intent?.phase == .recorded else {
+            throw InstalledAuthorityCommandError.changedConfiguration
+        }
         guard registered else {
             guard intent == nil else { throw InstalledAuthorityCommandError.changedConfiguration }
             return .activationHealth
@@ -141,7 +162,7 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         switch intent.phase {
         case .prepared: return .completionHealth
         case .writing: return .completionRecovery
-        case .recorded: return .ordinary
+        case .recorded: return promotion?.phase == .filesPublished ? .ordinary : .promotionPending
         }
     }
 
@@ -149,6 +170,29 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         throws -> MachineUpdateRetainedSetupCompletionSnapshot {
         try NativeRetainedSetupCompletionHealthScope.readMachine(macID: scope.binding.macID,
             ownerUID: scope.binding.ownerUID, candidate: release)
+    }
+
+    private static func requireNoRetainedRoute(configuration: InstalledAuthorityCommandConfiguration, path: String) throws {
+        let accountID = configuration.command.accountID
+        let paths = try RuntimePreparationPaths(accountID: accountID)
+        guard configuration.machineDirectory == MachineBootstrap.machineDirectory,
+              path == paths.privateDirectory + "/" + AdministrativeSetupPublication.File.commandHost.name else { return }
+        try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
+            try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: configuration.command.macID,
+                opening: .retainedPolicyVerification)
+        }, perform: { machine in
+            guard try !machine.hasRetainedSetupRoute(accountID: accountID, releaseDigest: configuration.releaseDigest) else {
+                throw InstalledAuthorityCommandError.changedConfiguration
+            }
+        })
+    }
+
+    private static func readPromotion(scope: RetainedSetupTransportStartupScope, release: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPromotionSnapshot {
+        let owner = try LocalAccountDirectory.lookup(uid: scope.binding.ownerUID)
+        return try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
+            try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: scope.binding.macID, opening: .retainedPolicyVerification)
+        }, perform: { try $0.retainedSetupPromotionSnapshot(owner: owner, candidate: release) })
     }
 
     private static func readSnapshot(scope: RetainedSetupTransportStartupScope, release: SignedReleaseEvidence) throws -> Snapshot {
@@ -173,20 +217,27 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         }
     }
 
-    func registeredState(from machine: PreparationIntentStore, candidate: SignedReleaseEvidence) throws -> RuntimeRetainedSetupActivationState {
+    func registeredJob(from machine: PreparationIntentStore, candidate: SignedReleaseEvidence) throws -> InstalledAccountJobManifest {
         try validate()
         guard route == .ordinary, let completion else { throw InstalledAuthorityCommandError.changedConfiguration }
-        let current = try machine.retainedSetupCompletionSnapshot(owner: snapshot.runtime.setup.owner, candidate: candidate)
-        try current.requireSame(as: completion)
+        if let promotion {
+            let current = try machine.retainedSetupPromotionSnapshot(owner: snapshot.runtime.setup.owner, candidate: candidate)
+            try current.requireSame(as: promotion)
+            guard try current.requireStartupInputs(scope: scope, authority: configuration, verifySelected: {
+                try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative($0)
+            }) else { throw InstalledAuthorityCommandError.changedConfiguration }
+        } else {
+            try machine.retainedSetupCompletionSnapshot(owner: snapshot.runtime.setup.owner, candidate: candidate).requireSame(as: completion)
+        }
         try validate()
-        return current.activation.state
+        return plan.authorityJob
     }
 
     func didTakeCommandReceiveRight() { activity.didTakeCommandReceiveRight() }
 
     func makeStartupView() throws -> MachineUpdateConsumerHealthXPCListener {
         try MachineUpdateConsumerHealthXPCListener(retainedStartupView: scope, job: plan.authorityJob,
-            release: release, verifyCurrent: validate)
+            release: release, promotedOrdinary: route == .ordinary, verifyCurrent: validate)
     }
 
     public func makeOrdinaryRunner(report: @escaping @Sendable (AuthorityRuntimeRunner.Status) -> Void) throws -> AuthorityRuntimeRunner {
@@ -194,7 +245,8 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         if let record = completion.intent {
             let pair = try NativeRetainedSetupCompletionHealthScope.readPair(completion, side: .authority)
             try record.requireOrdinaryStartup(pair)
-            try Self.readCompletion(scope: scope, release: release).requireSame(as: completion)
+            guard let promotion else { throw InstalledAuthorityCommandError.changedConfiguration }
+            try Self.readPromotion(scope: scope, release: release).requireSame(as: promotion)
         }
         return try AuthorityRuntimeRunner(installedCommandConfigurationPath: configurationPath, retainedStartup: self, report: report)
     }
@@ -222,11 +274,39 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         case .ordinary: return false
         case .activationHealth: try await runActivationHealth()
         case .completionHealth: try await runCompletionHealth()
+        case .promotionPending: try await waitForPromotion()
         case .completionRecovery:
             guard let completion else { throw InstalledAuthorityCommandError.changedConfiguration }
             try await waitForCompletionReceipt(from: completion)
         }
         return true
+    }
+
+    private func waitForPromotion() async throws {
+        let view = try makeStartupView()
+        do {
+            try view.start()
+            while true {
+                try Task.checkCancellation()
+                do {
+                    let actual = try Self.readPromotion(scope: scope, release: release)
+                    if let record = actual.intent, record.phase == .filesPublished {
+                        try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative(record.publication())
+                        break
+                    }
+                    guard try !process.hasExited() else { throw InstalledAuthorityCommandError.changedConfiguration }
+                } catch JournalLeaseError.busy {
+                    // No pair or machine lease is held while this process waits.
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        } catch {
+            view.close()
+            try await view.closeAndWait()
+            throw error
+        }
+        view.close()
+        try await view.closeAndWait()
     }
 
     private func waitForCompletionReceipt(from original: MachineUpdateRetainedSetupCompletionSnapshot,

@@ -63,7 +63,7 @@ public final class GatewaySettingsTransportHost: Sendable {
     public static func openForStartup(path: String,
         reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
         reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
-        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost {
+        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost? {
         let processStarted = ContinuousClock.now
         let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path, allowRetainedSetup: true)
         do {
@@ -74,7 +74,10 @@ public final class GatewaySettingsTransportHost: Sendable {
             case .updateHealth:
                 return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
             case .retainedSetup:
-                return try await routeStartup(host: bootstrap.host, requireCurrent: scope.validate, ordinary: {
+                return try await routeStartup(host: bootstrap.host, requireCurrent: scope.validate, promotionPending: {
+                    scope.close()
+                    try await waitForPromotion(path: path, original: bootstrap.host)
+                }, ordinary: {
                     try ordinary(scope: scope, release: release, bootstrap: bootstrap,
                         reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
                 }, health: { pin in
@@ -87,13 +90,39 @@ public final class GatewaySettingsTransportHost: Sendable {
             }
         } catch { scope.close(); throw error }
     }
-    /// Only the selected branch can construct a service owner.
+    private static func waitForPromotion(path: String, original: GatewaySettingsConsumerHostConfiguration) async throws {
+        guard let expected = try RetainedSetupTransportStartupScope.select(original) else {
+            throw GatewayPreparationError.changedScope
+        }
+        try await RetainedSetupTransportStartupClient.waitForPromotion {
+            let before = try ProtectedServiceConfiguration.readPublic(path: path)
+            do {
+                let (scope, _, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path, allowRetainedSetup: true)
+                defer { scope.close() }
+                guard mode == .retainedSetup, let current = try RetainedSetupTransportStartupScope.select(bootstrap.host),
+                      current.binding == expected.binding, current.job.bytes == expected.job.bytes,
+                      current.reference == expected.reference else { throw GatewayPreparationError.changedScope }
+                let projection = try await RetainedSetupTransportStartupClient.select(host: bootstrap.host, requireCurrent: scope.validate)
+                guard projection != .ordinary || current.completedBinding != nil else { throw GatewayPreparationError.changedScope }
+                return projection
+            } catch GatewayPreparationError.changedScope {
+                guard try ProtectedServiceConfiguration.readPublic(path: path) != before else { throw GatewayPreparationError.changedScope }
+                return .promotionPending
+            }
+        }
+    }
+
+    /// A pending process leaves this entry point after a clean wait so launchd can select a new process.
     static func routeStartup<Value>(host: GatewaySettingsConsumerHostConfiguration, requireCurrent: () throws -> Void,
         read: RetainedSetupTransportStartupClient.Read? = nil,
-        ordinary: () throws -> Value, health: (MachineUpdateRetainedSetupHealthPin) throws -> Value) async throws -> Value {
+        promotionPending: () async throws -> Void = {},
+        ordinary: () throws -> Value, health: (MachineUpdateRetainedSetupHealthPin) throws -> Value) async throws -> Value? {
         switch try await RetainedSetupTransportStartupClient.select(host: host, requireCurrent: requireCurrent, read: read) {
         case .ordinary:
             return try ordinary()
+        case .promotionPending:
+            try await promotionPending()
+            return nil
         case .activationHealth(let digests):
             guard let scope = try RetainedSetupTransportStartupScope.select(host) else {
                 throw GatewayPreparationError.changedScope

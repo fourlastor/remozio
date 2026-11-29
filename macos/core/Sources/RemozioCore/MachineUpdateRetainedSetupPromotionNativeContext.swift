@@ -75,6 +75,44 @@ enum MachineUpdateRetainedSetupPromotionNativeContext {
             perform: () throws -> Value) throws -> Value { try context.withWriterFrame(loan, perform: perform) }
     }
 
+    final class HeldPair {
+        private let native: NativeContext
+        private let accountID: Data
+        private var capture: (() throws -> AuthorityJournal.MachineUpdatePolicyBoundary)?
+
+        fileprivate init(native: NativeContext, accountID: Data,
+            capture: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary) {
+            self.native = native
+            self.accountID = accountID
+            self.capture = capture
+        }
+
+        func read(accountID: Data, native: NativeContext) throws -> AuthorityJournal.MachineUpdatePolicyBoundary {
+            try native.requireActive()
+            guard native === self.native, accountID == self.accountID, let capture else { throw JournalLeaseError.invalidated }
+            return try capture()
+        }
+
+        fileprivate func expire() { capture = nil }
+    }
+
+    static func withHeldPair<Value>(_ expected: Snapshot, native: NativeContext,
+        _ perform: (HeldPair) throws -> Value) throws -> Value {
+        try native.verify(expected)
+        var acquired = false
+        do {
+            return try NativeRetainedSetupCompletionHealthScope.withPair(expected, side: .setup) { journal, initial in
+                acquired = true
+                let pair = HeldPair(native: native, accountID: initial.accountID,
+                    capture: { try journal.captureRetainedSetupPolicyBoundary(expected: initial) })
+                defer { pair.expire() }
+                return try perform(pair)
+            }
+        } catch JournalLeaseError.busy where !acquired {
+            throw RuntimeActivationError.completionIneligible
+        }
+    }
+
     /// Opens no authority pair and exposes no registration, policy writer or startup operation.
     static func withNativeScope<Value>(machineDirectory: String, expected: Snapshot, candidate: SignedReleaseEvidence,
         currentCodePolicy: AuthorityCodePolicy, perform: (NativeContext) throws -> Value) throws -> Value {
@@ -91,7 +129,7 @@ enum MachineUpdateRetainedSetupPromotionNativeContext {
         }
         func fresh() throws {
             try readFresh(approved: expected, candidate: candidate,
-                openMachine: { try PreparationIntentStore.open(directoryPath: machineDirectory, macID: initial.macID) },
+                openMachine: { try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: initial.macID, opening: .retainedPolicyVerification) },
                 lookupOwner: LocalAccountDirectory.lookup).requireSame(as: expected)
         }
         try fresh()
@@ -110,7 +148,7 @@ enum MachineUpdateRetainedSetupPromotionNativeContext {
         let identity = try placement.preparationCopyIdentity(name: bundle.lastPathComponent)
         try fresh()
         let controls = Controls(openMachine: {
-            try PreparationIntentStore.open(directoryPath: machineDirectory, macID: initial.macID)
+            try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: initial.macID, opening: .retainedPolicyVerification)
         }, lookupOwner: LocalAccountDirectory.lookup, validateCustody: {
             try admission.validateMachineBoundary(directory: directory, expected: original.admission.machine)
             try placement.validate()
@@ -255,7 +293,10 @@ enum MachineUpdateRetainedSetupPromotionNativeContext {
         currentCodePolicy: AuthorityCodePolicy) throws -> AuthorityInitializationIntent {
         try expected.requireSame(as: .init(activation: expected.activation, intent: expected.intent, candidate: candidate))
         let runtime = expected.activation.runtime
-        guard expected.intent?.phase == .recorded, [Int64(26), 27, 28].contains(runtime.setup.source.actual.schemaVersion),
+        let schema = runtime.setup.source.actual.schemaVersion
+        guard expected.intent?.phase == .recorded, (26...RuntimeMaintenanceWindowStorage.schemaVersion).contains(schema),
+              schema < RuntimeMaintenanceWindowStorage.schemaVersion
+                || expected.intent?.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion,
               let initial = runtime.setup.account?.initialization, initial.complete,
               initial.macID == runtime.preparation.macID, initial.installationID == runtime.preparation.installationID,
               initial.accountID == runtime.preparation.accountID, initial.initializationBytes == runtime.preparation.initializationBytes,

@@ -105,7 +105,7 @@ final class MachineUpdateRetainedSetupPromotionWritePreparationTests: XCTestCase
                 try Storage.requireWriteFormats(f.candidate, sourceSchema: schema, operation: .retainPrepared)
                 try Storage.requireWriteFormats(f.candidate, sourceSchema: schema, operation: .changePhase)
             }
-            for schema in [Int64(24), 25, 29] {
+            for schema in [Int64(24), 25, 30] {
                 XCTAssertThrowsError(try Storage.requireWriteFormats(f.candidate, sourceSchema: schema, operation: .retainPrepared)) {
                     XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition)
                 }
@@ -197,7 +197,7 @@ final class MachineUpdateRetainedSetupPromotionWritePreparationTests: XCTestCase
             XCTAssertThrowsError(try Catalog.capture(db).requireRetention(from: before))
             try exec(db, "ROLLBACK")
         }
-        for schema in [Int64(0), 25, 29] {
+        for schema in [Int64(0), 25, 30] {
             try database(schema: schema) { db in
                 try exec(db, "BEGIN")
                 XCTAssertThrowsError(try Catalog.capture(db)) {

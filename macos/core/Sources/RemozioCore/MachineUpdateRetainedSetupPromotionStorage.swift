@@ -23,10 +23,24 @@ enum MachineUpdateRetainedSetupPromotionStorage {
             }
         }
     }
-    /// Checks prospective producer declarations only. It grants no writer or migration authority.
-    static func requireProposalFormats(_ candidate: SignedReleaseEvidence) throws {
+    static func requireProposalFormats(_ candidate: SignedReleaseEvidence, sourceSchema: Int64 = 27) throws {
         try requireReaderFormats(candidate)
         try RuntimeRetainedSetupCompletionBinding.requireCompletedHostFormats(candidate)
+        if sourceSchema == RuntimeMaintenanceWindowStorage.schemaVersion {
+            try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate, schema: sourceSchema)
+            for role in [AuthorityCodeRole.authority, .setupController] {
+                let version = UInt64(sourceSchema)
+                guard let component = candidate.manifest.components.first(where: { $0.role == role }),
+                      let installation = component.formats.first(where: { $0.name == "authority.installation-preparation" }),
+                      installation.readers.contains(version),
+                      installation.writers.contains(version) == (role == .setupController),
+                      installation.migrations[version] == nil,
+                      let promotion = component.formats.first(where: { $0.name == MachineUpdateRetainedSetupPromotionIntentRecord.formatName }),
+                      promotion.writers == (role == .setupController ? [MachineUpdateRetainedSetupPromotionIntentRecord.currentFormatVersion] : []),
+                      promotion.migrations.isEmpty else { throw PreparationStoreError.incompatibleStore }
+            }
+            return
+        }
         for role in [AuthorityCodeRole.authority, .setupController] {
             guard let component = candidate.manifest.components.first(where: { $0.role == role }),
                   let installation = component.formats.first(where: { $0.name == "authority.installation-preparation" }),
@@ -50,10 +64,10 @@ enum MachineUpdateRetainedSetupPromotionStorage {
     /// Checks the full producer contract before the future writer starts a transaction.
     static func requireWriteFormats(_ candidate: SignedReleaseEvidence, sourceSchema: Int64,
         operation: WriteOperation) throws {
-        try requireProposalFormats(candidate)
+        try requireProposalFormats(candidate, sourceSchema: sourceSchema)
         switch (sourceSchema, operation) {
         case (26, .retainPrepared): try requireMigrationFormats(candidate)
-        case (27, _), (28, _): break
+        case (27, _), (28, _), (RuntimeMaintenanceWindowStorage.schemaVersion, _): break
         default: throw PreparationStoreError.invalidTransition
         }
     }
