@@ -1,0 +1,193 @@
+import Darwin
+import Foundation
+
+/// The driver owns one connection. This file does not start or register the installed endpoints.
+final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealthConnection, Sendable {
+    private typealias Pin = MachineUpdateRetainedSetupHealthPin
+    private typealias Peer = MachineUpdateRetainedSetupHealthPeer
+    private enum Result: Sendable { case peer(Peer), reply(Data) }
+
+    private let pin: Pin
+    private let wire: any MachineUpdateConsumerHealthDriver
+    private let operation: Operation
+    private let inspect: @Sendable (ContinuousClock.Instant) throws -> Peer
+
+    init(serviceName: String, pin: MachineUpdateRetainedSetupHealthPin) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        let paths = try RuntimePreparationPaths(accountID: pin.requirement.binding.accountID)
+        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+              serviceName.hasPrefix(paths.namespace + ".") else { throw MachineUpdateRoleChallengeError.changedScope }
+        let connection = NSXPCConnection(machServiceName: serviceName, options: .privileged)
+        let policy = pin.policy
+        policy.configure(connection)
+        let wire = NativeMachineUpdateConsumerHealthDriver(connection: connection,
+            inspectPeer: { try policy.verifyCredentials(connection) })
+        let observation = NativeObservation(connection: connection, pin: pin)
+        self.pin = pin
+        self.wire = wire
+        operation = Operation(wire: wire)
+        inspect = { try observation.inspect(until: $0) }
+    }
+
+    private final class NativeObservation: @unchecked Sendable {
+        private let connection: NSXPCConnection
+        private let pin: Pin
+        private let connectionID = UUID()
+
+        init(connection: NSXPCConnection, pin: Pin) {
+            self.connection = connection
+            self.pin = pin
+        }
+
+        func inspect(until deadline: ContinuousClock.Instant) throws -> Peer {
+            let credentials = try pin.policy.verifyCredentials(connection)
+            let target = "system/" + pin.declaration.label
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let milliseconds = min(5, max(0, remaining.seconds)) * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+            guard milliseconds >= 10 else { throw MachineUpdateConsumerHealthChannelError.timedOut }
+            let loaded = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", target],
+                timeoutMilliseconds: UInt64(min(milliseconds, 5_000)))
+            guard case .matching(let pid?) = try RuntimeJobStopSession.classify(loaded, job: pin.job),
+                  pid == credentials.processID else { throw XPCPeerPolicyError.wrongPeer }
+            let witness = try RuntimeJobProcessObservation.open(job: pin.job, code: pin.requirement.code, processID: pid)
+            let process = try witness.retainedSetupIdentity()
+            guard try pin.policy.verifyCredentials(connection) == credentials,
+                  try !witness.hasExited(), ContinuousClock.now < deadline else { throw XPCPeerPolicyError.wrongPeer }
+            return Peer(connectionID: connectionID, process: process, declaration: pin.declaration,
+                executablePath: pin.executablePath, code: pin.requirement.code)
+        }
+    }
+
+    /// An owned connection exercises the wire and deadline. It cannot establish native job or code identity.
+    init(pin: MachineUpdateRetainedSetupHealthPin, wire: any MachineUpdateConsumerHealthDriver,
+        inspect: @escaping @Sendable (ContinuousClock.Instant) throws -> MachineUpdateRetainedSetupHealthPeer) {
+        self.pin = pin
+        self.wire = wire
+        self.inspect = inspect
+        operation = Operation(wire: wire)
+    }
+
+    func authenticate(_ expected: MachineUpdateRetainedSetupHealthPin,
+        until deadline: ContinuousClock.Instant) async throws -> MachineUpdateRetainedSetupHealthPeer {
+        guard expected.requirement == pin.requirement, expected.declaration == pin.declaration,
+              expected.executablePath == pin.executablePath else { throw XPCPeerPolicyError.wrongPeer }
+        let greeting = try pin.requirement.encoded
+        let inspect = inspect, wire = wire
+        let result = try await operation.perform(.hello, deadline: deadline) { reply in
+            guard case .greeting(1, let bytes) = reply, bytes == greeting else {
+                throw MachineUpdateConsumerHealthChannelError.invalidReply
+            }
+            try wire.requirePeer()
+            let peer = try inspect(deadline)
+            try wire.requirePeer()
+            return .peer(peer)
+        }
+        guard case .peer(let peer) = result else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
+        return peer
+    }
+
+    func exchange(_ request: Data, until deadline: ContinuousClock.Instant) async throws -> Data {
+        let wire = wire
+        try wire.requirePeer()
+        let result = try await operation.perform(.check(request), deadline: deadline) { reply in
+            try wire.requirePeer()
+            guard case .response(let bytes?) = reply else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
+            return .reply(bytes)
+        }
+        guard case .reply(let bytes) = result else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
+        return bytes
+    }
+
+    func close() {
+        wire.close()
+        let operation = operation
+        Task { await operation.close() }
+    }
+
+    deinit { close() }
+
+    private actor Operation {
+        private struct Pending {
+            let id: UUID
+            let deadline: ContinuousClock.Instant
+            let continuation: CheckedContinuation<Result, any Error>
+            let timer: Task<Void, Never>
+        }
+
+        private let wire: any MachineUpdateConsumerHealthDriver
+        private var started = false
+        private var closed = false
+        private var pending: Pending?
+
+        init(wire: any MachineUpdateConsumerHealthDriver) { self.wire = wire }
+
+        func perform(_ call: MachineUpdateConsumerHealthCall, deadline: ContinuousClock.Instant,
+            accept: @escaping @Sendable (MachineUpdateConsumerHealthReply) throws -> Result) async throws -> Result {
+            guard !closed else { throw MachineUpdateConsumerHealthChannelError.closed }
+            guard pending == nil else { throw MachineUpdateConsumerHealthChannelError.busy }
+            let id = UUID()
+            let wire = wire
+            let result: Result
+            do {
+                result = try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else { throw MachineUpdateConsumerHealthChannelError.timedOut }
+                    return try await withCheckedThrowingContinuation { continuation in
+                        let timer = Task { [weak self] in
+                            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                            await self?.expire(id)
+                        }
+                        pending = Pending(id: id, deadline: deadline, continuation: continuation, timer: timer)
+                        if !started {
+                            started = true
+                            wire.start { [weak self] in Task { await self?.close() } }
+                        }
+                        wire.invoke(call) { [weak self] reply in
+                            Task.detached { [weak self] in
+                                let result = Swift.Result { try accept(reply) }
+                                await self?.complete(id, result)
+                            }
+                        }
+                    }
+                } onCancel: { [weak self] in
+                    wire.close()
+                    Task { await self?.close(CancellationError()) }
+                }
+            } catch {
+                try Task.checkCancellation()
+                throw error
+            }
+            try Task.checkCancellation()
+            guard !closed else { throw MachineUpdateConsumerHealthChannelError.closed }
+            return result
+        }
+
+        private func expire(_ id: UUID) {
+            guard pending?.id == id else { return }
+            close(MachineUpdateConsumerHealthChannelError.timedOut)
+        }
+
+        private func complete(_ id: UUID, _ result: Swift.Result<Result, any Error>) {
+            guard let pending, pending.id == id, !closed else { return }
+            guard ContinuousClock.now < pending.deadline else { expire(id); return }
+            switch result {
+            case .success(let answer):
+                self.pending = nil
+                pending.timer.cancel()
+                pending.continuation.resume(returning: answer)
+            case .failure(let error):
+                close(error)
+            }
+        }
+
+        func close(_ error: any Error = MachineUpdateConsumerHealthChannelError.closed) {
+            guard !closed else { return }
+            closed = true
+            let pending = pending
+            self.pending = nil
+            pending?.timer.cancel()
+            wire.close()
+            pending?.continuation.resume(throwing: error)
+        }
+    }
+}

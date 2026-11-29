@@ -2,7 +2,7 @@ import Foundation
 import RemozioProtocol
 
 /// A fixed per-account system job. Its unsigned plist derives authority from protected setup state and signed code.
-struct InstalledAccountJobManifest {
+struct InstalledAccountJobManifest: Sendable {
     static let directory = "/Library/LaunchDaemons"
     let declaration: InstallationService
     let bundlePath: String

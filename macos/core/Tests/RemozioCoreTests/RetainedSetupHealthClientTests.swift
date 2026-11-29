@@ -29,7 +29,7 @@ final class RetainedSetupHealthClientTests: XCTestCase {
             self.respond = respond
         }
 
-        func authenticate(_ pin: Pin) async throws -> Peer {
+        func authenticate(_ pin: Pin, until deadline: ContinuousClock.Instant) async throws -> Peer {
             lock.withLock { authentications += 1; return authentications == 1 ? first : next }
         }
         func exchange(_ request: Data, until deadline: ContinuousClock.Instant) async throws -> Data {
@@ -50,13 +50,17 @@ final class RetainedSetupHealthClientTests: XCTestCase {
         let transcript: RetainedSetupHealthTranscriptTests.Fixture
         let pin: Pin
         let peer: Peer
+        let key: P256.Signing.PrivateKey
 
-        init() throws {
+        init(role: AuthorityCodeRole = .authority) throws {
             transcript = try .init()
-            let scope = try transcript.scope(.authority, version: 1)
+            let scope = try transcript.scope(role, version: 1)
+            key = role == .authority ? transcript.rootKey : transcript.transportKey
             let requirement = try Evidence.Requirement.decode(transcript.encode(scope))
             let job = try InstalledAccountJobManifest(accountID: requirement.binding.accountID,
-                role: .authority, executionUID: 0, userName: "root", bundlePath: "/Applications/Remozio.app")
+                role: role, executionUID: requirement.executionUID,
+                userName: role == .authority ? "root" : ServiceAccountClaim.recordName(accountID: requirement.binding.accountID, role: .transport),
+                bundlePath: "/Applications/Remozio.app")
             pin = try .init(requirement: requirement, job: job)
             let token = audit_token_t(val: (0, 0, 0, 0, 0, 80, 0, 9))
             let process = try XCTUnwrap(RetainedSetupProcessIdentity(auditedPeer: token, bootSessionID: UUID()))
@@ -65,7 +69,7 @@ final class RetainedSetupHealthClientTests: XCTestCase {
         }
 
         func sign(_ request: Data, key: P256.Signing.PrivateKey? = nil) throws -> Data {
-            let signature = try (key ?? transcript.rootKey)
+            let signature = try (key ?? self.key)
                 .signature(for: Data("Remozio/RetainedSetupHealthReply/v1\0".utf8) + request).rawRepresentation
             return try transcript.encode([0: .unsigned(1), 1: .text("retained-setup-health-reply"),
                 2: .bytes(request), 3: .bytes(signature)])
@@ -74,6 +78,173 @@ final class RetainedSetupHealthClientTests: XCTestCase {
         func client(_ connection: Connection, clock: Clock = .init()) -> Client {
             .init(pin: pin, connection: connection, requireReadScope: {}, now: { clock.now() })
         }
+    }
+
+    private final class EndpointWire: MachineUpdateConsumerHealthDriver, @unchecked Sendable {
+        private let endpoint: RetainedSetupHealthXPCEndpoint
+        private let stall: Int?
+        private let onStall: () -> Void
+        private let lock = NSLock()
+        private var hellos = 0
+        private var checks = 0
+        private var closed = false
+        var requests: Int { lock.withLock { checks } }
+        var isClosed: Bool { lock.withLock { closed } }
+
+        init(endpoint: RetainedSetupHealthXPCEndpoint, stall: Int? = nil, onStall: @escaping () -> Void = {}) {
+            self.endpoint = endpoint
+            self.stall = stall
+            self.onStall = onStall
+        }
+        func start(closed: @escaping @Sendable () -> Void) {}
+        func invoke(_ call: MachineUpdateConsumerHealthCall,
+            reply: @escaping @Sendable (MachineUpdateConsumerHealthReply) -> Void) {
+            switch call {
+            case .hello:
+                let index = lock.withLock { hellos += 1; return hellos }
+                guard index != stall else { onStall(); return }
+                endpoint.healthHello { version, bytes in reply(.greeting(version, bytes)) }
+            case .check(let bytes):
+                lock.withLock { checks += 1 }
+                endpoint.checkUpdateHealth(bytes) { reply(.response($0)) }
+            }
+        }
+        func requirePeer() throws {
+            guard !isClosed else { throw XPCPeerPolicyError.wrongPeer }
+        }
+        func close() {
+            lock.withLock { closed = true }
+            endpoint.close()
+        }
+    }
+
+    private func wire(_ fixture: Fixture, stall: Int? = nil, onStall: @escaping () -> Void = {},
+        verifyCaller: @escaping () throws -> Void = {},
+        signed: @escaping () -> Void = {}) -> EndpointWire {
+        let endpoint = RetainedSetupHealthXPCEndpoint(pin: fixture.pin, verifyInvocation: verifyCaller, validateScope: {},
+            answer: { request in
+                signed()
+                return try Evidence.answerActivation(request, expected: fixture.pin.requirement, sign: {
+                    try fixture.key.signature(for: $0).rawRepresentation
+                })
+            })
+        return EndpointWire(endpoint: endpoint, stall: stall, onStall: onStall)
+    }
+
+    func testNativeDriverCompletesAuthorityEndpointExchange() async throws {
+        let f = try Fixture()
+        let wire = wire(f)
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        try await Client(pin: f.pin, connection: driver, requireReadScope: {}).check()
+        XCTAssertEqual(wire.requests, 1)
+        XCTAssertTrue(wire.isClosed)
+    }
+
+    func testNativeDriverCompletesTransportEndpointExchange() async throws {
+        let f = try Fixture(role: .transport)
+        let wire = wire(f)
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        try await Client(pin: f.pin, connection: driver, requireReadScope: {}).check()
+        XCTAssertEqual(wire.requests, 1)
+        XCTAssertTrue(wire.isClosed)
+    }
+
+    func testNativeDriverBoundsFirstAuthentication() async throws {
+        try await requireStalledAuthenticationFails(index: 1, requests: 0)
+    }
+
+    func testNativeDriverBoundsSecondAuthentication() async throws {
+        try await requireStalledAuthenticationFails(index: 2, requests: 1)
+    }
+
+    private func requireStalledAuthenticationFails(index: Int, requests: Int) async throws {
+        let f = try Fixture()
+        let wire = wire(f, stall: index)
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        let clock = ContinuousClock()
+        let start = clock.now
+        let clientTime = start.advanced(by: .seconds(-4))
+        let client = Client(pin: f.pin, connection: driver, requireReadScope: {}, now: { clientTime })
+        let result = await refusal(client)
+        XCTAssertEqual(result as? MachineUpdateConsumerHealthChannelError, .timedOut)
+        XCTAssertEqual(wire.requests, requests)
+        XCTAssertTrue(wire.isClosed)
+        XCTAssertLessThan(start.duration(to: clock.now), .seconds(3))
+    }
+
+    func testOwnedEndpointRefusesDifferentInventoryBeforeSigner() async throws {
+        let f = try Fixture()
+        var scope = try f.transcript.scope(.authority, version: 1)
+        scope[4] = .bytes(Data(repeating: 42, count: 32))
+        try await requireEndpointRefusal(f, scope: scope)
+    }
+
+    func testOwnedEndpointRefusesDifferentBindingBeforeSigner() async throws {
+        let f = try Fixture()
+        var scope = try f.transcript.scope(.authority, version: 1)
+        guard case .bytes(let original) = scope[2] else { return XCTFail("Missing binding fixture") }
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        fields["sourceAccountDigest"] = Data(repeating: 42, count: 32).base64EncodedString()
+        scope[2] = .bytes(try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes]))
+        try await requireEndpointRefusal(f, scope: scope)
+    }
+
+    func testOwnedEndpointRefusesCompletionBeforeSigner() async throws {
+        let f = try Fixture()
+        try await requireEndpointRefusal(f, scope: f.transcript.scope(.authority, version: 2))
+    }
+
+    private func requireEndpointRefusal(_ f: Fixture, scope: [UInt64: CBORValue]) async throws {
+        let signed = OSAllocatedUnfairLock(initialState: false)
+        let wire = wire(f, signed: { signed.withLock { $0 = true } })
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        _ = try await driver.authenticate(f.pin, until: deadline)
+        let request = try f.transcript.encode([0: .unsigned(1), 1: .text("retained-setup-health-challenge"),
+            2: .bytes(Data(repeating: 8, count: 32)), 3: .bytes(try f.transcript.encode(scope))])
+        do {
+            _ = try await driver.exchange(request, until: deadline)
+            XCTFail("Wrong scope was accepted")
+        } catch {
+            XCTAssertEqual(error as? MachineUpdateConsumerHealthChannelError, .invalidReply)
+        }
+        XCTAssertFalse(signed.withLock { $0 })
+        XCTAssertTrue(wire.isClosed)
+    }
+
+    func testOwnedEndpointRejectsUnauthenticatedCaller() async throws {
+        let f = try Fixture()
+        let wire = wire(f, verifyCaller: { throw XPCPeerPolicyError.wrongPeer })
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        let failed = await refusal(Client(pin: f.pin, connection: driver, requireReadScope: {}))
+        XCTAssertEqual(failed as? MachineUpdateConsumerHealthChannelError, .invalidReply)
+        XCTAssertEqual(wire.requests, 0)
+        XCTAssertTrue(wire.isClosed)
+    }
+
+    func testNativeDriverCancelsPendingAuthentication() async throws {
+        let f = try Fixture()
+        let (signals, stalled) = AsyncStream<Void>.makeStream()
+        let wire = wire(f, stall: 1, onStall: { stalled.yield(()); stalled.finish() })
+        let peer = f.peer
+        let driver = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        let client = Client(pin: f.pin, connection: driver, requireReadScope: {})
+        let task = Task { try await client.check() }
+        for await _ in signals { break }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("Cancelled authentication completed")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(wire.requests, 0)
+        XCTAssertTrue(wire.isClosed)
     }
 
     private func refusal(_ client: Client) async -> (any Error)? {
