@@ -960,6 +960,125 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    #if DEBUG
+    /// A fixture lends one attempt to this journal and thread. An acknowledged target can only return a readback.
+    final class OwnedRetainedCompletionFloorPermit {
+        private enum State { case available, attempting, consumed }
+
+        private weak var journal: AuthorityJournal?
+        private let process = getpid(), thread = pthread_self()
+        private let allowsWrite: Bool
+        private var state = State.available
+        fileprivate let expected: MachineUpdateRetainedSetupCompletionSnapshot
+        fileprivate let writing: MachineUpdateRetainedSetupCompletionIntentRecord
+        fileprivate let candidate: SignedReleaseEvidence
+        private let readMarker: () throws -> MachineUpdateRetainedSetupCompletionSnapshot
+
+        fileprivate init(journal: AuthorityJournal, expected: MachineUpdateRetainedSetupCompletionSnapshot,
+            writing: MachineUpdateRetainedSetupCompletionIntentRecord, candidate: SignedReleaseEvidence,
+            allowsWrite: Bool, readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot) {
+            self.journal = journal; self.expected = expected; self.writing = writing
+            self.candidate = candidate; self.allowsWrite = allowsWrite; self.readMarker = readMarker
+        }
+
+        fileprivate func verify(in owner: AuthorityJournal) throws {
+            guard journal === owner, getpid() == process, pthread_equal(pthread_self(), thread) != 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            try readMarker().requireSame(as: expected)
+        }
+
+        fileprivate func beginAttempt() throws {
+            guard allowsWrite, state == .available else { throw JournalLeaseError.invalidated }
+            state = .attempting
+        }
+
+        fileprivate func acceptReadback() { state = .consumed }
+        fileprivate func expire() { journal = nil }
+    }
+
+    /// Owned fixtures supply the session identity and read the exact retained v2 writing snapshot.
+    func withOwnedRetainedCompletionFloorPermit<Value>(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence, allowsWrite: Bool,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        _ body: (OwnedRetainedCompletionFloorPermit) throws -> Value) throws -> Value {
+        try RuntimeMaintenanceOwnedControl.require()
+        guard let writing = expected.intent, writing.phase == .writing,
+              writing.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion,
+              writing.writingIncarnation == sessionIdentity else { throw PreparationStoreError.invalidTransition }
+        try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion, recordVersions: [writing.formatVersion])
+        try writing.requireSnapshot(expected.activation, candidate: candidate)
+        let permit = OwnedRetainedCompletionFloorPermit(journal: self, expected: expected, writing: writing,
+            candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker)
+        defer { permit.expire() }
+        try permit.verify(in: self)
+        return try body(permit)
+    }
+
+    /// Advances only the exact startup pair. The persisted pair also supplies the receipt after a lost response.
+    func applyRetainedSetupCompletionFloorOwned(_ permit: OwnedRetainedCompletionFloorPermit,
+        verifyFixture: (MachineUpdatePolicyCommitStage) throws -> Void = { _ in }) throws -> MachineUpdatePolicyCommitReceipt {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try lock.withLock {
+            try requireNoRequestOperation()
+            guard updateCompletionOnly, !retainedSetupPolicyOnly, let storage, requests == nil, !requestStartupAttempted,
+                  commandExecutions.isEmpty, !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
+            let writing = permit.writing
+            guard let initial = permit.expected.activation.runtime.setup.account?.initialization, initial.complete,
+                  let policy = writing.startupIntent.committedPolicy,
+                  let checkpoint = writing.startupIntent.committedCheckpoint else { throw AuthorityInitializationError.invalidBoundary }
+            try storage.journal.requireInitializationPath(initial.journalPath)
+            try storage.continuity.requireInitializationScope(path: initial.continuityPath,
+                mac: initial.macID, account: initial.accountID)
+            let source = try MachineUpdatePolicyBoundary(macID: initial.macID, accountID: initial.accountID,
+                policy: policy.snapshot(), checkpoint: ContinuityCheckpoint.decode(checkpoint))
+            try writing.requireSource(source)
+            let target = try writing.completionPlan(candidate: permit.candidate).completionPolicy
+
+            updatePolicyOperationActive = true
+            defer { updatePolicyOperationActive = false }
+            func verify(_ stage: MachineUpdatePolicyCommitStage) throws {
+                try permit.verify(in: self)
+                try verifyFixture(stage)
+                try permit.verify(in: self)
+            }
+
+            try permit.verify(in: self)
+            let before = try validatedMachineUpdatePolicyBoundary(storage)
+            if case .sourceUnchanged = try writing.reconciling(before) {
+                guard before == source else { throw PreparationStoreError.staleRevision }
+                try permit.beginAttempt()
+                let expected = try ContinuityState(committed: source.checkpoint, pending: nil, recoveryRequired: false)
+                try verify(.beforeCommit)
+                guard try storage.continuity.read() == expected else { throw JournalDatabaseError.unavailable }
+                let writer = CheckpointedJournal(journal: storage.journal, continuity: storage.continuity)
+                _ = try writer.write(epoch: source.checkpoint.journalEpoch, recoverRejectedBody: true) { transaction in
+                    guard try transaction.codePolicy() == source.policy,
+                          try storage.continuity.read() == expected else { throw AuthorityCodePolicyError.staleRevision }
+                    try verify(.inTransaction)
+                    let updated = try transaction.installCodePolicy(target, expectedRevision: source.policy.revision)
+                    try verify(.afterMutation)
+                    return updated
+                }
+            }
+
+            let current = try validatedMachineUpdatePolicyBoundary(storage)
+            try verify(.afterCommit)
+            guard try validatedMachineUpdatePolicyBoundary(storage) == current,
+                  case .recorded(let proposal) = try writing.reconciling(current) else {
+                throw PreparationStoreError.staleRevision
+            }
+            try proposal.requireRecorded(current)
+            let receipt = MachineUpdatePolicyCommitReceipt(source: source, policy: current.policy, checkpoint: current.checkpoint)
+            _ = try writing.recording(receipt)
+            try permit.verify(in: self)
+            permit.acceptReadback()
+            return receipt
+        }
+    }
+    #endif
+
     /// Retained facts from the running Authority. This value grants no write or publication authority.
     struct MachineUpdatePolicyBoundary: Equatable, Sendable {
         let macID: Data
