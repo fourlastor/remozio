@@ -6883,6 +6883,223 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
     #endif
 
+    #if DEBUG
+    private struct OwnedCompletionFloorFixture {
+        let selection: RetainedSelectionFixture
+        let expected: MachineUpdateRetainedSetupCompletionSnapshot
+        let writing: MachineUpdateRetainedSetupCompletionIntentRecord
+        let identity: RetainedSetupProcessIdentity
+        let source: AuthorityJournal.MachineUpdatePolicyBoundary
+        var candidate: SignedReleaseEvidence { selection.fixture.candidate }
+
+        func readMarker() throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+            try selection.fixture.files.reopen()
+            let reader = selection.fixture.machine
+            defer { try? reader.close() }
+            return try reader.retainedSetupCompletionSnapshot(owner: selection.owner, candidate: candidate)
+        }
+
+        func withJournal<Value>(_ body: (AuthorityJournal) throws -> Value) throws -> Value {
+            let journal = try selection.fixture.openPolicyPair(readOnly: false, accountID: writing.binding.accountID)
+            defer { try? journal.close() }
+            return try body(journal)
+        }
+
+        func readPair() throws -> AuthorityJournal.MachineUpdatePolicyBoundary {
+            let journal = try selection.fixture.openPolicyPair(readOnly: true, accountID: writing.binding.accountID)
+            defer { try? journal.close() }
+            return try journal.captureRetainedSetupPolicyBoundary(expected: selection.initialization)
+        }
+
+        func withPermit<Value>(_ journal: AuthorityJournal, allowsWrite: Bool = true,
+            _ body: (AuthorityJournal.OwnedRetainedCompletionFloorPermit) throws -> Value) throws -> Value {
+            try journal.withOwnedRetainedCompletionFloorPermit(expected: expected, sessionIdentity: identity,
+                candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker, body)
+        }
+
+        func installFixturePolicy(_ policy: AuthorityCodePolicy) throws {
+            let before = try readPair()
+            let storage = try selection.fixture.policyStorage(readOnly: false, accountID: writing.binding.accountID)
+            defer { try? storage.close() }
+            let pair = CheckpointedJournal(journal: storage.journal, continuity: storage.continuity)
+            _ = try pair.write(epoch: before.checkpoint.journalEpoch) {
+                try $0.installCodePolicy(policy, expectedRevision: before.policy.revision)
+            }
+        }
+    }
+
+    private func withOwnedCompletionFloorFixture(_ body: (OwnedCompletionFloorFixture) throws -> Void) throws {
+        try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { f, writing in
+            let before = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: f.fixture.candidate)
+            let source = try f.boundary()
+            let identity = try XCTUnwrap(writing.writingIncarnation)
+            try f.journal.close()
+            try f.fixture.machine.close()
+            try body(.init(selection: f, expected: before, writing: writing, identity: identity, source: source))
+        }
+    }
+
+    func testRetainedCompletionFloorCommitsOnlyTheExactForwardTarget() throws {
+        try withOwnedCompletionFloorFixture { f in
+            let target = try f.writing.completionPlan(candidate: f.candidate).completionPolicy
+            XCTAssertNotEqual(target, f.source.policy.policy)
+            var stages: [AuthorityJournal.MachineUpdatePolicyCommitStage] = []
+            let receipt = try f.withJournal { journal in
+                try f.withPermit(journal) { permit in
+                    try journal.applyRetainedSetupCompletionFloorOwned(permit) { stage in
+                        stages.append(stage)
+                        XCTAssertThrowsError(try journal.read { try $0.codePolicy() }) {
+                            XCTAssertEqual($0 as? JournalDatabaseError, .transactionActive)
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(stages, [.beforeCommit, .inTransaction, .afterMutation, .afterCommit])
+            let after = try f.readPair()
+            XCTAssertEqual(receipt.source, f.source)
+            XCTAssertEqual(receipt.policy, after.policy)
+            XCTAssertEqual(receipt.checkpoint, after.checkpoint)
+            XCTAssertEqual(after.policy.policy, target)
+            XCTAssertEqual(after.checkpoint.generation, f.source.checkpoint.generation + 1)
+            XCTAssertEqual(after.checkpoint.currentAuthorityGeneration, f.source.checkpoint.currentAuthorityGeneration + 1)
+            try f.readMarker().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionFloorReadsTheAlreadyCommittedTargetWithoutAWrite() throws {
+        try withOwnedCompletionFloorFixture { f in
+            try f.installFixturePolicy(f.writing.completionPlan(candidate: f.candidate).completionPolicy)
+            let committed = try f.readPair()
+            try f.withJournal { journal in
+                try f.withPermit(journal) { permit in
+                    var stages: [AuthorityJournal.MachineUpdatePolicyCommitStage] = []
+                    let receipt = try journal.applyRetainedSetupCompletionFloorOwned(permit) { stages.append($0) }
+                    XCTAssertEqual(stages, [.afterCommit])
+                    XCTAssertEqual(receipt.source, f.source)
+                    XCTAssertEqual(receipt.policy, committed.policy)
+                    XCTAssertEqual(receipt.checkpoint, committed.checkpoint)
+                    XCTAssertEqual(try journal.applyRetainedSetupCompletionFloorOwned(permit), receipt)
+                }
+            }
+            XCTAssertEqual(try f.readPair(), committed)
+        }
+    }
+
+    func testRetainedCompletionFloorRefusesADifferentOrLaterTarget() throws {
+        for later in [false, true] {
+            try withOwnedCompletionFloorFixture { f in
+                let target = try f.writing.completionPlan(candidate: f.candidate).completionPolicy
+                if later { try f.installFixturePolicy(target) }
+                let source = later ? target : f.source.policy.policy
+                let changed = try source.retainingFormat(with: source.entries.map { entry in
+                    guard entry.role == .authority else { return entry }
+                    return try AuthorityCodeEntry(role: entry.role, teamID: entry.teamID, identifier: entry.identifier,
+                        installedGeneration: entry.installedGeneration + 1, minimumGeneration: entry.installedGeneration + 1,
+                        codeDirectoryHash: entry.codeDirectoryHash, active: entry.active)
+                })
+                try f.installFixturePolicy(changed)
+                let outside = try f.readPair()
+                try f.withJournal { journal in
+                    try f.withPermit(journal) { permit in
+                        XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit) { _ in
+                            XCTFail("The foreign pair reached the writer or the readback")
+                        }) { XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord) }
+                    }
+                }
+                XCTAssertEqual(try f.readPair(), outside)
+            }
+        }
+    }
+
+    func testRetainedCompletionFloorRecoversAfterCommitBeforeAcknowledgingThePermit() throws {
+        try withOwnedCompletionFloorFixture { f in
+            try f.withJournal { journal in
+                try f.withPermit(journal) { permit in
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit) { stage in
+                        if stage == .afterCommit { throw ReplacementFixtureError.injected }
+                    }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                }
+            }
+            let committed = try f.readPair()
+            XCTAssertEqual(committed.checkpoint.generation, f.source.checkpoint.generation + 1)
+            try f.withJournal { restarted in
+                try f.withPermit(restarted, allowsWrite: false) { permit in
+                    var stages: [AuthorityJournal.MachineUpdatePolicyCommitStage] = []
+                    let receipt = try restarted.applyRetainedSetupCompletionFloorOwned(permit) { stages.append($0) }
+                    XCTAssertEqual(stages, [.afterCommit])
+                    XCTAssertEqual(receipt.source, f.source)
+                    XCTAssertEqual(receipt.policy, committed.policy)
+                    XCTAssertEqual(receipt.checkpoint, committed.checkpoint)
+                }
+            }
+            XCTAssertEqual(try f.readPair(), committed)
+            try f.readMarker().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionFloorRollsBackAndCannotRetryTheSameAttempt() throws {
+        try withOwnedCompletionFloorFixture { f in
+            try f.withJournal { journal in
+                try f.withPermit(journal) { permit in
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit) { stage in
+                        if stage == .afterMutation { throw ReplacementFixtureError.injected }
+                    }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit)) {
+                        XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+                    }
+                }
+                try f.withPermit(journal, allowsWrite: false) { permit in
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit)) {
+                        XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+                    }
+                }
+            }
+            XCTAssertEqual(try f.readPair(), f.source)
+        }
+    }
+
+    func testRetainedCompletionFloorRejectsTheWrongIncarnationAndAnExpiredPermit() throws {
+        try withOwnedCompletionFloorFixture { f in
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(f.identity)) as? [String: Any])
+            fields["processVersion"] = f.identity.processVersion + 1
+            let other = try JSONDecoder().decode(RetainedSetupProcessIdentity.self, from: JSONSerialization.data(withJSONObject: fields))
+            try f.withJournal { journal in
+                XCTAssertThrowsError(try journal.withOwnedRetainedCompletionFloorPermit(expected: f.expected,
+                    sessionIdentity: other, candidate: f.candidate, allowsWrite: true, readMarker: f.readMarker) { _ in
+                        XCTFail("A foreign incarnation earned a permit")
+                    }) { XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition) }
+                let expired = try f.withPermit(journal) { $0 }
+                XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(expired)) {
+                    XCTAssertEqual($0 as? JournalLeaseError, .invalidated)
+                }
+            }
+            XCTAssertEqual(try f.readPair(), f.source)
+        }
+    }
+
+    func testRetainedCompletionFloorRejectsAMarkerChangedAfterIssuingThePermit() throws {
+        try withOwnedCompletionFloorFixture { f in
+            try f.withJournal { journal in
+                try f.withPermit(journal) { permit in
+                    var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: f.writing.encoded) as? [String: Any])
+                    let revision = UUID()
+                    fields["revision"] = revision.uuidString
+                    let payload = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+                    _ = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(payload)
+                    func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+                    let id = revision.uuidString.replacingOccurrences(of: "-", with: "")
+                    let account = hex(f.writing.binding.accountID)
+                    try f.selection.fixture.files.sql("UPDATE retained_setup_completion_intents_v1 SET revision=X'\(id)',record=X'\(hex(payload))' WHERE account=X'\(account)'")
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit)) {
+                        XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+                    }
+                }
+            }
+            XCTAssertEqual(try f.readPair(), f.source)
+        }
+    }
+    #endif
+
     func testRetainedCompletionV2ReadsActualSchema29WithoutMutation() throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { f, expected in
             let machine = f.fixture.machine, candidate = f.fixture.candidate
