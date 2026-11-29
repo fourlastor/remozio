@@ -56,6 +56,15 @@ struct MachineUpdateRetainedSetupCompletionSnapshot {
         try requireUnchangedActivation(from: before, allowMigration: false)
     }
 
+    func requireRearm(from before: Self) throws {
+        guard let next = intent, let previous = before.intent,
+              activation.runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try next.requireRearm(from: previous)
+        try requireUnchangedActivation(from: before, allowMigration: false)
+    }
+
     /// Checks the isolated promotion migration. The caller must protect every completion row and all other machine records.
     func requirePromotionMetadataChange(from before: Self) throws {
         guard intent == before.intent, intent?.phase == .recorded,

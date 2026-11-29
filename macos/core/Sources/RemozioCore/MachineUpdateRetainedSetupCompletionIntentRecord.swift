@@ -154,6 +154,27 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
         }
     }
 
+    /// Produces the new record value. Only the separate recovery writer can retain it.
+    func rearming(from source: AuthorityJournal.MachineUpdatePolicyBoundary) throws -> Self {
+        guard phase == .writing, formatVersion == Self.incarnationFormatVersion else {
+            throw PreparationStoreError.invalidTransition
+        }
+        guard case .sourceUnchanged = try reconciling(source) else { throw PreparationStoreError.staleRevision }
+        return try .init(formatVersion: formatVersion, id: id, revision: UUID(), startupIntent: startupIntent, binding: binding,
+            activationPlanDigest: activationPlanDigest, inventoryDigest: inventoryDigest, phase: .prepared,
+            committedPolicy: nil, committedCheckpoint: nil)
+    }
+
+    func requireRearm(from previous: Self) throws {
+        try validate(); try previous.validate()
+        guard formatVersion == Self.incarnationFormatVersion, previous.formatVersion == formatVersion,
+              previous.phase == .writing, phase == .prepared, id == previous.id, revision != previous.revision,
+              startupIntent == previous.startupIntent, binding == previous.binding,
+              activationPlanDigest == previous.activationPlanDigest, inventoryDigest == previous.inventoryDigest else {
+            throw PreparationStoreError.invalidTransition
+        }
+    }
+
     func requireTransition(from previous: Self) throws {
         try validate(); try previous.validate()
         guard id == previous.id, revision != previous.revision, formatVersion == previous.formatVersion,

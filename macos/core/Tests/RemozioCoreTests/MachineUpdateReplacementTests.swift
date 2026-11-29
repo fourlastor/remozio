@@ -6690,10 +6690,10 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     private func withRetainedCompletionV2Store(readers: Set<AuthorityCodeRole>, insertWriting: Bool = true,
-        releasingRestartAdmission: Bool = false,
+        releasingRestartAdmission: Bool = false, writers: Set<AuthorityCodeRole> = [],
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Void) throws {
         try withRetainedActivationCaptureFixture(releasingRestartAdmission: releasingRestartAdmission,
-            completionIncarnationReaders: readers) { f in
+            completionIncarnationReaders: readers, completionIncarnationWriters: writers) { f in
             let candidate = f.fixture.candidate
             let selected = try f.capture()
             let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: f.snapshot,
@@ -6721,11 +6721,11 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     #if DEBUG
-    private func withRetainedCompletionCASFixture(
+    private func withRetainedCompletionCASFixture(writers: Set<AuthorityCodeRole> = [],
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupCompletionSnapshot, MachineUpdateRetainedSetupCompletionIntentRecord,
             MachineUpdateRetainedSetupCompletionIntentRecord, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController], insertWriting: false,
-            releasingRestartAdmission: true) { f, writing in
+            releasingRestartAdmission: true, writers: writers) { f, writing in
             let before = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: f.fixture.candidate)
             let anchor = f.fixture.files.f.f.root.path
             let machineAdmission = before.activation.runtime.setup.source.actual.admission.machine
@@ -7234,6 +7234,248 @@ final class MachineUpdateReplacementTests: XCTestCase {
             }
         }
     }
+
+    private struct RetainedRearmFixture {
+        let source: RetainedSelectionFixture
+        let expected: MachineUpdateRetainedSetupCompletionSnapshot
+        let record: MachineUpdateRetainedSetupCompletionIntentRecord
+        let pair: AuthorityJournal.MachineUpdatePolicyBoundary
+        let directory: ReleaseDestinationLease
+        let admission: UpdateOrdinaryAdmissionLease
+        var candidate: SignedReleaseEvidence { source.fixture.candidate }
+
+        func read() throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+            try source.fixture.machine.retainedSetupCompletionSnapshot(owner: source.owner, candidate: candidate)
+        }
+
+        func rearm(readPair: (() throws -> AuthorityJournal.MachineUpdatePolicyBoundary)? = nil,
+            observeExit: @escaping (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation,
+            verify: (PreparationIntentStore.CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void = { _, _ in })
+            throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+            try source.fixture.machine.rearmRetainedSetupCompletionOwned(expected: expected, candidate: candidate,
+                directory: directory, admission: admission, readPair: readPair ?? { try source.boundary() },
+                observeExit: observeExit, verifyScoped: verify)
+        }
+    }
+
+    private func withRetainedRearmFixture(_ body: (RetainedRearmFixture) throws -> Void) throws {
+        try withRetainedCompletionCASFixture(writers: [.setupController]) { f, before, prepared, writing, directory, admission in
+            let pair = try f.boundary(), machine = f.fixture.machine, candidate = f.fixture.candidate
+            let retained = try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before, boundary: pair,
+                candidate: candidate, directory: directory, admission: admission)
+            let expected = try machine.compareAndSwapRetainedSetupCompletionOwned(writing, expected: retained, boundary: pair,
+                candidate: candidate, directory: directory, admission: admission)
+            try body(.init(source: f, expected: expected, record: writing, pair: pair, directory: directory, admission: admission))
+        }
+    }
+
+    private func requireRearm(_ fixture: RetainedRearmFixture,
+        observation: @escaping (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation) throws {
+        let rearmed = try fixture.rearm(observeExit: observation) { stage, _ in
+            if stage == .inTransaction {
+                XCTAssertThrowsError(try fixture.source.fixture.openPolicyPair(readOnly: false,
+                    accountID: fixture.record.binding.accountID)) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
+            }
+        }
+        try rearmed.requireRearm(from: fixture.expected)
+        try fixture.read().requireSame(as: rearmed)
+        let next = try XCTUnwrap(rearmed.intent)
+        XCTAssertEqual(next.id, fixture.record.id)
+        XCTAssertNotEqual(next.revision, fixture.record.revision)
+        XCTAssertNil(next.writingIncarnation)
+        XCTAssertThrowsError(try next.requireTransition(from: fixture.record))
+        XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: next), .completionHealth)
+    }
+
+    func testRetainedCompletionRearmsAfterTheExactPIDIsReused() throws {
+        try withRetainedRearmFixture { f in
+            let previous = try XCTUnwrap(f.record.writingIncarnation)
+            try requireRearm(f) { retired in
+                XCTAssertEqual(retired, previous)
+                let token = audit_token_t(val: (0, 0, 0, 0, 0, UInt32(retired.processID), 0, retired.processVersion + 1))
+                return retired.observeExit(until: .now.advanced(by: .seconds(5)), readBootSessionID: { retired.bootSessionID },
+                    lookup: { _ in .init(result: KERN_SUCCESS, token: token, missing: false) }, now: { .now })
+            }
+        }
+    }
+
+    func testRetainedCompletionRearmsAfterAConfirmedMissingPID() throws {
+        try withRetainedRearmFixture { f in
+            try requireRearm(f) { retired in
+                XCTAssertEqual(retired, f.record.writingIncarnation)
+                return retired.observeExit(until: .now.advanced(by: .seconds(5)), readBootSessionID: { retired.bootSessionID },
+                    lookup: { _ in .init(result: KERN_FAILURE, token: audit_token_t(), missing: true) }, now: { .now })
+            }
+        }
+    }
+
+    func testRetainedCompletionRearmsAfterAConfirmedEarlierBoot() throws {
+        try withRetainedRearmFixture { f in
+            try requireRearm(f) { retired in
+                return retired.observeExit(until: .now.advanced(by: .seconds(5)), readBootSessionID: { UUID() },
+                    lookup: { _ in XCTFail("A prior boot must not probe the PID"); return .init(result: KERN_FAILURE, token: audit_token_t(), missing: false) },
+                    now: { .now })
+            }
+        }
+    }
+
+    func testRetainedCompletionLiveWriterCannotRearm() throws {
+        try withRetainedRearmFixture { f in
+            XCTAssertThrowsError(try f.rearm(observeExit: { retired in
+                let token = audit_token_t(val: (0, 0, 0, 0, 0, UInt32(retired.processID), 0, retired.processVersion))
+                return retired.observeExit(until: .now.advanced(by: .seconds(5)), readBootSessionID: { retired.bootSessionID },
+                    lookup: { _ in .init(result: KERN_SUCCESS, token: token, missing: false) }, now: { .now })
+            })) { XCTAssertEqual($0 as? RuntimeActivationError, .completionRecoveryRequired) }
+            try f.read().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionUnconfirmedLookupCannotRearm() throws {
+        try withRetainedRearmFixture { f in
+            XCTAssertThrowsError(try f.rearm(observeExit: { retired in
+                retired.observeExit(until: .now.advanced(by: .seconds(5)), readBootSessionID: { retired.bootSessionID },
+                    lookup: { _ in .init(result: KERN_FAILURE, token: audit_token_t(), missing: false) }, now: { .now })
+            })) { XCTAssertEqual($0 as? RuntimeActivationError, .completionRecoveryRequired) }
+            try f.read().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionRearmRefusesWitnessForAnotherWriter() throws {
+        try withRetainedRearmFixture { f in
+            let prior = try XCTUnwrap(f.record.writingIncarnation)
+            let another = try XCTUnwrap(RetainedSetupProcessIdentity(auditedPeer:
+                audit_token_t(val: (0, 0, 0, 0, 0, UInt32(prior.processID), 0, prior.processVersion + 1)), bootSessionID: prior.bootSessionID))
+            XCTAssertThrowsError(try f.rearm(observeExit: { identity in
+                XCTAssertEqual(identity, prior)
+                return identity == another ? .missingPID : .unconfirmed
+            })) { XCTAssertEqual($0 as? RuntimeActivationError, .completionRecoveryRequired) }
+            try f.read().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionTargetSeenAtRearmUsesOnlyTheReceipt() throws {
+        try withRetainedRearmFixture { f in
+            let target = try retainedCompletionBoundary(f.source, record: f.record)
+            var readCount = 0
+            XCTAssertThrowsError(try f.rearm(readPair: {
+                readCount += 1
+                return readCount == 1 ? f.pair : target
+            }, observeExit: { _ in .missingPID })) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+            XCTAssertGreaterThan(readCount, 1)
+            try f.read().requireSame(as: f.expected)
+            let proposal = try retainedCompletionProposal(f.record, boundary: target)
+            let recorded = try f.source.fixture.machine.compareAndSwapRetainedSetupCompletionOwned(proposal,
+                expected: f.expected, boundary: target, candidate: f.candidate, directory: f.directory, admission: f.admission)
+            XCTAssertEqual(recorded.intent, proposal)
+        }
+    }
+
+    func testRetainedCompletionRearmWithMovedSourceDoesNotChangeTheMarker() throws {
+        try withRetainedRearmFixture { f in
+            let changed = try f.pair.checkpoint.successor(authorityDigest: f.pair.checkpoint.authorityDigest,
+                ledgerDigest: Data(repeating: 31, count: 32), journalEpoch: f.pair.checkpoint.journalEpoch,
+                journalHead: f.pair.checkpoint.journalHead + 1)
+            let boundary = AuthorityJournal.MachineUpdatePolicyBoundary(macID: f.pair.macID, accountID: f.pair.accountID,
+                policy: f.pair.policy, checkpoint: changed)
+            XCTAssertThrowsError(try f.rearm(readPair: { boundary }, observeExit: { _ in .missingPID }))
+            try f.read().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionRearmRollsBackAfterMutation() throws {
+        try withRetainedRearmFixture { f in
+            XCTAssertThrowsError(try f.rearm(observeExit: { _ in .missingPID }, verify: { stage, _ in
+                if stage == .afterMutation { throw ReplacementFixtureError.injected }
+            })) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            try f.read().requireSame(as: f.expected)
+        }
+    }
+
+    func testRetainedCompletionRestartChoosesHealthAfterLostRearmAcknowledgement() throws {
+        try withRetainedRearmFixture { f in
+            XCTAssertThrowsError(try f.rearm(observeExit: { _ in .missingPID }, verify: { stage, _ in
+                if stage == .afterCommit { throw ReplacementFixtureError.injected }
+            })) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            try f.source.fixture.files.reopen()
+            let rearmed = try f.read()
+            try rearmed.requireRearm(from: f.expected)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: rearmed.intent), .completionHealth)
+            XCTAssertThrowsError(try f.rearm(observeExit: { _ in .missingPID }))
+            try f.read().requireSame(as: rearmed)
+        }
+    }
+
+    func testRetainedCompletionStaleFloorCannotWriteAfterRearm() throws {
+        try withRetainedRearmFixture { f in
+            try f.source.journal.close()
+            let storage = try f.source.fixture.policyStorage(readOnly: false, accountID: f.record.binding.accountID)
+            let journal = try AuthorityJournal(updateCompletionStorage: storage, validateSelf: { _ in })
+            defer { try? journal.close() }
+            let previous = try XCTUnwrap(f.record.writingIncarnation)
+            try journal.withOwnedRetainedCompletionFloorPermit(expected: f.expected, sessionIdentity: previous,
+                candidate: f.candidate, allowsWrite: true, readMarker: f.read) { permit in
+                    let rearmed = try f.rearm(readPair: { f.pair }, observeExit: { _ in .missingPID })
+                    XCTAssertThrowsError(try journal.applyRetainedSetupCompletionFloorOwned(permit) { _ in
+                        XCTFail("A stale floor reached the transaction")
+                    }) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+                    try f.read().requireSame(as: rearmed)
+                }
+        }
+    }
+
+    private func checkRetainedTransportWitness(reuseOld: Bool) throws {
+        try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            let enrolled = try machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            let registered = try machine.registerRetainedSetupJobsOwned(plan, expected: enrolled, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            let boot = UUID()
+            func witness(_ pid: UInt32) throws -> RetainedSetupProcessIdentity {
+                try XCTUnwrap(.init(auditedPeer: audit_token_t(val: (0, 0, 0, 0, 0, pid, 0, 1)), bootSessionID: boot))
+            }
+            let authority = try witness(201), transport = try witness(202), newTransport = try witness(203)
+            var current = transport
+            var restarts = 0
+            typealias Registration = MachineUpdateRetainedSetupJobRegistration
+            let ops = Registration.Operations(verify: {},
+                read: { try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate) },
+                readPlist: { $0.bytes }, register: { _, _ in XCTFail("Already registered") }, inspect: { _ in .matching },
+                authenticateHealth: { _ in XCTFail("Already registered") }, mark: { _ in throw ReplacementFixtureError.injected },
+                captureProcess: { $0.requirement.role == .authority ? authority : current },
+                kickstart: { job, _, verify in
+                    try verify()
+                    XCTAssertEqual(job.declaration.role, .transport)
+                    restarts += 1
+                    current = newTransport
+                },
+                ordinary: { pin, old, _ in
+                    XCTAssertEqual(pin.requirement.role, .transport)
+                    XCTAssertEqual(old, transport)
+                    return current
+                },
+                observeOrdinary: { pin, old, _ in
+                    if pin.requirement.role == .authority { return authority }
+                    XCTAssertEqual(old, transport)
+                    return reuseOld ? transport : nil
+                })
+            func run() throws -> Registration.Snapshot {
+                try Registration.runOwned(expected: registered, candidate: candidate, operations: ops,
+                    settleCompletion: { expected, _, _ in expected })
+            }
+            if reuseOld {
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? RuntimeActivationError, .changedScope) }
+                XCTAssertEqual(restarts, 0)
+            } else {
+                try run().requireSame(as: registered)
+                XCTAssertEqual(restarts, 1)
+                XCTAssertEqual(current, newTransport)
+            }
+        }
+    }
+
+    func testRetainedCompletionRefusesOldTransportWitness() throws { try checkRetainedTransportWitness(reuseOld: true) }
+    func testRetainedCompletionChecksTransportOwnPredecessorAndNewProcess() throws { try checkRetainedTransportWitness(reuseOld: false) }
 
     func testRetainedRegistrationCommitsPreparedWithTheExactMarker() throws { try checkAtomicRegistration(.none) }
     func testRetainedRegistrationRollsBackBothRowsTogether() throws { try checkAtomicRegistration(.rollback) }
