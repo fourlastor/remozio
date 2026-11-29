@@ -7522,8 +7522,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     /// Exercises the startup read against owned SQLite. No native registration is performed.
-    static func withCorruptRetainedTransportStartupPlan(_ body: (RetainedSetupTransportStartupScope,
-        @escaping () throws -> RetainedSetupTransportStartupMode) throws -> Void) throws {
+    static func withRefusedRetainedTransportStartupPlan(corrupt: Bool, _ body: (RetainedSetupTransportStartupScope,
+        @escaping () throws -> RetainedSetupTransportStartupProjection) throws -> Void) throws {
         let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
             "testRetainedActivationSQLReadsV6AndTheOrdinaryStateReaderStillRejectsIt"))
         try suite.withRetainedActivationWriterFixture { fixture, _, plan, _, _, _ in
@@ -7534,24 +7534,29 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let inventory = try suite.inventoryReaderEnrollment(plan, revision: 81)
             try suite.injectReaderInventory(inventory, files: files)
             let anchor = files.f.f.root.path
-            func readMode() throws -> RetainedSetupTransportStartupMode {
+            func readMode() throws -> RetainedSetupTransportStartupProjection {
                 try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
                     try PreparationIntentStore(lease: InstallationStorageLease(anchor: anchor,
                         relativeDirectory: "machine", owner: getuid()), macID: scope.binding.macID,
                         maximumRecords: 64, initialize: false, opening: .retainedPolicyVerification)
                 }) { machine in
-                    try machine.retainedSetupTransportStartupMode(scope: scope, owner: fixture.owner, candidate: candidate)
+                    try machine.retainedSetupTransportStartupProjection(scope: scope, owner: fixture.owner, candidate: candidate)
                 }
             }
             try suite.injectRetainedActivationRow(fixture, bytes: plan.encoded,
                 materialID: plan.reference.materialID, registered: 1)
             try files.store.close()
             XCTAssertEqual(try readMode(), .ordinary)
-            var corrupt = try plan.encoded
-            corrupt[corrupt.startIndex] = 0
-            try suite.injectRetainedActivationRow(fixture, bytes: corrupt,
-                materialID: plan.reference.materialID, registered: 1)
-            try files.store.close()
+            if corrupt {
+                var record = try plan.encoded
+                record[record.startIndex] = 0
+                try suite.injectRetainedActivationRow(fixture, bytes: record,
+                    materialID: plan.reference.materialID, registered: 1)
+                try files.store.close()
+            } else {
+                let account = plan.accountID.map { String(format: "%02x", $0) }.joined()
+                try files.sql("DELETE FROM runtime_activation_v1 WHERE account=X'\(account)'")
+            }
             try body(scope, readMode)
         }
     }

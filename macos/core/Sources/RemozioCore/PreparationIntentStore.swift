@@ -5201,8 +5201,8 @@ public final class PreparationIntentStore {
     }
 
     /// Observes the exact Transport startup state without a retained writer permit.
-    func retainedSetupTransportStartupMode(scope: RetainedSetupTransportStartupScope, owner: LocalAccountIdentity,
-        candidate: SignedReleaseEvidence) throws -> RetainedSetupTransportStartupMode {
+    func retainedSetupTransportStartupProjection(scope: RetainedSetupTransportStartupScope, owner: LocalAccountIdentity,
+        candidate: SignedReleaseEvidence) throws -> RetainedSetupTransportStartupProjection {
         guard opening == .retainedPolicyVerification else { throw PreparationStoreError.invalidTransition }
         return try transaction(write: false) {
             try identity(macID)
@@ -5215,16 +5215,13 @@ public final class PreparationIntentStore {
                   inventory.services.contains(scope.job.declaration) else { throw GatewayPreparationError.changedScope }
             try inventory.compareRelease(candidate)
             let state = try loadRetainedSetupActivation(accountID: scope.binding.accountID)
-            let mode = try RetainedSetupTransportStartupMode.select(registered: state.plan.map { _ in state.jobsRegistered })
-            if let plan = state.plan {
-                try scope.require(plan)
-                if mode == .activationHealth {
-                    let current = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
-                    try current.state.requireSame(as: state)
-                    try current.requireExactInventoryEnrollment(plan)
-                }
-            }
-            return mode
+            guard let plan = state.plan else { throw RuntimeActivationError.incomplete }
+            try scope.require(plan)
+            if state.jobsRegistered { return .ordinary }
+            let current = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+            try current.state.requireSame(as: state)
+            try current.requireExactInventoryEnrollment(plan)
+            return .activationHealth(try .init(plan: plan, inventory: inventory))
         }
     }
 

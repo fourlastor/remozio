@@ -4,11 +4,6 @@ import RemozioProtocol
 enum RetainedSetupTransportStartupMode: UInt64, Sendable {
     case ordinary = 1
     case activationHealth = 2
-
-    static func select(registered: Bool?) throws -> Self {
-        guard let registered else { throw RuntimeActivationError.incomplete }
-        return registered ? .ordinary : .activationHealth
-    }
 }
 
 /// Both peers derive this scope from their own protected bootstrap. The request never selects a job or key.
@@ -38,14 +33,19 @@ struct RetainedSetupTransportStartupScope: Sendable {
               plan.host.codePolicy.entries.contains(transportCode) else { throw GatewayPreparationError.changedScope }
     }
 
-    func digest(mode: RetainedSetupTransportStartupMode, challenge: Data) throws -> Data {
+    func digest(projection: RetainedSetupTransportStartupProjection, challenge: Data) throws -> Data {
         guard challenge.count == 32 else { throw MachineUpdateRoleChallengeError.invalidMessage }
         let digest = MachineUpdateActivationRecord.digest
-        let bytes = try DeterministicCBOR.encode(.map([0: .text("dev.remozio.retained-setup-transport-startup"),
-            1: .unsigned(1), 2: .bytes(digest(binding.encoded)), 3: .bytes(digest(job.bytes)),
+        var fields: [UInt64: CBORValue] = [0: .text("dev.remozio.retained-setup-transport-startup"),
+            1: .unsigned(2), 2: .bytes(try digest(binding.encoded)), 3: .bytes(digest(job.bytes)),
             4: .bytes(authorityCode.codeDirectoryHash), 5: .bytes(transportCode.codeDirectoryHash),
-            6: .unsigned(mode.rawValue), 7: .bytes(challenge)]),
-            limits: .init(maxBytes: 512, maxDepth: 1, maxItems: 17))
+            6: .unsigned(projection.mode.rawValue), 7: .bytes(challenge)]
+        if case .activationHealth(let digests) = projection {
+            fields[8] = .bytes(digests.activationPlan)
+            fields[9] = .bytes(digests.inventory)
+        }
+        let bytes = try DeterministicCBOR.encode(.map(fields),
+            limits: .init(maxBytes: 512, maxDepth: 1, maxItems: 21))
         return digest(bytes)
     }
 }

@@ -7,7 +7,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
     private var used = false
     private let scope: RetainedSetupTransportStartupScope
     private let authenticate: () throws -> Void
-    private let classify: () throws -> RetainedSetupTransportStartupMode
+    private let classify: () throws -> RetainedSetupTransportStartupProjection
 
     static func native(connection: NSXPCConnection, scope: RetainedSetupTransportStartupScope,
         authorityJob: InstalledAccountJobManifest, candidate: SignedReleaseEvidence,
@@ -16,7 +16,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
         guard authorityJob.declaration.role == .authority, authorityJob.declaration.executionUID == 0,
               authorityJob.declaration.accountID == scope.binding.accountID,
               authorityJob.bundlePath == scope.job.bundlePath,
-              authorityJob.machServices.contains(try MachineUpdateRetainedSetupHealthService.authority(accountID: scope.binding.accountID)),
+              authorityJob.machServices.contains(try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: scope.binding.accountID)),
               candidate.codeDirectoryHashes[.authority] == scope.authorityCode.codeDirectoryHash,
               candidate.codeDirectoryHashes[.transport] == scope.transportCode.codeDirectoryHash else {
             throw XPCPeerPolicyError.wrongPeer
@@ -41,7 +41,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
                 try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: scope.binding.macID,
                     opening: .retainedPolicyVerification)
             }, perform: { machine in
-                try machine.retainedSetupTransportStartupMode(scope: scope, owner: owner, candidate: candidate)
+                try machine.retainedSetupTransportStartupProjection(scope: scope, owner: owner, candidate: candidate)
             })
         })
         try guardScope.observeConnectionLifetime()
@@ -64,7 +64,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
 
     /// Owned fixtures can supply the peer and store controls. They cannot authorize installed startup.
     init(scope: RetainedSetupTransportStartupScope, authenticate: @escaping () throws -> Void,
-        classify: @escaping () throws -> RetainedSetupTransportStartupMode) {
+        classify: @escaping () throws -> RetainedSetupTransportStartupProjection) {
         self.scope = scope
         self.authenticate = authenticate
         self.classify = classify
@@ -80,9 +80,10 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
         do {
             guard challenge.count == 32 else { throw MachineUpdateRoleChallengeError.invalidMessage }
             try authenticate()
-            let mode = try classify()
+            let projection = try classify()
             try authenticate()
-            reply(mode.rawValue, try scope.digest(mode: mode, challenge: challenge))
+            let (mode, bytes) = try projection.reply(scope: scope, challenge: challenge)
+            reply(mode, bytes)
         } catch { reply(0, nil) }
     }
 }

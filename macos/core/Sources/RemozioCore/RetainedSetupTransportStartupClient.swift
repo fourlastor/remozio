@@ -8,7 +8,7 @@ enum RetainedSetupTransportStartupClient {
     static func select(host: GatewaySettingsConsumerHostConfiguration,
         requireCurrent: () throws -> Void,
         read: Read? = nil,
-        now: () -> ContinuousClock.Instant = { .now }) async throws -> RetainedSetupTransportStartupMode {
+        now: () -> ContinuousClock.Instant = { .now }) async throws -> RetainedSetupTransportStartupProjection {
         guard let scope = try RetainedSetupTransportStartupScope.select(host) else { return .ordinary }
         try Task.checkCancellation()
         let deadline = now().advanced(by: .seconds(5))
@@ -21,11 +21,7 @@ enum RetainedSetupTransportStartupClient {
         try Task.checkCancellation()
         try requireCurrent()
         guard now() < deadline else { throw MachineUpdateConsumerHealthChannelError.timedOut }
-        guard let mode = RetainedSetupTransportStartupMode(rawValue: raw),
-              digest == (try scope.digest(mode: mode, challenge: challenge)) else {
-            throw MachineUpdateConsumerHealthChannelError.invalidReply
-        }
-        return mode
+        return try .decodeReply(mode: raw, data: digest, scope: scope, challenge: challenge)
     }
 
     private static func nativeRead(scope: RetainedSetupTransportStartupScope, challenge: Data,
@@ -33,7 +29,7 @@ enum RetainedSetupTransportStartupClient {
         let code = scope.authorityCode
         let policy = try XPCPeerPolicy(teamID: code.teamID, componentIdentifier: code.identifier,
             approvedCodeDirectoryHashes: [code.codeDirectoryHash], expectedUserID: 0)
-        let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: scope.binding.accountID)
+        let name = try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: scope.binding.accountID)
         let connection = NSXPCConnection(machServiceName: name, options: .privileged)
         policy.configure(connection)
         connection.remoteObjectInterface = NSXPCInterface(with: RetainedSetupTransportStartupXPCProtocol.self)

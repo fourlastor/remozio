@@ -145,10 +145,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try manifest.validate(ProtectedServiceConfiguration.readPublic(path: bundle.appendingPathComponent(
                 "Contents/Library/LaunchDaemons/" + configuration.plistName).path), inventory: inventory, release: release)
         case .systemAccount:
-            let manifest = try InstalledAccountJobManifest(accountID: configuration.command.accountID, role: .authority,
-                executionUID: 0, userName: "root", bundlePath: bundle.path,
-                gatewaySettingsControlEnabled: configuration.gatewaySettingsControlEnabled,
-                installedReadinessEnabled: configuration.installedReadinessEnabled)
+            let manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path)
             guard manifest.declaration == declaration, manifest.configurationPath == path else {
                 throw InstalledAuthorityCommandError.changedConfiguration
             }
@@ -158,6 +155,21 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         try startupActivity?.validate()
         try admissionStartup?.validate()
         return release
+    }
+
+    /// A retained caller must supply the state read under current Root custody.
+    static func systemAccountJob(configuration: InstalledAuthorityCommandConfiguration, bundlePath: String,
+        retained: RuntimeRetainedSetupActivationState? = nil) throws -> InstalledAccountJobManifest {
+        if let retained {
+            guard retained.jobsRegistered, let plan = retained.plan,
+                  plan.host.canonicalBytes == configuration.canonicalBytes,
+                  plan.bundlePath == bundlePath else { throw InstalledAuthorityCommandError.changedConfiguration }
+            return plan.authorityJob
+        }
+        return try InstalledAccountJobManifest(accountID: configuration.command.accountID, role: .authority,
+            executionUID: 0, userName: "root", bundlePath: bundlePath,
+            gatewaySettingsControlEnabled: configuration.gatewaySettingsControlEnabled,
+            installedReadinessEnabled: configuration.installedReadinessEnabled)
     }
 
     /// Only the protected installed startup can move the journal to the final replay catalog.
