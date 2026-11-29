@@ -103,7 +103,10 @@ enum MachineUpdateRetainedSetupHealthEvidence {
             throw MachineUpdateRoleChallengeError.invalidSignature
         }
     }
-    private static func authenticateReply(_ bytes: Data, challenge: Challenge) throws {
+    private static let activationSigningDomain = Data("Remozio/RetainedSetupHealthReply/v1\0".utf8)
+
+    private static func authenticateReply(_ bytes: Data, challenge: Challenge,
+        domain: Data = activationSigningDomain) throws {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: Self.replyLimits),
               Set(fields.keys) == Set(UInt64(0)...3), fields[0] == .unsigned(1),
               fields[1] == .text(Self.replyName), case .bytes(let request) = fields[2],
@@ -112,7 +115,7 @@ enum MachineUpdateRetainedSetupHealthEvidence {
             throw MachineUpdateRoleChallengeError.invalidMessage
         }
         let key = try P256.Signing.PublicKey(x963Representation: challenge.requirement.publicKey)
-        guard try key.isValidSignature(P256.Signing.ECDSASignature(rawRepresentation: signature), for: challenge.signedBytes) else {
+        guard try key.isValidSignature(P256.Signing.ECDSASignature(rawRepresentation: signature), for: domain + request) else {
             throw MachineUpdateRoleChallengeError.invalidSignature
         }
     }
@@ -140,6 +143,40 @@ enum MachineUpdateRetainedSetupHealthEvidence {
         guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
         try authenticateReply(response, challenge: challenge)
     }
+
+    #if DEBUG
+    private static let completionSigningDomain = Data("Remozio/RetainedSetupCompletionHealthReply/v1\0".utf8)
+
+    static func requireOwnedCompletion(_ requirement: Requirement) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try requirement.validate()
+        guard requirement.role == .authority, requirement.completionBoundaryDigest != nil,
+              requirement.promotionDigest == nil else { throw MachineUpdateRoleChallengeError.changedScope }
+    }
+
+    static func completionChallengeOwned(nonce: Data, expected: Requirement) throws -> Data {
+        try requireOwnedCompletion(expected)
+        return try Challenge(nonce: nonce, requirement: expected).encoded
+    }
+
+    static func answerCompletionOwned(_ request: Data, expected: Requirement, sign: (Data) throws -> Data) throws -> Data {
+        try requireOwnedCompletion(expected)
+        let challenge = try Challenge.decode(request)
+        guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
+        let signature = try sign(completionSigningDomain + request)
+        guard signature.count == 64 else { throw MachineUpdateRoleChallengeError.invalidSignature }
+        let bytes = try reply(request: request, signature: signature)
+        try authenticateReply(bytes, challenge: challenge, domain: completionSigningDomain)
+        return bytes
+    }
+
+    static func verifyCompletionReplyOwned(request: Data, response: Data, expected: Requirement) throws {
+        try requireOwnedCompletion(expected)
+        let challenge = try Challenge.decode(request)
+        guard challenge.requirement == expected else { throw MachineUpdateRoleChallengeError.changedScope }
+        try authenticateReply(response, challenge: challenge, domain: completionSigningDomain)
+    }
+    #endif
 
     private static func requireActivation(_ requirement: Requirement) throws {
         guard requirement.completionBoundaryDigest == nil, requirement.promotionDigest == nil else {
@@ -184,7 +221,7 @@ enum MachineUpdateRetainedSetupHealthEvidence {
             try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("retained-setup-health-challenge"),
                 2: .bytes(nonce), 3: .bytes(requirement.encoded)]), limits: Self.limits)
         } }
-        var signedBytes: Data { get throws { Data("Remozio/RetainedSetupHealthReply/v1\0".utf8) + (try encoded) } }
+        var signedBytes: Data { get throws { MachineUpdateRetainedSetupHealthEvidence.activationSigningDomain + (try encoded) } }
         static func decode(_ bytes: Data) throws -> Self {
             guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
                   Set(fields.keys) == Set(UInt64(0)...3), fields[0] == .unsigned(1),
