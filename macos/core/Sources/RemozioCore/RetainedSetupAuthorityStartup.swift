@@ -236,6 +236,11 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
             try validate()
             do {
                 let actual = try Self.readCompletion(scope: scope, release: release)
+                if route == .completionRecovery, actual.intent?.phase == .prepared {
+                    try actual.requireRearm(from: original)
+                    // Only launchd can start the new completion listener in a different process.
+                    return
+                }
                 try actual.requireHealthContinuation(from: original, candidate: release)
                 if actual.intent?.phase == .recorded { return }
             } catch JournalLeaseError.busy {

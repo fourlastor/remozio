@@ -22,12 +22,14 @@ enum MachineUpdateRetainedSetupJobRegistration {
         let ordinary: (MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> RetainedSetupProcessIdentity
         var now: () -> ContinuousClock.Instant = { .now }
         var pause: () -> Void = { Thread.sleep(forTimeInterval: 0.1) }
+        var observeOrdinary: ((MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> RetainedSetupProcessIdentity?)?
     }
 
     /// Ordinary-owner fixtures exercise the sequence and the actual marker writer without native jobs.
-    static func runOwned(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations) throws -> Snapshot {
+    static func runOwned(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations,
+        settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil) throws -> Snapshot {
         try RuntimeMaintenanceOwnedControl.require()
-        return try run(expected: expected, candidate: candidate, operations: operations)
+        return try run(expected: expected, candidate: candidate, operations: operations, settleCompletion: settleCompletion)
     }
 
     private static func run(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations,
@@ -96,8 +98,9 @@ enum MachineUpdateRetainedSetupJobRegistration {
         }
         let ordinary = try peers.enumerated().map { index, peer in
             try requireRegistered()
+            let predecessor = peer.requirement.role == .transport ? previous[index] : activationProcess
             if settleCompletion != nil,
-               let running = try RetainedSetupJobReadiness.observeOrdinary(peer, previous: activationProcess, window: restartWindow) {
+               let running = try operations.observeOrdinary?(peer, predecessor, restartWindow) {
                 return running
             }
             if settleCompletion != nil { try operations.kickstart(peer.job, restartWindow, requireRegistered) }
@@ -105,7 +108,8 @@ enum MachineUpdateRetainedSetupJobRegistration {
         }
         try requireRegistered()
         for (index, peer) in peers.enumerated() {
-            guard (settleCompletion != nil || ordinary[index] != previous[index]),
+            let requiresNewProcess = settleCompletion == nil || peer.requirement.role == .transport
+            guard (!requiresNewProcess || ordinary[index] != previous[index]),
                   try operations.captureProcess(peer) == ordinary[index] else {
                 throw RuntimeActivationError.changedScope
             }
@@ -158,7 +162,9 @@ enum MachineUpdateRetainedSetupJobRegistration {
                         kickstart: { job, window, current in
                             try authority.verifyRelease(runtime: runtime, candidate: candidate)
                             try restart(job, window: window, verifyRegistered: current)
-                        }, ordinary: RetainedSetupJobReadiness.requireOrdinary), settleCompletion: { registered, predecessor, window in
+                        }, ordinary: RetainedSetupJobReadiness.requireOrdinary,
+                        observeOrdinary: { try RetainedSetupJobReadiness.observeOrdinary($0, previous: $1, window: $2) }),
+                        settleCompletion: { registered, predecessor, window in
                             try settleNativeCompletion(registered: registered, predecessor: predecessor, candidate: candidate,
                                 directory: directory, admission: admission, window: window, verify: verify)
                         })
@@ -216,12 +222,43 @@ enum MachineUpdateRetainedSetupJobRegistration {
             }
         }
 
+        func recoverWriting(_ writing: Completion, allowRearm: Bool) throws -> Completion {
+            guard let pending = writing.intent, pending.phase == .writing else { throw PreparationStoreError.invalidTransition }
+            return try Scope.withPair(writing, side: .setup) { journal, initialization in
+                func readPair() throws -> AuthorityJournal.MachineUpdatePolicyBoundary {
+                    try journal.captureRetainedSetupPolicyBoundary(expected: initialization)
+                }
+                switch try pending.reconciling(readPair()) {
+                case .recorded(let proposal):
+                    return try store(proposal, expected: writing, journal: journal, initial: initialization, check: verify)
+                case .sourceUnchanged:
+                    guard allowRearm, let retired = pending.writingIncarnation else {
+                        throw RuntimeActivationError.completionRecoveryRequired
+                    }
+                    let pins = try MachineUpdateRetainedSetupHealthScope(registration: writing.activation, candidate: candidate)
+                    let witness = try RetainedSetupJobReadiness.captureRearmWitness(pins.authority, retired: retired, window: window)
+                    // Both pair leases exclude any floor writer until the machine CAS commits.
+                    return try Native.withOpenedMachine(open: {
+                        try window.check()
+                        return try Native.openNativeMachine(macID: macID, opening: .mutable)
+                    }) { machine in
+                        try machine.rearmRetainedSetupCompletionNative(expected: writing, candidate: candidate, directory: directory,
+                            admission: admission, readPair: readPair, witness: witness, verify: window.check)
+                    }
+                }
+            }
+        }
+
         var current = try read()
         try current.activation.requireSame(as: registered)
-        guard let intent = current.intent else { throw RuntimeActivationError.completionIneligible }
-        if intent.phase == .prepared {
+        guard let starting = current.intent else { throw RuntimeActivationError.completionIneligible }
+        if starting.phase == .writing {
+            // Only a writing row observed at the start of this invocation can re-arm.
+            current = try recoverWriting(current, allowRearm: true)
+        }
+        if let intent = current.intent, intent.phase == .prepared {
             let initial = current
-            let pins = try MachineUpdateRetainedSetupHealthScope(registration: registered, candidate: candidate)
+            let pins = try MachineUpdateRetainedSetupHealthScope(registration: initial.activation, candidate: candidate)
             var restarted = false
             var session: (NativeRetainedSetupHealthConnection, NativeRetainedSetupCompletionWriteLoan)?
             while session == nil {
@@ -260,17 +297,8 @@ enum MachineUpdateRetainedSetupJobRegistration {
             try verify()
             try read().requireSame(as: current)
         }
-        guard let pending = current.intent else { throw PreparationStoreError.staleRevision }
-        if pending.phase == .recorded { return current.activation }
-        guard pending.phase == .writing else { throw PreparationStoreError.invalidTransition }
-        let writing = current
-        return try Scope.withPair(writing, side: .setup) { journal, initialization in
-            let boundary = try journal.captureRetainedSetupPolicyBoundary(expected: initialization)
-            guard case .recorded(let proposal) = try pending.reconciling(boundary) else {
-                throw RuntimeActivationError.completionRecoveryRequired
-            }
-            return try store(proposal, expected: writing, journal: journal, initial: initialization, check: verify).activation
-        }
+        if current.intent?.phase == .recorded { return current.activation }
+        return try recoverWriting(current, allowRearm: false).activation
     }
 
     /// This path only receives either job from the verified retained v6 plan.

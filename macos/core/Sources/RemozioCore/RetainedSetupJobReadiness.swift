@@ -101,7 +101,49 @@ enum RetainedSetupJobReadiness {
         catch MachineUpdateConsumerHealthChannelError.timedOut { return nil }
     }
 
+    /// Holds a signed observation of the current job and the exact historical writer.
+    final class RearmWitness {
+        private let retired: RetainedSetupProcessIdentity
+        private let current: RuntimeJobProcessObservation
+        private let identity: RetainedSetupProcessIdentity
+        private let window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow
+
+        fileprivate init(retired: RetainedSetupProcessIdentity, current: RuntimeJobProcessObservation,
+            window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws {
+            self.retired = retired; self.current = current; self.window = window
+            identity = try current.retainedSetupIdentity()
+        }
+
+        func requireExit(of expected: RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation {
+            try window.check()
+            guard retired == expected, identity != retired, try current.retainedSetupIdentity() == identity else {
+                throw XPCPeerPolicyError.wrongPeer
+            }
+            let observation = retired.observeExit(until: window.deadline)
+            guard observation != .unconfirmed, try current.retainedSetupIdentity() == identity else {
+                throw RuntimeActivationError.completionRecoveryRequired
+            }
+            try window.check()
+            return observation
+        }
+    }
+
+    static func captureRearmWitness(_ pin: MachineUpdateRetainedSetupHealthPin, retired: RetainedSetupProcessIdentity,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws -> RearmWitness {
+        try window.check()
+        guard pin.requirement.role == .authority,
+              retired.observeExit(until: window.deadline) != .unconfirmed,
+              let current = try observeProcess(pin) else { throw RuntimeActivationError.completionRecoveryRequired }
+        let witness = try RearmWitness(retired: retired, current: current, window: window)
+        _ = try witness.requireExit(of: retired)
+        return witness
+    }
+
     static func captureProcess(_ pin: MachineUpdateRetainedSetupHealthPin) throws -> RetainedSetupProcessIdentity? {
+        try observeProcess(pin)?.retainedSetupIdentity()
+    }
+
+    private static func observeProcess(_ pin: MachineUpdateRetainedSetupHealthPin) throws -> RuntimeJobProcessObservation? {
         let job = pin.job
         let result = try BoundedNativeCommand.run(executable: "/bin/launchctl",
             arguments: ["print", "system/" + job.declaration.label], timeoutMilliseconds: 5000)
@@ -109,7 +151,7 @@ enum RetainedSetupJobReadiness {
             throw RuntimeActivationError.changedScope
         }
         guard let pid else { return nil }
-        return try RuntimeJobProcessObservation.open(job: job, code: pin.requirement.code, processID: pid).retainedSetupIdentity()
+        return try RuntimeJobProcessObservation.open(job: job, code: pin.requirement.code, processID: pid)
     }
 
     static func requireOrdinary(_ pin: MachineUpdateRetainedSetupHealthPin, previous: RetainedSetupProcessIdentity?,

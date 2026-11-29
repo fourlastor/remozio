@@ -5339,10 +5339,69 @@ public final class PreparationIntentStore {
             })
     }
 
+    private struct RetainedSetupCompletionRearmCheck {
+        let readPair: () throws -> AuthorityJournal.MachineUpdatePolicyBoundary
+        let observeExit: (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation
+
+        func requireSource(_ previous: MachineUpdateRetainedSetupCompletionIntentRecord) throws
+            -> AuthorityJournal.MachineUpdatePolicyBoundary {
+            guard let incarnation = previous.writingIncarnation, try observeExit(incarnation) != .unconfirmed else {
+                throw RuntimeActivationError.completionRecoveryRequired
+            }
+            let boundary = try readPair()
+            guard case .sourceUnchanged = try previous.reconciling(boundary) else {
+                throw PreparationStoreError.staleRevision
+            }
+            return boundary
+        }
+    }
+
+    #if DEBUG
+    func rearmRetainedSetupCompletionOwned(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readPair: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        observeExit: @escaping (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void = { _, _ in }) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try rearmRetainedSetupCompletion(expected: expected, candidate: candidate, directory: directory, admission: admission,
+            check: .init(readPair: readPair, observeExit: observeExit), verifyScoped: verifyScoped)
+    }
+    #endif
+
+    func rearmRetainedSetupCompletionNative(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readPair: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        witness: RetainedSetupJobReadiness.RearmWitness,
+        verify: @escaping () throws -> Void) throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try verify()
+        let check = RetainedSetupCompletionRearmCheck(readPair: readPair, observeExit: { identity in
+            try verify()
+            return try witness.requireExit(of: identity)
+        })
+        return try rearmRetainedSetupCompletion(expected: expected, candidate: candidate, directory: directory,
+            admission: admission, check: check, verifyScoped: { _, _ in try verify() })
+    }
+
+    private func rearmRetainedSetupCompletion(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        check: RetainedSetupCompletionRearmCheck,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        guard let previous = expected.intent, previous.phase == .writing else { throw PreparationStoreError.invalidTransition }
+        try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion)
+        let boundary = try check.requireSource(previous)
+        let prepared = try previous.rearming(from: boundary)
+        return try compareAndSwapRetainedSetupCompletion(prepared, expected: expected, boundary: boundary, candidate: candidate,
+            directory: directory, admission: admission, rearm: check, verifyScoped: verifyScoped)
+    }
+
     private func compareAndSwapRetainedSetupCompletion(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
         expected: MachineUpdateRetainedSetupCompletionSnapshot, boundary: AuthorityJournal.MachineUpdatePolicyBoundary,
         candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
-        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) throws
+        rearm: RetainedSetupCompletionRearmCheck? = nil, verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) throws
         -> MachineUpdateRetainedSetupCompletionSnapshot {
         try requireRetainedSetupPromotionWriterAvailable()
         guard !active, retainedSetupCompletionAuthorization == nil else { throw PreparationStoreError.transactionActive }
@@ -5351,9 +5410,10 @@ public final class PreparationIntentStore {
             recordVersions: [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion])
         try next.requireSnapshot(expected.activation, candidate: candidate)
         if let previous = expected.intent {
-            try next.requireTransition(from: previous)
+            if rearm != nil { try next.requireRearm(from: previous) }
+            else { try next.requireTransition(from: previous) }
         } else {
-            guard next.phase == .prepared else { throw PreparationStoreError.invalidTransition }
+            guard rearm == nil, next.phase == .prepared else { throw PreparationStoreError.invalidTransition }
         }
         guard next.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion else {
             throw PreparationStoreError.invalidTransition
@@ -5375,6 +5435,9 @@ public final class PreparationIntentStore {
                     let actual = try loadRetainedSetupCompletionSnapshot(owner: expected.activation.runtime.setup.owner,
                         candidate: candidate)
                     try actual.requireSame(as: approved)
+                    if let rearm, let previous = expected.intent {
+                        guard try rearm.requireSource(previous) == boundary else { throw PreparationStoreError.staleRevision }
+                    }
                     let maximum = max(RuntimeReleaseBackendPlan.maximumBytes,
                         max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))
                     let rows = try withRetainedSetupRecordLimit(maximumBytes: maximum) {
@@ -5405,7 +5468,12 @@ public final class PreparationIntentStore {
                     try writeRetainedSetupCompletionRow(next, replacing: expected.intent, authorization: authorization)
                     let actual = try loadRetainedSetupCompletionSnapshot(owner: expected.activation.runtime.setup.owner,
                         candidate: candidate)
-                    try actual.requireCompletionCompareAndSwap(next, from: expected)
+                    if rearm != nil {
+                        guard actual.intent == next else { throw PreparationStoreError.staleRevision }
+                        try actual.requireRearm(from: expected)
+                    } else {
+                        try actual.requireCompletionCompareAndSwap(next, from: expected)
+                    }
                     approved = actual
                     try verifyScoped(.afterMutation, capture())
                 }
