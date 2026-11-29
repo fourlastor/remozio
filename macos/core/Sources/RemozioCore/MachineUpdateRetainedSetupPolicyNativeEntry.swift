@@ -114,25 +114,43 @@ enum MachineUpdateRetainedSetupPolicyNativeEntry {
             return try AuthorityJournal(updateHealthStorage: Support.openExistingStorage(initial: initial,
                 openJournalLease: openJournalLease, openContinuityLease: openContinuityLease), validateSelf: verifySelf)
         case .startup:
-            let limits = try CBORLimits(maxBytes: 16_777_216, maxDepth: 32, maxItems: 262_144)
-            let storage = try AuthorityStorage(openJournal: {
-                let lease = try openJournalLease()
-                do {
-                    guard lease.databasePath == initial.journalPath else { throw MachineUpdateActivationError.wrongBoundary }
-                    try CutoverSQLitePreflight.validate(path: lease.databasePath, validateLease: lease.validate)
-                    return try JournalDatabase(lease: lease, macID: initial.macID, accountID: initial.accountID,
-                        recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                        maximumConsumptions: 1_000_000, busyMilliseconds: 5000, initialize: false)
-                } catch { lease.close(); throw error }
-            }, openContinuity: { excluded in
-                let lease = try openContinuityLease(excluded)
-                do {
-                    guard lease.databasePath == initial.continuityPath else { throw MachineUpdateActivationError.wrongBoundary }
-                    try CutoverSQLitePreflight.validate(path: lease.databasePath, validateLease: lease.validate)
-                    return try ContinuityStore(lease: lease, macID: initial.macID, accountID: initial.accountID, initialize: nil)
-                } catch { lease.close(); throw error }
-            })
+            let storage = try openExistingMutableStorage(initial: initial, openJournalLease: openJournalLease,
+                openContinuityLease: openContinuityLease)
             return try AuthorityJournal(retainedSetupPolicyStorage: storage, validateSelf: verifySelf)
         }
+    }
+
+    static func openCompletionJournal(initial: AuthorityInitializationIntent,
+        openJournalLease: @Sendable () throws -> sending ProtectedJournalLease,
+        openContinuityLease: @Sendable (ProtectedStorageLease.DirectoryIdentity) throws -> sending ProtectedContinuityLease) throws
+        -> AuthorityJournal {
+        guard initial.complete else { throw RuntimeActivationError.incomplete }
+        let storage = try openExistingMutableStorage(initial: initial, openJournalLease: openJournalLease,
+            openContinuityLease: openContinuityLease)
+        return try AuthorityJournal(updateCompletionStorage: storage, validateSelf: AuthoritySelfValidation.validate(transaction:))
+    }
+
+    private static func openExistingMutableStorage(initial: AuthorityInitializationIntent,
+        openJournalLease: @Sendable () throws -> sending ProtectedJournalLease,
+        openContinuityLease: @Sendable (ProtectedStorageLease.DirectoryIdentity) throws -> sending ProtectedContinuityLease) throws
+        -> sending AuthorityStorage {
+        let limits = try CBORLimits(maxBytes: 16_777_216, maxDepth: 32, maxItems: 262_144)
+        return try AuthorityStorage(openJournal: {
+            let lease = try openJournalLease()
+            do {
+                guard lease.databasePath == initial.journalPath else { throw MachineUpdateActivationError.wrongBoundary }
+                try CutoverSQLitePreflight.validate(path: lease.databasePath, validateLease: lease.validate)
+                return try JournalDatabase(lease: lease, macID: initial.macID, accountID: initial.accountID,
+                    recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
+                    maximumConsumptions: 1_000_000, busyMilliseconds: 5000, initialize: false)
+            } catch { lease.close(); throw error }
+        }, openContinuity: { excluded in
+            let lease = try openContinuityLease(excluded)
+            do {
+                guard lease.databasePath == initial.continuityPath else { throw MachineUpdateActivationError.wrongBoundary }
+                try CutoverSQLitePreflight.validate(path: lease.databasePath, validateLease: lease.validate)
+                return try ContinuityStore(lease: lease, macID: initial.macID, accountID: initial.accountID, initialize: nil)
+            } catch { lease.close(); throw error }
+        })
     }
 }

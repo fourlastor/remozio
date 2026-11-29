@@ -190,8 +190,14 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             return try admissionStartup.withReplayInstallationDrain(machine: machine, placement: placement) {
                 try startupActivity.validate()
                 try AuthoritySelfValidation.validate(journal: journal)
-                guard let policy = try journal.read({ try $0.codePolicy()?.policy }),
-                      policy == configuration.codePolicy else { throw InstalledAuthorityCommandError.changedConfiguration }
+                guard let policy = try journal.read({ try $0.codePolicy()?.policy }) else {
+                    throw InstalledAuthorityCommandError.changedConfiguration
+                }
+                if let retainedStartup {
+                    try retainedStartup.requireReplayStartupPolicy(policy)
+                } else {
+                    guard policy == configuration.codePolicy else { throw InstalledAuthorityCommandError.changedConfiguration }
+                }
                 _ = try journal.installPermanentReplay()
                 try startupActivity.validate()
             }

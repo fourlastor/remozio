@@ -67,7 +67,8 @@ final class SignedReleaseInspectionTests: XCTestCase {
                 XCTAssertNil(preparation.migrations[25])
                 let completion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupCompletionIntentRecord.formatName })
                 XCTAssertEqual(completion.readers, MachineUpdateRetainedSetupCompletionIntentRecord.supportedReaderVersions)
-                XCTAssertTrue(completion.writers.isEmpty)
+                XCTAssertEqual(completion.writers, role == .setupController
+                    ? [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion] : [])
                 XCTAssertTrue(completion.migrations.isEmpty)
                 XCTAssertNil(preparation.migrations[26])
                 let promotion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPromotionIntentRecord.formatName })

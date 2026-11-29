@@ -3,7 +3,8 @@ import Foundation
 /// One endpoint belongs to one accepted connection. Its owner activates and registers the listener in a later step.
 final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealthXPCProtocol, @unchecked Sendable {
     private typealias Evidence = MachineUpdateRetainedSetupHealthEvidence
-    private enum State { case new, greeted, checking, checked, finished, closed }
+    typealias CompletionWrite = @Sendable (Data, () throws -> Void) throws -> Void
+    private enum State { case new, greeted, checking, checked, finished, applying, applied, closed }
     private let lock = NSRecursiveLock()
     private let pin: MachineUpdateRetainedSetupHealthPin
     private let verifyInvocation: () throws -> Void
@@ -12,6 +13,8 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
     private let verifyAnswer: (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void
     private let onHandshake: @Sendable () -> Void
     private let onDrained: @Sendable () -> Void
+    private let completionWrite: CompletionWrite?
+    private var checkedCompletion: (digest: Data, deadline: ContinuousClock.Instant)?
     private var state = State.new
 
     static func authority(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
@@ -49,16 +52,18 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
 
     /// A separate read-only completion endpoint. Its caller owns listener registration and service lifetime.
     static func completionAuthority(connection: NSXPCConnection, scope: NativeRetainedSetupCompletionHealthScope,
-        signer: EnclaveAuthorityRequestSigner, onHandshake: @escaping @Sendable () -> Void,
+        signer: EnclaveAuthorityRequestSigner, completionWrite: CompletionWrite? = nil,
+        onHandshake: @escaping @Sendable () -> Void,
         onClose: @escaping @Sendable () -> Void) throws -> Self {
         let expected = scope.pin.requirement
+        guard scope.side == .authority else { throw XPCPeerPolicyError.wrongPeer }
         try scope.requireCurrent()
         try Evidence.requireCompletion(expected)
         guard expected.binding.macID == signer.macID, expected.binding.accountID == signer.accountID,
               expected.publicKey == signer.publicKey else { throw MachineUpdateRoleChallengeError.changedScope }
         return try native(connection: connection, pin: scope.pin, setup: scope.setup, validateScope: scope.requireCurrent,
             onHandshake: onHandshake, onClose: onClose, onDrained: {}, verifyAnswer: Evidence.verifyCompletionReply,
-            answer: { try Evidence.answerCompletion($0, expected: expected, sign: signer.sign) })
+            completionWrite: completionWrite, answer: { try Evidence.answerCompletion($0, expected: expected, sign: signer.sign) })
     }
 
     private static func native(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
@@ -66,7 +71,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         onClose: @escaping @Sendable () -> Void, onDrained: @escaping @Sendable () -> Void,
         verifyAnswer: @escaping (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void =
             MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply,
-        answer: @escaping (Data) throws -> Data) throws -> Self {
+        completionWrite: CompletionWrite? = nil, answer: @escaping (Data) throws -> Data) throws -> Self {
         guard setup.role == .setupController, setup.active else { throw XPCPeerPolicyError.wrongPeer }
         try validateScope()
         let policy = try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
@@ -75,7 +80,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         let peer = XPCInvocationGuard(connection: connection, policy: policy)
         let endpoint = Self(pin: pin, verifyInvocation: { _ = try peer.verifyInvocation() },
             validateScope: validateScope, onHandshake: onHandshake, onDrained: onDrained,
-            verifyAnswer: verifyAnswer, answer: answer)
+            verifyAnswer: verifyAnswer, completionWrite: completionWrite, answer: answer)
         try peer.observeConnectionLifetime { [weak endpoint] in endpoint?.connectionDidClose(); onClose() }
         endpoint.exportHealth(on: connection)
         return endpoint
@@ -92,11 +97,12 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         onDrained: @escaping @Sendable () -> Void = {},
         verifyAnswer: @escaping (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void =
             MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply,
-        answer: @escaping (Data) throws -> Data) {
+        completionWrite: CompletionWrite? = nil, answer: @escaping (Data) throws -> Data) {
         self.pin = pin
         self.verifyInvocation = verifyInvocation
         self.validateScope = validateScope
         self.answer = answer
+        self.completionWrite = completionWrite
         self.verifyAnswer = verifyAnswer
         self.onHandshake = onHandshake
         self.onDrained = onDrained
@@ -123,6 +129,21 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         let result: Data? = lock.withLock {
             do {
                 try verifyInvocation()
+                if state == .finished, let completionWrite, let checked = checkedCompletion {
+                    func verify() throws {
+                        guard ContinuousClock.now < checked.deadline, state == .applying else {
+                            throw MachineUpdateRoleChallengeError.unavailable
+                        }
+                        try verifyInvocation()
+                    }
+                    let digest = try RetainedSetupCompletionWriteRequest.recordDigest(payload, challengeDigest: checked.digest)
+                    state = .applying
+                    try verify()
+                    try completionWrite(digest, verify)
+                    try verify()
+                    state = .applied
+                    return MachineUpdateActivationRecord.digest(payload)
+                }
                 try validateScope()
                 guard state == .greeted else { throw MachineUpdateRoleChallengeError.unavailable }
                 state = .checking
@@ -135,6 +156,10 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
                 try verifyInvocation()
                 try validateScope()
                 guard state == .checking else { throw MachineUpdateRoleChallengeError.unavailable }
+                if completionWrite != nil {
+                    try Evidence.requireCompletion(expected)
+                    checkedCompletion = (MachineUpdateActivationRecord.digest(payload), .now.advanced(by: .seconds(5)))
+                }
                 state = .checked
                 return bytes
             } catch { state = .closed; return nil }
@@ -144,7 +169,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
 
     func connectionDidClose() {
         let completed = lock.withLock {
-            let completed = state == .finished
+            let completed = state == .finished || state == .applied
             state = .closed
             return completed
         }

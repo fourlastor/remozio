@@ -2,6 +2,7 @@ import Foundation
 import RemozioProtocol
 
 public enum RuntimeActivationError: Error, Equatable {
+    case completionIneligible, completionRecoveryRequired
     case maintenancePending
     case incomplete, invalidPlan, conflictingPlan, changedScope, unavailable, exhausted
 }

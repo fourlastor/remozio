@@ -124,7 +124,11 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             for role in (2, 8):
                 declaration = next(value for value in MANIFEST.declarations(role) if value[0] == name)
                 self.assertIn(version, declaration[1], (record, role))
-                self.assertEqual(declaration[2], [2] if name == 'authority.retained-setup-policy-intent' else [], (record, role))
+                writers = []
+                if (name == 'authority.retained-setup-policy-intent'
+                        or (name == 'authority.retained-setup-completion-intent' and role == 8)):
+                    writers = [2]
+                self.assertEqual(declaration[2], writers, (record, role))
 
     def test_retained_setup_policy_declares_v2_writer_and_schema25_migration(self):
         name = 'authority.retained-setup-policy-intent'
@@ -143,12 +147,12 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, by_name)
 
-    def test_retained_setup_completion_is_declared_read_only(self):
+    def test_only_setup_can_write_retained_setup_completion_v2(self):
         name = 'authority.retained-setup-completion-intent'
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1, 2], 2: [], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
                 preparation = by_name['authority.installation-preparation']
                 self.assertIn(26, preparation[1])
                 self.assertNotIn(26, preparation[2])
@@ -786,7 +790,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, declarations)
 
-    def test_reader_extensions_leave_completion_promotion_and_readiness_writers_disabled(self):
+    def test_reader_extensions_limit_completion_and_keep_promotion_and_readiness_read_only(self):
         by_role = self.by_role()
         for role in (2, 8):
             self.assertEqual(by_role[role]['authority.installation-preparation'][2], list(range(1, 26)) + ([29] if role == 8 else []))
@@ -794,10 +798,10 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
                              {0: 'authority.retained-setup-policy-intent', 1: [2], 2: [2], 3: {}})
             self.assertEqual(by_role[role]['authority.installation-preparation'][3],
                              {1: 2, 24: 25} if role == 2 else {24: 25, 28: 29})
-            for name, readers in (('authority.retained-setup-completion-intent', [1, 2]),
-                                  ('authority.retained-setup-promotion-intent', [1]),
-                                  ('authority.retained-setup-promotion-ready', [1])):
-                self.assertEqual(by_role[role][name], {0: name, 1: readers, 2: [], 3: {}})
+            completion = 'authority.retained-setup-completion-intent'
+            self.assertEqual(by_role[role][completion], {0: completion, 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
+            for name in ('authority.retained-setup-promotion-intent', 'authority.retained-setup-promotion-ready'):
+                self.assertEqual(by_role[role][name], {0: name, 1: [1], 2: [], 3: {}})
         for declarations in by_role.values():
             self.assertNotIn('authority.installed-readiness', declarations)
             for name, declaration in declarations.items():

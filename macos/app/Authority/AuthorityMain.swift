@@ -36,7 +36,7 @@ struct AuthorityMain {
     private static func runRequests(path: String, command: Bool, termination: DaemonTermination) async throws {
         let runner: AuthorityRuntimeRunner
         if command, let retained = try RetainedSetupAuthorityStartup.openIfRetained(path: path) {
-            if try await retained.runIfActivationHealth() { return }
+            if try await retained.runIfRetainedHealth() { return }
             runner = try retained.makeOrdinaryRunner(report: reportRuntime)
         } else if command {
             runner = try AuthorityRuntimeRunner(installedCommandConfigurationPath: path, report: reportRuntime)
