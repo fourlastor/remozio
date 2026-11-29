@@ -155,6 +155,106 @@ final class RetainedSetupCompletionArchiveTests: XCTestCase {
         }
     }
 
+    private func completionFields(_ fixture: Fixture, version: UInt64, phase: UInt64,
+        incarnation: [String: Any]? = nil) -> [String: Any] {
+        var fields = fixture.intentFields
+        fields["formatVersion"] = version
+        fields["phase"] = phase
+        fields["writingIncarnation"] = incarnation
+        if phase != 3 {
+            fields.removeValue(forKey: "committedPolicy")
+            fields.removeValue(forKey: "committedCheckpoint")
+        }
+        return fields
+    }
+
+    private var incarnation: [String: Any] {
+        ["bootSessionID": "C32E6356-D868-4B6D-9FC6-E72AFB625849", "processID": 80, "processVersion": 9]
+    }
+
+    func testCompletionV1RoundTripsEachPhaseWithoutProcessIdentity() throws {
+        let fixture = try Fixture()
+        for phase: UInt64 in [1, 2, 3] {
+            let bytes = try fixture.json(completionFields(fixture, version: 1, phase: phase))
+            let record = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(bytes)
+            XCTAssertEqual(record.phase.rawValue, phase)
+            XCTAssertNil(record.writingIncarnation)
+            XCTAssertEqual(try record.encoded, bytes)
+        }
+    }
+
+    func testCompletionV2RequiresIncarnationOnlyAfterPrepared() throws {
+        let fixture = try Fixture()
+        for phase: UInt64 in [1, 2, 3] {
+            let bytes = try fixture.json(completionFields(fixture, version: 2, phase: phase,
+                incarnation: phase == 1 ? nil : incarnation))
+            let record = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(bytes)
+            XCTAssertEqual(record.phase.rawValue, phase)
+            if phase == 1 { XCTAssertNil(record.writingIncarnation) }
+            else {
+                let identity = try XCTUnwrap(record.writingIncarnation)
+                XCTAssertEqual(identity.bootSessionID.uuidString, "C32E6356-D868-4B6D-9FC6-E72AFB625849")
+                XCTAssertEqual(identity.processID, 80)
+                XCTAssertEqual(identity.processVersion, 9)
+            }
+            XCTAssertEqual(try record.encoded, bytes)
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupCompletionIntentRecord.decode(
+                fixture.json(completionFields(fixture, version: 2, phase: phase, incarnation: phase == 1 ? incarnation : nil)))) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+        }
+    }
+
+    func testCompletionV2RejectsMalformedIncarnationFields() throws {
+        let fixture = try Fixture()
+        let malformed: [(String, Any?)] = [
+            ("bootSessionID", "00000000-0000-0000-0000-000000000000"), ("bootSessionID", "malformed"),
+            ("processID", nil), ("processID", 1), ("processID", -1), ("processID", Int64(Int32.max) + 1),
+            ("processVersion", nil), ("processVersion", -1), ("processVersion", UInt64(UInt32.max) + 1),
+        ]
+        for (field, value) in malformed {
+            var identity = incarnation
+            identity[field] = value
+            let bytes = try fixture.json(completionFields(fixture, version: 2, phase: 2, incarnation: identity))
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupCompletionIntentRecord.decode(bytes), field) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+        }
+    }
+
+    func testCompletionRejectsCrossVersionAndNoncanonicalIncarnation() throws {
+        let fixture = try Fixture()
+        var extra = incarnation
+        extra["unrecognized"] = 1
+        let variants = [completionFields(fixture, version: 1, phase: 2, incarnation: incarnation),
+                        completionFields(fixture, version: 3, phase: 2, incarnation: incarnation),
+                        completionFields(fixture, version: 2, phase: 2, incarnation: extra)]
+        for fields in variants {
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupCompletionIntentRecord.decode(fixture.json(fields))) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+        }
+        let canonical = try fixture.json(completionFields(fixture, version: 2, phase: 2, incarnation: incarnation))
+        XCTAssertThrowsError(try MachineUpdateRetainedSetupCompletionIntentRecord.decode(canonical + Data([10]))) {
+            XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+        }
+    }
+
+    func testCompletionArchiveRoundTripsBothNestedRecordVersions() throws {
+        let fixture = try Fixture(changedPolicy: true)
+        let old = try fixture.bytes()
+        let legacy = try RuntimeRetainedSetupCompletionArchive.decode(old)
+        XCTAssertEqual(try legacy.encoded, old)
+        let fields = completionFields(fixture, version: 2, phase: 3, incarnation: incarnation)
+        let new = try fixture.replacing(intent: fields)
+        let decoded = try RuntimeRetainedSetupCompletionArchive.decode(new)
+        XCTAssertEqual(try decoded.encoded, new)
+        XCTAssertEqual(try decoded.completionIntent().formatVersion, 2)
+        XCTAssertEqual(try decoded.completionIntent().writingIncarnation?.processID, 80)
+        XCTAssertEqual(decoded.binding.completionCheckpointDigest, legacy.binding.completionCheckpointDigest)
+        XCTAssertNotEqual(decoded.binding.recordedCompletionDigest, legacy.binding.recordedCompletionDigest)
+    }
+
     func testReadsChangedAndNoOpRecordedReceiptsFromTheSourceDerivedWireMap() throws {
         for changed in [false, true] {
             let f = try Fixture(changedPolicy: changed), bytes = try f.bytes()

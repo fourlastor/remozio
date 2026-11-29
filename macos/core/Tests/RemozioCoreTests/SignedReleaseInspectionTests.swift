@@ -66,7 +66,7 @@ final class SignedReleaseInspectionTests: XCTestCase {
                 XCTAssertTrue(policy.migrations.isEmpty)
                 XCTAssertNil(preparation.migrations[25])
                 let completion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupCompletionIntentRecord.formatName })
-                XCTAssertEqual(completion.readers, [MachineUpdateRetainedSetupCompletionIntentRecord.currentFormatVersion])
+                XCTAssertEqual(completion.readers, MachineUpdateRetainedSetupCompletionIntentRecord.supportedReaderVersions)
                 XCTAssertTrue(completion.writers.isEmpty)
                 XCTAssertTrue(completion.migrations.isEmpty)
                 XCTAssertNil(preparation.migrations[26])
