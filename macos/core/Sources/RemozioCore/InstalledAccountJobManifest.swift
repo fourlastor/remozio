@@ -46,7 +46,10 @@ struct InstalledAccountJobManifest: Sendable {
         machServices = role == .authority ? Set([paths.authorityService, paths.commandService, paths.presenceService]
             + (gatewaySettingsControlEnabled ? [paths.gatewaySettingsControlService] : [])
             + (installedReadinessEnabled ? [try MachineUpdateAuthorityReadinessDeclaration.serviceName(accountID: accountID)] : [])
-            + (retainedSetupHealthEnabled ? [try MachineUpdateRetainedSetupHealthService.authority(accountID: accountID)] : [])) :
+            + (retainedSetupHealthEnabled ? [
+                try MachineUpdateRetainedSetupHealthService.authority(accountID: accountID),
+                try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: accountID),
+              ] : [])) :
             role == .notificationGateway ? Set([paths.gatewayService, paths.gatewayWakeService]
                 + (settingsConsumerHostEnabled ? [try GatewaySettingsConsumerRole.gateway.serviceName(accountID: accountID),
                     try GatewaySettingsConsumerRole.gateway.recoveryServiceName(accountID: accountID)] : [])) :

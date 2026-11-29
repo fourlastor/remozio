@@ -37,8 +37,9 @@ final class RuntimeRetainedSetupActivationPlanTests: XCTestCase {
         let value = try RuntimeRetainedSetupActivationPlan.decode(f.bytes())
         let ordinary = try InstalledAccountJobManifest(accountID: value.accountID, role: .authority,
             executionUID: 0, userName: "root", bundlePath: value.bundlePath, gatewaySettingsControlEnabled: true)
-        let service = try MachineUpdateRetainedSetupHealthService.authority(accountID: value.accountID)
-        XCTAssertEqual(value.authorityJob.machServices, ordinary.machServices.union([service]))
+        let health = try MachineUpdateRetainedSetupHealthService.authority(accountID: value.accountID)
+        let startupView = try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: value.accountID)
+        XCTAssertEqual(value.authorityJob.machServices, ordinary.machServices.union([health, startupView]))
         XCTAssertEqual(value.authorityJob.arguments, ordinary.arguments)
         XCTAssertEqual(value.authorityJob.declaration, ordinary.declaration)
         XCTAssertEqual(value.authorityJob.configurationPath, ordinary.configurationPath)

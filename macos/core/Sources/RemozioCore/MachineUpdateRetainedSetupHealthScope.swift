@@ -71,8 +71,7 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
         guard plan.host.command.presence.wake.request.authorityPublicKey == authorityKey,
               plan.transport.transport.identityPublicKeyInfo == reference.transportPublicKeyInfo,
               authorityKey != transportKey else { throw MachineUpdateRoleChallengeError.changedScope }
-        let planDigest = MachineUpdateActivationRecord.digest(try plan.encoded)
-        let inventoryDigest = MachineUpdateActivationRecord.digest(actual.inventory.canonicalBytes)
+        let digests = try RetainedSetupTransportHealthDigests(plan: plan, inventory: actual.inventory)
 
         func pin(_ job: InstalledAccountJobManifest, key: Data) throws -> MachineUpdateRetainedSetupHealthPin {
             let role = job.declaration.role
@@ -86,8 +85,8 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
                   job.executablePath == plan.bundlePath + "/" + component.relativePath else {
                 throw MachineUpdateRoleChallengeError.changedScope
             }
-            return try .init(requirement: .init(binding: plan.retainedSetupBinding, activationPlanDigest: planDigest,
-                inventoryDigest: inventoryDigest, role: role, executionUID: job.declaration.executionUID,
+            return try .init(requirement: .init(binding: plan.retainedSetupBinding, activationPlanDigest: digests.activationPlan,
+                inventoryDigest: digests.inventory, role: role, executionUID: job.declaration.executionUID,
                 code: code, publicKey: key), job: job)
         }
 
