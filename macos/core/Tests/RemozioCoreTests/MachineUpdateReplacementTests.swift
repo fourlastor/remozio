@@ -5804,7 +5804,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private enum RegistrationFault { case none, jobDrift, plistDrift, lossAfterMarker }
+    private enum RegistrationFault { case none, jobDrift, plistDrift, lossAfterMarker, transientWriter, blockedWriter }
 
     private func checkRetainedJobRegistration(_ fault: RegistrationFault) throws {
         try withRetainedInventoryWriterFixture { f, before, plan, inputs, directory, admission in
@@ -5818,8 +5818,13 @@ final class MachineUpdateReplacementTests: XCTestCase {
             func openPair() throws -> AuthorityJournal {
                 try f.fixture.openPolicyPair(readOnly: true, accountID: plan.accountID)
             }
+            var startupWriter: InstallationStorageLease?
+            defer { startupWriter?.close() }
+            var reopenMachine = false, pauses = 0
+            var instant = ContinuousClock.now
             func read() throws -> Registration.Snapshot {
-                try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+                if reopenMachine { try f.fixture.files.reopen(); reopenMachine = false }
+                return try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
             }
             func verifyPair(_ journal: AuthorityJournal) throws {
                 try enrolled.requirePair(journal.captureRetainedSetupPolicyBoundary(expected: f.initialization))
@@ -5875,28 +5880,51 @@ final class MachineUpdateReplacementTests: XCTestCase {
                     }
                 events.append("marker")
                 return committed
-            }, captureProcess: { processes[$0.requirement.role] }, kickstart: { job, current in
+            }, captureProcess: { processes[$0.requirement.role] }, kickstart: { job, _, current in
                 try current()
                 XCTAssertTrue(try read().state.jobsRegistered)
                 if mustInterruptRestart { mustInterruptRestart = false; throw ReplacementFixtureError.injected }
                 let authority = job.declaration.role == .authority
                 processes[job.declaration.role] = try process(authority ? 201 : 202)
                 events.append(authority ? "restart Authority" : "restart Transport")
-            }, ordinary: { pin, previous, verify in
-                try verify()
+                if authority, fault == .transientWriter || fault == .blockedWriter {
+                    try f.fixture.machine.close()
+                    reopenMachine = true
+                    startupWriter = try InstallationStorageLease(anchor: f.fixture.files.f.f.root.path,
+                        relativeDirectory: "machine", owner: getuid())
+                    try current()
+                }
+            }, ordinary: { pin, previous, window in
+                try window.check()
                 let process = try XCTUnwrap(processes[pin.requirement.role])
                 XCTAssertNotEqual(process, previous)
                 events.append(pin.requirement.role == .authority ? "ordinary Authority" : "ordinary Transport")
                 return process
+            }, now: { instant }, pause: {
+                pauses += 1
+                if fault == .transientWriter {
+                    XCTAssertNotNil(startupWriter)
+                    startupWriter?.close(); startupWriter = nil
+                    instant = instant.advanced(by: .milliseconds(100))
+                } else { instant = instant.advanced(by: .seconds(30)) }
             })
             let beforeMarker = ["register Authority", "register Transport", "health"]
             let restarts = ["restart Authority", "restart Transport", "ordinary Authority", "ordinary Transport"]
             switch fault {
-            case .none:
+            case .none, .transientWriter:
                 let result = try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations)
                 try result.requireRegistrationMarker(plan, from: enrolled)
                 XCTAssertEqual(events, beforeMarker + ["marker"] + restarts)
+                XCTAssertEqual(pauses, fault == .transientWriter ? 1 : 0)
                 try read().requireSame(as: result)
+            case .blockedWriter:
+                XCTAssertThrowsError(try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations)) {
+                    XCTAssertEqual($0 as? MachineUpdateConsumerHealthChannelError, .timedOut)
+                }
+                XCTAssertEqual(events, beforeMarker + ["marker", "restart Authority"])
+                XCTAssertEqual(pauses, 1)
+                startupWriter?.close(); startupWriter = nil
+                try read().requireRegistrationMarker(plan, from: enrolled)
             case .jobDrift, .plistDrift:
                 XCTAssertThrowsError(try Registration.runOwned(expected: enrolled, candidate: candidate, operations: operations))
                 XCTAssertTrue(inMarkerWrite)
@@ -5932,6 +5960,14 @@ final class MachineUpdateReplacementTests: XCTestCase {
 
     func testRetainedJobRegistrationResumesFromMarkerAfterLossBeforeRestart() throws {
         try checkRetainedJobRegistration(.lossAfterMarker)
+    }
+
+    func testRetainedJobRegistrationWaitsForStartupWriterWithoutRepeatingRestart() throws {
+        try checkRetainedJobRegistration(.transientWriter)
+    }
+
+    func testRetainedJobRegistrationTimesOutOnStartupWriterWithoutRepeatingRestart() throws {
+        try checkRetainedJobRegistration(.blockedWriter)
     }
 
     func testRetainedAuthorityHealthRefusesBusyPairBeforeSigning() throws {

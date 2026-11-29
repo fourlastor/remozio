@@ -7,6 +7,7 @@ enum MachineUpdateRetainedSetupJobRegistration {
     typealias Native = MachineUpdateRetainedSetupRuntimeNativeContext
     typealias Authority = MachineUpdateRetainedSetupRuntimeNativeAuthority
     typealias Verify = () throws -> Void
+    typealias RestartReadWindow = RuntimeMaintenanceBootstrapGuard.RestartReadWindow
 
     struct Operations {
         let verify: Verify
@@ -17,8 +18,10 @@ enum MachineUpdateRetainedSetupJobRegistration {
         let authenticateHealth: (MachineUpdateRetainedSetupHealthScope) throws -> Void
         let mark: (Verify) throws -> Snapshot
         let captureProcess: (MachineUpdateRetainedSetupHealthPin) throws -> RetainedSetupProcessIdentity?
-        let kickstart: (InstalledAccountJobManifest, Verify) throws -> Void
-        let ordinary: (MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity?, Verify) throws -> RetainedSetupProcessIdentity
+        let kickstart: (InstalledAccountJobManifest, RestartReadWindow, Verify) throws -> Void
+        let ordinary: (MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> RetainedSetupProcessIdentity
+        var now: () -> ContinuousClock.Instant = { .now }
+        var pause: () -> Void = { Thread.sleep(forTimeInterval: 0.1) }
     }
 
     /// Ordinary-owner fixtures exercise the sequence and the actual marker writer without native jobs.
@@ -72,13 +75,19 @@ enum MachineUpdateRetainedSetupJobRegistration {
             try registered.requireRegistrationMarker(plan, from: expected)
         }
 
-        func requireRegistered() throws { try frame(registered); try exactJobs() }
+        let restartWindow = RestartReadWindow(now: operations.now, pause: operations.pause,
+            deadline: operations.now().advanced(by: .seconds(30)), verify: operations.verify)
+        func requireRegistered() throws {
+            try restartWindow.read(operations.read).requireSame(as: registered)
+            try exactJobs()
+            try restartWindow.check()
+        }
         try requireRegistered()
         let previous = try peers.map(operations.captureProcess)
-        for peer in peers { try operations.kickstart(peer.job, requireRegistered) }
+        for peer in peers { try operations.kickstart(peer.job, restartWindow, requireRegistered) }
         let ordinary = try zip(peers, previous).map { peer, old in
             try requireRegistered()
-            return try operations.ordinary(peer, old, operations.verify)
+            return try operations.ordinary(peer, old, restartWindow)
         }
         try requireRegistered()
         for (index, peer) in peers.enumerated() {
@@ -133,9 +142,9 @@ enum MachineUpdateRetainedSetupJobRegistration {
                                     })
                             }
                         }, captureProcess: RetainedSetupJobReadiness.captureProcess,
-                        kickstart: { job, current in
+                        kickstart: { job, window, current in
                             try authority.verifyRelease(runtime: runtime, candidate: candidate)
-                            try restart(job, verifyRegistered: current)
+                            try restart(job, window: window, verifyRegistered: current)
                         }, ordinary: RetainedSetupJobReadiness.requireOrdinary))
                 }
             }
@@ -161,13 +170,17 @@ enum MachineUpdateRetainedSetupJobRegistration {
     }
 
     /// This path only receives either job from the verified retained v6 plan.
-    private static func restart(_ job: InstalledAccountJobManifest, verifyRegistered: Verify) throws {
-        try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job) { verifyAdmission in
+    private static func restart(_ job: InstalledAccountJobManifest, window: RestartReadWindow, verifyRegistered: Verify) throws {
+        try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job, restart: window) { verifyAdmission in
             try verifyRegistered(); try verifyAdmission()
             guard try RuntimeJobRegistration.inspect(job) == .matching else { throw RuntimeActivationError.changedScope }
             try verifyRegistered(); try verifyAdmission()
+            try window.check()
+            let remaining = window.now().duration(to: window.deadline).components
+            let milliseconds = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+            guard milliseconds >= 10 else { throw MachineUpdateConsumerHealthChannelError.timedOut }
             let result = try BoundedNativeCommand.run(executable: "/bin/launchctl",
-                arguments: ["kickstart", "-k", "system/" + job.declaration.label])
+                arguments: ["kickstart", "-k", "system/" + job.declaration.label], timeoutMilliseconds: UInt64(min(milliseconds, 10_000)))
             guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
             try verifyAdmission(); try verifyRegistered()
         }

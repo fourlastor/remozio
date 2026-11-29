@@ -28,18 +28,48 @@ enum RuntimeMaintenanceBootstrapGuard {
             try machine.close(); try verifyConfiguration(); return account
         } catch { try? machine.close(); throw error }
     }
-    static func withNativeRegistration(_ job: InstalledAccountJobManifest,
+    /// Reads may overlap the new Authority's short startup writer lease after the durable marker.
+    struct RestartReadWindow {
+        var now: () -> ContinuousClock.Instant = { .now }
+        var pause: () -> Void = { Thread.sleep(forTimeInterval: 0.1) }
+        let deadline: ContinuousClock.Instant
+        let verify: () throws -> Void
+
+        func check() throws {
+            guard now() < deadline else { throw MachineUpdateConsumerHealthChannelError.timedOut }
+            try verify()
+            guard now() < deadline else { throw MachineUpdateConsumerHealthChannelError.timedOut }
+        }
+
+        /// Call only with a read that owns no effects. The same deadline covers the rest of readiness.
+        func read<Value>(_ body: () throws -> Value) throws -> Value {
+            while true {
+                try check()
+                let value: Value
+                do { value = try body() }
+                catch JournalLeaseError.busy { try check(); pause(); continue }
+                try check()
+                return value
+            }
+        }
+    }
+
+    static func withNativeRegistration(_ job: InstalledAccountJobManifest, restart: RestartReadWindow? = nil,
         body: (_ verify: () throws -> Void) throws -> Void) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard job.declaration.role == .authority else { try body({}); return }
         let configuration = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
-        func capture() throws -> UpdateAdmissionRegistrationRecord.Account? {
+        func read() throws -> UpdateAdmissionRegistrationRecord.Account? {
             try captureOpen(job, installationID: configuration.installationID,
                 openMachine: { try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.macID) },
                 verifyConfiguration: {
                     guard try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == configuration.canonicalBytes else { throw RuntimePreparationError.changedScope }
                 })
+        }
+        func capture() throws -> UpdateAdmissionRegistrationRecord.Account? {
+            if let restart { return try restart.read(read) }
+            return try read()
         }
         try withAccountAdmission(capture: capture, acquire: { account in
             try UpdateAdmissionBarrier.open(machineDirectory: configuration.machineDirectory,

@@ -65,13 +65,13 @@ enum RetainedSetupJobReadiness {
     }
 
     static func requireOrdinary(_ pin: MachineUpdateRetainedSetupHealthPin, previous: RetainedSetupProcessIdentity?,
-        verify: () throws -> Void) throws -> RetainedSetupProcessIdentity {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws -> RetainedSetupProcessIdentity {
+        let deadline = window.deadline
         while ContinuousClock.now < deadline {
-            try verify()
+            try window.check()
             if let process = try captureProcess(pin), process != previous {
                 do {
-                    try hello(pin, process: process, until: min(deadline, .now.advanced(by: .seconds(3))), verify: verify)
+                    try hello(pin, process: process, until: min(deadline, .now.advanced(by: .seconds(3))), verify: window.check)
                     return process
                 } catch MachineUpdateConsumerHealthChannelError.closed {
                     // The signed process can appear before it opens its ordinary listener.
