@@ -42,6 +42,22 @@ struct MachineUpdateRetainedSetupCompletionSnapshot {
         try record.requireTransition(from: previous)
         try requireUnchangedActivation(from: before, allowMigration: false)
     }
+    #if DEBUG
+    func requireOwnedCompareAndSwap(_ record: MachineUpdateRetainedSetupCompletionIntentRecord, from before: Self) throws {
+        let schema = RuntimeMaintenanceWindowStorage.schemaVersion
+        guard activation.runtime.setup.source.actual.schemaVersion == schema,
+              before.activation.runtime.setup.source.actual.schemaVersion == schema,
+              record.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion,
+              intent == record else { throw PreparationStoreError.staleRevision }
+        if let previous = before.intent {
+            try record.requireTransition(from: previous)
+        } else {
+            guard record.phase == .prepared else { throw PreparationStoreError.invalidTransition }
+        }
+        try requireUnchangedActivation(from: before, allowMigration: false)
+    }
+    #endif
+
     /// Checks the isolated promotion migration. The caller must protect every completion row and all other machine records.
     func requirePromotionMetadataChange(from before: Self) throws {
         guard intent == before.intent, intent?.phase == .recorded,
