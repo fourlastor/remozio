@@ -127,7 +127,8 @@ enum MachineUpdateRetainedSetupJobRegistration {
 
     /// The invocation supplies the existing worker loan. It stays on the worker across both RPCs and the marker.
     static func runNative(expected: Snapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
-        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope) throws -> Snapshot {
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope,
+        requirePromotedOrdinary: Bool = false) throws -> Snapshot {
         try invocation.verify()
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requireExactEnrolledInventory(plan)
@@ -149,6 +150,30 @@ enum MachineUpdateRetainedSetupJobRegistration {
                         }, perform: { machine in
                             try machine.retainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
                         })
+                    }
+                    if requirePromotedOrdinary && expected.state.jobsRegistered {
+                        let window = RestartReadWindow(deadline: .now.advanced(by: .seconds(5)), verify: verify)
+                        let completion = try window.read {
+                            try Native.withOpenedMachine(open: {
+                                try Native.openNativeMachine(macID: runtime.preparation.macID, opening: .retainedPolicyVerification)
+                            }) { machine -> (MachineUpdateRetainedSetupCompletionSnapshot, Bool) in
+                                let snapshot = try machine.retainedSetupCompletionSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                                try snapshot.activation.requireSame(as: expected)
+                                guard snapshot.intent?.phase == .recorded else { return (snapshot, false) }
+                                let promotion = try machine.retainedSetupPromotionSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                                try promotion.completion.requireSame(as: snapshot)
+                                return (snapshot, promotion.intent?.phase == .filesPublished)
+                            }
+                        }
+                        guard completion.0.intent != nil else { throw RuntimeActivationError.completionIneligible }
+                        if !completion.1 {
+                            let pins = try MachineUpdateRetainedSetupHealthScope(registration: expected, candidate: candidate)
+                            for pin in [pins.authority, pins.transport] {
+                                if try RetainedSetupJobReadiness.observeOrdinary(pin, previous: nil, window: window) != nil {
+                                    throw RuntimeActivationError.completionIneligible
+                                }
+                            }
+                        }
                     }
                     return try run(expected: expected, candidate: candidate, operations: Operations(verify: verify, read: read,
                         readPlist: { try ProtectedServiceConfiguration.readPublic(path: $0.path) },

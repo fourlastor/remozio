@@ -211,7 +211,10 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
             "serviceAccountsProgressWithReply:"
         ]
         let recovery: Set<String> = ["recoveryHelloWithReply:", "startRecovery:authorization:reply:", "recoveryProgress:reply:"]
-        XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self), expectedMain.union(recovery))
+        let activation: Set<String> = ["retainedActivationHelloWithReply:", "retainedActivationProgressWithReply:",
+            "performRetainedActivation:authorization:reply:"]
+        XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self), expectedMain.union(recovery).union(activation))
+        XCTAssertEqual(Self.selectors(RetainedActivationSetupXPCProtocol.self), activation)
         XCTAssertEqual(Self.selectors(RetainedSetupRecoveryXPCProtocol.self), recovery)
         let normal = Self.selectors(AdministrativeSetupMaintenanceXPCProtocol.self)
         XCTAssertEqual(normal, expectedMain.subtracting(["retainedInvocationStatus:reply:"]))

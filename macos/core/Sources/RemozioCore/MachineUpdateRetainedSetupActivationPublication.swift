@@ -13,7 +13,8 @@ enum MachineUpdateRetainedSetupActivationPublication {
     enum Stage { case leaf(Int, AdministrativeSetupPublication.Stage), beforeReadback }
 
     static func publishNative(expected: Snapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
-        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data) throws -> Snapshot {
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, verifyInvocation: @escaping () throws -> Void = {}) throws -> Snapshot {
+        try verifyInvocation()
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requireExactInventoryEnrollment(plan)
@@ -23,6 +24,7 @@ enum MachineUpdateRetainedSetupActivationPublication {
             try custody.withResources { directory, admission in
                 try Authority.withTargetPair(scope: authority, runtime: runtime, intent: expected.intent) { readPair in
                     func current() throws {
+                        try verifyInvocation()
                         try authority.verifyCode()
                         try admission.validateMachineBoundary(directory: directory, expected: runtime.setup.source.actual.admission.machine)
                     }

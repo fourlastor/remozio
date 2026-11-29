@@ -218,6 +218,25 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         forward(value)
     }
 
+    func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
+        hello({ endpoint in
+            guard let activation = endpoint as? any RetainedActivationSetupXPCProtocol else { reply(0); return }
+            activation.retainedActivationHello(reply: reply)
+        }, refuse: { reply(0) })
+    }
+    func retainedActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
+        normal({ endpoint in
+            guard let activation = endpoint as? any RetainedActivationSetupXPCProtocol else { reply(nil); return }
+            activation.retainedActivationProgress(reply: reply)
+        }, refuse: { reply(nil) })
+    }
+    func performRetainedActivation(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        normal({ endpoint in
+            guard let activation = endpoint as? any RetainedActivationSetupXPCProtocol else { reply(nil); return }
+            activation.performRetainedActivation(request, authorization: authorization, reply: reply)
+        }, refuse: { reply(nil) })
+    }
+
     func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.auditUpgradeHello(reply: reply) }, refuse: { reply(0) })
     }

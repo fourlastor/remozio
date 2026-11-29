@@ -30,7 +30,7 @@ def format_declaration(name, versions, migrations=None):
 
 def declarations(role):
     names = {
-        1: [('authority.presence-client-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13]),
+        1: [('authority.presence-client-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]),
             ('setup.audit-upgrade-progress', [1]),
             ('transport.pairing-control-config', [1]), ('transport.pairing-control', [1]),
             ('authority.pairing-ipc', [1]), ('pairing.invitation', [1]), ('pairing.transcript', [1])],
@@ -45,7 +45,7 @@ def declarations(role):
             ('command.capture', [1, 2, 3]), ('approval.message', [1])],
         5: [('command.frontend-config', [1]), ('command.submission', [1])],
         6: [('gateway.service-config', [1, 2]), ('gateway.wake-endpoint-config', [1]), ('gateway.wake-signer-config', [1])],
-        8: [('setup.service-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13]),
+        8: [('setup.service-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]),
             ('setup.audit-upgrade-progress', [1]), ('authority.code-policy', [1, 2, 3]),
             ('authority.installation-inventory', [1, 2]), ('authority.installation-preparation', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]),
             ('authority.journal', list(range(12, 21)))],
@@ -56,6 +56,8 @@ def declarations(role):
               for name, versions in names[role]]
     if role in (1, 8):
         values.append(format_declaration('setup.retained-status', [3]))
+        for name in ('setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result'):
+            values.append(format_declaration(name, [1]))
     if role in (2, 8):
         values.append(format_declaration('authority.update-scheduling-candidate', [1]))
         values.append(format_declaration('authority.update-admission-registration', [1]))

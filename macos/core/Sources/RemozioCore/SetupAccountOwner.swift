@@ -1205,6 +1205,39 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
 
+    func retainedActivationRelease() throws -> SignedReleaseEvidence {
+        try lock.withLock {
+            guard getpid() == processID, !closed, !closing, let candidate = retainedApplicabilityRelease else {
+                throw AdministrativeSetupError.unavailable
+            }
+            return candidate
+        }
+    }
+
+    func retainedActivationFrame(peer: XPCPeerCredentials, incarnation: UUID, policy: XPCPeerPolicy,
+        candidate: SignedReleaseEvidence, admission: SetupOwnerAsyncWork.Token? = nil,
+        verify: () throws -> Void) throws -> SetupRetainedActivationDispatcher.Frame? {
+        try withMachine(admission: admission) { machine in
+            func current() throws {
+                try verify()
+                try machine.validateStorageLease()
+            }
+            try current()
+            _ = try currentInventory(machine)
+            return try SetupRetainedActivationDispatcher.capture(machine: machine, candidate: candidate, peer: peer,
+                incarnation: incarnation, policy: policy, lookup: lookupAccount, verifyHost: { binding in
+                    let path = try RuntimePreparationPaths(accountID: binding.authorityAccountID).privateDirectory
+                        + "/" + AdministrativeSetupPublication.File.commandHost.name
+                    guard try ProtectedServiceConfiguration.read(path: path) == binding.host.canonicalBytes else {
+                        throw AdministrativeSetupError.wrongAccount
+                    }
+                    try SetupRetainedActivationContract.validate(candidate, policy: binding.host.codePolicy)
+                }, readInputs: { runtime in
+                    try maintenanceInputs(machine: machine, runtime: runtime, current: current)
+                }, verify: current)
+        }
+    }
+
     /// Actual initial choices only. This value is neither a native grant nor an alternative caller resolver.
     struct RetainedMaintenanceCapture {
         let binding: SetupRetainedCallerBinding
@@ -1231,7 +1264,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             try current()
             let entry = try machine.retainedSetupInitialRuntimeEntry(owner: binding.targetOwner, candidate: candidate)
             try binding.requireCapturedState(machine.retainedSetupCallerState(candidate: candidate), entry: entry)
-            let inputs = try maintenanceInputs(machine: machine, entry: entry, current: current)
+            let inputs = try maintenanceInputs(machine: machine, runtime: entry.runtime, current: current)
             try binding.requireCapturedState(machine.retainedSetupCallerState(candidate: candidate),
                 entry: machine.retainedSetupInitialRuntimeEntry(owner: binding.targetOwner, candidate: candidate))
             try current(); return .init(binding: binding, inputs: inputs)
@@ -1257,7 +1290,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let entry = try machine.retainedSetupInitialRuntimeEntry(owner: expected.binding.targetOwner, candidate: candidate)
             let actual = try expected.binding.recapturing(state: state, entry: entry, transitions: transitions,
                 candidate: candidate, capture: capture, lookup: lookupAccount)
-            let inputs = try maintenanceInputs(machine: machine, entry: entry, current: current)
+            let inputs = try maintenanceInputs(machine: machine, runtime: entry.runtime, current: current)
             try inputs.requireSame(as: expected.inputs)
             guard try RuntimeMaintenanceCommitments.capture(binding: actual, inputs: inputs, candidate: candidate,
                 purpose: capture.window.purpose) == commitments else { throw RuntimePreparationError.changedScope }
@@ -1268,12 +1301,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard try pair.maintenancePolicyBoundary(initialization: initial) == policy else { throw AuthorityCodePolicyError.staleRevision }
         try current(); return result
     }
-    private func maintenanceInputs(machine: PreparationIntentStore, entry: MachineUpdateRetainedSetupInitialRuntimeEntry,
+    private func maintenanceInputs(machine: PreparationIntentStore, runtime: MachineUpdateStableRuntimePreparationSnapshot,
         current: () throws -> Void) throws -> MachineUpdateRetainedSetupRuntimeInputs {
         try machine.withSharedImportJournal { journal in
             func read(_ relay: (SharedSetupImportIntent) throws -> MachineUpdateRetainedSetupRuntimeInputs.RelaySelection)
                 throws -> MachineUpdateRetainedSetupRuntimeInputs {
-                try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: entry.runtime, journal: journal,
+                try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: runtime, journal: journal,
                     verifyCurrent: { try current(); try machine.validateStorageLease() }, readRelay: relay)
             }
             if let journal { return try machine.withSharedImportSnapshot(journal: journal) { path, owner in

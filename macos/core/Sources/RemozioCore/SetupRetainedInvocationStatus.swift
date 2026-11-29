@@ -40,15 +40,16 @@ struct SetupRetainedInvocationStatus: Equatable, Sendable, CustomStringConvertib
     struct Binding: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         let macID: Data, installationID: Data, releaseDigest: Data
         let authority: RuntimeMaintenanceWindowRecord.Account, target: RuntimeMaintenanceWindowRecord.Account
-        fileprivate init(_ value: SetupRetainedCallerBinding) throws {
-            let source = value.entry.runtime.setup.source.actual.inventory
+        fileprivate init(runtime: MachineUpdateStableRuntimePreparationSnapshot,
+            authorityAccountID: Data, authorityOwner: LocalAccountIdentity, targetOwner: LocalAccountIdentity) throws {
+            let source = runtime.setup.source.actual.inventory
             func account(_ id: Data, _ owner: LocalAccountIdentity) throws -> RuntimeMaintenanceWindowRecord.Account {
                 var directory = owner.directoryID.uuid
                 return try .init(accountID: id, ownerUID: owner.uid, directoryID: withUnsafeBytes(of: &directory) { Data($0) })
             }
             macID = source.macID; installationID = source.installationID; releaseDigest = source.releaseDigest
-            authority = try account(value.authorityAccountID, value.authorityOwner)
-            target = try account(value.entry.runtime.preparation.accountID, value.targetOwner)
+            authority = try account(authorityAccountID, authorityOwner)
+            target = try account(runtime.preparation.accountID, targetOwner)
         }
         fileprivate init(_ scope: RuntimeMaintenanceWindowRecord.Scope) {
             macID = scope.macID; installationID = scope.installationID; releaseDigest = scope.releaseDigest
@@ -352,7 +353,14 @@ struct SetupRetainedInvocationStatus: Equatable, Sendable, CustomStringConvertib
             return .init(retained: selectedRestart ? .unavailable : result, restart: restartSnapshot)
         }
     }
-    static func capturedBinding(_ value: SetupRetainedCallerBinding) throws -> Binding { try .init(value) }
+    static func capturedBinding(_ value: SetupRetainedCallerBinding) throws -> Binding {
+        try .init(runtime: value.entry.runtime, authorityAccountID: value.authorityAccountID,
+            authorityOwner: value.authorityOwner, targetOwner: value.targetOwner)
+    }
+    static func capturedBinding(_ frame: SetupRetainedActivationDispatcher.Frame) throws -> Binding {
+        try .init(runtime: frame.activation.runtime, authorityAccountID: frame.binding.authorityAccountID,
+            authorityOwner: frame.binding.authorityOwner, targetOwner: frame.binding.targetOwner)
+    }
     static func reservation(_ value: Reservation, identity: Identity, binding: Binding?, expectedWindow: Window?,
         worker: Fact<Worker>, cleanup: Fact<Cleanup>) -> Self {
         .init(reservation: .observed(value), identity: binding == nil ? .unavailable : .observed(identity),

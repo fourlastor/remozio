@@ -90,16 +90,25 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
     }
     /// Store only a completed protected capture, never an unvalidated target hint or request UID.
     func bind(_ value: SetupRetainedCallerBinding, invocation owner: SetupRetainedInvocation) throws {
+        try bind(peer: value.peer, incarnation: value.incarnation, authorityOwner: value.authorityOwner,
+            invocation: owner, capture: { try SetupRetainedInvocationStatus.capturedBinding(value) })
+    }
+    func bind(_ frame: SetupRetainedActivationDispatcher.Frame, invocation owner: SetupRetainedInvocation) throws {
+        try bind(peer: frame.binding.peer, incarnation: frame.binding.incarnation, authorityOwner: frame.binding.authorityOwner,
+            invocation: owner, capture: { try SetupRetainedInvocationStatus.capturedBinding(frame) })
+    }
+    private func bind(peer: XPCPeerCredentials, incarnation: UUID, authorityOwner: LocalAccountIdentity,
+        invocation owner: SetupRetainedInvocation, capture: () throws -> SetupRetainedInvocationStatus.Binding) throws {
         defer { withExtendedLifetime(owner) {} }
         guard getpid() == process else { throw AdministrativeSetupError.unavailable }
         try lock.withLock {
             try requireAttached(owner)
-            guard value.peer == owner.peer, value.peer.userID == authenticatedPeerUID,
-                  value.authorityOwner.uid == authenticatedPeerUID, value.incarnation == incarnation else {
+            guard peer == owner.peer, peer.userID == authenticatedPeerUID,
+                  authorityOwner.uid == authenticatedPeerUID, incarnation == self.incarnation else {
                 throw XPCPeerPolicyError.wrongPeer
             }
-            guard authenticatedOwner == value.authorityOwner else { throw RuntimePreparationError.changedScope }
-            let binding = try SetupRetainedInvocationStatus.capturedBinding(value)
+            guard authenticatedOwner == authorityOwner else { throw RuntimePreparationError.changedScope }
+            let binding = try capture()
             guard capturedBinding == nil || capturedBinding == binding else { throw RuntimePreparationError.changedScope }
             capturedBinding = binding
         }
