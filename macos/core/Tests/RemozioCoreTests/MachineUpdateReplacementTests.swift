@@ -5114,16 +5114,23 @@ final class MachineUpdateReplacementTests: XCTestCase {
     func testRetainedDispatcherReadsV6BeforeAndAfterInventoryEnrollment() throws {
         try withRetainedActivationWriterFixture { fixture, initial, plan, inputs, directory, admission in
             let machine = fixture.fixture.machine, candidate = fixture.fixture.candidate, incarnation = UUID()
-            let before = try dispatcherFrame(fixture, incarnation: incarnation)
+            func frame(_ phase: String) throws -> SetupRetainedActivationDispatcher.Frame {
+                do { return try dispatcherFrame(fixture, incarnation: incarnation) }
+                catch {
+                    XCTFail("Could not read the dispatcher frame at \(phase): \(error)")
+                    throw error
+                }
+            }
+            let before = try frame("before plan retention")
             XCTAssertEqual(before.phase, .plan)
             let retained = try machine.retainRetainedSetupActivationOwned(plan, expected: initial, inputs: inputs,
                 candidate: candidate, directory: directory, admission: admission) { _, actual in
                     try actual.requirePair(fixture.boundary())
                 }
-            XCTAssertThrowsError(try machine.retainedSetupInitialRuntimeEntry(owner: fixture.owner, candidate: candidate)) {
-                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            XCTAssertThrowsError(try RuntimeActivationPlan.decode(plan.encoded)) {
+                XCTAssertEqual($0 as? CBORError, .limitExceeded(.items))
             }
-            let enrollment = try dispatcherFrame(fixture, incarnation: incarnation)
+            let enrollment = try frame("after plan retention")
             try enrollment.requireScope(of: before)
             try enrollment.activation.requireSame(as: retained)
             XCTAssertEqual(enrollment.phase, .enrollment)
@@ -5132,7 +5139,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 candidate: candidate, directory: directory, admission: admission) { _, actual in
                     try actual.requirePair(fixture.boundary())
                 }
-            let registration = try dispatcherFrame(fixture, incarnation: incarnation)
+            let registration = try frame("after inventory enrollment")
             try registration.requireScope(of: before)
             try registration.activation.requireSame(as: enrolled)
             try registration.activation.requireExactEnrolledInventory(plan)
