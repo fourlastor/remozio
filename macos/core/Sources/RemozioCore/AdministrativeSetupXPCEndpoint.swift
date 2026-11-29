@@ -178,9 +178,18 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             let completed = try operation { _ in
                 guard retainedActivationReady, let retainedActivation else { throw AdministrativeSetupError.unavailable }
                 retainedActivationOffer = nil
-                let frame = try retainedActivation.capture()
-                let progress = try SetupRetainedActivationContract.Progress(requestID: Self.retainedActivationNonce(count: 16),
-                    token: Self.retainedActivationNonce(count: 32), phase: frame?.phase ?? .plan, state: frame?.state ?? .ineligible)
+                typealias Wire = SetupRetainedActivationContract
+                let frame: SetupRetainedActivationDispatcher.Frame?
+                let state: Wire.State
+                do {
+                    frame = try retainedActivation.capture()
+                    state = frame?.state ?? .ineligible
+                } catch SetupRetainedCallerBinding.ActivationTargetError.ambiguous {
+                    frame = nil
+                    state = .ambiguousTarget
+                }
+                let progress = try Wire.Progress(requestID: Self.retainedActivationNonce(count: 16),
+                    token: Self.retainedActivationNonce(count: 32), phase: frame?.phase ?? .plan, state: state)
                 if let frame { retainedActivationOffer = (progress, frame) }
                 return try progress.bytes
             }
@@ -203,10 +212,10 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                     return .stale
                 }
                 retainedActivationOffer = nil
-                guard let current = try retainedActivation.capture(),
-                      (try? current.requireSame(as: offer.1)) != nil else {
-                    return .stale
-                }
+                let frame: SetupRetainedActivationDispatcher.Frame?
+                do { frame = try retainedActivation.capture() }
+                catch SetupRetainedCallerBinding.ActivationTargetError.ambiguous { return .stale }
+                guard let current = frame, (try? current.requireSame(as: offer.1)) != nil else { return .stale }
                 if let reason = SetupRetainedActivationDispatcher.refusal(for: request.action, phase: current.phase, state: current.state) {
                     return reason
                 }

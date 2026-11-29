@@ -5067,30 +5067,89 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    private func dispatcherFrame(_ fixture: RetainedSelectionFixture,
+        incarnation: UUID) throws -> SetupRetainedActivationDispatcher.Frame {
+        let machine = fixture.fixture.machine, candidate = fixture.fixture.candidate
+        let state = try machine.retainedSetupCallerState(candidate: candidate)
+        let authority = try XCTUnwrap(state.source.actual.inventory.accounts.first { $0.ownerUID != fixture.owner.uid })
+        let configuration = try state.source.actual.installed.configuration().configuration(accountID: authority.accountID)
+        let host = try XCTUnwrap(configuration).completion.host
+        let app = try XCTUnwrap(host.codePolicy.entries.first { $0.role == .app && $0.active })
+        let policy = try XPCPeerPolicy(teamID: app.teamID, componentIdentifier: app.identifier,
+            approvedCodeDirectoryHashes: [app.codeDirectoryHash], expectedUserID: authority.ownerUID)
+        let peer = XPCPeerCredentials(processID: getpid(), userID: authority.ownerUID, auditSessionID: 1)
+        let previousObserver = machine.observeStoreRead
+        var usedLegacyDecoder = false
+        machine.observeStoreRead = { read in
+            previousObserver?(read)
+            if read == .activation { usedLegacyDecoder = true }
+        }
+        defer { machine.observeStoreRead = previousObserver }
+        let result = try XCTUnwrap(SetupRetainedActivationDispatcher.capture(machine: machine, candidate: candidate,
+            peer: peer, incarnation: incarnation, policy: policy, lookup: { uid in
+                if uid == fixture.owner.uid { return fixture.owner }
+                let account = try XCTUnwrap(state.source.preparations.first { $0.ownerUID == uid })
+                return .init(uid: uid, primaryGroupID: getgid(), directoryID: account.directoryID)
+            }, verifyHost: { XCTAssertEqual($0.host.canonicalBytes, host.canonicalBytes) }, readInputs: { runtime in
+                try MachineUpdateRetainedSetupRuntimeInputs.capture(expected: runtime, journal: nil,
+                    verifyCurrent: { try machine.validateStorageLease() }, readRelay: { _ in throw SharedSetupImportError.wrongScope })
+            }, verify: { try machine.validateStorageLease() }))
+        XCTAssertFalse(usedLegacyDecoder)
+        return result
+    }
+
     static func withRetainedDispatcherFixture(_ body: (SetupAccountOwner, SetupRetainedActivationDispatcher.Frame) throws -> Void) throws {
         let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
             "testRetainedActivationCaptureComparesFramesOutsideThePairAndLeavesRowsUnchanged"))
         try suite.withRetainedActivationCaptureFixture { fixture in
             let machine = fixture.fixture.machine, candidate = fixture.fixture.candidate
-            let frame = try suite.retainedActivationCaptureFrame(fixture)
-            let state = try machine.retainedSetupCallerState(candidate: candidate)
-            let authority = try XCTUnwrap(state.source.actual.inventory.accounts.first)
-            let (_, host) = try MachineUpdateRetainedSetupPolicyNativeEntry.publishedAuthority(
-                runtime: frame.entry.runtime, accountID: authority.accountID)
-            let app = try XCTUnwrap(host.codePolicy.entries.first { $0.role == .app && $0.active })
-            let policy = try XPCPeerPolicy(teamID: app.teamID, componentIdentifier: app.identifier,
-                approvedCodeDirectoryHashes: [app.codeDirectoryHash], expectedUserID: authority.ownerUID)
-            let peer = XPCPeerCredentials(processID: getpid(), userID: authority.ownerUID, auditSessionID: 1)
-            let binding = try SetupRetainedCallerBinding.resolve(state: state, peer: peer, incarnation: UUID(),
-                accepted: policy, entry: frame.entry, purpose: .activation, lookup: { uid in
-                    let account = try XCTUnwrap(state.source.preparations.first { $0.ownerUID == uid })
-                    return .init(uid: uid, primaryGroupID: getgid(), directoryID: account.directoryID)
-                })
-            let snapshot = try machine.retainedSetupActivationSnapshot(owner: fixture.owner, candidate: candidate)
+            let frame = try suite.dispatcherFrame(fixture, incarnation: UUID())
             let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: InstallationInventory.digest(candidate),
                 resume: { _, value in value })
             defer { try? owner.close() }
-            try body(owner, .init(binding: binding, inputs: frame.inputs, activation: snapshot, completion: nil, promotion: nil))
+            try body(owner, frame)
+        }
+    }
+
+    func testRetainedDispatcherReadsV6BeforeAndAfterInventoryEnrollment() throws {
+        try withRetainedActivationWriterFixture { fixture, initial, plan, inputs, directory, admission in
+            let machine = fixture.fixture.machine, candidate = fixture.fixture.candidate, incarnation = UUID()
+            let before = try dispatcherFrame(fixture, incarnation: incarnation)
+            XCTAssertEqual(before.phase, .plan)
+            let retained = try machine.retainRetainedSetupActivationOwned(plan, expected: initial, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, actual in
+                    try actual.requirePair(fixture.boundary())
+                }
+            XCTAssertThrowsError(try machine.retainedSetupInitialRuntimeEntry(owner: fixture.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+            let enrollment = try dispatcherFrame(fixture, incarnation: incarnation)
+            try enrollment.requireScope(of: before)
+            try enrollment.activation.requireSame(as: retained)
+            XCTAssertEqual(enrollment.phase, .enrollment)
+            XCTAssertNil(SetupRetainedActivationDispatcher.refusal(for: .resume, phase: enrollment.phase, state: enrollment.state))
+            let enrolled = try machine.enrollRetainedSetupInventoryOwned(plan, expected: retained, inputs: enrollment.inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, actual in
+                    try actual.requirePair(fixture.boundary())
+                }
+            let registration = try dispatcherFrame(fixture, incarnation: incarnation)
+            try registration.requireScope(of: before)
+            try registration.activation.requireSame(as: enrolled)
+            try registration.activation.requireExactEnrolledInventory(plan)
+            XCTAssertEqual(registration.phase, .registration)
+            XCTAssertNil(SetupRetainedActivationDispatcher.refusal(for: .resume, phase: registration.phase, state: registration.state))
+        }
+    }
+
+    func testRetainedDispatcherRestoresV6RegistrationInWritingPhase() throws {
+        try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { fixture, writing in
+            let frame = try dispatcherFrame(fixture, incarnation: UUID())
+            XCTAssertTrue(frame.activation.state.jobsRegistered)
+            XCTAssertEqual(frame.activation.state.plan?.formatVersion, 6)
+            XCTAssertEqual(frame.completion, writing)
+            XCTAssertEqual(frame.phase, .completionRecovery)
+            XCTAssertEqual(frame.state, .recoveryRequired)
+            XCTAssertNil(SetupRetainedActivationDispatcher.refusal(for: .resume, phase: frame.phase, state: frame.state))
         }
     }
 
@@ -7599,6 +7658,37 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 try body(.init(source: f, absent: absent, plan: plan, publication: publication, prepared: prepared,
                     publishing: publishing, published: published))
             }
+    }
+
+    func testRetainedDispatcherRestoresV6PromotionFromEachDurableMarker() throws {
+        try withPromotionStartupFixture { fixture in
+            let source = fixture.source, store = source.fixture.files
+            let incarnation = UUID()
+            let absent = try dispatcherFrame(source, incarnation: incarnation)
+            XCTAssertEqual(absent.phase, .promotion)
+            XCTAssertTrue(absent.activation.state.jobsRegistered)
+            func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+            let stages: [(MachineUpdateRetainedSetupPromotionIntentRecord, SetupRetainedActivationContract.Phase,
+                SetupRetainedActivationContract.State)] = [
+                (fixture.prepared, .promotionPrepared, .waiting),
+                (fixture.publishing, .promotionPublishing, .recoveryRequired),
+                (fixture.published, .ordinary, .waiting)
+            ]
+            for (record, phase, state) in stages {
+                try source.fixture.machine.close()
+                let id = record.id.uuidString.replacingOccurrences(of: "-", with: "")
+                let revision = record.revision.uuidString.replacingOccurrences(of: "-", with: "")
+                try store.sql("INSERT OR REPLACE INTO retained_setup_promotion_intents_v1 VALUES(X'\(hex(fixture.plan.accountID))',X'\(id)',X'\(revision)',X'\(hex(record.encoded))')")
+                try store.reopen()
+                let frame = try dispatcherFrame(source, incarnation: incarnation)
+                try frame.requireScope(of: absent)
+                XCTAssertEqual(frame.promotion, record)
+                XCTAssertEqual(frame.completion, absent.completion)
+                XCTAssertEqual(frame.phase, phase)
+                XCTAssertEqual(frame.state, state)
+                XCTAssertNil(SetupRetainedActivationDispatcher.refusal(for: .resume, phase: phase, state: state))
+            }
+        }
     }
 
     func testRetainedPromotionSchema29RequiresExactWriterDeclarations() throws {

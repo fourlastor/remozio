@@ -17,7 +17,7 @@ public enum SetupRetainedActivationContract {
         case plan = 1, enrollment, registration, completion, completionRecovery, promotion, ordinary, promotionPublishing, promotionPrepared
     }
     public enum State: UInt64, Sendable {
-        case waiting = 1, inProgress, completed, ineligible, recoveryRequired
+        case waiting = 1, inProgress, completed, ineligible, recoveryRequired, ambiguousTarget
     }
     public enum Refusal: UInt64, Sendable { case stale = 1, incomplete, unavailable }
 

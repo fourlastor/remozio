@@ -171,7 +171,7 @@ final class SetupRetainedInvocation: @unchecked Sendable, CustomStringConvertibl
                     try self.validateLifetime()
                 }) else { throw PreparationStoreError.staleRevision }
             try frame.requireSame(as: expected)
-            try reservation.bind(frame.binding, invocation: self)
+            try reservation.bind(frame, invocation: self)
         }
     }
 

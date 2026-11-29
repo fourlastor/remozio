@@ -8,7 +8,8 @@ enum SetupRetainedActivationDispatcher {
 
     /// The frame is immutable. It contains protected observations, with no storage lease or right to write.
     struct Frame: @unchecked Sendable {
-        let binding: SetupRetainedCallerBinding
+        let binding: SetupRetainedCallerBinding.Identity
+        let callerState: SetupRetainedCallerBinding.State
         let inputs: MachineUpdateRetainedSetupRuntimeInputs
         let activation: MachineUpdateRetainedSetupActivationSnapshot
         let completion: MachineUpdateRetainedSetupCompletionIntentRecord?
@@ -38,6 +39,7 @@ enum SetupRetainedActivationDispatcher {
 
         func requireSame(as prior: Self) throws {
             try binding.requireSame(as: prior.binding)
+            try callerState.requireSame(as: prior.callerState)
             try activation.requireSame(as: prior.activation)
             try inputs.requireSame(as: prior.inputs)
             guard completion == prior.completion, promotion == prior.promotion else {
@@ -46,14 +48,45 @@ enum SetupRetainedActivationDispatcher {
         }
 
         func requireScope(of prior: Self) throws {
-            guard binding.authorityAccountID == prior.binding.authorityAccountID,
-                  binding.authorityOwner == prior.binding.authorityOwner, binding.targetOwner == prior.binding.targetOwner,
-                  binding.peer == prior.binding.peer, binding.incarnation == prior.binding.incarnation,
-                  activation.runtime.preparation.accountID == prior.activation.runtime.preparation.accountID,
-                  try binding.publishedAuthorityPolicy.bytes == prior.binding.publishedAuthorityPolicy.bytes else {
+            try binding.requireSame(as: prior.binding)
+            guard activation.runtime.preparation.accountID == prior.activation.runtime.preparation.accountID else {
                 throw PreparationStoreError.staleRevision
             }
         }
+    }
+
+    /// Captures the v6 row before and after the import inputs. No ordinary activation decoder enters this path.
+    static func capture(machine: PreparationIntentStore, candidate: SignedReleaseEvidence, peer: XPCPeerCredentials,
+        incarnation: UUID, policy: XPCPeerPolicy, lookup: (UInt32) throws -> LocalAccountIdentity,
+        verifyHost: (SetupRetainedCallerBinding.Identity) throws -> Void,
+        readInputs: (MachineUpdateStableRuntimePreparationSnapshot) throws -> MachineUpdateRetainedSetupRuntimeInputs,
+        verify: () throws -> Void) throws -> Frame? {
+        try verify()
+        let state = try machine.retainedSetupCallerState(candidate: candidate)
+        guard let target = try state.activationTarget(peerUID: peer.userID) else {
+            try verify()
+            return nil
+        }
+        let owner = try lookup(target.ownerUID)
+        let activation = try machine.retainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+        guard activation.runtime.state.configurationPublished, activation.intent.phase == .recorded else {
+            throw RuntimeActivationError.incomplete
+        }
+        let identity = try SetupRetainedCallerBinding.resolveIdentity(state: state, target: target, peer: peer,
+            incarnation: incarnation, accepted: policy, runtime: activation.runtime, lookup: lookup)
+        try verifyHost(identity)
+        let inputs = try readInputs(activation.runtime)
+        let completion = try activation.state.jobsRegistered
+            ? machine.retainedSetupCompletionSnapshot(owner: owner, candidate: candidate) : nil
+        let promotion = try completion?.intent?.phase == .recorded
+            ? machine.retainedSetupPromotionSnapshot(owner: owner, candidate: candidate) : nil
+        if let completion { try completion.activation.requireSame(as: activation) }
+        if let promotion, let completion { try promotion.completion.requireSame(as: completion) }
+        try machine.retainedSetupCallerState(candidate: candidate).requireSame(as: state)
+        try activation.requireCurrent(machine: machine, candidate: candidate)
+        try verify()
+        return .init(binding: identity, callerState: state, inputs: inputs, activation: activation,
+            completion: completion?.intent, promotion: promotion?.intent)
     }
 
     static func refusal(for action: Wire.Action, phase: Wire.Phase, state: Wire.State) -> Wire.Refusal? {
@@ -95,14 +128,17 @@ enum SetupRetainedActivationDispatcher {
         }
         let settled = try MachineUpdateRetainedSetupJobRegistration.runNative(expected: current.activation, inputs: current.inputs,
             candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope, requirePromotedOrdinary: true)
-        let ordinary = try reconcile(settled)
+        let readback = RuntimeMaintenanceBootstrapGuard.RestartReadWindow(
+            deadline: .now.advanced(by: .seconds(5)), verify: scope.verify)
+        let ordinary = try readback.read { try reconcile(settled) }
         guard ordinary.phase == .ordinary else { throw RuntimeActivationError.completionRecoveryRequired }
         return ordinary
     }
 
     private static func retain(_ current: Frame, candidate: SignedReleaseEvidence, verify: @escaping () throws -> Void)
         throws -> MachineUpdateRetainedSetupActivationSnapshot {
-        let frame: PreparationIntentStore.RetainedImportFrame = (current.binding.entry, current.inputs)
+        let entry = try current.activation.retentionProposalEntry(candidate: candidate)
+        let frame: PreparationIntentStore.RetainedImportFrame = (entry, current.inputs)
         try verify()
         return try Authority.withNativeScope(expected: frame, candidate: candidate,
             currentAuthorityAccountID: current.binding.authorityAccountID, retention: current.activation) { authority, custody in

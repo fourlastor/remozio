@@ -133,6 +133,12 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
         XCTAssertThrowsError(try Wire.Progress(requestID: Data(count: 15), token: Data(count: 32), phase: .plan, state: .waiting))
         XCTAssertThrowsError(try Wire.Progress(requestID: Data(count: 16), token: Data(count: 31), phase: .plan, state: .waiting))
         XCTAssertThrowsError(try progress(phase: .promotion, state: .completed))
+        let limits = try CBORLimits(maxBytes: 1024, maxDepth: 1, maxItems: 16)
+        guard case .map(var fields) = try DeterministicCBOR.decode(progress().bytes, limits: limits) else {
+            return XCTFail("Progress map")
+        }
+        fields[5] = .unsigned(255)
+        XCTAssertThrowsError(try Wire.Progress.decode(DeterministicCBOR.encode(.map(fields), limits: limits)))
     }
 
     func testNonActionableProgressCannotBecomeARequest() throws {
@@ -233,6 +239,19 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
         }
     }
 
+    func testAmbiguousTargetsReturnTypedUnusableProgress() throws {
+        try fixture { owner, frame in
+            let facade = facade(owner: owner, frame: frame, capture: {
+                throw SetupRetainedCallerBinding.ActivationTargetError.ambiguous
+            })
+            defer { facade.close() }
+            XCTAssertEqual(try hello(facade), 14)
+            let progress = try Wire.Progress.decode(XCTUnwrap(readProgress(facade)))
+            XCTAssertEqual(progress.state, .ambiguousTarget)
+            XCTAssertThrowsError(try Wire.Request(action: .resume, expected: progress))
+        }
+    }
+
     func testCommandsBeforeV14HelloCannotOpenTheNormalOwner() throws {
         try fixture { owner, frame in
             let facade = facade(owner: owner, frame: frame, opened: { XCTFail("Unexpected owner") })
@@ -319,7 +338,7 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
     func testPublishedTargetIsDistinctFromTheAdministrativeCaller() throws {
         try fixture { _, frame in
             let peer = frame.binding.peer
-            let target = try XCTUnwrap(frame.binding.entry.runtime.setup.account)
+            let target = try XCTUnwrap(frame.activation.runtime.setup.account)
             XCTAssertNotEqual(target.ownerUID, peer.userID)
             XCTAssertNotEqual(target.accountID, frame.binding.authorityAccountID)
             XCTAssertEqual(frame.binding.targetOwner.uid, target.ownerUID)
@@ -339,7 +358,7 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
             }
             let selected = SetupRetainedCallerBinding.State(source: state.source, runtimes: runtimes, sharedImport: state.sharedImport)
             XCTAssertThrowsError(try selected.activationTarget(peerUID: caller.ownerUID)) {
-                XCTAssertEqual($0 as? AdministrativeSetupError, .wrongAccount)
+                XCTAssertEqual($0 as? SetupRetainedCallerBinding.ActivationTargetError, .ambiguous)
             }
         }
     }
