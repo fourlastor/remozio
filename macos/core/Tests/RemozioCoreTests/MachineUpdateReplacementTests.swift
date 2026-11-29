@@ -7521,6 +7521,41 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
+    /// Exercises the startup read against owned SQLite. No native registration is performed.
+    static func withCorruptRetainedTransportStartupPlan(_ body: (RetainedSetupTransportStartupScope,
+        @escaping () throws -> RetainedSetupTransportStartupMode) throws -> Void) throws {
+        let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
+            "testRetainedActivationSQLReadsV6AndTheOrdinaryStateReaderStillRejectsIt"))
+        try suite.withRetainedActivationWriterFixture { fixture, _, plan, _, _, _ in
+            let files = fixture.fixture.files
+            let candidate = fixture.fixture.candidate
+            let host = try XCTUnwrap(plan.transport.settingsHost)
+            let scope = try XCTUnwrap(RetainedSetupTransportStartupScope.select(host))
+            let inventory = try suite.inventoryReaderEnrollment(plan, revision: 81)
+            try suite.injectReaderInventory(inventory, files: files)
+            let anchor = files.f.f.root.path
+            func readMode() throws -> RetainedSetupTransportStartupMode {
+                try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
+                    try PreparationIntentStore(lease: InstallationStorageLease(anchor: anchor,
+                        relativeDirectory: "machine", owner: getuid()), macID: scope.binding.macID,
+                        maximumRecords: 64, initialize: false, opening: .retainedPolicyVerification)
+                }) { machine in
+                    try machine.retainedSetupTransportStartupMode(scope: scope, owner: fixture.owner, candidate: candidate)
+                }
+            }
+            try suite.injectRetainedActivationRow(fixture, bytes: plan.encoded,
+                materialID: plan.reference.materialID, registered: 1)
+            try files.store.close()
+            XCTAssertEqual(try readMode(), .ordinary)
+            var corrupt = try plan.encoded
+            corrupt[corrupt.startIndex] = 0
+            try suite.injectRetainedActivationRow(fixture, bytes: corrupt,
+                materialID: plan.reference.materialID, registered: 1)
+            try files.store.close()
+            try body(scope, readMode)
+        }
+    }
+
     static func withMaintenanceWriterFixture(_ body: (RuntimeMaintenanceWriterFixture) throws -> Void) throws {
         let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
             "testRetainedSetupReadinessReadsSchema28AndRejectsOrdinaryWrites"))

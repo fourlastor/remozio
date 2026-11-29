@@ -5200,6 +5200,34 @@ public final class PreparationIntentStore {
         try transaction(write: false) { try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate) }
     }
 
+    /// Observes the exact Transport startup state without a retained writer permit.
+    func retainedSetupTransportStartupMode(scope: RetainedSetupTransportStartupScope, owner: LocalAccountIdentity,
+        candidate: SignedReleaseEvidence) throws -> RetainedSetupTransportStartupMode {
+        guard opening == .retainedPolicyVerification else { throw PreparationStoreError.invalidTransition }
+        return try transaction(write: false) {
+            try identity(macID)
+            guard try scalar("PRAGMA user_version") == RuntimeMaintenanceWindowStorage.schemaVersion,
+                  let inventory = try loadInventoryRecord(),
+                  inventory.macID == scope.binding.macID, inventory.installationID == scope.binding.installationID,
+                  inventory.releaseDigest == scope.binding.installedReleaseDigest, inventory.bundlePath == scope.job.bundlePath,
+                  owner.uid == scope.binding.ownerUID,
+                  inventory.accounts.contains(where: { $0.accountID == scope.binding.accountID && $0.ownerUID == owner.uid }),
+                  inventory.services.contains(scope.job.declaration) else { throw GatewayPreparationError.changedScope }
+            try inventory.compareRelease(candidate)
+            let state = try loadRetainedSetupActivation(accountID: scope.binding.accountID)
+            let mode = try RetainedSetupTransportStartupMode.select(registered: state.plan.map { _ in state.jobsRegistered })
+            if let plan = state.plan {
+                try scope.require(plan)
+                if mode == .activationHealth {
+                    let current = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+                    try current.state.requireSame(as: state)
+                    try current.requireExactInventoryEnrollment(plan)
+                }
+            }
+            return mode
+        }
+    }
+
     private func loadRetainedSetupActivationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
         throws -> MachineUpdateRetainedSetupActivationSnapshot {
         let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
