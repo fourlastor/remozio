@@ -246,13 +246,13 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
 
     /// Uses the checked v6 row directly, including an exact already-enrolled result.
     static func withInventoryCustody(activation: MachineUpdateRetainedSetupActivationSnapshot,
-        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence, exactEnrollment: Bool = false,
         perform: (NativeCustody) throws -> MachineUpdateRetainedSetupActivationSnapshot) throws
         -> MachineUpdateRetainedSetupActivationSnapshot {
         try withCustody(machineDirectory: MachineBootstrap.machineDirectory, runtime: activation.runtime,
             candidate: candidate, fresh: { openMachine in
                 _ = try readInventoryCustodyFrame(activation: activation, inputs: inputs, candidate: candidate,
-                    openMachine: openMachine, lookupOwner: LocalAccountDirectory.lookup)
+                    openMachine: openMachine, lookupOwner: LocalAccountDirectory.lookup, exactEnrollment: exactEnrollment)
             }, perform: perform)
     }
 
@@ -317,14 +317,15 @@ enum MachineUpdateRetainedSetupRuntimeNativeContext {
     /// Verifies a real typed snapshot before and after the import read. A completed CAS gets no initial-entry projection.
     static func readInventoryCustodyFrame(activation: MachineUpdateRetainedSetupActivationSnapshot,
         inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
-        openMachine: () throws -> PreparationIntentStore, lookupOwner: (UInt32) throws -> LocalAccountIdentity)
-        throws -> (activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs) {
+        openMachine: () throws -> PreparationIntentStore, lookupOwner: (UInt32) throws -> LocalAccountIdentity,
+        exactEnrollment: Bool = false) throws -> (activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs) {
         try readCustody(runtime: activation.runtime, inputs: inputs, candidate: candidate,
             openMachine: openMachine, lookupOwner: lookupOwner) { machine in
                 let actual = try machine.retainedSetupActivationSnapshot(owner: activation.runtime.setup.owner, candidate: candidate)
                 try actual.requireSame(as: activation)
                 guard let plan = actual.state.plan else { throw RuntimeActivationError.incomplete }
-                try actual.requireInventoryEnrollmentSource(plan)
+                if exactEnrollment { try actual.requireExactEnrolledInventory(plan) }
+                else { try actual.requireInventoryEnrollmentSource(plan) }
                 return actual
             }
     }

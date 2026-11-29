@@ -14,7 +14,8 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
     private var state = State.new
 
     static func authority(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
-        signer: EnclaveAuthorityRequestSigner, validateScope: @escaping @Sendable () throws -> Void,
+        signer: EnclaveAuthorityRequestSigner, sign: @escaping @Sendable (Data) throws -> Data,
+        validateScope: @escaping @Sendable () throws -> Void,
         onHandshake: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {},
         onDrained: @escaping @Sendable () -> Void = {}) throws -> Self {
         let expected = pin.requirement
@@ -24,7 +25,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         }
         return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope,
             onHandshake: onHandshake, onClose: onClose, onDrained: onDrained, answer: { bytes in
-            try Evidence.answerActivation(bytes, expected: expected, sign: signer.sign)
+            try Evidence.answerActivation(bytes, expected: expected, sign: sign)
         })
     }
 

@@ -1,0 +1,132 @@
+import Darwin
+import Foundation
+import Synchronization
+
+/// Only the Setup worker owns native custody. This file moves bounded read replies back to that worker.
+enum RetainedSetupJobReadiness {
+    private typealias Pin = MachineUpdateRetainedSetupHealthPin
+
+    private final class Reply<Value: Sendable>: Sendable {
+        private let result = Mutex<Result<Value, any Error>?>(nil)
+        private let ready = DispatchSemaphore(value: 0)
+
+        func complete(_ value: Result<Value, any Error>) {
+            result.withLock { result in
+                guard result == nil else { return }
+                result = value
+                ready.signal()
+            }
+        }
+
+        func wait(until deadline: ContinuousClock.Instant, verify: () throws -> Void) throws -> Value {
+            while ContinuousClock.now < deadline {
+                try verify()
+                if ready.wait(timeout: .now() + .milliseconds(100)) == .success {
+                    try verify()
+                    guard ContinuousClock.now < deadline, let value = result.withLock({ $0 }) else { break }
+                    return try value.get()
+                }
+            }
+            throw MachineUpdateConsumerHealthChannelError.timedOut
+        }
+    }
+
+    static func checkHealth(_ scope: MachineUpdateRetainedSetupHealthScope, verify: () throws -> Void) throws {
+        let accountID = scope.authority.requirement.binding.accountID
+        let authority = try NativeRetainedSetupHealthConnection(
+            serviceName: MachineUpdateRetainedSetupHealthService.authority(accountID: accountID), pin: scope.authority)
+        let transport = try NativeRetainedSetupHealthConnection(
+            serviceName: GatewaySettingsConsumerRole.transport.recoveryServiceName(accountID: accountID), pin: scope.transport)
+        let reply = Reply<Void>()
+        try verify()
+        let worker = Task.detached {
+            let authorityClient = MachineUpdateRetainedSetupHealthClient(pin: scope.authority, connection: authority, requireReadScope: {})
+            let transportClient = MachineUpdateRetainedSetupHealthClient(pin: scope.transport, connection: transport, requireReadScope: {})
+            do {
+                async let authorityResult: Void = authorityClient.check()
+                async let transportResult: Void = transportClient.check()
+                _ = try await (authorityResult, transportResult)
+                reply.complete(.success(()))
+            } catch { reply.complete(.failure(error)) }
+        }
+        defer { worker.cancel(); authority.close(); transport.close() }
+        try reply.wait(until: .now.advanced(by: .seconds(6)), verify: verify)
+    }
+
+    static func captureProcess(_ pin: MachineUpdateRetainedSetupHealthPin) throws -> RetainedSetupProcessIdentity? {
+        let job = pin.job
+        let result = try BoundedNativeCommand.run(executable: "/bin/launchctl",
+            arguments: ["print", "system/" + job.declaration.label], timeoutMilliseconds: 5000)
+        guard case .matching(let pid) = try RuntimeJobStopSession.classify(result, job: job) else {
+            throw RuntimeActivationError.changedScope
+        }
+        guard let pid else { return nil }
+        return try RuntimeJobProcessObservation.open(job: job, code: pin.requirement.code, processID: pid).retainedSetupIdentity()
+    }
+
+    static func requireOrdinary(_ pin: MachineUpdateRetainedSetupHealthPin, previous: RetainedSetupProcessIdentity?,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws -> RetainedSetupProcessIdentity {
+        let deadline = window.deadline
+        while ContinuousClock.now < deadline {
+            try window.check()
+            if let process = try captureProcess(pin), process != previous {
+                do {
+                    try hello(pin, process: process, until: min(deadline, .now.advanced(by: .seconds(3))), verify: window.check)
+                    return process
+                } catch MachineUpdateConsumerHealthChannelError.closed {
+                    // The signed process can appear before it opens its ordinary listener.
+                } catch MachineUpdateConsumerHealthChannelError.timedOut {
+                    // Only an authenticated positive greeting can settle this wait.
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        throw MachineUpdateConsumerHealthChannelError.timedOut
+    }
+
+    private static func hello(_ pin: Pin, process: RetainedSetupProcessIdentity, until deadline: ContinuousClock.Instant,
+        verify: () throws -> Void) throws {
+        let binding = pin.requirement.binding
+        let isAuthority = pin.requirement.role == .authority
+        let name = try isAuthority ? AuthorityMaintenanceChannelScope.serviceName(accountID: binding.accountID)
+            : GatewaySettingsConsumerRole.transport.serviceName(accountID: binding.accountID)
+        guard pin.job.machServices.contains(name) else { throw RuntimeActivationError.changedScope }
+        let connection = NSXPCConnection(machServiceName: name, options: .privileged)
+        defer { connection.invalidate() }
+        pin.policy.configure(connection)
+        connection.remoteObjectInterface = isAuthority ? NSXPCInterface(with: AuthorityMaintenanceXPCProtocol.self)
+            : NSXPCInterface(with: GatewaySettingsConsumerXPCProtocol.self)
+        let reply = Reply<Void>()
+        let closed: @Sendable () -> Void = { reply.complete(.failure(MachineUpdateConsumerHealthChannelError.closed)) }
+        connection.invalidationHandler = closed
+        connection.interruptionHandler = closed
+        connection.activate()
+        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in closed() }
+        if isAuthority, let peer = proxy as? any AuthorityMaintenanceXPCProtocol {
+            peer.hello { version in
+                guard version == AuthorityMaintenanceChannelScope.protocolVersion else {
+                    reply.complete(.failure(MachineUpdateConsumerHealthChannelError.invalidReply)); return
+                }
+                reply.complete(.success(()))
+            }
+        } else if !isAuthority, let peer = proxy as? any GatewaySettingsConsumerXPCProtocol {
+            peer.hello { version, bytes in
+                reply.complete(Result {
+                    guard version == GatewaySettingsConsumerInterface.version, let bytes else {
+                        throw MachineUpdateConsumerHealthChannelError.invalidReply
+                    }
+                    let actual = try GatewaySettingsConsumerBinding.decode(bytes)
+                    guard actual.role == .transport, actual.macID == binding.macID, actual.accountID == binding.accountID else {
+                        throw RuntimeActivationError.changedScope
+                    }
+                })
+            }
+        } else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
+        try reply.wait(until: deadline, verify: verify)
+        let credentials = try pin.policy.verifyCredentials(connection)
+        guard credentials.processID == process.processID, try captureProcess(pin) == process,
+              try pin.policy.verifyCredentials(connection) == credentials else { throw XPCPeerPolicyError.wrongPeer }
+        // These two ordinary handshakes exist only on the non-health branch in each exact process.
+        try verify()
+    }
+}
