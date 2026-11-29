@@ -54,6 +54,53 @@ enum RetainedSetupJobReadiness {
         try reply.wait(until: .now.advanced(by: .seconds(6)), verify: verify)
     }
 
+    static func beginCompletion(_ scope: NativeRetainedSetupCompletionHealthScope,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws
+        -> (NativeRetainedSetupHealthConnection, NativeRetainedSetupCompletionWriteLoan) {
+        try window.check()
+        let connection = try NativeRetainedSetupHealthConnection(completion: scope)
+        let reply = Reply<NativeRetainedSetupCompletionWriteLoan>()
+        let deadline = min(window.deadline, ContinuousClock.now.advanced(by: .seconds(5)))
+        let task = Task.detached {
+            do { reply.complete(.success(try await connection.beginCompletionWrite(until: deadline))) }
+            catch { reply.complete(.failure(error)) }
+        }
+        do {
+            let loan = try reply.wait(until: deadline, verify: window.check)
+            return (connection, loan)
+        } catch {
+            task.cancel(); connection.close()
+            throw error
+        }
+    }
+
+    static func applyCompletion(_ record: MachineUpdateRetainedSetupCompletionIntentRecord,
+        connection: NativeRetainedSetupHealthConnection, loan: NativeRetainedSetupCompletionWriteLoan,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws {
+        try window.check()
+        let reply = Reply<Void>()
+        let task = Task.detached {
+            do {
+                try await connection.applyCompletionFloor(record, loan: loan)
+                reply.complete(.success(()))
+            } catch { reply.complete(.failure(error)) }
+        }
+        defer { task.cancel() }
+        try reply.wait(until: min(window.deadline, loan.expiresAt), verify: window.check)
+    }
+
+    static func observeOrdinary(_ pin: MachineUpdateRetainedSetupHealthPin, previous: RetainedSetupProcessIdentity?,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws -> RetainedSetupProcessIdentity? {
+        try window.check()
+        guard let process = try captureProcess(pin), process != previous else { return nil }
+        do {
+            try hello(pin, process: process, until: min(window.deadline, .now.advanced(by: .seconds(1))), verify: window.check)
+            try window.check()
+            return process
+        } catch MachineUpdateConsumerHealthChannelError.closed { return nil }
+        catch MachineUpdateConsumerHealthChannelError.timedOut { return nil }
+    }
+
     static func captureProcess(_ pin: MachineUpdateRetainedSetupHealthPin) throws -> RetainedSetupProcessIdentity? {
         let job = pin.job
         let result = try BoundedNativeCommand.run(executable: "/bin/launchctl",

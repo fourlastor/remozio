@@ -106,12 +106,17 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
         guard current.binding == prepared.binding, current.activationPlanDigest == prepared.activationPlanDigest,
               current.inventoryDigest == prepared.inventoryDigest else { throw MachineUpdateRoleChallengeError.changedScope }
         // The canonical prepared bytes include both row identifiers and the validated startup policy and checkpoint.
-        let digest = try MachineUpdateActivationRecord.digest(Data("Remozio/RetainedSetupCompletionBoundary/v1\0".utf8)
-            + prepared.encoded)
+        let digest = try completionBoundaryDigest(prepared)
         let requirement = MachineUpdateRetainedSetupHealthEvidence.Requirement(binding: current.binding,
             activationPlanDigest: current.activationPlanDigest, inventoryDigest: current.inventoryDigest, role: current.role,
             executionUID: current.executionUID, code: current.code, publicKey: current.publicKey, completionBoundaryDigest: digest)
         return try .completion(requirement: requirement, job: authority.job)
+    }
+
+    static func completionBoundaryDigest(_ prepared: MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Data {
+        guard prepared.phase == .prepared else { throw MachineUpdateRoleChallengeError.changedScope }
+        return try MachineUpdateActivationRecord.digest(Data("Remozio/RetainedSetupCompletionBoundary/v1\0".utf8)
+            + prepared.encoded)
     }
 
     /// Setup verifies the same job and code pins after registration, when activation health cannot be selected.
@@ -152,19 +157,28 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
 
 /// Read-only native custody. Only the protected machine and account stores supply the current completion scope.
 struct NativeRetainedSetupCompletionHealthScope: Sendable {
+    enum Side: Sendable {
+        case setup, authority
+
+        func validateSelf(_ transaction: JournalTransaction) throws {
+            if self == .authority { try AuthoritySelfValidation.validate(transaction: transaction) }
+        }
+    }
+
+    let side: Side
     let pin: MachineUpdateRetainedSetupHealthPin
     let setup: AuthorityCodeEntry
     private let candidate: SignedReleaseEvidence
 
     static func capture(expected: MachineUpdateRetainedSetupCompletionSnapshot,
-        candidate: SignedReleaseEvidence) throws -> Self {
+        candidate: SignedReleaseEvidence, side: Side) throws -> Self {
         let owner = expected.activation.runtime.setup.owner
         let macID = expected.activation.runtime.setup.source.actual.inventory.macID
         let current = try readMachine(macID: macID, ownerUID: owner.uid, candidate: candidate)
         try current.requireSame(as: expected)
-        let pair = try readPair(current)
+        let pair = try readPair(current, side: side)
         let authority = try MachineUpdateRetainedSetupHealthScope.completionAuthority(snapshot: current, pair: pair, candidate: candidate)
-        let scope = try Self(pin: authority, setup: setupCode(in: current, candidate: candidate), candidate: candidate)
+        let scope = try Self(side: side, pin: authority, setup: setupCode(in: current, candidate: candidate), candidate: candidate)
         try scope.requireCurrent()
         return scope
     }
@@ -172,7 +186,7 @@ struct NativeRetainedSetupCompletionHealthScope: Sendable {
     func requireCurrent() throws {
         let binding = pin.requirement.binding
         let before = try Self.readMachine(macID: binding.macID, ownerUID: binding.ownerUID, candidate: candidate)
-        let pair = try Self.readPair(before)
+        let pair = try Self.readPair(before, side: side)
         let after = try Self.readMachine(macID: binding.macID, ownerUID: binding.ownerUID, candidate: candidate)
         try after.requireSame(as: before)
         let actual = try MachineUpdateRetainedSetupHealthScope.completionAuthority(snapshot: after, pair: pair, candidate: candidate)
@@ -184,7 +198,7 @@ struct NativeRetainedSetupCompletionHealthScope: Sendable {
         try pin.job.validate(installedJob, inventory: after.activation.runtime.setup.source.actual.inventory, release: candidate)
     }
 
-    private static func readMachine(macID: Data, ownerUID: UInt32, candidate: SignedReleaseEvidence)
+    static func readMachine(macID: Data, ownerUID: UInt32, candidate: SignedReleaseEvidence)
         throws -> MachineUpdateRetainedSetupCompletionSnapshot {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let owner = try LocalAccountDirectory.lookup(uid: ownerUID)
@@ -197,24 +211,43 @@ struct NativeRetainedSetupCompletionHealthScope: Sendable {
         })
     }
 
-    private static func readPair(_ snapshot: MachineUpdateRetainedSetupCompletionSnapshot)
+    static func readPair(_ snapshot: MachineUpdateRetainedSetupCompletionSnapshot, side: Side)
         throws -> AuthorityJournal.MachineUpdatePolicyBoundary {
+        try withPair(snapshot, side: side) { journal, initial in
+            try journal.captureRetainedSetupPolicyBoundary(expected: initial)
+        }
+    }
+
+    static func withPair<Value>(_ snapshot: MachineUpdateRetainedSetupCompletionSnapshot, side: Side,
+        mutable: Bool = false,
+        _ body: (AuthorityJournal, AuthorityInitializationIntent) throws -> Value) throws -> Value {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard !mutable || side == .authority else { throw JournalDatabaseError.readOnly }
         guard let initial = snapshot.activation.runtime.setup.account?.initialization else {
             throw RuntimeActivationError.incomplete
         }
         let paths = try MachineUpdateRetainedSetupPromotionNativeSupport.Paths(accountID: initial.accountID,
             journalPath: initial.journalPath, continuityPath: initial.continuityPath)
-        // Setup also reads these storage facts. Peer authentication checks Authority code on the connection.
-        // The loan holds both lease locks and closes before signing or waiting for an XPC reply.
-        let journal = try MachineUpdateRetainedSetupPolicyNativeEntry.openJournal(access: .readOnly, initial: initial,
-            openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory) },
-            openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory,
-                excludingDirectory: $0) },
-            verifySelf: { _ in })
+        // Both sides take short pair leases. Authority checks its running code before lending the pair.
+        // Setup verifies the Authority peer on its authenticated connection.
+        let openJournal: @Sendable () throws -> sending ProtectedJournalLease = {
+            try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory)
+        }
+        let openContinuity: @Sendable (ProtectedStorageLease.DirectoryIdentity) throws -> sending ProtectedContinuityLease = {
+            try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory, excludingDirectory: $0)
+        }
+        let journal: AuthorityJournal
+        if mutable {
+            journal = try MachineUpdateRetainedSetupPolicyNativeEntry.openCompletionJournal(initial: initial,
+                openJournalLease: openJournal, openContinuityLease: openContinuity)
+        } else {
+            journal = try MachineUpdateRetainedSetupPolicyNativeEntry.openJournal(access: .readOnly, initial: initial,
+                openJournalLease: openJournal, openContinuityLease: openContinuity, verifySelf: side.validateSelf)
+        }
         defer { try? journal.close() }
-        let pair = try journal.captureRetainedSetupPolicyBoundary(expected: initial)
+        let result = try body(journal, initial)
         try journal.close()
-        return pair
+        return result
     }
 
     private static func setupCode(in snapshot: MachineUpdateRetainedSetupCompletionSnapshot,

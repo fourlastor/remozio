@@ -34,7 +34,7 @@ private final class MachineReplacementFixture {
     var preparedURL: URL { URL(fileURLWithPath: machine.destination.path).appendingPathComponent(candidate.preparation.bundleName) }
     init(configurationEpoch: Bool = false, backendEpoch: Bool = false, installedReadiness: Bool = false,
          completionIntent: Bool = false, admitEveryAccount: Bool = false, readinessAlreadyEnabled: Bool = false,
-         stableFormats: Bool = false, policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
+         stableFormats: Bool = false, policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
          enableSecondReadiness: Bool = false, unchangedCodeGenerations: Bool = false,
          policyWriterFormats: Bool = false, policyMigration: Bool = true, sharedImportFormats: Bool = false,
          pairingPolicy: SetupPairingPolicy = .disabled, consumerHealthFormats: Bool = false,
@@ -100,7 +100,9 @@ private final class MachineReplacementFixture {
             if completionReaderFormats { requiredFormats += try MachineUpdateRetainedSetupCompletionStorage.readerRequirements }
             for role in [AuthorityCodeRole.authority, .setupController] where completionIncarnationReaders.contains(role) {
                 requiredFormats.append(try .init(role: role, name: MachineUpdateRetainedSetupCompletionIntentRecord.formatName,
-                    readVersions: [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion]))
+                    readVersions: [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion],
+                    writeVersions: completionIncarnationWriters.contains(role)
+                        ? [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion] : []))
             }
             if promotionReaderFormats { requiredFormats += try MachineUpdateRetainedSetupPromotionStorage.readerRequirements }
             if readinessReaderFormats { requiredFormats += try MachineUpdateRetainedSetupPromotionReadyStorage.readerRequirements }
@@ -1974,7 +1976,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
     private func withCompletionFixture(installedReadiness: Bool = false, actualPolicyPair: Bool = false,
         registerForeground: Bool = true, registerGateway: Bool = false, registerSecondForeground: Bool = false,
         readinessAlreadyEnabled: Bool = false, publishGatewayWithoutRegistration: Bool = false, stableFormats: Bool = false,
-        policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
+        policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
         enableSecondReadiness: Bool = false, unchangedCodeGenerations: Bool = false,
         policyWriterFormats: Bool = false, policyMigration: Bool = true, sharedImportFormats: Bool = false, didPrepareSecondMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
         beforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
@@ -1983,7 +1985,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         var additionalForeground: [RuntimeActivationPlan] = []
         let f = try Fixture(backendEpoch: true, installedReadiness: installedReadiness, completionIntent: true,
             admitEveryAccount: registerSecondForeground, readinessAlreadyEnabled: readinessAlreadyEnabled,
-            stableFormats: stableFormats, policyReaderFormats: policyReaderFormats, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, promotionReaderFormats: promotionReaderFormats, readinessReaderFormats: readinessReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: retainedPolicySourceFormats, promotionProposalFormats: promotionProposalFormats,
+            stableFormats: stableFormats, policyReaderFormats: policyReaderFormats, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, promotionReaderFormats: promotionReaderFormats, readinessReaderFormats: readinessReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: retainedPolicySourceFormats, promotionProposalFormats: promotionProposalFormats,
             enableSecondReadiness: enableSecondReadiness, unchangedCodeGenerations: unchangedCodeGenerations,
             policyWriterFormats: policyWriterFormats, policyMigration: policyMigration, sharedImportFormats: sharedImportFormats, beforeActivation: { files in
             if registerSecondForeground {
@@ -2660,7 +2662,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
 
     private func withFinishingFixture(registerForeground: Bool = true, registerGateway: Bool = false,
         registerSecondForeground: Bool = false, publishGatewayWithoutRegistration: Bool = false, stableFormats: Bool = false,
-        policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
+        policyReaderFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], promotionReaderFormats: Bool = false, readinessReaderFormats: Bool = false, maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, retainedPolicySourceFormats: Bool = false, promotionProposalFormats: Bool = false,
         enableSecondReadiness: Bool = false, publishCompletionFiles: Bool = false, unchangedCodeGenerations: Bool = false,
         policyWriterFormats: Bool = false, policyMigration: Bool = true, sharedImportFormats: Bool = false,
         didPrepareSecondMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
@@ -2669,7 +2671,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         try withCompletionFixture(installedReadiness: true, actualPolicyPair: true,
             registerForeground: registerForeground, registerGateway: registerGateway,
             registerSecondForeground: registerSecondForeground, publishGatewayWithoutRegistration: publishGatewayWithoutRegistration,
-            stableFormats: stableFormats, policyReaderFormats: policyReaderFormats, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, promotionReaderFormats: promotionReaderFormats, readinessReaderFormats: readinessReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: retainedPolicySourceFormats, promotionProposalFormats: promotionProposalFormats,
+            stableFormats: stableFormats, policyReaderFormats: policyReaderFormats, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, promotionReaderFormats: promotionReaderFormats, readinessReaderFormats: readinessReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: retainedPolicySourceFormats, promotionProposalFormats: promotionProposalFormats,
             enableSecondReadiness: enableSecondReadiness, unchangedCodeGenerations: unchangedCodeGenerations,
             policyWriterFormats: policyWriterFormats, policyMigration: policyMigration, sharedImportFormats: sharedImportFormats,
             didPrepareSecondMaterial: didPrepareSecondMaterial, beforeActivation: beforeActivation) { fixture in
@@ -3743,7 +3745,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withUnpublishedActivationReadFixture(policySourceFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withUnpublishedActivationReadFixture(policySourceFormats: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
         releasingRestartAdmission: Bool = false,
         unchangedCodeGenerations: Bool = false,
         didPrepareMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
@@ -3751,7 +3753,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         _ body: (CompletionFixture, LocalAccountIdentity, MachineUpdateRetainedSetupPolicyMaterial) throws -> Void) throws {
         var retained: AccountPreparationIntent?
         try withFinishingFixture(stableFormats: true, policyReaderFormats: policySourceFormats,
-            completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, promotionReaderFormats: completionReaderFormats,
+            completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, promotionReaderFormats: completionReaderFormats,
             readinessReaderFormats: completionReaderFormats, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, retainedPolicySourceFormats: policySourceFormats, promotionProposalFormats: promotionProposalFormats,
             unchangedCodeGenerations: unchangedCodeGenerations, beforeActivation: {
                 retained = try self.prepareSecondForeground($0, didPrepareMaterial: didPrepareMaterial).account
@@ -4084,13 +4086,13 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedPolicySourceFixture(recorded: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withRetainedPolicySourceFixture(recorded: Bool = false, completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
         releasingRestartAdmission: Bool = false,
         didPrepareMaterial: (RuntimePreparationMaterial) -> Void = { _ in },
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (CompletionFixture, LocalAccountIdentity, MachineUpdateRetainedSetupActivationSource,
             MachineUpdateRetainedSetupPolicySnapshot, AuthorityJournal.MachineUpdatePolicyBoundary) throws -> Void) throws {
-        try withUnpublishedActivationReadFixture(policySourceFormats: true, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: didPrepareMaterial, additionalBeforeActivation: additionalBeforeActivation) { fixture, owner, material in
+        try withUnpublishedActivationReadFixture(policySourceFormats: true, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: didPrepareMaterial, additionalBeforeActivation: additionalBeforeActivation) { fixture, owner, material in
             try withRetainedPolicyAfterStable(fixture: fixture, owner: owner, material: material,
                 recorded: recorded, body)
         }
@@ -4767,12 +4769,12 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedSelectionFixture(completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
+    private func withRetainedSelectionFixture(completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, maintenanceWriterFormats: Bool = false, promotionProposalFormats: Bool = false,
         releasingRestartAdmission: Bool = false,
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (RetainedSelectionFixture) throws -> Void) throws {
         var material: RuntimePreparationMaterial?
-        try withRetainedPolicySourceFixture(recorded: true, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: { material = $0 }, additionalBeforeActivation: additionalBeforeActivation) {
+        try withRetainedPolicySourceFixture(recorded: true, completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, maintenanceReaderFormats: maintenanceReaderFormats, maintenanceWriterFormats: maintenanceWriterFormats, promotionProposalFormats: promotionProposalFormats, releasingRestartAdmission: releasingRestartAdmission, didPrepareMaterial: { material = $0 }, additionalBeforeActivation: additionalBeforeActivation) {
             fixture, owner, _, unpublished, current in
             try withRetainedSelectionAfterPolicy(fixture: fixture, owner: owner, unpublished: unpublished,
                 current: current, retainedMaterial: XCTUnwrap(material), body)
@@ -5038,10 +5040,10 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     private func withRetainedActivationCaptureFixture(maintenanceWriterFormats: Bool = false, releasingRestartAdmission: Bool = false,
-        completionIncarnationReaders: Set<AuthorityCodeRole> = [],
+        completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [],
         additionalBeforeActivation: (BoundAdmissionRegistrationFixture) throws -> Void = { _ in },
         _ body: (RetainedSelectionFixture) throws -> Void) throws {
-        try withRetainedSelectionFixture(completionReaderFormats: true, completionIncarnationReaders: completionIncarnationReaders,
+        try withRetainedSelectionFixture(completionReaderFormats: true, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters,
             maintenanceReaderFormats: true, maintenanceWriterFormats: maintenanceWriterFormats, releasingRestartAdmission: releasingRestartAdmission,
             additionalBeforeActivation: additionalBeforeActivation) { f in
             try f.fixture.machine.close()
@@ -5180,6 +5182,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     private func withRetainedActivationWriterFixture(schema29: Bool = true, writerFormats: Bool = true,
+        completionIncarnationWriters: Set<AuthorityCodeRole>? = nil,
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
             MachineUpdateRetainedSetupRuntimeInputs, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
         func run(_ f: RetainedSelectionFixture) throws {
@@ -5204,7 +5207,9 @@ final class MachineUpdateReplacementTests: XCTestCase {
             try body(f, snapshot, plan, frame.inputs, directory, admission)
         }
         if schema29 {
-            try withRetainedActivationCaptureFixture(maintenanceWriterFormats: writerFormats, releasingRestartAdmission: true, run)
+            let readers: Set<AuthorityCodeRole> = completionIncarnationWriters == nil ? [] : [.authority, .setupController]
+            try withRetainedActivationCaptureFixture(maintenanceWriterFormats: writerFormats, releasingRestartAdmission: true,
+                completionIncarnationReaders: readers, completionIncarnationWriters: completionIncarnationWriters ?? [], run)
         } else {
             try withRetainedSelectionFixture(releasingRestartAdmission: true, run)
         }
@@ -5543,10 +5548,11 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedInventoryWriterFixture(
+    private func withRetainedInventoryWriterFixture(completionIncarnationWriters: Set<AuthorityCodeRole>? = nil,
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
             MachineUpdateRetainedSetupRuntimeInputs, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
-        try withRetainedActivationWriterFixture { f, before, plan, inputs, directory, admission in
+        try withRetainedActivationWriterFixture(completionIncarnationWriters: completionIncarnationWriters) {
+            f, before, plan, inputs, directory, admission in
             let retained = try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: before, inputs: inputs,
                 candidate: f.fixture.candidate, directory: directory, admission: admission) { _, actual in
                     try actual.requirePair(f.boundary())
@@ -6375,9 +6381,9 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedActivationValueFixture(completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, promotionProposalFormats: Bool = false, _ body: (RetainedSelectionFixture,
+    private func withRetainedActivationValueFixture(completionReaderFormats: Bool = false, completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], maintenanceReaderFormats: Bool = false, promotionProposalFormats: Bool = false, _ body: (RetainedSelectionFixture,
         MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan) throws -> Void) throws {
-        try withRetainedSelectionFixture(completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, maintenanceReaderFormats: maintenanceReaderFormats, promotionProposalFormats: promotionProposalFormats) { f in
+        try withRetainedSelectionFixture(completionReaderFormats: completionReaderFormats, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters, maintenanceReaderFormats: maintenanceReaderFormats, promotionProposalFormats: promotionProposalFormats) { f in
             let selected = try f.capture()
             let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: f.snapshot,
                 selection: selected, current: f.current, candidate: f.fixture.candidate)
@@ -6612,10 +6618,10 @@ final class MachineUpdateReplacementTests: XCTestCase {
 
     /// Creates checked values only. The actual machine store has no enrollment or registration producer in this slice.
     private func withRetainedCompletionValueFixture(promotionProposalFormats: Bool = false,
-        completionIncarnationReaders: Set<AuthorityCodeRole> = [], _ body: (RetainedSelectionFixture,
+        completionIncarnationReaders: Set<AuthorityCodeRole> = [], completionIncarnationWriters: Set<AuthorityCodeRole> = [], _ body: (RetainedSelectionFixture,
         MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
         MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Void) throws {
-        try withRetainedActivationValueFixture(completionReaderFormats: true, completionIncarnationReaders: completionIncarnationReaders,
+        try withRetainedActivationValueFixture(completionReaderFormats: true, completionIncarnationReaders: completionIncarnationReaders, completionIncarnationWriters: completionIncarnationWriters,
             promotionProposalFormats: promotionProposalFormats) { f, before, plan in
             let proposed = try plan.enrolledInventory(before.runtime.setup.source.actual.inventory)
             let inventory = try InstallationInventory(macID: proposed.macID, installationID: proposed.installationID,
@@ -7155,12 +7161,163 @@ final class MachineUpdateReplacementTests: XCTestCase {
     #endif
 
     #if DEBUG
+    private enum AtomicRegistrationFault { case none, rollback, lostReply, foreignRow, missingWriter, authorityWriter }
+
+    private func checkAtomicRegistration(_ fault: AtomicRegistrationFault) throws {
+        let writers: Set<AuthorityCodeRole>
+        switch fault {
+        case .missingWriter: writers = []
+        case .authorityWriter: writers = [.setupController, .authority]
+        default: writers = [.setupController]
+        }
+        try withRetainedInventoryWriterFixture(completionIncarnationWriters: writers) { f, before, plan, inputs, directory, admission in
+            let candidate = f.fixture.candidate
+            let enrolled = try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: before, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission) { _, _ in }
+            let pair = try f.boundary()
+            if fault == .foreignRow {
+                let synthetic = try MachineUpdateRetainedSetupActivationSnapshot(runtime: enrolled.runtime,
+                    state: .init(plan: plan, jobsRegistered: true), intent: enrolled.intent, candidate: candidate)
+                let foreign = try MachineUpdateRetainedSetupCompletionIntentRecord.prepareV2(snapshot: synthetic,
+                    source: pair, candidate: candidate)
+                try insertRetainedCompletionV2Fixture(f, record: foreign)
+            }
+            func read() throws -> MachineUpdateRetainedSetupActivationSnapshot {
+                try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: candidate)
+            }
+            let beforeWrite = try read()
+            let actual = try f.fixture.machine.stableMachineUpdateSnapshot(candidate: candidate)
+            let oldWindows = try f.fixture.machine.runtimeMaintenanceStartupWindows(candidate: candidate)
+            var received: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            func commit() throws {
+                _ = try f.fixture.machine.registerAndPrepareRetainedSetupOwned(plan, expected: beforeWrite, inputs: inputs,
+                    candidate: candidate, directory: directory, admission: admission, readBoundary: { try f.boundary() },
+                    beforeCommit: { if fault == .rollback { throw ReplacementFixtureError.injected } },
+                    verifyScoped: { stage, _ in
+                        received.append(stage)
+                        if fault == .lostReply, stage == .afterCommit { throw ReplacementFixtureError.injected }
+                    })
+            }
+            switch fault {
+            case .none: try commit()
+            case .rollback, .lostReply:
+                XCTAssertThrowsError(try commit()) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            case .foreignRow:
+                XCTAssertThrowsError(try commit()) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+            case .missingWriter, .authorityWriter:
+                XCTAssertThrowsError(try commit()) { XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore) }
+            }
+            if fault == .lostReply { try f.fixture.files.reopen() }
+            let registered = try read()
+            switch fault {
+            case .none, .lostReply:
+                try registered.requireRegistrationMarker(plan, from: beforeWrite)
+                let stored = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)
+                let prepared = try XCTUnwrap(stored.intent)
+                XCTAssertEqual(prepared.formatVersion, 2)
+                XCTAssertEqual(prepared.phase, .prepared)
+                XCTAssertNil(prepared.writingIncarnation)
+                try prepared.requireSource(pair)
+                try prepared.requireSnapshot(registered, candidate: candidate)
+                XCTAssertEqual(try f.fixture.machine.runtimeMaintenanceStartupWindows(candidate: candidate), oldWindows)
+                XCTAssertEqual(received, [.beforeTransaction, .inTransaction, .afterMutation, .afterCommit])
+                XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: prepared), .completionHealth)
+            case .rollback, .foreignRow, .missingWriter, .authorityWriter:
+                try registered.requireSame(as: beforeWrite)
+                try f.fixture.machine.stableMachineUpdateSnapshot(candidate: candidate).requireSame(as: actual)
+                XCTAssertFalse(registered.state.jobsRegistered)
+                if fault == .rollback {
+                    let row = try f.fixture.machine.retainedSetupCompletionIntent(accountID: plan.accountID,
+                        ownerUID: f.owner.uid, candidate: candidate)
+                    XCTAssertNil(row)
+                }
+            }
+        }
+    }
+
+    func testRetainedRegistrationCommitsPreparedWithTheExactMarker() throws { try checkAtomicRegistration(.none) }
+    func testRetainedRegistrationRollsBackBothRowsTogether() throws { try checkAtomicRegistration(.rollback) }
+    func testRetainedRegistrationRetainsBothRowsAfterLostReply() throws { try checkAtomicRegistration(.lostReply) }
+    func testRetainedRegistrationRejectsAnExistingCompletionMarker() throws { try checkAtomicRegistration(.foreignRow) }
+    func testRetainedRegistrationRequiresTheSetupWriterDeclaration() throws { try checkAtomicRegistration(.missingWriter) }
+    func testRetainedRegistrationRefusesAnAuthorityWriterDeclaration() throws { try checkAtomicRegistration(.authorityWriter) }
+
+    func testRetainedRegistrationRejectsTwoAuthorizationsBeforeTheBody() throws {
+        try withRetainedActivationCaptureFixture { f in
+            var reads: [PreparationIntentStore.InitialRuntimeRead] = []
+            f.fixture.machine.observeStoreRead = { reads.append($0) }
+            var entered = false
+            XCTAssertThrowsError(try f.fixture.machine.withOwnedRegistrationAndCompletionAuthorizations { entered = true }) {
+                XCTAssertEqual($0 as? PreparationStoreError, .transactionActive)
+            }
+            XCTAssertFalse(entered)
+            XCTAssertFalse(reads.contains(.writeTransaction))
+        }
+    }
+
+    func testRetainedCompletionRoutesAnExactPreparedWritingAndRecordedRow() throws {
+        try withRetainedCompletionCASFixture { f, _, prepared, writing, _, _ in
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: false, intent: nil), .activationHealth)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: nil), .ordinary)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: prepared), .completionHealth)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: writing), .completionRecovery)
+            XCTAssertThrowsError(try RetainedSetupAuthorityStartup.route(registered: false, intent: prepared))
+            let boundary = try retainedCompletionBoundary(f, record: writing)
+            let recorded = try retainedCompletionProposal(writing, boundary: boundary)
+            XCTAssertEqual(try RetainedSetupAuthorityStartup.route(registered: true, intent: recorded), .ordinary)
+            try recorded.requireOrdinaryStartup(boundary)
+        }
+    }
+
+    func testRetainedRecordedCompletionAllowsOrdinaryProgressButRefusesEarlierPair() throws {
+        try withRetainedCompletionCASFixture { f, _, _, writing, _, _ in
+            let source = try f.boundary()
+            let boundary = try retainedCompletionBoundary(f, record: writing)
+            let recorded = try retainedCompletionProposal(writing, boundary: boundary)
+            XCTAssertThrowsError(try recorded.requireOrdinaryStartup(source))
+            let next = try boundary.checkpoint.successor(authorityDigest: boundary.checkpoint.authorityDigest,
+                ledgerDigest: Data(repeating: 29, count: 32), journalEpoch: boundary.checkpoint.journalEpoch,
+                journalHead: boundary.checkpoint.journalHead + 1)
+            try recorded.requireOrdinaryStartup(.init(macID: boundary.macID, accountID: boundary.accountID,
+                policy: boundary.policy, checkpoint: next))
+        }
+    }
+
+    func testRetainedCompletionAuthoritySelfValidationRefusesBeforeSigning() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, _, _ in
+            let candidate = f.fixture.candidate
+            let snapshot = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
+                intent: prepared, candidate: candidate)
+            let pin = try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: snapshot,
+                pair: f.boundary(), candidate: candidate)
+            try f.journal.close()
+            func open(_ side: NativeRetainedSetupCompletionHealthScope.Side) throws -> AuthorityJournal {
+                try AuthorityJournal(updateHealthStorage: f.fixture.policyStorage(readOnly: true, accountID: prepared.binding.accountID),
+                    validateSelf: side.validateSelf)
+            }
+            let setup = try open(.setup)
+            try setup.close()
+            XCTAssertThrowsError(try open(.authority))
+            var attempts = 0
+            let endpoint = RetainedSetupHealthXPCEndpoint(pin: pin, verifyInvocation: {}, validateScope: {
+                let journal = try open(.authority); try journal.close()
+            }, verifyAnswer: MachineUpdateRetainedSetupHealthEvidence.verifyCompletionReply, answer: { _ in
+                attempts += 1; throw ReplacementFixtureError.signature
+            })
+            endpoint.healthHello { version, data in XCTAssertEqual(version, 0); XCTAssertNil(data) }
+            let request = try MachineUpdateRetainedSetupHealthEvidence.completionChallenge(
+                nonce: Data(repeating: 11, count: 32), expected: pin.requirement)
+            endpoint.checkUpdateHealth(request) { XCTAssertNil($0) }
+            XCTAssertEqual(attempts, 0)
+        }
+    }
+
     func testRetainedCompletionNativeHealthScopeRefusesAnOrdinaryOwner() throws {
         try withRetainedCompletionCASFixture { f, before, prepared, _, _, _ in
             let candidate = f.fixture.candidate
             let expected = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
                 intent: prepared, candidate: candidate)
-            XCTAssertThrowsError(try NativeRetainedSetupCompletionHealthScope.capture(expected: expected, candidate: candidate)) {
+            XCTAssertThrowsError(try NativeRetainedSetupCompletionHealthScope.capture(expected: expected, candidate: candidate, side: .setup)) {
                 XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
             }
             try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)

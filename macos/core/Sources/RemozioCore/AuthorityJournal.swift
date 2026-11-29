@@ -960,9 +960,8 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
-    #if DEBUG
-    /// A fixture lends one attempt to this journal and thread. An acknowledged target can only return a readback.
-    final class OwnedRetainedCompletionFloorPermit {
+    /// The verified writer lends one attempt to this journal and thread.
+    final class RetainedCompletionFloorPermit {
         private enum State { case available, attempting, consumed }
 
         private weak var journal: AuthorityJournal?
@@ -997,19 +996,51 @@ public final class AuthorityJournal: @unchecked Sendable {
         fileprivate func expire() { journal = nil }
     }
 
-    /// Owned fixtures supply the session identity and read the exact retained v2 writing snapshot.
+    #if DEBUG
+    typealias OwnedRetainedCompletionFloorPermit = RetainedCompletionFloorPermit
+
     func withOwnedRetainedCompletionFloorPermit<Value>(expected: MachineUpdateRetainedSetupCompletionSnapshot,
         sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence, allowsWrite: Bool,
         readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
         _ body: (OwnedRetainedCompletionFloorPermit) throws -> Value) throws -> Value {
         try RuntimeMaintenanceOwnedControl.require()
+        return try withRetainedCompletionFloorPermit(expected: expected, sessionIdentity: sessionIdentity,
+            candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker, body)
+    }
+
+    func applyRetainedSetupCompletionFloorOwned(_ permit: OwnedRetainedCompletionFloorPermit,
+        verifyFixture: (MachineUpdatePolicyCommitStage) throws -> Void = { _ in }) throws -> MachineUpdatePolicyCommitReceipt {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try applyRetainedSetupCompletionFloor(permit, verifyCurrent: verifyFixture)
+    }
+    #endif
+
+    func applyRetainedSetupCompletionFloorNative(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        verifyInvocation: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion)
+        try verifyInvocation()
+        _ = try withRetainedCompletionFloorPermit(expected: expected, sessionIdentity: sessionIdentity,
+            candidate: candidate, allowsWrite: true, readMarker: readMarker) { permit in
+            try applyRetainedSetupCompletionFloor(permit) { _ in try verifyInvocation() }
+        }
+        try verifyInvocation()
+    }
+
+    private func withRetainedCompletionFloorPermit<Value>(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence, allowsWrite: Bool,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        _ body: (RetainedCompletionFloorPermit) throws -> Value) throws -> Value {
         guard let writing = expected.intent, writing.phase == .writing,
               writing.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion,
               writing.writingIncarnation == sessionIdentity else { throw PreparationStoreError.invalidTransition }
         try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(candidate,
             schema: expected.activation.runtime.setup.source.actual.schemaVersion, recordVersions: [writing.formatVersion])
         try writing.requireSnapshot(expected.activation, candidate: candidate)
-        let permit = OwnedRetainedCompletionFloorPermit(journal: self, expected: expected, writing: writing,
+        let permit = RetainedCompletionFloorPermit(journal: self, expected: expected, writing: writing,
             candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker)
         defer { permit.expire() }
         try permit.verify(in: self)
@@ -1017,10 +1048,9 @@ public final class AuthorityJournal: @unchecked Sendable {
     }
 
     /// Advances only the exact startup pair. The persisted pair also supplies the receipt after a lost response.
-    func applyRetainedSetupCompletionFloorOwned(_ permit: OwnedRetainedCompletionFloorPermit,
-        verifyFixture: (MachineUpdatePolicyCommitStage) throws -> Void = { _ in }) throws -> MachineUpdatePolicyCommitReceipt {
-        try RuntimeMaintenanceOwnedControl.require()
-        return try lock.withLock {
+    private func applyRetainedSetupCompletionFloor(_ permit: RetainedCompletionFloorPermit,
+        verifyCurrent: (MachineUpdatePolicyCommitStage) throws -> Void) throws -> MachineUpdatePolicyCommitReceipt {
+        try lock.withLock {
             try requireNoRequestOperation()
             guard updateCompletionOnly, !retainedSetupPolicyOnly, let storage, requests == nil, !requestStartupAttempted,
                   commandExecutions.isEmpty, !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
@@ -1040,7 +1070,7 @@ public final class AuthorityJournal: @unchecked Sendable {
             defer { updatePolicyOperationActive = false }
             func verify(_ stage: MachineUpdatePolicyCommitStage) throws {
                 try permit.verify(in: self)
-                try verifyFixture(stage)
+                try verifyCurrent(stage)
                 try permit.verify(in: self)
             }
 
@@ -1077,7 +1107,6 @@ public final class AuthorityJournal: @unchecked Sendable {
             return receipt
         }
     }
-    #endif
 
     /// Retained facts from the running Authority. This value grants no write or publication authority.
     struct MachineUpdatePolicyBoundary: Equatable, Sendable {

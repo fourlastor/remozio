@@ -66,12 +66,13 @@ private struct RetainedSetupHealthEndpointBuilder: MachineUpdateConsumerHealthEn
 private struct RetainedSetupCompletionHealthEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
     let scope: NativeRetainedSetupCompletionHealthScope
     let signer: EnclaveAuthorityRequestSigner
+    let complete: RetainedSetupHealthXPCEndpoint.CompletionWrite?
 
     func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
         onHandshake: @escaping @Sendable () -> Void,
         onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
         try RetainedSetupHealthXPCEndpoint.completionAuthority(connection: connection, scope: scope, signer: signer,
-            onHandshake: onHandshake, onClose: onClose)
+            completionWrite: complete, onHandshake: onHandshake, onClose: onClose)
     }
 }
 
@@ -177,7 +178,9 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
 
     /// Startup selects at most one listener for this per-account address in a process.
     /// Completion uses its own endpoint and transcript at the address shared with activation health.
-    convenience init(retainedCompletion scope: NativeRetainedSetupCompletionHealthScope, signer: EnclaveAuthorityRequestSigner) throws {
+    convenience init(retainedCompletion scope: NativeRetainedSetupCompletionHealthScope, signer: EnclaveAuthorityRequestSigner,
+        complete: RetainedSetupHealthXPCEndpoint.CompletionWrite? = nil) throws {
+        guard scope.side == .authority else { throw XPCPeerPolicyError.wrongPeer }
         try scope.requireCurrent()
         let pin = scope.pin
         let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: pin.requirement.binding.accountID)
@@ -187,7 +190,7 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
             approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
         let listener = NSXPCListener(machServiceName: name)
         policy.configure(listener)
-        try self.init(listener: listener, builder: RetainedSetupCompletionHealthEndpointBuilder(scope: scope, signer: signer),
+        try self.init(listener: listener, builder: RetainedSetupCompletionHealthEndpointBuilder(scope: scope, signer: signer, complete: complete),
             maximumConnections: 1, verifyCurrent: scope.requireCurrent)
     }
 

@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import RemozioProtocol
+import Synchronization
 import XCTest
 import os
 @testable import RemozioCore
@@ -198,6 +199,54 @@ final class RetainedSetupHealthClientTests: XCTestCase {
     }
 
     #if DEBUG
+    func testOwnedCompletionDriverCannotBeginNativeWrite() async throws {
+        let f = try Fixture(completion: true)
+        let endpoint = RetainedSetupHealthXPCEndpoint(pin: f.pin, verifyInvocation: {},
+            validateScope: {}, answer: { _ in XCTFail("Owned driver tried to sign"); return Data() })
+        let wire = EndpointWire(endpoint: endpoint)
+        let peer = f.peer
+        let connection = NativeRetainedSetupHealthConnection(pin: f.pin, wire: wire, inspect: { _ in peer })
+        do {
+            _ = try await connection.beginCompletionWrite(until: .now.advanced(by: .seconds(3)))
+            XCTFail("Owned fixture acquired native write authority")
+        } catch {
+            XCTAssertEqual(error as? JournalLeaseError, .invalidated)
+        }
+        XCTAssertEqual(wire.requests, 0)
+    }
+
+    func testRetainedCompletionRequestChecksTheExactTranscriptDigest() throws {
+        let challenge = Data(repeating: 3, count: 32), marker = Data(repeating: 4, count: 32)
+        let request = Data("Remozio/RetainedSetupCompletionApply/v1\0".utf8) + challenge + marker
+        XCTAssertEqual(try RetainedSetupCompletionWriteRequest.recordDigest(request, challengeDigest: challenge), marker)
+        XCTAssertThrowsError(try RetainedSetupCompletionWriteRequest.recordDigest(request, challengeDigest: marker))
+        XCTAssertThrowsError(try RetainedSetupCompletionWriteRequest.recordDigest(request + Data([0]), challengeDigest: challenge))
+    }
+
+    func testRetainedCompletionEndpointAcceptsOnlyOneWriteAfterTheFinalGreeting() throws {
+        let f = try Fixture(completion: true)
+        let calls = Mutex(0)
+        let endpoint = RetainedSetupHealthXPCEndpoint(pin: f.pin, verifyInvocation: {}, validateScope: {},
+            verifyAnswer: Evidence.verifyCompletionReply, completionWrite: { digest, verify in
+                try verify()
+                XCTAssertEqual(digest, Data(repeating: 4, count: 32))
+                calls.withLock { $0 += 1 }
+            }, answer: { request in
+                try Evidence.answerCompletion(request, expected: f.pin.requirement,
+                    sign: { try f.key.signature(for: $0).rawRepresentation })
+            })
+        endpoint.healthHello { XCTAssertEqual($0, 1); XCTAssertNotNil($1) }
+        let challenge = try Evidence.completionChallenge(nonce: Data(repeating: 3, count: 32), expected: f.pin.requirement)
+        endpoint.checkUpdateHealth(challenge) { XCTAssertNotNil($0) }
+        endpoint.healthHello { XCTAssertEqual($0, 1); XCTAssertNotNil($1) }
+        let request = Data("Remozio/RetainedSetupCompletionApply/v1\0".utf8)
+            + MachineUpdateActivationRecord.digest(challenge) + Data(repeating: 4, count: 32)
+        let acknowledgement = MachineUpdateActivationRecord.digest(request)
+        endpoint.checkUpdateHealth(request) { XCTAssertEqual($0, acknowledgement) }
+        endpoint.checkUpdateHealth(request) { XCTAssertNil($0) }
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+    }
+
     func testOwnedCompletionDriverCannotLendANativeProof() async throws {
         let f = try Fixture(completion: true)
         let endpoint = RetainedSetupHealthXPCEndpoint(pin: f.pin, verifyInvocation: {}, validateScope: {},

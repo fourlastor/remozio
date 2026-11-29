@@ -47,10 +47,24 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
     init(snapshot: MachineUpdateRetainedSetupActivationSnapshot,
         source: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence,
         id: UUID = UUID(), revision: UUID = UUID()) throws {
+        try self.init(snapshot: snapshot, source: source, candidate: candidate, formatVersion: Self.currentFormatVersion,
+            id: id, revision: revision)
+    }
+
+    static func prepareV2(snapshot: MachineUpdateRetainedSetupActivationSnapshot,
+        source: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence) throws -> Self {
+        try .init(snapshot: snapshot, source: source, candidate: candidate, formatVersion: Self.incarnationFormatVersion,
+            id: UUID(), revision: UUID())
+    }
+
+    private init(snapshot: MachineUpdateRetainedSetupActivationSnapshot,
+        source: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence,
+        formatVersion: UInt64, id: UUID, revision: UUID) throws {
         guard snapshot.state.jobsRegistered, let plan = snapshot.state.plan,
               snapshot.runtime.setup.account?.inInventory == true else { throw RuntimeActivationError.incomplete }
         try snapshot.requirePair(source); try snapshot.requirePlan(plan, candidate: candidate)
-        try self.init(id: id, revision: revision, startupIntent: snapshot.intent, binding: plan.retainedSetupBinding,
+        try self.init(formatVersion: formatVersion, id: id, revision: revision,
+            startupIntent: snapshot.intent, binding: plan.retainedSetupBinding,
             activationPlanDigest: MachineUpdateActivationRecord.digest(plan.encoded),
             inventoryDigest: MachineUpdateActivationRecord.digest(snapshot.runtime.setup.source.actual.inventory.canonicalBytes),
             phase: .prepared, committedPolicy: nil, committedCheckpoint: nil)
@@ -90,6 +104,15 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
         guard phase == .prepared, formatVersion == Self.currentFormatVersion else { throw PreparationStoreError.invalidTransition }
         try requireSource(expected); return try advanced(to: .writing)
     }
+    func preparingWrite(expected: AuthorityJournal.MachineUpdatePolicyBoundary,
+        incarnation: RetainedSetupProcessIdentity) throws -> Self {
+        guard phase == .prepared, formatVersion == Self.incarnationFormatVersion else { throw PreparationStoreError.invalidTransition }
+        try requireSource(expected)
+        return try .init(formatVersion: formatVersion, id: id, revision: UUID(), startupIntent: startupIntent, binding: binding,
+            activationPlanDigest: activationPlanDigest, inventoryDigest: inventoryDigest, phase: .writing,
+            writingIncarnation: incarnation, committedPolicy: nil, committedCheckpoint: nil)
+    }
+
     /// Proposes a separate completion receipt. The immutable startup receipt remains exact.
     func recording(_ receipt: AuthorityJournal.MachineUpdatePolicyCommitReceipt) throws -> Self {
         try validate(); guard phase == .writing else { throw PreparationStoreError.invalidTransition }
@@ -115,6 +138,22 @@ struct MachineUpdateRetainedSetupCompletionIntentRecord: Codable, Equatable, Sen
               try committedPolicy?.snapshot() == current.policy,
               try current.checkpoint.bytes == committedCheckpoint else { throw PreparationStoreError.staleRevision }
     }
+    /// The first ordinary startup sees the receipt itself. Later ordinary writes can advance the verified checkpoint.
+    func requireOrdinaryStartup(_ current: AuthorityJournal.MachineUpdatePolicyBoundary) throws {
+        try validate()
+        guard phase == .recorded, current.macID == binding.macID, current.accountID == binding.accountID,
+              let committedCheckpoint, try committedPolicy?.snapshot() == current.policy else {
+            throw PreparationStoreError.staleRevision
+        }
+        let recorded = try ContinuityCheckpoint.decode(committedCheckpoint)
+        guard current.checkpoint.generation >= recorded.generation,
+              current.checkpoint.currentAuthorityGeneration >= recorded.currentAuthorityGeneration,
+              current.checkpoint.journalEpoch == recorded.journalEpoch,
+              current.checkpoint.generation > recorded.generation || current.checkpoint == recorded else {
+            throw PreparationStoreError.staleRevision
+        }
+    }
+
     func requireTransition(from previous: Self) throws {
         try validate(); try previous.validate()
         guard id == previous.id, revision != previous.revision, formatVersion == previous.formatVersion,

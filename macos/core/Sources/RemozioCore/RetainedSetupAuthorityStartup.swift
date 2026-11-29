@@ -26,7 +26,10 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         }
     }
 
+    enum Route: Equatable, Sendable { case activationHealth, completionHealth, completionRecovery, ordinary }
     private typealias Snapshot = MachineUpdateRetainedSetupActivationSnapshot
+    private let route: Route
+    private let completion: MachineUpdateRetainedSetupCompletionSnapshot?
     private let configuration: InstalledAuthorityCommandConfiguration
     private let configurationPath: String
     private let transportBytes: Data
@@ -74,10 +77,14 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
                 let plan = try requireSelection(configuration: configuration, scope: scope, snapshot: snapshot, release: release,
                     readJob: { try ProtectedServiceConfiguration.readPublic(path: $0) })
                 guard plan.authorityJob.configurationPath == path else { throw InstalledAuthorityCommandError.changedConfiguration }
+                let completion = try snapshot.state.jobsRegistered ? readCompletion(scope: scope, release: release) : nil
+                try completion?.activation.requireSame(as: snapshot)
+                let route = try Self.route(registered: snapshot.state.jobsRegistered, intent: completion?.intent)
                 let process = try RetainedSetupTransportStartupEndpoint.observe(plan.authorityJob, code: scope.authorityCode, pid: getpid())
                 let selected = Self(configuration: configuration, configurationPath: path, transportBytes: transportBytes,
                     transportPath: transportPath, scope: scope, snapshot: snapshot, plan: plan, release: release,
-                    placement: placement, bundleIdentity: bundleIdentity, activity: activity, process: process)
+                    placement: placement, bundleIdentity: bundleIdentity, activity: activity, process: process,
+                    route: route, completion: completion)
                 try selected.validate()
                 return selected
             } catch { activity.close(); throw error }
@@ -87,7 +94,10 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
     private init(configuration: InstalledAuthorityCommandConfiguration, configurationPath: String, transportBytes: Data,
         transportPath: String, scope: RetainedSetupTransportStartupScope, snapshot: Snapshot,
         plan: RuntimeRetainedSetupActivationPlan, release: SignedReleaseEvidence, placement: ReleaseDestinationLease,
-        bundleIdentity: PreparationFileIdentity, activity: ReleaseActivityToken, process: RuntimeJobProcessObservation) {
+        bundleIdentity: PreparationFileIdentity, activity: ReleaseActivityToken, process: RuntimeJobProcessObservation,
+        route: Route, completion: MachineUpdateRetainedSetupCompletionSnapshot?) {
+        self.route = route
+        self.completion = completion
         self.configuration = configuration
         self.configurationPath = configurationPath
         self.transportBytes = transportBytes
@@ -118,6 +128,29 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         return plan
     }
 
+    /// A process never selects ordinary service while a completion write is unresolved.
+    static func route(registered: Bool, intent: MachineUpdateRetainedSetupCompletionIntentRecord?) throws -> Route {
+        guard registered else {
+            guard intent == nil else { throw InstalledAuthorityCommandError.changedConfiguration }
+            return .activationHealth
+        }
+        guard let intent else { return .ordinary }
+        guard intent.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion else {
+            throw InstalledAuthorityCommandError.changedConfiguration
+        }
+        switch intent.phase {
+        case .prepared: return .completionHealth
+        case .writing: return .completionRecovery
+        case .recorded: return .ordinary
+        }
+    }
+
+    private static func readCompletion(scope: RetainedSetupTransportStartupScope, release: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try NativeRetainedSetupCompletionHealthScope.readMachine(macID: scope.binding.macID,
+            ownerUID: scope.binding.ownerUID, candidate: release)
+    }
+
     private static func readSnapshot(scope: RetainedSetupTransportStartupScope, release: SignedReleaseEvidence) throws -> Snapshot {
         let owner = try LocalAccountDirectory.lookup(uid: scope.binding.ownerUID)
         return try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
@@ -142,11 +175,11 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
 
     func registeredState(from machine: PreparationIntentStore, candidate: SignedReleaseEvidence) throws -> RuntimeRetainedSetupActivationState {
         try validate()
-        let current = try machine.retainedSetupActivationSnapshot(owner: snapshot.runtime.setup.owner, candidate: candidate)
-        try current.requireSame(as: snapshot)
-        guard current.state.jobsRegistered else { throw InstalledAuthorityCommandError.changedConfiguration }
+        guard route == .ordinary, let completion else { throw InstalledAuthorityCommandError.changedConfiguration }
+        let current = try machine.retainedSetupCompletionSnapshot(owner: snapshot.runtime.setup.owner, candidate: candidate)
+        try current.requireSame(as: completion)
         try validate()
-        return current.state
+        return current.activation.state
     }
 
     func didTakeCommandReceiveRight() { activity.didTakeCommandReceiveRight() }
@@ -157,7 +190,12 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
     }
 
     public func makeOrdinaryRunner(report: @escaping @Sendable (AuthorityRuntimeRunner.Status) -> Void) throws -> AuthorityRuntimeRunner {
-        guard snapshot.state.jobsRegistered else { throw InstalledAuthorityCommandError.changedConfiguration }
+        guard route == .ordinary, let completion else { throw InstalledAuthorityCommandError.changedConfiguration }
+        if let record = completion.intent {
+            let pair = try NativeRetainedSetupCompletionHealthScope.readPair(completion, side: .authority)
+            try record.requireOrdinaryStartup(pair)
+            try Self.readCompletion(scope: scope, release: release).requireSame(as: completion)
+        }
         return try AuthorityRuntimeRunner(installedCommandConfigurationPath: configurationPath, retainedStartup: self, report: report)
     }
 
@@ -174,9 +212,93 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         } catch { try? journal.close(); throw error }
     }
 
-    /// The registered path leaves this entry before opening the retained key or the health listener.
-    public func runIfActivationHealth() async throws -> Bool {
-        guard !snapshot.state.jobsRegistered else { return false }
+    func requireReplayStartupPolicy(_ policy: AuthorityCodePolicy) throws {
+        let expected = try completion?.intent?.committedPolicy?.snapshot().policy ?? configuration.codePolicy
+        guard policy == expected else { throw InstalledAuthorityCommandError.changedConfiguration }
+    }
+
+    public func runIfRetainedHealth() async throws -> Bool {
+        switch route {
+        case .ordinary: return false
+        case .activationHealth: try await runActivationHealth()
+        case .completionHealth: try await runCompletionHealth()
+        case .completionRecovery:
+            guard let completion else { throw InstalledAuthorityCommandError.changedConfiguration }
+            try await waitForCompletionReceipt(from: completion)
+        }
+        return true
+    }
+
+    private func waitForCompletionReceipt(from original: MachineUpdateRetainedSetupCompletionSnapshot,
+        untilRetirement: () -> Bool = { false }) async throws {
+        while !untilRetirement() {
+            try Task.checkCancellation()
+            try validate()
+            do {
+                let actual = try Self.readCompletion(scope: scope, release: release)
+                try actual.requireHealthContinuation(from: original, candidate: release)
+                if actual.intent?.phase == .recorded { return }
+            } catch JournalLeaseError.busy {
+                // The same process remains closed to ordinary work while Setup holds the machine writer.
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
+    private func runCompletionHealth() async throws {
+        guard let completion, let prepared = completion.intent, prepared.phase == .prepared else {
+            throw InstalledAuthorityCommandError.changedConfiguration
+        }
+        let selected = try NativeRetainedSetupCompletionHealthScope.capture(expected: completion, candidate: release, side: .authority)
+        let request = configuration.command.presence.wake.request
+        let signer = try NativeRetainedSetupCompletionHealthScope.withPair(completion, side: .authority) { journal, initial in
+            try prepared.requireSource(journal.captureRetainedSetupPolicyBoundary(expected: initial))
+            return try EnclaveAuthorityRequestSigner.load(path: request.keyRecordPath, configuration: request.service,
+                expectedPublicKey: selected.pin.requirement.publicKey, journal: journal)
+        }
+        try selected.requireCurrent()
+        let view = try makeStartupView()
+        let health = try MachineUpdateConsumerHealthXPCListener(retainedCompletion: selected, signer: signer,
+            complete: { [self] digest, verifyInvocation in
+                try validate(); try verifyInvocation()
+                guard let completion = self.completion, let prepared = completion.intent, prepared.phase == .prepared else {
+                    throw InstalledAuthorityCommandError.changedConfiguration
+                }
+                let writing = try Self.readCompletion(scope: scope, release: release)
+                try writing.requireHealthContinuation(from: completion, candidate: release)
+                guard let record = writing.intent, record.phase == .writing,
+                      try MachineUpdateActivationRecord.digest(record.encoded) == digest else {
+                    throw PreparationStoreError.staleRevision
+                }
+                try record.requireTransition(from: prepared)
+                let incarnation = try process.retainedSetupIdentity()
+                guard record.writingIncarnation == incarnation else { throw XPCPeerPolicyError.wrongPeer }
+                try NativeRetainedSetupCompletionHealthScope.withPair(writing, side: .authority, mutable: true) { journal, _ in
+                    try journal.applyRetainedSetupCompletionFloorNative(expected: writing, sessionIdentity: incarnation,
+                        candidate: release, readMarker: { [self] in try Self.readCompletion(scope: scope, release: release) },
+                        verifyInvocation: {
+                            try validate(); try verifyInvocation()
+                            guard try process.retainedSetupIdentity() == incarnation else { throw XPCPeerPolicyError.wrongPeer }
+                        })
+                }
+            })
+        let lifetime = RetainedSetupHealthLifetime(processStarted: .now)
+        do {
+            try view.start(); try health.start(); lifetime.listenerReady()
+            try await waitForCompletionReceipt(from: completion, untilRetirement: lifetime.shouldRetire)
+        } catch {
+            view.close(); health.close()
+            try await view.closeAndWait()
+            try await health.closeAndWait()
+            throw error
+        }
+        view.close(); health.close()
+        try await view.closeAndWait()
+        try await health.closeAndWait()
+    }
+
+    /// The activation route holds the same installed health address that a later process uses for completion.
+    private func runActivationHealth() async throws {
         let processStarted = ContinuousClock.now
         try validate()
         let lifetime = RetainedSetupHealthLifetime(processStarted: processStarted)
@@ -226,6 +348,5 @@ public final class RetainedSetupAuthorityStartup: @unchecked Sendable {
         view.close(); health.close()
         try await view.closeAndWait()
         try await health.closeAndWait()
-        return true
     }
 }

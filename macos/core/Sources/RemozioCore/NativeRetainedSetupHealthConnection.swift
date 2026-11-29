@@ -20,6 +20,7 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
     }
 
     convenience init(completion scope: NativeRetainedSetupCompletionHealthScope) throws {
+        guard scope.side == .setup else { throw XPCPeerPolicyError.wrongPeer }
         let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: scope.pin.requirement.binding.accountID)
         guard scope.pin.job.machServices.contains(name) else { throw XPCPeerPolicyError.wrongPeer }
         try scope.requireCurrent()
@@ -114,6 +115,46 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
         guard case .reply(let bytes) = result else { throw MachineUpdateConsumerHealthChannelError.invalidReply }
         return bytes
     }
+
+    /// Pins one native session to the prepared record. The Setup worker keeps its own thread-bound storage loans.
+    func beginCompletionWrite(until deadline: ContinuousClock.Instant) async throws -> NativeRetainedSetupCompletionWriteLoan {
+        guard let scope = completionScope, scope.side == .setup else { throw JournalLeaseError.invalidated }
+        guard completionUsed.withLock({ used in
+            guard !used else { return false }
+            used = true; return true
+        }) else { throw MachineUpdateRoleChallengeError.unavailable }
+        do {
+            try scope.requireCurrent()
+            let before = try await authenticate(pin, until: deadline)
+            let request = try MachineUpdateRetainedSetupHealthEvidence.completionChallenge(
+                nonce: MachineUpdateRetainedSetupHealthClient.makeNonce(), expected: pin.requirement)
+            let reply = try await exchange(request, until: deadline)
+            try MachineUpdateRetainedSetupHealthEvidence.verifyCompletionReply(request: request, response: reply, expected: pin.requirement)
+            guard try await authenticate(pin, until: deadline) == before else { throw XPCPeerPolicyError.wrongPeer }
+            try scope.requireCurrent()
+            return NativeRetainedSetupCompletionWriteLoan(owner: self, peer: before, requirement: pin.requirement,
+                challengeDigest: MachineUpdateActivationRecord.digest(request), deadline: deadline)
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    func applyCompletionFloor(_ record: MachineUpdateRetainedSetupCompletionIntentRecord,
+        loan: NativeRetainedSetupCompletionWriteLoan) async throws {
+        defer { close() }
+        try loan.requireCurrent()
+        guard try loan.takeWrite(for: record, owner: self), try inspect(loan.deadline) == loan.peer else {
+            throw XPCPeerPolicyError.wrongPeer
+        }
+        let request = try RetainedSetupCompletionWriteRequest.encode(challengeDigest: loan.challengeDigest, record: record)
+        let reply = try await exchange(request, until: loan.deadline)
+        try loan.requireCurrent()
+        guard reply == MachineUpdateActivationRecord.digest(request),
+              try inspect(loan.deadline) == loan.peer else { throw XPCPeerPolicyError.wrongPeer }
+    }
+
+    fileprivate func requireCompletionPeer() throws { try wire.requirePeer() }
 
     /// Lends one native proof while the signed connection remains current. Fixture drivers cannot use this path.
     func withCompletionProof<Value: Sendable>(
@@ -236,6 +277,71 @@ final class NativeRetainedSetupHealthConnection: MachineUpdateRetainedSetupHealt
             wire.close()
             pending?.continuation.resume(throwing: error)
         }
+    }
+}
+
+/// The signed prepared reply supplies this loan. Its cheap in-transaction check never reopens either store.
+final class NativeRetainedSetupCompletionWriteLoan: Sendable {
+    fileprivate let owner: NativeRetainedSetupHealthConnection
+    fileprivate let peer: MachineUpdateRetainedSetupHealthPeer
+    fileprivate let challengeDigest: Data
+    fileprivate let deadline: ContinuousClock.Instant
+    var expiresAt: ContinuousClock.Instant { deadline }
+    private let requirement: MachineUpdateRetainedSetupHealthEvidence.Requirement
+    private enum State { case prepared, writing(MachineUpdateRetainedSetupCompletionIntentRecord), spent }
+    private let state = Mutex(State.prepared)
+
+    fileprivate init(owner: NativeRetainedSetupHealthConnection, peer: MachineUpdateRetainedSetupHealthPeer,
+        requirement: MachineUpdateRetainedSetupHealthEvidence.Requirement, challengeDigest: Data,
+        deadline: ContinuousClock.Instant) {
+        self.owner = owner; self.peer = peer; self.requirement = requirement
+        self.challengeDigest = challengeDigest; self.deadline = deadline
+    }
+
+    func requireCurrent() throws {
+        guard ContinuousClock.now < deadline else { throw JournalLeaseError.invalidated }
+        try owner.requireCompletionPeer()
+        guard ContinuousClock.now < deadline else { throw JournalLeaseError.invalidated }
+    }
+
+    func prepare(_ record: MachineUpdateRetainedSetupCompletionIntentRecord,
+        boundary: AuthorityJournal.MachineUpdatePolicyBoundary) throws -> MachineUpdateRetainedSetupCompletionIntentRecord {
+        try requireCurrent()
+        guard try MachineUpdateRetainedSetupHealthScope.completionBoundaryDigest(record) == requirement.completionBoundaryDigest,
+              record.binding == requirement.binding, record.activationPlanDigest == requirement.activationPlanDigest,
+              record.inventoryDigest == requirement.inventoryDigest else { throw XPCPeerPolicyError.wrongPeer }
+        let writing = try record.preparingWrite(expected: boundary, incarnation: peer.process)
+        try state.withLock { state in
+            guard case .prepared = state else { throw JournalLeaseError.invalidated }
+            state = .writing(writing)
+        }
+        return writing
+    }
+
+    fileprivate func takeWrite(for record: MachineUpdateRetainedSetupCompletionIntentRecord,
+        owner: NativeRetainedSetupHealthConnection) throws -> Bool {
+        guard owner === self.owner else { return false }
+        return try state.withLock { state in
+            guard case .writing(let exact) = state, exact == record else { throw JournalLeaseError.invalidated }
+            state = .spent
+            return true
+        }
+    }
+}
+
+/// The unsigned command uses the authenticated XPC session and the digest of its checked challenge.
+enum RetainedSetupCompletionWriteRequest {
+    private static let prefix = Data("Remozio/RetainedSetupCompletionApply/v1\0".utf8)
+
+    static func encode(challengeDigest: Data, record: MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Data {
+        guard challengeDigest.count == 32, record.phase == .writing else { throw MachineUpdateRoleChallengeError.changedScope }
+        return try prefix + challengeDigest + MachineUpdateActivationRecord.digest(record.encoded)
+    }
+
+    static func recordDigest(_ request: Data, challengeDigest: Data) throws -> Data {
+        guard challengeDigest.count == 32, request.count == prefix.count + 64,
+              request.starts(with: prefix + challengeDigest) else { throw MachineUpdateRoleChallengeError.changedScope }
+        return Data(request.suffix(32))
     }
 }
 

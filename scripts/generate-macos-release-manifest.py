@@ -89,7 +89,7 @@ def declarations(role):
             preparation[2].append(29)
             preparation[3][28] = 29
         values.append({0: 'authority.retained-setup-policy-intent', 1: [2], 2: [2], 3: {}})
-        values.append({0: 'authority.retained-setup-completion-intent', 1: [1, 2], 2: [], 3: {}})
+        values.append({0: 'authority.retained-setup-completion-intent', 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
         values.append({0: 'authority.retained-setup-promotion-intent', 1: [1], 2: [], 3: {}})
         values.append({0: 'authority.retained-setup-promotion-ready', 1: [1], 2: [], 3: {}})
         values.append({0: 'runtime.maintenance-window-record', 1: [1, 2, 3], 2: [1, 3] if role == 8 else [], 3: {}})

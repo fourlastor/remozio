@@ -25,6 +25,17 @@ enum MachineUpdateRetainedSetupCompletionStorage {
         try requireReaderFormats(candidate, recordVersions: recordVersions)
     }
 
+    static func requireWriterFormats(_ candidate: SignedReleaseEvidence, schema: Int64) throws {
+        let version = Record.incarnationFormatVersion
+        try requireCarriedFormats(candidate, schema: schema, recordVersions: [version])
+        for role in [AuthorityCodeRole.authority, .setupController] {
+            guard let component = candidate.manifest.components.first(where: { $0.role == role }),
+                  let format = component.formats.first(where: { $0.name == Record.formatName }),
+                  format.writers == (role == .setupController ? [version] : []),
+                  format.migrations.isEmpty else { throw PreparationStoreError.incompatibleStore }
+        }
+    }
+
     static func requireReaderFormats(_ candidate: SignedReleaseEvidence,
         recordVersions: Set<UInt64> = [MachineUpdateRetainedSetupCompletionIntentRecord.currentFormatVersion]) throws {
         let required = recordVersions.union([Record.currentFormatVersion])
