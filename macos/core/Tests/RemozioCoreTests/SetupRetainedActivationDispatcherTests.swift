@@ -107,6 +107,18 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
         XCTAssertEqual(try Wire.Result.decode(result.bytes), result)
     }
 
+    func testVersionFourteenRoundTripsOrdinaryAvailabilityAsTerminalResults() throws {
+        for state in [Wire.State.ordinaryProcessMissing, .ordinaryNotResponding] {
+            let value = try progress(phase: .ordinary, state: state)
+            let result = try Wire.Result(progress: value, refusal: .unavailable)
+            XCTAssertEqual(try Wire.Result.decode(result.bytes), result)
+            XCTAssertThrowsError(try progress(phase: .promotion, state: state))
+            XCTAssertThrowsError(try Wire.Request(action: .start, expected: value))
+        }
+        XCTAssertEqual(Wire.State.ordinaryProcessMissing.rawValue, 7)
+        XCTAssertEqual(Wire.State.ordinaryNotResponding.rawValue, 8)
+    }
+
     func testRequestRejectsAnExtraTargetField() throws {
         let request = try Wire.Request(action: .start, expected: progress())
         let limits = try CBORLimits(maxBytes: 1024, maxDepth: 1, maxItems: 16)
