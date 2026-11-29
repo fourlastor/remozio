@@ -49,10 +49,11 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
     private let requirement: String
     private let placement: ReleaseDestinationLease
     private let machine: PreparationIntentStore
+    private let retainedStartup: RetainedSetupAuthorityStartup?
     private var closed = false
     private var taken = false
 
-    static func open(path: String) throws -> InstalledAuthorityCommandRegistration {
+    static func open(path: String, retainedStartup: RetainedSetupAuthorityStartup? = nil) throws -> InstalledAuthorityCommandRegistration {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let config = try InstalledAuthorityCommandConfiguration.load(path: path)
         let entry = config.codePolicy.entries.first(where: { $0.role == .authority })!
@@ -94,7 +95,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
                 })
             let owner = InstalledAuthorityCommandRegistration(configuration: config, activity: activity, startup: startup,
                 admission: admission, path: path, selfPath: selfPath,
-                bundle: bundle, requirement: requirement, placement: placement, machine: machine)
+                bundle: bundle, requirement: requirement, placement: placement, machine: machine, retainedStartup: retainedStartup)
             try owner.validate()
             return owner
         } catch { try? store?.close(); placement.close(); throw error }
@@ -108,11 +109,13 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
     }
     private init(configuration: InstalledAuthorityCommandConfiguration, activity: ReleaseActivityBarrier, startup: ReleaseActivityToken,
                  admission: AuthorityUpdateAdmissionStartup?, path: String, selfPath: String,
-                 bundle: URL, requirement: String, placement: ReleaseDestinationLease, machine: PreparationIntentStore) {
+                 bundle: URL, requirement: String, placement: ReleaseDestinationLease, machine: PreparationIntentStore,
+                 retainedStartup: RetainedSetupAuthorityStartup? = nil) {
         self.configuration = configuration; releaseActivity = activity; startupActivity = startup
         admissionStartup = admission
         self.path = path; self.selfPath = selfPath; self.bundle = bundle
         self.requirement = requirement; self.placement = placement; self.machine = machine
+        self.retainedStartup = retainedStartup
     }
     @discardableResult
     private func validate() throws -> SignedReleaseEvidence {
@@ -145,7 +148,8 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try manifest.validate(ProtectedServiceConfiguration.readPublic(path: bundle.appendingPathComponent(
                 "Contents/Library/LaunchDaemons/" + configuration.plistName).path), inventory: inventory, release: release)
         case .systemAccount:
-            let manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path)
+            let retained = try retainedStartup?.registeredState(from: machine, candidate: release)
+            let manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path, retained: retained)
             guard manifest.declaration == declaration, manifest.configurationPath == path else {
                 throw InstalledAuthorityCommandError.changedConfiguration
             }
@@ -208,6 +212,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try DynamicCodeValidation.validateSelf(requirement: requirement)
             guard try DynamicCodeValidation.selfPath() == selfPath else { throw InstalledAuthorityCommandError.wrongExecutable }
             try placement.validate()
+            try retainedStartup?.validate()
             try admissionStartup?.validate()
         }
     }
@@ -243,6 +248,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             }
             taken = true
             startupActivity?.close(); startupActivity = nil
+            retainedStartup?.didTakeCommandReceiveRight()
             return port
         }
     }
@@ -727,10 +733,20 @@ extension AuthorityRuntimeRunner {
     public init(installedCommandConfigurationPath: String, initialRetryMilliseconds: Int = 1000,
                 maximumRetryMilliseconds: Int = 30_000, monitorMilliseconds: Int = 250,
                 report: @escaping @Sendable (Status) -> Void) throws {
+        try self.init(installedCommandConfigurationPath: installedCommandConfigurationPath,
+            initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
+            monitorMilliseconds: monitorMilliseconds, retainedStartup: nil, report: report)
+    }
+
+    init(installedCommandConfigurationPath: String, initialRetryMilliseconds: Int = 1000,
+        maximumRetryMilliseconds: Int = 30_000, monitorMilliseconds: Int = 250,
+        retainedStartup: RetainedSetupAuthorityStartup?, report: @escaping @Sendable (Status) -> Void) throws {
         try self.init(initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
             monitorMilliseconds: monitorMilliseconds, open: {
-                let registration = try InstalledAuthorityCommandRegistration.open(path: installedCommandConfigurationPath)
+                let registration = try InstalledAuthorityCommandRegistration.open(path: installedCommandConfigurationPath,
+                    retainedStartup: retainedStartup)
                 do {
+                    let startupView = try retainedStartup?.makeStartupView()
                     let optionalStartup: AuthorityGatewaySettingsStartupRecovery.Snapshot
                     if registration.configuration.command.presence.wake.phonePush == nil {
                         optionalStartup = try registration.captureGatewaySettingsStartup()
@@ -800,14 +816,23 @@ extension AuthorityRuntimeRunner {
                             try activity.validate(); activity.close()
                         } catch { activity.close(); throw error }
                         try await AuthorityMaintenanceStartup.start(service: { try await service.start() }, maintenance: maintenance,
-                            after: { try await settings.start(); try await monitor?.start() })
+                            after: {
+                                try startupView?.start()
+                                try await settings.start(); try await monitor?.start()
+                            })
                     }, close: {
                         await monitor?.close(); await consumerRecovery.close(); await settings.close()
                         var failure: (any Error)?
-                        do { try await service.close() } catch { failure = error }
+                        do { try await startupView?.closeAndWait() } catch { failure = error }
+                        do { try await service.close() } catch { if failure == nil { failure = error } }
                         do { try registration.close() } catch { if failure == nil { failure = error } }
                         if let failure { throw failure }
-                    }, retired: { await service.isRetired },
+                    }, retired: {
+                        if let retainedStartup {
+                            do { try retainedStartup.validate() } catch { return true }
+                        }
+                        return await service.isRetired
+                    },
                     prepareCloseMarker: { try await registration.prepareCloseMarker(service: service) })
                 } catch { try? registration.close(); throw error }
             }, report: report)

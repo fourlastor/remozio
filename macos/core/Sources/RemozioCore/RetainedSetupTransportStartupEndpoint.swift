@@ -5,13 +5,16 @@ import Foundation
 final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransportStartupXPCProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var used = false
+    private var closed = false
     private let scope: RetainedSetupTransportStartupScope
     private let authenticate: () throws -> Void
+    private let onHandshake: @Sendable () -> Void
     private let classify: () throws -> RetainedSetupTransportStartupProjection
 
     static func native(connection: NSXPCConnection, scope: RetainedSetupTransportStartupScope,
         authorityJob: InstalledAccountJobManifest, candidate: SignedReleaseEvidence,
-        requireReadScope: @escaping () throws -> Void) throws -> RetainedSetupTransportStartupEndpoint {
+        requireReadScope: @escaping () throws -> Void, onHandshake: @escaping @Sendable () -> Void = {},
+        onClose: @escaping @Sendable () -> Void = {}) throws -> RetainedSetupTransportStartupEndpoint {
         try requireReadScope()
         guard authorityJob.declaration.role == .authority, authorityJob.declaration.executionUID == 0,
               authorityJob.declaration.accountID == scope.binding.accountID,
@@ -35,7 +38,7 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
             guard let transport, transport.processID == peer.processID,
                   try !authority.hasExited(), try !transport.hasExited(),
                   try guardScope.verifyInvocation() == peer else { throw XPCPeerPolicyError.wrongPeer }
-        }, classify: {
+        }, onHandshake: onHandshake, classify: {
             let owner = try LocalAccountDirectory.lookup(uid: scope.binding.ownerUID)
             return try MachineUpdateRetainedSetupRuntimeNativeContext.withOpenedMachine(open: {
                 try MachineUpdateRetainedSetupRuntimeNativeContext.openNativeMachine(macID: scope.binding.macID,
@@ -44,13 +47,13 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
                 try machine.retainedSetupTransportStartupProjection(scope: scope, owner: owner, candidate: candidate)
             })
         })
-        try guardScope.observeConnectionLifetime()
+        try guardScope.observeConnectionLifetime { [weak endpoint] in endpoint?.close(); onClose() }
         connection.exportedInterface = NSXPCInterface(with: RetainedSetupTransportStartupXPCProtocol.self)
         connection.exportedObject = endpoint
         return endpoint
     }
 
-    private static func observe(_ job: InstalledAccountJobManifest, code: AuthorityCodeEntry,
+    static func observe(_ job: InstalledAccountJobManifest, code: AuthorityCodeEntry,
         pid: pid_t) throws -> RuntimeJobProcessObservation {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let target = "system/" + job.declaration.label
@@ -64,26 +67,32 @@ final class RetainedSetupTransportStartupEndpoint: NSObject, RetainedSetupTransp
 
     /// Owned fixtures can supply the peer and store controls. They cannot authorize installed startup.
     init(scope: RetainedSetupTransportStartupScope, authenticate: @escaping () throws -> Void,
-        classify: @escaping () throws -> RetainedSetupTransportStartupProjection) {
+        onHandshake: @escaping @Sendable () -> Void = {}, classify: @escaping () throws -> RetainedSetupTransportStartupProjection) {
         self.scope = scope
         self.authenticate = authenticate
+        self.onHandshake = onHandshake
         self.classify = classify
         super.init()
     }
 
     func readTransportStartupMode(_ challenge: Data, reply: @escaping @Sendable (UInt64, Data?) -> Void) {
-        guard lock.withLock({
-            guard !used else { return false }
+        let (mode, bytes): (UInt64, Data?) = lock.withLock {
+            guard !used, !closed else { return (0, nil) }
             used = true
-            return true
-        }) else { reply(0, nil); return }
-        do {
-            guard challenge.count == 32 else { throw MachineUpdateRoleChallengeError.invalidMessage }
-            try authenticate()
-            let projection = try classify()
-            try authenticate()
-            let (mode, bytes) = try projection.reply(scope: scope, challenge: challenge)
-            reply(mode, bytes)
-        } catch { reply(0, nil) }
+            do {
+                guard challenge.count == 32 else { throw MachineUpdateRoleChallengeError.invalidMessage }
+                try authenticate()
+                onHandshake()
+                let projection = try classify()
+                try authenticate()
+                return try projection.reply(scope: scope, challenge: challenge)
+            } catch { return (0, nil) }
+        }
+        reply(mode, bytes)
     }
+
+    func close() { lock.withLock { closed = true } }
+    func closeAndWait() async throws { close() }
 }
+
+extension RetainedSetupTransportStartupEndpoint: MachineUpdateHealthEndpoint {}

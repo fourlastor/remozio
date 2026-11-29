@@ -31,10 +31,13 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
         guard host.role == .gateway, path == (try host.gatewayConfigurationPath) else { throw GatewayPreparationError.changedScope }
         return (host, try .select(host))
     }
-    static func decodeTransportStartup(_ bytes: Data, path: String) throws ->
+    static func decodeTransportStartup(_ bytes: Data, path: String, allowRetainedSetup: Bool = false) throws ->
         (bootstrap: TransportSettingsConsumerBootstrap, mode: GatewaySettingsConsumerStartupMode) {
         let bootstrap = try TransportSettingsConsumerBootstrap(base: .decodeForReleaseArchive(bytes))
         try bootstrap.validatePath(path)
+        if allowRetainedSetup, try RetainedSetupTransportStartupScope.select(bootstrap.host) != nil {
+            return (bootstrap, .retainedSetup)
+        }
         return (bootstrap, try .select(bootstrap.host))
     }
 
@@ -45,10 +48,10 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
         let opened = try open(host: host, path: path, bytes: bytes)
         return (opened.scope, opened.release, mode)
     }
-    static func openTransport(path: String) throws -> (scope: GatewaySettingsConsumerNativeScope,
+    static func openTransport(path: String, allowRetainedSetup: Bool = false) throws -> (scope: GatewaySettingsConsumerNativeScope,
         release: SignedReleaseEvidence, bootstrap: TransportSettingsConsumerBootstrap, mode: GatewaySettingsConsumerStartupMode) {
         let bytes = try ProtectedServiceConfiguration.readPublic(path: path)
-        let (bootstrap, mode) = try decodeTransportStartup(bytes, path: path)
+        let (bootstrap, mode) = try decodeTransportStartup(bytes, path: path, allowRetainedSetup: allowRetainedSetup)
         let opened = try open(host: bootstrap.host, path: path, bytes: bytes)
         return (opened.scope, opened.release, bootstrap, mode)
     }
@@ -103,16 +106,16 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
     }
     static func validateParticipants(host: GatewaySettingsConsumerHostConfiguration, release: SignedReleaseEvidence) throws {
         for role in GatewaySettingsConsumerRole.allCases {
-            let participant = try GatewaySettingsConsumerHostConfiguration(role: role, runtime: host.runtime,
-                bundlePath: host.bundlePath, codePolicy: host.codePolicy,
-                releaseBinding: host.releaseBinding, policyStage: host.policyStage)
+            let participant = try host.selecting(role: role)
             try participant.validateRelease(release)
             guard release.manifest.components.first(where: { $0.role == role.codeRole })?.relativePath
                 == participant.consumerExecutableRelativePath else { throw GatewayPreparationError.changedScope }
         }
         guard release.manifest.components.first(where: { $0.role == .setupController })?.relativePath
                 == AdministrativeSetupConfiguration.executablePath else { throw GatewayPreparationError.changedScope }
-        if host.policyStage == .startup {
+        if host.retainedSetupBinding != nil {
+            try RuntimeRetainedSetupActivationPlan.requireFormats(release)
+        } else if host.policyStage == .startup {
             try MachineUpdateConsumerHealthReleaseValidation.validate(release, host: host)
         }
     }

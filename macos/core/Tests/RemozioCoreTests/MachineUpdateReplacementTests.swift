@@ -7522,6 +7522,21 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     /// Exercises the startup read against owned SQLite. No native registration is performed.
+    static func withRegisteredRetainedAuthorityStartupFixture(_ body: (MachineUpdateRetainedSetupActivationSnapshot,
+        RuntimeRetainedSetupActivationPlan, SignedReleaseEvidence) throws -> Void) throws {
+        let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
+            "testRetainedActivationSQLReadsV6AndTheOrdinaryStateReaderStillRejectsIt"))
+        try suite.withRetainedActivationWriterFixture { fixture, _, plan, _, _, _ in
+            let inventory = try suite.inventoryReaderEnrollment(plan, revision: 81)
+            try suite.injectReaderInventory(inventory, files: fixture.fixture.files)
+            try suite.injectRetainedActivationRow(fixture, bytes: plan.encoded,
+                materialID: plan.reference.materialID, registered: 1)
+            let release = fixture.fixture.candidate
+            let snapshot = try fixture.fixture.machine.retainedSetupActivationSnapshot(owner: fixture.owner, candidate: release)
+            try body(snapshot, plan, release)
+        }
+    }
+
     static func withRefusedRetainedTransportStartupPlan(corrupt: Bool, _ body: (RetainedSetupTransportStartupScope,
         @escaping () throws -> RetainedSetupTransportStartupProjection) throws -> Void) throws {
         let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(

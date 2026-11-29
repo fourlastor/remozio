@@ -53,7 +53,55 @@ private struct TransportSettingsPublication: Sendable {
 /// Fresh activation waits for Root restart recovery and update coordination.
 public final class GatewaySettingsTransportHost: Sendable {
     private let host: any OwnedSettingsConsumerHost
-    private init(host: any OwnedSettingsConsumerHost) { self.host = host }
+    private let retainedLifetime: RetainedSetupHealthLifetime?
+
+    private init(host: any OwnedSettingsConsumerHost, retainedLifetime: RetainedSetupHealthLifetime? = nil) {
+        self.host = host
+        self.retainedLifetime = retainedLifetime
+    }
+
+    public static func openForStartup(path: String,
+        reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
+        reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
+        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost {
+        let processStarted = ContinuousClock.now
+        let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path, allowRetainedSetup: true)
+        do {
+            switch mode {
+            case .ordinary:
+                return try ordinary(scope: scope, release: release, bootstrap: bootstrap,
+                    reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+            case .updateHealth:
+                return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
+            case .retainedSetup:
+                return try await routeStartup(host: bootstrap.host, requireCurrent: scope.validate, ordinary: {
+                    try ordinary(scope: scope, release: release, bootstrap: bootstrap,
+                        reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+                }, health: { pin in
+                    let lifetime = RetainedSetupHealthLifetime(processStarted: processStarted)
+                    let listener = try MachineUpdateConsumerHealthXPCListener(retainedTransport: pin,
+                        scope: scope, bootstrap: bootstrap, onDrained: lifetime.retireAfterCompletedSession)
+                    return .init(host: MachineUpdateConsumerHealthHost(listener: listener, activity: scope),
+                        retainedLifetime: lifetime)
+                })
+            }
+        } catch { scope.close(); throw error }
+    }
+    /// Only the selected branch can construct a service owner.
+    static func routeStartup<Value>(host: GatewaySettingsConsumerHostConfiguration, requireCurrent: () throws -> Void,
+        read: RetainedSetupTransportStartupClient.Read? = nil,
+        ordinary: () throws -> Value, health: (MachineUpdateRetainedSetupHealthPin) throws -> Value) async throws -> Value {
+        switch try await RetainedSetupTransportStartupClient.select(host: host, requireCurrent: requireCurrent, read: read) {
+        case .ordinary:
+            return try ordinary()
+        case .activationHealth(let digests):
+            guard let scope = try RetainedSetupTransportStartupScope.select(host) else {
+                throw GatewayPreparationError.changedScope
+            }
+            return try health(digests.pin(scope: scope))
+        }
+    }
+
     public static func open(path: String, reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
                             reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
                             reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void = { _ in }) throws -> GatewaySettingsTransportHost {
@@ -61,6 +109,15 @@ public final class GatewaySettingsTransportHost: Sendable {
         if mode == .updateHealth {
             return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
         }
+        return try ordinary(scope: scope, release: release, bootstrap: bootstrap,
+            reportDirect: reportDirect, reportRelay: reportRelay, reportWake: reportWake)
+    }
+
+    private static func ordinary(scope: GatewaySettingsConsumerNativeScope,
+        release: SignedReleaseEvidence, bootstrap: TransportSettingsConsumerBootstrap,
+        reportDirect: @escaping @Sendable (DirectHostState) -> Void,
+        reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void,
+        reportWake: @escaping @Sendable (TransportWakeRunner.Status) -> Void) throws -> GatewaySettingsTransportHost {
         var controlActivity: (any OwnedReleaseActivity)?
         do {
             let configuration = bootstrap.host, services = configuration.runtime.services
@@ -86,7 +143,11 @@ public final class GatewaySettingsTransportHost: Sendable {
             return .init(host: host)
         } catch { controlActivity?.close(); scope.close(); throw error }
     }
-    public func start() async throws { try await host.start() }
+    public func start() async throws {
+        try await host.start()
+        retainedLifetime?.listenerReady()
+    }
+    public var shouldRetire: Bool { retainedLifetime?.shouldRetire() ?? false }
     public func poll() async throws { try await host.poll() }
     public func close() async throws { try await host.close() }
 }

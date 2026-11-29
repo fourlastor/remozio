@@ -36,6 +36,47 @@ private struct NativeMachineUpdateAuthorityReadinessEndpointBuilder: MachineUpda
     }
 }
 
+/// Retained health uses the existing bounded listener and its independent endpoint protocol checks.
+private struct RetainedSetupHealthEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
+    enum Key: Sendable {
+        case authority(EnclaveAuthorityRequestSigner)
+        case transport(MachineUpdateTransportHealthKey.LiveIdentity, publicKeyInfo: Data)
+    }
+    let pin: MachineUpdateRetainedSetupHealthPin
+    let setup: AuthorityCodeEntry
+    let key: Key
+    let verifyCurrent: @Sendable () throws -> Void
+    let onDrained: @Sendable () -> Void
+
+    func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
+        onHandshake: @escaping @Sendable () -> Void,
+        onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
+        switch key {
+        case .authority(let signer):
+            try RetainedSetupHealthXPCEndpoint.authority(connection: connection, pin: pin, setup: setup,
+                signer: signer, validateScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose, onDrained: onDrained)
+        case .transport(let identity, let publicKeyInfo):
+            try RetainedSetupHealthXPCEndpoint.transport(connection: connection, pin: pin, setup: setup,
+                identity: identity, publicKeyInfo: publicKeyInfo, validateScope: verifyCurrent,
+                onHandshake: onHandshake, onClose: onClose, onDrained: onDrained)
+        }
+    }
+}
+
+private struct RetainedSetupStartupViewEndpointBuilder: MachineUpdateConsumerHealthEndpointBuilding {
+    let scope: RetainedSetupTransportStartupScope
+    let job: InstalledAccountJobManifest
+    let release: SignedReleaseEvidence
+    let verifyCurrent: @Sendable () throws -> Void
+
+    func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
+        onHandshake: @escaping @Sendable () -> Void,
+        onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
+        try RetainedSetupTransportStartupEndpoint.native(connection: connection, scope: scope, authorityJob: job,
+            candidate: release, requireReadScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose)
+    }
+}
+
 private final class NativeMachineUpdateHealthConnection: OwnedAuthorityConnection, @unchecked Sendable {
     let connection: NSXPCConnection
     let endpoint: any MachineUpdateHealthEndpoint
@@ -82,6 +123,59 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
         scope.rootPolicy.configure(listener)
         try self.init(listener: listener, builder: NativeMachineUpdateAuthorityReadinessEndpointBuilder(scope: scope, answer: answer),
             verifyCurrent: { try scope.validate() })
+    }
+
+    convenience init(retainedTransport pin: MachineUpdateRetainedSetupHealthPin,
+        scope: GatewaySettingsConsumerNativeScope, bootstrap: TransportSettingsConsumerBootstrap,
+        onDrained: @escaping @Sendable () -> Void) throws {
+        let host = scope.configuration, configuration = bootstrap.base.transport
+        guard bootstrap.host == host, pin.requirement.binding == host.retainedSetupBinding,
+              pin.requirement.code == host.consumerCode else { throw GatewayPreparationError.changedScope }
+        try scope.validate()
+        let identity = try ApprovalTransportIdentity.load(configuration: configuration)
+        try scope.validate()
+        let name = try GatewaySettingsConsumerRole.transport.recoveryServiceName(accountID: host.runtime.services.accountID)
+        try self.init(retained: pin, setup: host.setupCode, serviceName: name,
+            key: .transport(.init(identity), publicKeyInfo: configuration.identityPublicKeyInfo),
+            verifyCurrent: scope.validate, onDrained: onDrained)
+    }
+
+    convenience init(retainedStartupView scope: RetainedSetupTransportStartupScope, job: InstalledAccountJobManifest,
+        release: SignedReleaseEvidence, verifyCurrent: @escaping @Sendable () throws -> Void) throws {
+        let name = try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: scope.binding.accountID)
+        guard job.machServices.contains(name) else { throw XPCPeerPolicyError.wrongPeer }
+        try verifyCurrent()
+        let listener = NSXPCListener(machServiceName: name)
+        let code = scope.transportCode
+        let policy = try XPCPeerPolicy(teamID: code.teamID, componentIdentifier: code.identifier,
+            approvedCodeDirectoryHashes: [code.codeDirectoryHash], expectedUserID: scope.job.declaration.executionUID)
+        policy.configure(listener)
+        try self.init(listener: listener, builder: RetainedSetupStartupViewEndpointBuilder(
+            scope: scope, job: job, release: release, verifyCurrent: verifyCurrent),
+            maximumConnections: 1, verifyCurrent: verifyCurrent)
+    }
+
+    convenience init(retainedAuthority pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
+        signer: EnclaveAuthorityRequestSigner, verifyCurrent: @escaping @Sendable () throws -> Void,
+        onDrained: @escaping @Sendable () -> Void) throws {
+        let name = try MachineUpdateRetainedSetupHealthService.authority(accountID: pin.requirement.binding.accountID)
+        try self.init(retained: pin, setup: setup, serviceName: name, key: .authority(signer),
+            verifyCurrent: verifyCurrent, onDrained: onDrained)
+    }
+
+    private convenience init(retained pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
+        serviceName: String, key: RetainedSetupHealthEndpointBuilder.Key,
+        verifyCurrent: @escaping @Sendable () throws -> Void, onDrained: @escaping @Sendable () -> Void) throws {
+        guard setup.role == .setupController, setup.active,
+              pin.job.machServices.contains(serviceName) else { throw XPCPeerPolicyError.wrongPeer }
+        try verifyCurrent()
+        let listener = NSXPCListener(machServiceName: serviceName)
+        let policy = try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
+            approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
+        policy.configure(listener)
+        try self.init(listener: listener, builder: RetainedSetupHealthEndpointBuilder(pin: pin,
+            setup: setup, key: key, verifyCurrent: verifyCurrent, onDrained: onDrained),
+            maximumConnections: 1, verifyCurrent: verifyCurrent)
     }
 
     /// Anonymous listeners and owned builders prove lifecycle behavior only. They grant no native admission.

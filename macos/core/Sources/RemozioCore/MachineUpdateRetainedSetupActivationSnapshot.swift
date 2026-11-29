@@ -183,9 +183,15 @@ struct MachineUpdateRetainedSetupActivationSnapshot: CustomStringConvertible, Cu
 
     /// Accepts only the enrollment derived from the original inventory embedded in the retained plan.
     func requireExactInventoryEnrollment(_ plan: RuntimeRetainedSetupActivationPlan) throws {
+        guard !state.jobsRegistered else { throw PreparationStoreError.staleRevision }
+        try requireExactEnrolledInventory(plan)
+    }
+
+    /// The startup reader checks the same inventory after the registration marker.
+    func requireExactEnrolledInventory(_ plan: RuntimeRetainedSetupActivationPlan) throws {
         let current = runtime.setup.source.actual.inventory
         let original = plan.retainedSetupInventory
-        guard runtime.setup.account?.inInventory == true, !state.jobsRegistered,
+        guard runtime.setup.account?.inInventory == true,
               try state.plan?.encoded == plan.encoded, current.revision != original.revision,
               try plan.enrolledInventory(original, revision: current.revision) == current else {
             throw PreparationStoreError.staleRevision
