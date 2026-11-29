@@ -51,6 +51,75 @@ final class RetainedSetupHealthTranscriptTests: XCTestCase {
             return (request, Packet(rootReply: rootReply, transportRequest: childRequest, transportReply: childReply), root, transport)
         }
     }
+    #if DEBUG
+    func testCompletionAndActivationSignaturesCannotCrossDomains() throws {
+        let f = try Fixture()
+        let activation = try Evidence.Requirement.decode(f.encode(f.scope(.authority, version: 1)))
+        let completion = try Evidence.Requirement.decode(f.encode(f.scope(.authority, version: 2)))
+        let nonce = Data(repeating: 8, count: 32)
+        let activationRequest = try Evidence.activationChallenge(nonce: nonce, expected: activation)
+        let completionRequest = try Evidence.completionChallengeOwned(nonce: nonce, expected: completion)
+        let activationDomain = Data("Remozio/RetainedSetupHealthReply/v1\0".utf8)
+        let completionDomain = Data("Remozio/RetainedSetupCompletionHealthReply/v1\0".utf8)
+        func reply(_ request: Data, under domain: Data) throws -> Data {
+            let signature = try f.rootKey.signature(for: domain + request).rawRepresentation
+            return try f.encode([0: .unsigned(1), 1: .text("retained-setup-health-reply"),
+                2: .bytes(request), 3: .bytes(signature)])
+        }
+        XCTAssertNoThrow(try Evidence.verifyActivationReply(request: activationRequest,
+            response: reply(activationRequest, under: activationDomain), expected: activation))
+        XCTAssertNoThrow(try Evidence.verifyCompletionReplyOwned(request: completionRequest,
+            response: reply(completionRequest, under: completionDomain), expected: completion))
+        XCTAssertThrowsError(try Evidence.verifyActivationReply(request: activationRequest,
+            response: reply(activationRequest, under: completionDomain), expected: activation)) {
+                XCTAssertEqual($0 as? MachineUpdateRoleChallengeError, .invalidSignature)
+            }
+        XCTAssertThrowsError(try Evidence.verifyCompletionReplyOwned(request: completionRequest,
+            response: reply(completionRequest, under: activationDomain), expected: completion)) {
+                XCTAssertEqual($0 as? MachineUpdateRoleChallengeError, .invalidSignature)
+            }
+    }
+
+    func testCompletionTranscriptRejectsEachReplacedBindingField() throws {
+        let f = try Fixture()
+        let base = try f.scope(.authority, version: 2)
+        let expected = try Evidence.Requirement.decode(f.encode(base))
+        var substitutions: [[UInt64: CBORValue]] = []
+        for field in [UInt64(3), 4, 9] {
+            var other = base
+            other[field] = .bytes(Data(repeating: 42, count: 32))
+            substitutions.append(other)
+        }
+        for field in ["accountID", "installedReleaseDigest", "startupCheckpointDigest", "startupPolicySnapshotDigest"] {
+            var binding = try XCTUnwrap(JSONSerialization.jsonObject(with: f.binding) as? [String: Any])
+            binding[field] = Data(repeating: 43, count: field == "accountID" ? 16 : 32).base64EncodedString()
+            var other = base
+            other[2] = .bytes(try JSONSerialization.data(withJSONObject: binding, options: [.sortedKeys, .withoutEscapingSlashes]))
+            substitutions.append(other)
+        }
+        for other in substitutions {
+            let different = try Evidence.Requirement.decode(f.encode(other))
+            let request = try Evidence.completionChallengeOwned(nonce: Data(repeating: 8, count: 32), expected: different)
+            let response = try Evidence.answerCompletionOwned(request, expected: different) {
+                try f.rootKey.signature(for: $0).rawRepresentation
+            }
+            XCTAssertThrowsError(try Evidence.verifyCompletionReplyOwned(request: request, response: response, expected: expected)) {
+                XCTAssertEqual($0 as? MachineUpdateRoleChallengeError, .changedScope)
+            }
+        }
+    }
+
+    func testOwnedCompletionChallengeRefusesOtherStagesAndTheTransportRole() throws {
+        let f = try Fixture(), nonce = Data(repeating: 8, count: 32)
+        for (role, version): (AuthorityCodeRole, UInt64) in [(.authority, 1), (.authority, 3), (.transport, 2)] {
+            let scope = try Evidence.Requirement.decode(f.encode(f.scope(role, version: version)))
+            XCTAssertThrowsError(try Evidence.completionChallengeOwned(nonce: nonce, expected: scope)) {
+                XCTAssertEqual($0 as? MachineUpdateRoleChallengeError, .changedScope)
+            }
+        }
+    }
+    #endif
+
     private func verifyRoot(_ pair: (Data, Packet, Evidence.Requirement, Evidence.Requirement)) throws {
         try Evidence.verifyJointRootReply(request: pair.0, response: pair.1.rootReply, expected: pair.2,
             transportDigest: Packet.transportDigest(request: pair.1.transportRequest, reply: pair.1.transportReply))

@@ -20,9 +20,15 @@ struct MachineUpdateRetainedSetupHealthPin: Sendable {
 
     init(requirement: Requirement, job: InstalledAccountJobManifest) throws {
         try requirement.validate()
+        guard requirement.completionBoundaryDigest == nil, requirement.promotionDigest == nil else {
+            throw MachineUpdateRoleChallengeError.changedScope
+        }
+        try self.init(validated: requirement, job: job)
+    }
+
+    private init(validated requirement: Requirement, job: InstalledAccountJobManifest) throws {
         let declaration = job.declaration
-        guard requirement.completionBoundaryDigest == nil, requirement.promotionDigest == nil,
-              declaration.accountID == requirement.binding.accountID,
+        guard declaration.accountID == requirement.binding.accountID,
               declaration.role == requirement.role, declaration.executionUID == requirement.executionUID else {
             throw MachineUpdateRoleChallengeError.changedScope
         }
@@ -32,6 +38,13 @@ struct MachineUpdateRetainedSetupHealthPin: Sendable {
         self.requirement = requirement
         self.job = job
     }
+
+    #if DEBUG
+    static func completionOwned(requirement: Requirement, job: InstalledAccountJobManifest) throws -> Self {
+        try MachineUpdateRetainedSetupHealthEvidence.requireOwnedCompletion(requirement)
+        return try .init(validated: requirement, job: job)
+    }
+    #endif
 }
 
 struct MachineUpdateRetainedSetupHealthScope: Sendable {
@@ -64,6 +77,31 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
         guard !snapshot.state.jobsRegistered else { throw PreparationStoreError.staleRevision }
         try self.init(registration: snapshot, candidate: candidate)
     }
+
+    #if DEBUG
+    /// Verifies the prepared row against the actual paired startup records before making a fixture pin.
+    static func completionAuthorityOwned(snapshot: MachineUpdateRetainedSetupCompletionSnapshot,
+        pair: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence) throws -> MachineUpdateRetainedSetupHealthPin {
+        try RuntimeMaintenanceOwnedControl.require()
+        guard let prepared = snapshot.intent, prepared.phase == .prepared,
+              prepared.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion else {
+            throw MachineUpdateRoleChallengeError.changedScope
+        }
+        try prepared.requireSource(pair)
+        try prepared.requireSnapshot(snapshot.activation, candidate: candidate)
+        let authority = try Self(registration: snapshot.activation, candidate: candidate).authority
+        let current = authority.requirement
+        guard current.binding == prepared.binding, current.activationPlanDigest == prepared.activationPlanDigest,
+              current.inventoryDigest == prepared.inventoryDigest else { throw MachineUpdateRoleChallengeError.changedScope }
+        // The canonical prepared bytes include both row identifiers and the validated startup policy and checkpoint.
+        let digest = try MachineUpdateActivationRecord.digest(Data("Remozio/RetainedSetupCompletionBoundary/v1\0".utf8)
+            + prepared.encoded)
+        let requirement = MachineUpdateRetainedSetupHealthEvidence.Requirement(binding: current.binding,
+            activationPlanDigest: current.activationPlanDigest, inventoryDigest: current.inventoryDigest, role: current.role,
+            executionUID: current.executionUID, code: current.code, publicKey: current.publicKey, completionBoundaryDigest: digest)
+        return try .completionOwned(requirement: requirement, job: authority.job)
+    }
+    #endif
 
     /// Setup verifies the same job and code pins after registration, when activation health cannot be selected.
     init(registration snapshot: MachineUpdateRetainedSetupActivationSnapshot, candidate: SignedReleaseEvidence) throws {

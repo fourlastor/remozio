@@ -7100,6 +7100,60 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
     #endif
 
+    #if DEBUG
+    func testRetainedCompletionHealthPinBindsTheActualPreparedRowAndItsIdentifiers() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate, pair = try f.boundary()
+            let retained = try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before, boundary: pair,
+                candidate: candidate, directory: directory, admission: admission)
+            let original = try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: retained,
+                pair: pair, candidate: candidate)
+            XCTAssertEqual(original.job.declaration, retained.activation.state.plan?.authorityJob.declaration)
+            XCTAssertEqual(original.job.bytes, retained.activation.state.plan?.authorityJob.bytes)
+            XCTAssertEqual(original.requirement.binding, prepared.binding)
+            XCTAssertEqual(original.requirement.activationPlanDigest, prepared.activationPlanDigest)
+            XCTAssertEqual(original.requirement.inventoryDigest, prepared.inventoryDigest)
+            for field in ["id", "revision"] {
+                var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: prepared.encoded) as? [String: Any])
+                fields[field] = UUID().uuidString
+                let other = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(
+                    JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes]))
+                let snapshot = try MachineUpdateRetainedSetupCompletionSnapshot(activation: retained.activation,
+                    intent: other, candidate: candidate)
+                let pin = try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: snapshot,
+                    pair: pair, candidate: candidate)
+                XCTAssertNotEqual(pin.requirement.completionBoundaryDigest, original.requirement.completionBoundaryDigest,
+                    "The requirement must bind the prepared row's \(field)")
+            }
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: retained)
+        }
+    }
+
+    func testRetainedCompletionHealthPinRefusesWritingAndAMovedStartupPair() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, writing, _, _ in
+            let pair = try f.boundary(), candidate = f.fixture.candidate
+            let preparedSnapshot = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
+                intent: prepared, candidate: candidate)
+            let writingSnapshot = try MachineUpdateRetainedSetupCompletionSnapshot(activation: before.activation,
+                intent: writing, candidate: candidate)
+            XCTAssertThrowsError(try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: writingSnapshot,
+                pair: pair, candidate: candidate)) { XCTAssertEqual($0 as? MachineUpdateRoleChallengeError, .changedScope) }
+            let substitutedPolicy = AuthorityCodePolicySnapshot(revision: UUID(), policy: pair.policy.policy,
+                roleRevisions: pair.policy.roleRevisions)
+            let substitutedCheckpoint = try pair.checkpoint.successor(authorityDigest: Data(repeating: 81, count: 32),
+                ledgerDigest: pair.checkpoint.ledgerDigest, journalEpoch: pair.checkpoint.journalEpoch,
+                journalHead: pair.checkpoint.journalHead)
+            for changed: AuthorityJournal.MachineUpdatePolicyBoundary in [
+                .init(macID: pair.macID, accountID: pair.accountID, policy: substitutedPolicy, checkpoint: pair.checkpoint),
+                .init(macID: pair.macID, accountID: pair.accountID, policy: pair.policy, checkpoint: substitutedCheckpoint),
+            ] {
+                XCTAssertThrowsError(try MachineUpdateRetainedSetupHealthScope.completionAuthorityOwned(snapshot: preparedSnapshot,
+                    pair: changed, candidate: candidate)) { XCTAssertEqual($0 as? PreparationStoreError, .staleRevision) }
+            }
+        }
+    }
+    #endif
+
     func testRetainedCompletionV2ReadsActualSchema29WithoutMutation() throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { f, expected in
             let machine = f.fixture.machine, candidate = f.fixture.candidate

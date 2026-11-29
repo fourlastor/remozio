@@ -38,6 +38,28 @@ actor MachineUpdateRetainedSetupHealthClient {
     deinit { if !used { connection.close() } }
 
     func check() async throws {
+        _ = try await check(challenge: MachineUpdateRetainedSetupHealthEvidence.activationChallenge,
+            verify: MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply)
+    }
+
+    #if DEBUG
+    /// Records a fixture peer and its signed scope. It grants no permission to retain a marker or change policy.
+    struct OwnedCompletionObservation: Equatable, Sendable {
+        let peer: MachineUpdateRetainedSetupHealthPeer
+        let requirement: MachineUpdateRetainedSetupHealthEvidence.Requirement
+    }
+
+    func checkCompletionOwned() async throws -> OwnedCompletionObservation {
+        try MachineUpdateRetainedSetupHealthEvidence.requireOwnedCompletion(pin.requirement)
+        let peer = try await check(challenge: MachineUpdateRetainedSetupHealthEvidence.completionChallengeOwned,
+            verify: MachineUpdateRetainedSetupHealthEvidence.verifyCompletionReplyOwned)
+        return OwnedCompletionObservation(peer: peer, requirement: pin.requirement)
+    }
+    #endif
+
+    private func check(challenge: (Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Data,
+        verify: (Data, Data, MachineUpdateRetainedSetupHealthEvidence.Requirement) throws -> Void) async throws
+        -> MachineUpdateRetainedSetupHealthPeer {
         guard !used else { throw MachineUpdateRoleChallengeError.unavailable }
         used = true
         defer { connection.close() }
@@ -51,13 +73,13 @@ actor MachineUpdateRetainedSetupHealthClient {
         var nonce = Data(count: 32)
         let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
         guard status == errSecSuccess else { throw MachineUpdateRoleChallengeError.randomFailure }
-        let request = try MachineUpdateRetainedSetupHealthEvidence.activationChallenge(nonce: nonce, expected: pin.requirement)
+        let request = try challenge(nonce, pin.requirement)
         let response = try await connection.exchange(request, until: deadline)
         try requireCurrent(until: deadline)
         guard try await connection.authenticate(pin, until: deadline) == peer else { throw XPCPeerPolicyError.wrongPeer }
-        try MachineUpdateRetainedSetupHealthEvidence.verifyActivationReply(request: request, response: response,
-            expected: pin.requirement)
+        try verify(request, response, pin.requirement)
         try requireCurrent(until: deadline)
+        return peer
     }
 
     private func requireCurrent(until deadline: ContinuousClock.Instant) throws {

@@ -52,16 +52,20 @@ final class RetainedSetupHealthClientTests: XCTestCase {
         let peer: Peer
         let key: P256.Signing.PrivateKey
 
-        init(role: AuthorityCodeRole = .authority) throws {
+        init(role: AuthorityCodeRole = .authority, completion: Bool = false) throws {
             transcript = try .init()
-            let scope = try transcript.scope(role, version: 1)
+            let scope = try transcript.scope(role, version: completion ? 2 : 1)
             key = role == .authority ? transcript.rootKey : transcript.transportKey
             let requirement = try Evidence.Requirement.decode(transcript.encode(scope))
             let job = try InstalledAccountJobManifest(accountID: requirement.binding.accountID,
                 role: role, executionUID: requirement.executionUID,
                 userName: role == .authority ? "root" : ServiceAccountClaim.recordName(accountID: requirement.binding.accountID, role: .transport),
                 bundlePath: "/Applications/Remozio.app")
+            #if DEBUG
+            pin = completion ? try .completionOwned(requirement: requirement, job: job) : try .init(requirement: requirement, job: job)
+            #else
             pin = try .init(requirement: requirement, job: job)
+            #endif
             let token = audit_token_t(val: (0, 0, 0, 0, 0, 80, 0, 9))
             let process = try XCTUnwrap(RetainedSetupProcessIdentity(auditedPeer: token, bootSessionID: UUID()))
             peer = .init(connectionID: UUID(), process: process, declaration: job.declaration,
@@ -79,6 +83,68 @@ final class RetainedSetupHealthClientTests: XCTestCase {
             .init(pin: pin, connection: connection, requireReadScope: {}, now: { clock.now() })
         }
     }
+
+    #if DEBUG
+    func testCompletionHealthReturnsTheScopedObservedPeerAndRetiresTheConnection() async throws {
+        let f = try Fixture(completion: true)
+        let connection = Connection(f.peer) { request in
+            try Evidence.answerCompletionOwned(request, expected: f.pin.requirement) {
+                try f.key.signature(for: $0).rawRepresentation
+            }
+        }
+        let client = f.client(connection)
+        let observation = try await client.checkCompletionOwned()
+        XCTAssertEqual(observation.peer, f.peer)
+        XCTAssertEqual(observation.requirement, f.pin.requirement)
+        do {
+            _ = try await client.checkCompletionOwned()
+            XCTFail("The completion client accepted a second exchange")
+        } catch { XCTAssertEqual(error as? MachineUpdateRoleChallengeError, .unavailable) }
+        XCTAssertEqual(connection.requests, 1)
+        XCTAssertEqual(connection.retirements, 1)
+    }
+
+    func testCompletionHealthRefusesAChangedJobConnectionOrIncarnation() async throws {
+        let f = try Fixture(completion: true)
+        let differentProcess = try XCTUnwrap(RetainedSetupProcessIdentity(
+            auditedPeer: audit_token_t(val: (0, 0, 0, 0, 0, 80, 0, 10)), bootSessionID: f.peer.process.bootSessionID))
+        let peers: [Peer] = [
+            .init(connectionID: UUID(), process: f.peer.process, declaration: f.peer.declaration,
+                executablePath: f.peer.executablePath, code: f.peer.code),
+            .init(connectionID: f.peer.connectionID, process: differentProcess, declaration: f.peer.declaration,
+                executablePath: f.peer.executablePath, code: f.peer.code),
+            .init(connectionID: f.peer.connectionID, process: f.peer.process, declaration: f.peer.declaration,
+                executablePath: "/Applications/Other.app", code: f.peer.code),
+        ]
+        for peer in peers {
+            let connection = Connection(f.peer, next: peer) { request in
+                try Evidence.answerCompletionOwned(request, expected: f.pin.requirement) {
+                    try f.key.signature(for: $0).rawRepresentation
+                }
+            }
+            do {
+                _ = try await f.client(connection).checkCompletionOwned()
+                XCTFail("The completion client accepted a changed peer")
+            } catch { XCTAssertEqual(error as? XPCPeerPolicyError, .wrongPeer) }
+            XCTAssertEqual(connection.retirements, 1)
+        }
+    }
+
+    func testCompletionHealthRefusesAValidReplyAfterTheDeadline() async throws {
+        let f = try Fixture(completion: true), clock = Clock()
+        let connection = Connection(f.peer) { request in
+            clock.expire()
+            return try Evidence.answerCompletionOwned(request, expected: f.pin.requirement) {
+                try f.key.signature(for: $0).rawRepresentation
+            }
+        }
+        do {
+            _ = try await f.client(connection, clock: clock).checkCompletionOwned()
+            XCTFail("The completion client accepted a late reply")
+        } catch { XCTAssertEqual(error as? MachineUpdateConsumerHealthChannelError, .timedOut) }
+        XCTAssertEqual(connection.retirements, 1)
+    }
+    #endif
 
     private final class EndpointWire: MachineUpdateConsumerHealthDriver, @unchecked Sendable {
         private let endpoint: RetainedSetupHealthXPCEndpoint
