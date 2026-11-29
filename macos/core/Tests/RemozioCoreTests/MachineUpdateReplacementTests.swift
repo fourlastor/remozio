@@ -6683,9 +6683,11 @@ final class MachineUpdateReplacementTests: XCTestCase {
         return try .decode(JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes]))
     }
 
-    private func withRetainedCompletionV2Store(readers: Set<AuthorityCodeRole>,
+    private func withRetainedCompletionV2Store(readers: Set<AuthorityCodeRole>, insertWriting: Bool = true,
+        releasingRestartAdmission: Bool = false,
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupCompletionIntentRecord) throws -> Void) throws {
-        try withRetainedActivationCaptureFixture(completionIncarnationReaders: readers) { f in
+        try withRetainedActivationCaptureFixture(releasingRestartAdmission: releasingRestartAdmission,
+            completionIncarnationReaders: readers) { f in
             let candidate = f.fixture.candidate
             let selected = try f.capture()
             let plan = try RuntimeRetainedSetupActivationPlan.retainingRetainedSetup(snapshot: f.snapshot,
@@ -6697,7 +6699,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let boundary = try f.boundary()
             let prepared = try MachineUpdateRetainedSetupCompletionIntentRecord(snapshot: activation, source: boundary, candidate: candidate)
             let writing = try completionV2Writing(prepared, boundary: boundary)
-            try insertRetainedCompletionV2Fixture(f, record: writing)
+            if insertWriting { try insertRetainedCompletionV2Fixture(f, record: writing) }
             try body(f, writing)
         }
     }
@@ -6711,6 +6713,175 @@ final class MachineUpdateReplacementTests: XCTestCase {
         try f.fixture.files.sql("INSERT INTO retained_setup_completion_intents_v1 VALUES(X'\(hex(record.binding.accountID))',X'\(id)',X'\(revision)',X'\(try hex(record.encoded))')")
         try f.fixture.files.reopen()
     }
+
+    #if DEBUG
+    private func withRetainedCompletionCASFixture(
+        _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupCompletionSnapshot, MachineUpdateRetainedSetupCompletionIntentRecord,
+            MachineUpdateRetainedSetupCompletionIntentRecord, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
+        try withRetainedCompletionV2Store(readers: [.authority, .setupController], insertWriting: false,
+            releasingRestartAdmission: true) { f, writing in
+            let before = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: f.fixture.candidate)
+            let anchor = f.fixture.files.f.f.root.path
+            let machineAdmission = before.activation.runtime.setup.source.actual.admission.machine
+            let activity = try ReleaseActivityBarrier(directory: .init(anchor: anchor, relativeDirectory: "machine", owner: getuid()),
+                owner: getuid())
+            let gate = try UpdateAdmissionBarrier(directory: .init(anchor: anchor, relativeDirectory: "machine", owner: getuid()),
+                owner: getuid(), expected: machineAdmission)
+            let directory = try ReleaseDestinationLease(anchor: anchor, relativeDirectory: "machine", owner: getuid())
+            defer { directory.close() }
+            let admission = try UpdateOrdinaryAdmissionLease(activity: activity, admission: gate, directory: directory, expected: machineAdmission)
+            defer { admission.close() }
+
+            var values = try XCTUnwrap(JSONSerialization.jsonObject(with: writing.encoded) as? [String: Any])
+            values["revision"] = UUID().uuidString
+            values["phase"] = MachineUpdateRetainedSetupCompletionIntentRecord.Phase.prepared.rawValue
+            values.removeValue(forKey: "writingIncarnation")
+            let prepared = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(
+                JSONSerialization.data(withJSONObject: values, options: [.sortedKeys, .withoutEscapingSlashes]))
+            try body(f, before, prepared, writing, directory, admission)
+        }
+    }
+
+    func testRetainedCompletionCASCommitsTheExactAdjacentRows() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, writing, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            let boundary = try f.boundary()
+            let windows = try machine.runtimeMaintenanceStartupWindows(candidate: candidate)
+            var stages: [PreparationIntentStore.CompletionIntentStorageStage] = []
+            let retained = try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    stages.append(stage)
+                    XCTAssertEqual(actual.intent, stage == .beforeTransaction || stage == .inTransaction ? nil : prepared)
+                    XCTAssertThrowsError(try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)) {
+                        XCTAssertEqual($0 as? PreparationStoreError, .transactionActive)
+                    }
+                }
+            XCTAssertEqual(stages, PreparationIntentStore.CompletionIntentStorageStage.allCases)
+            let marked = try machine.compareAndSwapRetainedSetupCompletionOwned(writing, expected: retained, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission)
+            XCTAssertEqual(try marked.intent?.encoded, try writing.encoded)
+            XCTAssertEqual(try f.boundary(), boundary)
+            XCTAssertEqual(try machine.runtimeMaintenanceStartupWindows(candidate: candidate), windows)
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: marked)
+
+            // The fixture performs the separate paired write after the CAS returns.
+            let completedBoundary = try retainedCompletionBoundary(f, record: writing)
+            let receipt = try retainedCompletionProposal(writing, boundary: completedBoundary)
+            let recorded = try machine.compareAndSwapRetainedSetupCompletionOwned(receipt, expected: marked, boundary: completedBoundary,
+                candidate: candidate, directory: directory, admission: admission)
+            XCTAssertEqual(try recorded.intent?.encoded, try receipt.encoded)
+            XCTAssertEqual(recorded.intent?.writingIncarnation, writing.writingIncarnation)
+            XCTAssertEqual(try machine.runtimeMaintenanceStartupWindows(candidate: candidate), windows)
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: recorded)
+        }
+    }
+
+    func testRetainedCompletionCASRefusesAStaleExpectedRowWithoutReplay() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, writing, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate, boundary = try f.boundary()
+            let retained = try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission)
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+            }
+            let marked = try machine.compareAndSwapRetainedSetupCompletionOwned(writing, expected: retained, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission)
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(writing, expected: retained, boundary: boundary,
+                candidate: candidate, directory: directory, admission: admission)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .staleRevision)
+            }
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: marked)
+        }
+    }
+
+    func testRetainedCompletionCASRefusesV1AndInsertionOfWriting() throws {
+        try withRetainedCompletionCASFixture { f, before, _, writing, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate, boundary = try f.boundary()
+            let legacy = try MachineUpdateRetainedSetupCompletionIntentRecord(snapshot: before.activation,
+                source: boundary, candidate: candidate)
+            for record in [legacy, writing] {
+                XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(record, expected: before,
+                    boundary: boundary, candidate: candidate, directory: directory, admission: admission) { _, _ in
+                        XCTFail("The invalid record reached the transaction")
+                    }) { XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition) }
+            }
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedCompletionCASRefusesForeignPairAndClosedAdmission() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before,
+                boundary: f.fixture.boundary, candidate: candidate, directory: directory, admission: admission) { _, _ in
+                    XCTFail("The foreign pair reached the transaction")
+                })
+            admission.close()
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before,
+                boundary: f.boundary(), candidate: candidate, directory: directory, admission: admission) { _, _ in
+                    XCTFail("The closed admission reached the transaction")
+                })
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedCompletionCASRollsBackAnOwnerRefusalAfterMutation() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before,
+                boundary: f.boundary(), candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    if stage == .afterMutation {
+                        XCTAssertEqual(actual.intent, prepared)
+                        throw ReplacementFixtureError.injected
+                    }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate).requireSame(as: before)
+        }
+    }
+
+    func testRetainedCompletionCASRetiresConnectionAfterCommittedReadbackFailure() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, directory, admission in
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before,
+                boundary: f.boundary(), candidate: candidate, directory: directory, admission: admission) { stage, actual in
+                    if stage == .afterCommit {
+                        XCTAssertEqual(actual.intent, prepared)
+                        throw ReplacementFixtureError.injected
+                    }
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            XCTAssertThrowsError(try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .unavailable)
+            }
+            try f.fixture.files.reopen()
+            let current = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)
+            XCTAssertEqual(try current.intent?.encoded, try prepared.encoded)
+        }
+    }
+
+    func testRetainedCompletionCASRetiresConnectionWhenCommitResultIsUnconfirmed() throws {
+        try withRetainedCompletionCASFixture { f, before, prepared, _, directory, admission in
+            try f.fixture.machine.close()
+            var commits = 0
+            try f.fixture.files.reopen(hook: {
+                commits += 1
+                throw ReplacementFixtureError.injected
+            })
+            let machine = f.fixture.machine, candidate = f.fixture.candidate
+            XCTAssertThrowsError(try machine.compareAndSwapRetainedSetupCompletionOwned(prepared, expected: before,
+                boundary: f.boundary(), candidate: candidate, directory: directory, admission: admission) { stage, _ in
+                    XCTAssertNotEqual(stage, .afterCommit)
+                }) { XCTAssertEqual($0 as? ReplacementFixtureError, .injected) }
+            XCTAssertEqual(commits, 1)
+            XCTAssertThrowsError(try machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .unavailable)
+            }
+            try f.fixture.files.reopen()
+            let stored = try f.fixture.machine.retainedSetupCompletionSnapshot(owner: f.owner, candidate: candidate)
+            XCTAssertEqual(try stored.intent?.encoded, try prepared.encoded)
+        }
+    }
+    #endif
 
     func testRetainedCompletionV2ReadsActualSchema29WithoutMutation() throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController]) { f, expected in
