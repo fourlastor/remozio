@@ -60,7 +60,7 @@ struct MachineUpdateRetainedSetupHealthScope: Sendable {
         return result
     }
 
-    private init(snapshot: MachineUpdateRetainedSetupActivationSnapshot, candidate: SignedReleaseEvidence) throws {
+    init(snapshot: MachineUpdateRetainedSetupActivationSnapshot, candidate: SignedReleaseEvidence) throws {
         let actual = snapshot.runtime.setup.source.actual
         guard actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
               let plan = snapshot.state.plan else { throw RuntimeActivationError.incomplete }

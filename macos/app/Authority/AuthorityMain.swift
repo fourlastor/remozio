@@ -34,9 +34,15 @@ struct AuthorityMain {
         } catch { fail("Authority startup failed. Check protected provisioning and configuration.", code: EX_CONFIG) }
     }
     private static func runRequests(path: String, command: Bool, termination: DaemonTermination) async throws {
-        let runner = try command
-            ? AuthorityRuntimeRunner(installedCommandConfigurationPath: path, report: reportRuntime)
-            : AuthorityRuntimeRunner(presenceConfigurationPath: path, report: reportRuntime)
+        let runner: AuthorityRuntimeRunner
+        if command, let retained = try RetainedSetupAuthorityStartup.openIfRetained(path: path) {
+            if try await retained.runIfActivationHealth() { return }
+            runner = try retained.makeOrdinaryRunner(report: reportRuntime)
+        } else if command {
+            runner = try AuthorityRuntimeRunner(installedCommandConfigurationPath: path, report: reportRuntime)
+        } else {
+            runner = try AuthorityRuntimeRunner(presenceConfigurationPath: path, report: reportRuntime)
+        }
         do {
             try termination.checkCancellation()
             switch try await runner.runUntilExit() {

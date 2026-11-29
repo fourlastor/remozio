@@ -50,27 +50,34 @@ struct TransportMain {
         }
     }
 
+    private enum SettingsHostFailure: Error { case configuration }
+
     private static func settingsHost(path: String, termination: DaemonTermination) async {
-        let host: GatewaySettingsTransportHost
-        do {
-            try termination.checkCancellation()
-            host = try .open(path: path, reportDirect: report, reportRelay: reportRelay, reportWake: reportWake)
-        } catch is CancellationError { exit(EX_OK) }
-        catch { fail("Transport control requires protected configuration, the dedicated account and the signed release.", code: EX_CONFIG) }
-        var failed = false
         do {
             try await termination.run {
-                try await host.start()
-                while true {
-                    try termination.checkCancellation()
-                    try await host.poll()
-                    try await Task.sleep(for: .milliseconds(250))
+                let host: GatewaySettingsTransportHost
+                do {
+                    host = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportWake: reportWake)
+                } catch is CancellationError { throw CancellationError() }
+                catch { throw SettingsHostFailure.configuration }
+                do {
+                    try await host.start()
+                    while !host.shouldRetire {
+                        try termination.checkCancellation()
+                        try await host.poll()
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                } catch {
+                    try await host.close()
+                    throw error
                 }
+                try await host.close()
             }
-        } catch is CancellationError {} catch { failed = true }
-        do { try await host.close() }
-        catch { failed = true }
-        if failed { fail("Transport control is unavailable. Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL) }
+        } catch is CancellationError {} catch SettingsHostFailure.configuration {
+            fail("Transport control requires protected configuration, the dedicated account and the signed release.", code: EX_CONFIG)
+        } catch {
+            fail("Transport control is unavailable. Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL)
+        }
         exit(EX_OK)
     }
 

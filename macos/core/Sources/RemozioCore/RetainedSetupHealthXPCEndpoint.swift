@@ -9,33 +9,43 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
     private let verifyInvocation: () throws -> Void
     private let validateScope: () throws -> Void
     private let answer: (Data) throws -> Data
+    private let onHandshake: @Sendable () -> Void
+    private let onDrained: @Sendable () -> Void
     private var state = State.new
 
     static func authority(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
-        signer: EnclaveAuthorityRequestSigner, validateScope: @escaping @Sendable () throws -> Void) throws -> Self {
+        signer: EnclaveAuthorityRequestSigner, validateScope: @escaping @Sendable () throws -> Void,
+        onHandshake: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {},
+        onDrained: @escaping @Sendable () -> Void = {}) throws -> Self {
         let expected = pin.requirement
         guard expected.role == .authority, expected.binding.macID == signer.macID,
               expected.binding.accountID == signer.accountID, expected.publicKey == signer.publicKey else {
             throw MachineUpdateRoleChallengeError.changedScope
         }
-        return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope, answer: { bytes in
+        return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope,
+            onHandshake: onHandshake, onClose: onClose, onDrained: onDrained, answer: { bytes in
             try Evidence.answerActivation(bytes, expected: expected, sign: signer.sign)
         })
     }
 
     static func transport(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
         identity: MachineUpdateTransportHealthKey.LiveIdentity, publicKeyInfo: Data,
-        validateScope: @escaping @Sendable () throws -> Void) throws -> Self {
+        validateScope: @escaping @Sendable () throws -> Void,
+        onHandshake: @escaping @Sendable () -> Void = {}, onClose: @escaping @Sendable () -> Void = {},
+        onDrained: @escaping @Sendable () -> Void = {}) throws -> Self {
         let expected = pin.requirement
         guard expected.role == .transport else { throw MachineUpdateRoleChallengeError.changedScope }
-        return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope, answer: { bytes in
+        return try native(connection: connection, pin: pin, setup: setup, validateScope: validateScope,
+            onHandshake: onHandshake, onClose: onClose, onDrained: onDrained, answer: { bytes in
             try identity.answerRetainedSetupActivation(bytes, expected: expected, publicKeyInfo: publicKeyInfo,
                 verifyCurrent: validateScope)
         })
     }
 
     private static func native(connection: NSXPCConnection, pin: MachineUpdateRetainedSetupHealthPin, setup: AuthorityCodeEntry,
-        validateScope: @escaping @Sendable () throws -> Void, answer: @escaping (Data) throws -> Data) throws -> Self {
+        validateScope: @escaping @Sendable () throws -> Void, onHandshake: @escaping @Sendable () -> Void,
+        onClose: @escaping @Sendable () -> Void, onDrained: @escaping @Sendable () -> Void,
+        answer: @escaping (Data) throws -> Data) throws -> Self {
         guard setup.role == .setupController, setup.active else { throw XPCPeerPolicyError.wrongPeer }
         try validateScope()
         let policy = try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
@@ -43,20 +53,27 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         policy.configure(connection)
         let peer = XPCInvocationGuard(connection: connection, policy: policy)
         let endpoint = Self(pin: pin, verifyInvocation: { _ = try peer.verifyInvocation() },
-            validateScope: validateScope, answer: answer)
-        try peer.observeConnectionLifetime { [weak endpoint] in endpoint?.close() }
-        connection.exportedInterface = NSXPCInterface(with: MachineUpdateConsumerHealthXPCProtocol.self)
-        connection.exportedObject = endpoint
+            validateScope: validateScope, onHandshake: onHandshake, onDrained: onDrained, answer: answer)
+        try peer.observeConnectionLifetime { [weak endpoint] in endpoint?.connectionDidClose(); onClose() }
+        endpoint.exportHealth(on: connection)
         return endpoint
+    }
+
+    func exportHealth(on connection: NSXPCConnection) {
+        connection.exportedInterface = NSXPCInterface(with: MachineUpdateConsumerHealthXPCProtocol.self)
+        connection.exportedObject = self
     }
 
     /// Owned checks cover the protocol without assuming native peer authentication.
     init(pin: MachineUpdateRetainedSetupHealthPin, verifyInvocation: @escaping () throws -> Void,
-        validateScope: @escaping () throws -> Void, answer: @escaping (Data) throws -> Data) {
+        validateScope: @escaping () throws -> Void, onHandshake: @escaping @Sendable () -> Void = {},
+        onDrained: @escaping @Sendable () -> Void = {}, answer: @escaping (Data) throws -> Data) {
         self.pin = pin
         self.verifyInvocation = verifyInvocation
         self.validateScope = validateScope
         self.answer = answer
+        self.onHandshake = onHandshake
+        self.onDrained = onDrained
         super.init()
     }
 
@@ -66,7 +83,7 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
                 try verifyInvocation()
                 try validateScope()
                 switch state {
-                case .new: state = .greeted
+                case .new: state = .greeted; onHandshake()
                 case .checked: state = .finished
                 default: throw MachineUpdateRoleChallengeError.unavailable
                 }
@@ -99,5 +116,17 @@ final class RetainedSetupHealthXPCEndpoint: NSObject, MachineUpdateConsumerHealt
         reply(result)
     }
 
+    func connectionDidClose() {
+        let completed = lock.withLock {
+            let completed = state == .finished
+            state = .closed
+            return completed
+        }
+        if completed { onDrained() }
+    }
+
     func close() { lock.withLock { state = .closed } }
+    func closeAndWait() async throws { close() }
 }
+
+extension RetainedSetupHealthXPCEndpoint: MachineUpdateHealthEndpoint {}
