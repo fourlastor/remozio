@@ -7631,6 +7631,16 @@ final class MachineUpdateReplacementTests: XCTestCase {
             try .init(completion: absent.completion, intent: intent, candidate: candidate)
         }
 
+        func store(_ record: Intent) throws {
+            let files = source.fixture.files
+            func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+            try source.fixture.machine.close()
+            let id = record.id.uuidString.replacingOccurrences(of: "-", with: "")
+            let revision = record.revision.uuidString.replacingOccurrences(of: "-", with: "")
+            try files.sql("INSERT OR REPLACE INTO retained_setup_promotion_intents_v1 VALUES(X'\(hex(plan.accountID))',X'\(id)',X'\(revision)',X'\(hex(record.encoded))')")
+            try files.reopen()
+        }
+
         func scope(selected: Bool) throws -> RetainedSetupTransportStartupScope {
             let transport = selected ? publication.configuration.transport : plan.transport
             return try XCTUnwrap(try RetainedSetupTransportStartupScope.select(XCTUnwrap(transport.settingsHost)))
@@ -7669,12 +7679,11 @@ final class MachineUpdateReplacementTests: XCTestCase {
 
     func testRetainedDispatcherRestoresV6PromotionFromEachDurableMarker() throws {
         try withPromotionStartupFixture { fixture in
-            let source = fixture.source, store = source.fixture.files
+            let source = fixture.source
             let incarnation = UUID()
             let absent = try dispatcherFrame(source, incarnation: incarnation)
             XCTAssertEqual(absent.phase, .promotion)
             XCTAssertTrue(absent.activation.state.jobsRegistered)
-            func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
             let stages: [(MachineUpdateRetainedSetupPromotionIntentRecord, SetupRetainedActivationContract.Phase,
                 SetupRetainedActivationContract.State)] = [
                 (fixture.prepared, .promotionPrepared, .waiting),
@@ -7682,11 +7691,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
                 (fixture.published, .ordinary, .waiting)
             ]
             for (record, phase, state) in stages {
-                try source.fixture.machine.close()
-                let id = record.id.uuidString.replacingOccurrences(of: "-", with: "")
-                let revision = record.revision.uuidString.replacingOccurrences(of: "-", with: "")
-                try store.sql("INSERT OR REPLACE INTO retained_setup_promotion_intents_v1 VALUES(X'\(hex(fixture.plan.accountID))',X'\(id)',X'\(revision)',X'\(hex(record.encoded))')")
-                try store.reopen()
+                try fixture.store(record)
                 let frame = try dispatcherFrame(source, incarnation: incarnation)
                 try frame.requireScope(of: absent)
                 XCTAssertEqual(frame.promotion, record)
@@ -7697,6 +7702,86 @@ final class MachineUpdateReplacementTests: XCTestCase {
             }
         }
     }
+
+    private enum RepeatedActivationFault { case none, slowHello, missingProcess, wrongPeer, changedProcess, changedFiles }
+
+    private func checkRepeatedRetainedActivation(_ fault: RepeatedActivationFault) throws {
+        try withPromotionStartupFixture { f in
+            typealias Registration = MachineUpdateRetainedSetupJobRegistration
+            try f.store(f.published)
+            let machine = f.source.fixture.machine, owner = f.source.owner, candidate = f.candidate
+            func read() throws -> PromotionStartupFixture.Snapshot {
+                try machine.retainedSetupPromotionSnapshot(owner: owner, candidate: candidate)
+            }
+            let published = try read()
+            let completionProcess = try XCTUnwrap(published.completion.intent?.writingIncarnation)
+            let boot = UUID()
+            func identity(_ pid: UInt32) throws -> RetainedSetupProcessIdentity {
+                try XCTUnwrap(.init(auditedPeer: audit_token_t(val: (0, 0, 0, 0, 0, pid, 0, 1)), bootSessionID: boot))
+            }
+            let ordinaryAuthority = try identity(UInt32(completionProcess.processID) + 1)
+            let ordinaryTransport = try identity(UInt32(completionProcess.processID) + 2)
+            var transport: RetainedSetupProcessIdentity? = fault == .missingProcess ? nil : ordinaryTransport
+            var effects = 0, fileChecks = 0
+            var greeted: [RetainedSetupProcessIdentity] = []
+            func rejectEffect<Value>() throws -> Value {
+                effects += 1
+                throw ReplacementFixtureError.injected
+            }
+            let operations = Registration.Operations(verify: {}, read: {
+                try machine.retainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+            }, readPlist: { $0.bytes }, register: { _, _ in try rejectEffect() }, inspect: { _ in .matching },
+                authenticateHealth: { _ in try rejectEffect() }, mark: { _ in try rejectEffect() },
+                captureProcess: { $0.requirement.role == .authority ? ordinaryAuthority : transport },
+                kickstart: { _, _, _ in try rejectEffect() }, ordinary: { _, _, _ in try rejectEffect() },
+                observeOrdinary: { _, _, _ in try rejectEffect() })
+            let observation = Registration.PublishedObservation(expected: published, read: read, verifySelected: { _, window in
+                try window.check()
+                fileChecks += 1
+                if fault == .changedFiles && fileChecks == 2 { throw JournalLeaseError.identityChanged }
+            }, hello: { pin, process, window in
+                try window.check()
+                greeted.append(process)
+                if pin.requirement.role == .transport {
+                    if fault == .slowHello { throw MachineUpdateConsumerHealthChannelError.timedOut }
+                    if fault == .wrongPeer { throw XPCPeerPolicyError.wrongPeer }
+                    if fault == .changedProcess { transport = try identity(UInt32(ordinaryTransport.processID) + 1) }
+                }
+            })
+            func run() throws -> Registration.Snapshot {
+                try Registration.runOwned(expected: published.completion.activation, candidate: candidate, operations: operations,
+                    settleCompletion: { _, _, _ in try rejectEffect() }, settlePromotion: { _, _, _ in try rejectEffect() },
+                    published: observation)
+            }
+            switch fault {
+            case .none:
+                try run().requireSame(as: published.completion.activation)
+            case .slowHello:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? Registration.OrdinaryUnavailable, .notResponding) }
+            case .missingProcess:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? Registration.OrdinaryUnavailable, .processMissing) }
+            case .wrongPeer:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? XPCPeerPolicyError, .wrongPeer) }
+            case .changedProcess:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? RuntimeActivationError, .changedScope) }
+            case .changedFiles:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
+            }
+            XCTAssertNotEqual(ordinaryAuthority.processID, completionProcess.processID)
+            XCTAssertNotEqual(ordinaryTransport.processID, completionProcess.processID)
+            XCTAssertEqual(greeted, fault == .missingProcess ? [ordinaryAuthority] : [ordinaryAuthority, ordinaryTransport])
+            XCTAssertEqual(fileChecks, fault == .wrongPeer ? 1 : 2)
+            XCTAssertEqual(effects, 0)
+            try read().requireSame(as: published)
+        }
+    }
+
+    func testRepeatedRetainedActivationAcceptsCurrentAuthenticatedPIDs() throws { try checkRepeatedRetainedActivation(.none) }
+    func testRepeatedRetainedActivationDoesNotRestartAfterSlowHello() throws { try checkRepeatedRetainedActivation(.slowHello) }
+    func testRepeatedRetainedActivationDoesNotStartMissingOrdinaryProcess() throws { try checkRepeatedRetainedActivation(.missingProcess) }
+    func testRepeatedRetainedActivationRejectsWrongOrdinaryPeer() throws { try checkRepeatedRetainedActivation(.wrongPeer) }
+    func testRepeatedRetainedActivationRejectsOrdinaryProcessDrift() throws { try checkRepeatedRetainedActivation(.changedProcess) }
+    func testRepeatedRetainedActivationRejectsSelectedFileDrift() throws { try checkRepeatedRetainedActivation(.changedFiles) }
 
     func testRetainedPromotionSchema29RequiresExactWriterDeclarations() throws {
         try withPromotionStartupFixture { f in

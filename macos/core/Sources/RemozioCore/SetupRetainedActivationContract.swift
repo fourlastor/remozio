@@ -18,6 +18,11 @@ public enum SetupRetainedActivationContract {
     }
     public enum State: UInt64, Sendable {
         case waiting = 1, inProgress, completed, ineligible, recoveryRequired, ambiguousTarget
+        case ordinaryProcessMissing, ordinaryNotResponding
+
+        fileprivate var requiresOrdinary: Bool {
+            self == .completed || self == .ordinaryProcessMissing || self == .ordinaryNotResponding
+        }
     }
     public enum Refusal: UInt64, Sendable { case stale = 1, incomplete, unavailable }
 
@@ -31,7 +36,7 @@ public enum SetupRetainedActivationContract {
 
         init(requestID: Data, token: Data, phase: Phase, state: State) throws {
             guard requestID.count == 16, token.count == 32,
-                  state != .completed || phase == .ordinary else { throw invalid }
+                  !state.requiresOrdinary || phase == .ordinary else { throw invalid }
             self.requestID = requestID
             self.token = token
             self.phase = phase

@@ -127,7 +127,7 @@ enum SetupRetainedActivationDispatcher {
             current = try reconcile(published)
         }
         let settled = try MachineUpdateRetainedSetupJobRegistration.runNative(expected: current.activation, inputs: current.inputs,
-            candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope, requirePromotedOrdinary: true)
+            candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope)
         let readback = RuntimeMaintenanceBootstrapGuard.RestartReadWindow(
             deadline: .now.advanced(by: .seconds(5)), verify: scope.verify)
         let ordinary = try readback.read { try reconcile(settled) }

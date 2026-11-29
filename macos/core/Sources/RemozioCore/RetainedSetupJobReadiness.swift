@@ -94,11 +94,16 @@ enum RetainedSetupJobReadiness {
         try window.check()
         guard let process = try captureProcess(pin), process != previous else { return nil }
         do {
-            try hello(pin, process: process, until: min(window.deadline, .now.advanced(by: .seconds(1))), verify: window.check)
-            try window.check()
+            try authenticateOrdinary(pin, process: process, window: window)
             return process
         } catch MachineUpdateConsumerHealthChannelError.closed { return nil }
         catch MachineUpdateConsumerHealthChannelError.timedOut { return nil }
+    }
+
+    static func authenticateOrdinary(_ pin: MachineUpdateRetainedSetupHealthPin, process: RetainedSetupProcessIdentity,
+        window: RuntimeMaintenanceBootstrapGuard.RestartReadWindow) throws {
+        try hello(pin, process: process, until: min(window.deadline, .now.advanced(by: .seconds(1))), verify: window.check)
+        try window.check()
     }
 
     /// Holds a signed observation of the current job and the exact historical writer.

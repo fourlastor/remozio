@@ -25,16 +25,32 @@ enum MachineUpdateRetainedSetupJobRegistration {
         var observeOrdinary: ((MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> RetainedSetupProcessIdentity?)?
     }
 
+    enum OrdinaryUnavailable: Error, Equatable {
+        case processMissing, notResponding
+    }
+
+    struct PublishedObservation {
+        typealias Promotion = MachineUpdateRetainedSetupPromotionSnapshot
+        let expected: Promotion
+        let read: () throws -> Promotion
+        let verifySelected: (RuntimeRetainedSetupCompletionPublication, RestartReadWindow) throws -> Void
+        let hello: (MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity, RestartReadWindow) throws -> Void
+    }
+
     /// Ordinary-owner fixtures exercise the sequence and the actual marker writer without native jobs.
     static func runOwned(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations,
-        settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil) throws -> Snapshot {
+        settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil,
+        settlePromotion: ((Snapshot, RestartReadWindow, Verify) throws -> Snapshot)? = nil,
+        published: PublishedObservation? = nil) throws -> Snapshot {
         try RuntimeMaintenanceOwnedControl.require()
-        return try run(expected: expected, candidate: candidate, operations: operations, settleCompletion: settleCompletion)
+        return try run(expected: expected, candidate: candidate, operations: operations, settleCompletion: settleCompletion,
+            settlePromotion: settlePromotion, published: published)
     }
 
     private static func run(expected: Snapshot, candidate: SignedReleaseEvidence, operations: Operations,
         settleCompletion: ((Snapshot, RetainedSetupProcessIdentity?, RestartReadWindow) throws -> Snapshot)? = nil,
-        settlePromotion: ((Snapshot, RestartReadWindow, Verify) throws -> (Snapshot, published: Bool))? = nil) throws -> Snapshot {
+        settlePromotion: ((Snapshot, RestartReadWindow, Verify) throws -> Snapshot)? = nil,
+        published: PublishedObservation? = nil) throws -> Snapshot {
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requirePlan(plan, candidate: candidate)
         try expected.requireExactEnrolledInventory(plan)
@@ -62,6 +78,7 @@ enum MachineUpdateRetainedSetupJobRegistration {
             try operations.verify()
         }
 
+        guard published == nil || expected.state.jobsRegistered else { throw RuntimeActivationError.changedScope }
         var registered: Snapshot
         var activationProcess: RetainedSetupProcessIdentity?
         if expected.state.jobsRegistered {
@@ -89,15 +106,18 @@ enum MachineUpdateRetainedSetupJobRegistration {
             try restartWindow.check()
         }
         try requireRegistered()
+        if let published {
+            try observePublished(published, registered: registered, peers: peers, operations: operations,
+                window: restartWindow, verifyJobs: requireRegistered)
+            return registered
+        }
         if let settleCompletion {
             registered = try settleCompletion(registered, activationProcess, restartWindow)
             try requireRegistered()
         }
-        var previous = try peers.map(operations.captureProcess)
+        let previous = try peers.map(operations.captureProcess)
         if let settlePromotion {
-            let result = try settlePromotion(registered, restartWindow, exactJobs)
-            registered = result.0
-            if !result.published { previous = [nil, nil] }
+            registered = try settlePromotion(registered, restartWindow, exactJobs)
             try requireRegistered()
         }
         if settleCompletion == nil {
@@ -125,10 +145,52 @@ enum MachineUpdateRetainedSetupJobRegistration {
         return registered
     }
 
+    private static func observePublished(_ published: PublishedObservation, registered: Snapshot,
+        peers: [MachineUpdateRetainedSetupHealthPin], operations: Operations, window: RestartReadWindow,
+        verifyJobs: Verify) throws {
+        try published.expected.completion.activation.requireSame(as: registered)
+        guard let record = published.expected.intent, record.phase == .filesPublished,
+              registered.runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
+              try published.expected.completion.intent?.committedPolicy?.snapshot().policy != nil else {
+            throw RuntimeActivationError.incomplete
+        }
+        let publication = try record.publication()
+        func verifyPublication() throws {
+            try window.read(published.read).requireSame(as: published.expected)
+            try published.verifySelected(publication, window)
+            try verifyJobs()
+        }
+        try verifyPublication()
+        let processes = try peers.map { peer in
+            try window.check()
+            return try operations.captureProcess(peer)
+        }
+        var unavailable: OrdinaryUnavailable?
+        for (peer, process) in zip(peers, processes) {
+            guard let process else {
+                unavailable = .processMissing
+                continue
+            }
+            do {
+                try published.hello(peer, process, window)
+            } catch MachineUpdateConsumerHealthChannelError.closed {
+                unavailable = unavailable ?? .notResponding
+            } catch MachineUpdateConsumerHealthChannelError.timedOut {
+                unavailable = unavailable ?? .notResponding
+            }
+        }
+        try verifyPublication()
+        for (peer, process) in zip(peers, processes) {
+            guard try operations.captureProcess(peer) == process else { throw RuntimeActivationError.changedScope }
+        }
+        try window.check()
+        if let unavailable { throw unavailable }
+    }
+
     /// The invocation supplies the existing worker loan. It stays on the worker across both RPCs and the marker.
     static func runNative(expected: Snapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
-        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope,
-        requirePromotedOrdinary: Bool = false) throws -> Snapshot {
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope)
+        throws -> Snapshot {
         try invocation.verify()
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requireExactEnrolledInventory(plan)
@@ -151,22 +213,32 @@ enum MachineUpdateRetainedSetupJobRegistration {
                             try machine.retainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
                         })
                     }
-                    if requirePromotedOrdinary && expected.state.jobsRegistered {
+                    func readPromotion() throws -> PublishedObservation.Promotion {
+                        try Native.withOpenedMachine(open: {
+                            try Native.openNativeMachine(macID: runtime.preparation.macID, opening: .retainedPolicyVerification)
+                        }) { try $0.retainedSetupPromotionSnapshot(owner: runtime.setup.owner, candidate: candidate) }
+                    }
+                    var published: PublishedObservation?
+                    if expected.state.jobsRegistered {
                         let window = RestartReadWindow(deadline: .now.advanced(by: .seconds(5)), verify: verify)
-                        let completion = try window.read {
+                        let promotion = try window.read {
                             try Native.withOpenedMachine(open: {
                                 try Native.openNativeMachine(macID: runtime.preparation.macID, opening: .retainedPolicyVerification)
-                            }) { machine -> (MachineUpdateRetainedSetupCompletionSnapshot, Bool) in
+                            }) { machine -> PublishedObservation.Promotion? in
                                 let snapshot = try machine.retainedSetupCompletionSnapshot(owner: runtime.setup.owner, candidate: candidate)
                                 try snapshot.activation.requireSame(as: expected)
-                                guard snapshot.intent?.phase == .recorded else { return (snapshot, false) }
+                                guard let intent = snapshot.intent else { throw RuntimeActivationError.completionIneligible }
+                                guard intent.phase == .recorded else { return nil }
                                 let promotion = try machine.retainedSetupPromotionSnapshot(owner: runtime.setup.owner, candidate: candidate)
                                 try promotion.completion.requireSame(as: snapshot)
-                                return (snapshot, promotion.intent?.phase == .filesPublished)
+                                return promotion
                             }
                         }
-                        guard completion.0.intent != nil else { throw RuntimeActivationError.completionIneligible }
-                        if !completion.1 {
+                        if let promotion, promotion.intent?.phase == .filesPublished {
+                            published = PublishedObservation(expected: promotion, read: readPromotion, verifySelected: { publication, window in
+                                try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative(publication, verify: window.check)
+                            }, hello: RetainedSetupJobReadiness.authenticateOrdinary)
+                        } else {
                             let pins = try MachineUpdateRetainedSetupHealthScope(registration: expected, candidate: candidate)
                             for pin in [pins.authority, pins.transport] {
                                 if try RetainedSetupJobReadiness.observeOrdinary(pin, previous: nil, window: window) != nil {
@@ -202,8 +274,9 @@ enum MachineUpdateRetainedSetupJobRegistration {
                         }, settlePromotion: { registered, window, verifyJobs in
                             let result = try MachineUpdateRetainedSetupPromotion.publishNative(registered: registered,
                                 candidate: candidate, directory: directory, admission: admission, verify: window.check, verifyJobs: verifyJobs)
-                            return (result.0.completion.activation, result.published)
-                        })
+                            guard result.published else { throw PreparationStoreError.staleRevision }
+                            return result.0.completion.activation
+                        }, published: published)
                 }
             }
     }

@@ -45,10 +45,14 @@ struct SetupRetainedActivationEndpointOperations {
                                     invocation: invocation, scope: scope)
                                 return .completed
                             } catch {
-                                if let current = try? invocation.activationFrame(owner: owner, candidate: candidate, scope: scope),
-                                   (try? current.requireScope(of: frame)) != nil { observed = current }
+                                let current = try? invocation.activationFrame(owner: owner, candidate: candidate, scope: scope)
+                                if let current, (try? current.requireScope(of: frame)) != nil { observed = current }
                                 if error as? RuntimeActivationError == .completionIneligible { return .ineligible }
                                 try scope.verify()
+                                if let current, current.phase == .ordinary, (try? current.requireSame(as: frame)) != nil,
+                                   let unavailable = error as? MachineUpdateRetainedSetupJobRegistration.OrdinaryUnavailable {
+                                    return unavailable == .processMissing ? .ordinaryProcessMissing : .ordinaryNotResponding
+                                }
                                 return .recoveryRequired
                             }
                         }
