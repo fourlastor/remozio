@@ -90,7 +90,7 @@ def declarations(role):
             preparation[3][28] = 29
         values.append({0: 'authority.retained-setup-policy-intent', 1: [2], 2: [2], 3: {}})
         values.append({0: 'authority.retained-setup-completion-intent', 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
-        values.append({0: 'authority.retained-setup-promotion-intent', 1: [1], 2: [], 3: {}})
+        values.append({0: 'authority.retained-setup-promotion-intent', 1: [1], 2: [1] if role == 8 else [], 3: {}})
         values.append({0: 'authority.retained-setup-promotion-ready', 1: [1], 2: [], 3: {}})
         values.append({0: 'runtime.maintenance-window-record', 1: [1, 2, 3], 2: [1, 3] if role == 8 else [], 3: {}})
     if role in (2, 12):
@@ -156,7 +156,7 @@ def declarations(role):
             ('gateway.gateway-settings-control', [1, 2], [1, 2]),
             ('transport.pairing-config', [1, 2], [])],
         8: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]),
-            ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], [1]),
+            ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], [1, 4]),
             ('runtime.gateway-settings-fence', [1, 2], [1]),
             ('transport.pairing-config', [1, 2], [1, 2]), ('gateway.service-config', [1, 2], [1, 2])],
     }
@@ -175,7 +175,8 @@ def declarations(role):
     for name in retained_readers:
         if name in by_name:
             raise ValueError('duplicate retained runtime format declaration')
-        by_name[name] = {0: name, 1: [1], 2: [], 3: {}}
+        writers = [1] if role == 8 and name != 'runtime.retained-setup-release' else []
+        by_name[name] = {0: name, 1: [1], 2: writers, 3: {}}
     if role in (2, 4):
         for name in ('authority.routing-ipc', 'phone.routing-frame', 'routing.away-challenge',
                      'routing.away-control', 'routing.status-response'):

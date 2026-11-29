@@ -20,7 +20,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
             requireCurrent: { XCTFail("Unexpected retained verification") },
             read: { _, _, _ in XCTFail("Unexpected Authority lookup"); return (0, nil) },
             ordinary: { true }, health: { _ in XCTFail("Unexpected health owner"); return false })
-        XCTAssertTrue(opened)
+        XCTAssertEqual(opened, true)
     }
 
     func testRegisteredRetainedTransportOpensOnlyOrdinary() async throws {
@@ -28,7 +28,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
             read: { scope, challenge, _ in
                 try RetainedSetupTransportStartupProjection.ordinary.reply(scope: scope, challenge: challenge)
             }, ordinary: { true }, health: { _ in XCTFail("Unexpected health owner"); return false })
-        XCTAssertTrue(opened)
+        XCTAssertEqual(opened, true)
     }
 
     func testUnregisteredRetainedTransportOpensOnlyHealthWithTheSelectedPin() async throws {
@@ -43,7 +43,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
                 XCTAssertEqual(pin.requirement.inventoryDigest, selected.inventory)
                 return true
             })
-        XCTAssertTrue(opened)
+        XCTAssertEqual(opened, true)
     }
 
     func testFailedRetainedLookupConstructsNeitherOwner() async throws {

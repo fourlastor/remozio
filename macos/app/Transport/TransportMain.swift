@@ -55,11 +55,12 @@ struct TransportMain {
     private static func settingsHost(path: String, termination: DaemonTermination) async {
         do {
             try await termination.run {
-                let host: GatewaySettingsTransportHost
+                let selected: GatewaySettingsTransportHost?
                 do {
-                    host = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportWake: reportWake)
+                    selected = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportWake: reportWake)
                 } catch is CancellationError { throw CancellationError() }
                 catch { throw SettingsHostFailure.configuration }
+                guard let host = selected else { return }
                 do {
                     try await host.start()
                     while !host.shouldRetire {

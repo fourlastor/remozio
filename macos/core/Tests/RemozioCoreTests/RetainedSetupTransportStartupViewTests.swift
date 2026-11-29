@@ -65,6 +65,30 @@ final class RetainedSetupTransportStartupViewTests: XCTestCase {
         XCTAssertEqual(selection, .activationHealth(digests))
     }
 
+    func testPendingPromotionWaitsAndRetiresWithoutConstructingAnOwner() async throws {
+        var waits = 0
+        let opened: Bool? = try await GatewaySettingsTransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
+            read: { scope, challenge, _ in try Projection.promotionPending.reply(scope: scope, challenge: challenge) },
+            promotionPending: { waits += 1 },
+            ordinary: { XCTFail("Pending promotion opened ordinary service"); return false },
+            health: { _ in XCTFail("Pending promotion opened activation health"); return false })
+        XCTAssertNil(opened)
+        XCTAssertEqual(waits, 1)
+    }
+
+    func testPendingPromotionPollsThroughAuthorityRetirementAndStopsOnOrdinary() async throws {
+        var reads = 0
+        var pauses = 0
+        try await Client.waitForPromotion(read: {
+            reads += 1
+            if reads == 1 { return .promotionPending }
+            if reads == 2 { throw MachineUpdateConsumerHealthChannelError.closed }
+            return .ordinary
+        }, pause: { pauses += 1 })
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(pauses, 2)
+    }
+
     func testAuthenticationFailureNeverSelectsOrdinary() async throws {
         do {
             _ = try await Client.select(host: retainedHost(), requireCurrent: {}, read: { _, _, _ in

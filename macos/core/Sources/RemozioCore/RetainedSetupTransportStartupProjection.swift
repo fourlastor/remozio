@@ -28,11 +28,13 @@ struct RetainedSetupTransportHealthDigests: Equatable, Sendable {
 /// Health-only carries the digests required for the exact retained health pin.
 enum RetainedSetupTransportStartupProjection: Equatable, Sendable {
     case ordinary
+    case promotionPending
     case activationHealth(RetainedSetupTransportHealthDigests)
 
     var mode: RetainedSetupTransportStartupMode {
         switch self {
         case .ordinary: .ordinary
+        case .promotionPending: .promotionPending
         case .activationHealth: .activationHealth
         }
     }
@@ -55,6 +57,8 @@ enum RetainedSetupTransportStartupProjection: Equatable, Sendable {
         switch RetainedSetupTransportStartupMode(rawValue: mode) {
         case .ordinary where Set(fields.keys) == [0]:
             projection = .ordinary
+        case .promotionPending where Set(fields.keys) == [0]:
+            projection = .promotionPending
         case .activationHealth where Set(fields.keys) == [0, 1, 2]:
             guard case .bytes(let plan) = fields[1], case .bytes(let inventory) = fields[2] else { throw refusal }
             projection = .activationHealth(try .init(activationPlan: plan, inventory: inventory))

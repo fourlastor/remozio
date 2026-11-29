@@ -80,13 +80,14 @@ private struct RetainedSetupStartupViewEndpointBuilder: MachineUpdateConsumerHea
     let scope: RetainedSetupTransportStartupScope
     let job: InstalledAccountJobManifest
     let release: SignedReleaseEvidence
+    let promotedOrdinary: Bool
     let verifyCurrent: @Sendable () throws -> Void
 
     func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
         onHandshake: @escaping @Sendable () -> Void,
         onClose: @escaping @Sendable () -> Void) throws -> any MachineUpdateHealthEndpoint {
         try RetainedSetupTransportStartupEndpoint.native(connection: connection, scope: scope, authorityJob: job,
-            candidate: release, requireReadScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose)
+            candidate: release, promotedOrdinary: promotedOrdinary, requireReadScope: verifyCurrent, onHandshake: onHandshake, onClose: onClose)
     }
 }
 
@@ -154,7 +155,8 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
     }
 
     convenience init(retainedStartupView scope: RetainedSetupTransportStartupScope, job: InstalledAccountJobManifest,
-        release: SignedReleaseEvidence, verifyCurrent: @escaping @Sendable () throws -> Void) throws {
+        release: SignedReleaseEvidence, promotedOrdinary: Bool,
+        verifyCurrent: @escaping @Sendable () throws -> Void) throws {
         let name = try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: scope.binding.accountID)
         guard job.machServices.contains(name) else { throw XPCPeerPolicyError.wrongPeer }
         try verifyCurrent()
@@ -164,7 +166,7 @@ final class MachineUpdateConsumerHealthXPCListener: NSObject, NSXPCListenerDeleg
             approvedCodeDirectoryHashes: [code.codeDirectoryHash], expectedUserID: scope.job.declaration.executionUID)
         policy.configure(listener)
         try self.init(listener: listener, builder: RetainedSetupStartupViewEndpointBuilder(
-            scope: scope, job: job, release: release, verifyCurrent: verifyCurrent),
+            scope: scope, job: job, release: release, promotedOrdinary: promotedOrdinary, verifyCurrent: verifyCurrent),
             maximumConnections: 1, verifyCurrent: verifyCurrent)
     }
 

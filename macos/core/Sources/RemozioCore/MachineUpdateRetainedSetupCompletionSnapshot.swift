@@ -67,9 +67,12 @@ struct MachineUpdateRetainedSetupCompletionSnapshot {
 
     /// Checks the isolated promotion migration. The caller must protect every completion row and all other machine records.
     func requirePromotionMetadataChange(from before: Self) throws {
+        let schema = activation.runtime.setup.source.actual.schemaVersion
+        let priorSchema = before.activation.runtime.setup.source.actual.schemaVersion
         guard intent == before.intent, intent?.phase == .recorded,
-              [Int64(26), 27, 28].contains(before.activation.runtime.setup.source.actual.schemaVersion),
-              [Int64(27), 28].contains(activation.runtime.setup.source.actual.schemaVersion) else {
+              ((26...28).contains(priorSchema) && (27...28).contains(schema))
+              || (schema == RuntimeMaintenanceWindowStorage.schemaVersion && schema == priorSchema
+                  && intent?.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion) else {
             throw PreparationStoreError.staleRevision
         }
         try requireUnchangedActivation(from: before, allowMigration: false, allowPromotionMigration: true)

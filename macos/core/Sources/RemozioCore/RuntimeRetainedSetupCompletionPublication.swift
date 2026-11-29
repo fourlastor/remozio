@@ -4,7 +4,7 @@ import RemozioProtocol
 /// Reads exact replacement metadata. This value grants no file access, publication, native health, or startup authority.
 struct RuntimeRetainedSetupCompletionPublication: CustomStringConvertible, CustomDebugStringConvertible {
     enum File: UInt64, CaseIterable, Sendable { case host = 1, transport, gateway, presence, pairing, frontend }
-    enum Location: Sendable { case runtime, services, clients }
+    enum Location: Equatable, Sendable { case runtime, services, clients }
     enum Progress: Equatable { case source, mixed, selected }
     struct Observation {
         let verify: () throws -> Void

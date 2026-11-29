@@ -53,21 +53,29 @@ enum MachineUpdateRetainedSetupPromotionSourceValidation {
                     openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory,
                         excludingDirectory: $0) })
             }) { journal, current in
-                try capture(expected: expected, material: material, candidate: candidate,
+                try captureOnNativePair(expected: expected, material: material, candidate: candidate,
                     readPolicyBoundary: { try journal.captureRetainedSetupPolicyBoundary(expected: initial) },
-                    verifyCurrent: current, read: { artifact in
-                        if let plan = expected.activation.state.plan,
-                           let job = [plan.authorityJob, plan.transportJob].first(where: { $0.path == artifact.path }) {
-                            guard artifact.access == .publicRoot, artifact.bytes == job.bytes else { throw RuntimeActivationError.changedScope }
-                            let directory = try ProtectedSetupDirectory(anchor: "/",
-                                relativePath: String(InstalledAccountJobManifest.directory.dropFirst()), owner: 0,
-                                visibility: .sharedMetadata, createIfMissing: false)
-                            defer { directory.close() }
-                            return try retainedJobBytes(job, directory: directory, owner: 0)
-                        }
-                        return try RuntimePublishedArtifactValidation.nativeRead(artifact)
-                    })
+                    verifyCurrent: current)
             }
+    }
+
+    static func captureOnNativePair(expected: Snapshot, material: RuntimePreparationMaterial,
+        candidate: SignedReleaseEvidence, readPolicyBoundary: () throws -> Boundary, verifyCurrent: Verify)
+        throws -> RuntimeRetainedSetupCompletionPublication {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        return try capture(expected: expected, material: material, candidate: candidate,
+            readPolicyBoundary: readPolicyBoundary, verifyCurrent: verifyCurrent, read: { artifact in
+                if let plan = expected.activation.state.plan,
+                   let job = [plan.authorityJob, plan.transportJob].first(where: { $0.path == artifact.path }) {
+                    guard artifact.access == .publicRoot, artifact.bytes == job.bytes else { throw RuntimeActivationError.changedScope }
+                    let directory = try ProtectedSetupDirectory(anchor: "/",
+                        relativePath: String(InstalledAccountJobManifest.directory.dropFirst()), owner: 0,
+                        visibility: .sharedMetadata, createIfMissing: false)
+                    defer { directory.close() }
+                    return try retainedJobBytes(job, directory: directory, owner: 0)
+                }
+                return try RuntimePublishedArtifactValidation.nativeRead(artifact)
+            })
     }
 
     /// Owned controls check source values and ordering only. They cannot construct a native custody proof.
@@ -76,7 +84,7 @@ enum MachineUpdateRetainedSetupPromotionSourceValidation {
         throws -> RuntimeRetainedSetupCompletionPublication {
         try expected.requireSame(as: .init(activation: expected.activation, intent: expected.intent, candidate: candidate))
         guard expected.intent?.phase == .recorded,
-              [Int64(26), 27].contains(expected.activation.runtime.setup.source.actual.schemaVersion),
+              [Int64(26), 27, RuntimeMaintenanceWindowStorage.schemaVersion].contains(expected.activation.runtime.setup.source.actual.schemaVersion),
               let plan = expected.activation.state.plan else { throw RuntimeActivationError.incomplete }
         return try withPinnedPair(completion: expected, readPolicyBoundary: readPolicyBoundary,
             verifyCurrent: verifyCurrent) { pair, classification, current in

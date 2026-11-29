@@ -53,6 +53,23 @@ final class SignedReleaseInspectionTests: XCTestCase {
             }
             let authority = try XCTUnwrap(evidence.manifest.components.first { $0.role == .authority })
             func formats(_ name: String) throws -> ReleaseFormat { try XCTUnwrap(authority.formats.first { $0.name == name }) }
+            for role: AuthorityCodeRole in [.authority, .transport, .notificationGateway, .setupController] {
+                let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
+                for name in ["runtime.retained-setup-release", "runtime.retained-setup-completion",
+                             "runtime.retained-setup-completion-archive", "runtime.retained-setup-completion-configuration",
+                             "runtime.retained-setup-completion-publication"] {
+                    let declaration = component.formats.first { $0.name == name }
+                    let shared = name == "runtime.retained-setup-release" || name == "runtime.retained-setup-completion"
+                    if shared || role == .authority || role == .setupController {
+                        let format = try XCTUnwrap(declaration)
+                        XCTAssertEqual(format.readers, [1])
+                        XCTAssertEqual(format.writers, role == .setupController && name != "runtime.retained-setup-release" ? [1] : [])
+                        XCTAssertTrue(format.migrations.isEmpty)
+                    } else {
+                        XCTAssertNil(declaration)
+                    }
+                }
+            }
             for role: AuthorityCodeRole in [.authority, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let preparation = try XCTUnwrap(component.formats.first { $0.name == "authority.installation-preparation" })
@@ -73,7 +90,7 @@ final class SignedReleaseInspectionTests: XCTestCase {
                 XCTAssertNil(preparation.migrations[26])
                 let promotion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPromotionIntentRecord.formatName })
                 XCTAssertEqual(promotion.readers, [MachineUpdateRetainedSetupPromotionIntentRecord.currentFormatVersion])
-                XCTAssertTrue(promotion.writers.isEmpty)
+                XCTAssertEqual(promotion.writers, role == .setupController ? [MachineUpdateRetainedSetupPromotionIntentRecord.currentFormatVersion] : [])
                 XCTAssertTrue(promotion.migrations.isEmpty)
                 XCTAssertNil(preparation.migrations[27])
                 let ready = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPromotionReadyRecord.formatName })
@@ -160,7 +177,8 @@ final class SignedReleaseInspectionTests: XCTestCase {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let contracts: [(String, Set<UInt64>, Set<UInt64>)] = [
                     (GatewaySettingsConsumerHostConfiguration.formatName, GatewaySettingsConsumerHostConfiguration.archiveReadVersions,
-                     role == .setupController ? GatewaySettingsConsumerHostConfiguration.supportedVersions : []),
+                     role == .setupController ? GatewaySettingsConsumerHostConfiguration.supportedVersions
+                        .union([GatewaySettingsConsumerHostConfiguration.retainedSetupCompletionVersion]) : []),
                     (TransportPairingStartupConfiguration.formatName, TransportPairingStartupConfiguration.supportedVersions,
                      role == .transport || role == .setupController ? TransportPairingStartupConfiguration.supportedVersions : []),
                     (GatewayServiceConfiguration.formatName, GatewayServiceConfiguration.supportedVersions,

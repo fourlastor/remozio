@@ -53,6 +53,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                     value[3].pop(28, None)
                 if value[0] == 'runtime.gateway-settings-consumer-host':
                     value[1] = [1]
+                    value[2] = [1] if role == 8 else []
                 if value[0] == 'runtime.activation-plan':
                     value[1] = [1, 2]
                     value[2] = [1, 2] if role == 8 else []
@@ -128,6 +129,8 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                 if (name == 'authority.retained-setup-policy-intent'
                         or (name == 'authority.retained-setup-completion-intent' and role == 8)):
                     writers = [2]
+                elif name == 'authority.retained-setup-promotion-intent' and role == 8:
+                    writers = [1]
                 self.assertEqual(declaration[2], writers, (record, role))
 
     def test_retained_setup_policy_declares_v2_writer_and_schema25_migration(self):
@@ -160,12 +163,12 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, by_name)
 
-    def test_retained_setup_promotion_is_declared_read_only(self):
+    def test_only_setup_can_write_retained_setup_promotion(self):
         name = 'authority.retained-setup-promotion-intent'
         for role, *_ in MANIFEST.COMPONENTS:
             by_name = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (2, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [], 3: {}})
+                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [1] if role == 8 else [], 3: {}})
                 preparation = by_name['authority.installation-preparation']
                 self.assertEqual(preparation[1], list(range(1, 30)))
                 self.assertEqual(preparation[2], list(range(1, 26)) + ([29] if role == 8 else []))
@@ -588,7 +591,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         pairing = 'transport.pairing-config'
         gateway = 'gateway.service-config'
         for role in (2, 4, 6, 8):
-            self.assertEqual(by_role[role][host], {0: host, 1: [1, 2, 3, 4], 2: [1] if role == 8 else [], 3: {}})
+            self.assertEqual(by_role[role][host], {0: host, 1: [1, 2, 3, 4], 2: [1, 4] if role == 8 else [], 3: {}})
             self.assertEqual(by_role[role][pairing], {0: pairing, 1: [1, 2], 2: [1, 2] if role in (4, 8) else [], 3: {}})
             self.assertEqual(by_role[role][gateway], {0: gateway, 1: [1, 2], 2: [1, 2] if role in (6, 8) else [], 3: {}})
         for role in (1, 5, 11, 12):
@@ -746,7 +749,8 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
         for role, declarations in self.by_role().items():
             for name in ('runtime.retained-setup-release', 'runtime.retained-setup-completion'):
                 if role in (2, 4, 6, 8):
-                    self.assertEqual(declarations[name], {0: name, 1: [1], 2: [], 3: {}})
+                    writers = [1] if role == 8 and name == 'runtime.retained-setup-completion' else []
+                    self.assertEqual(declarations[name], {0: name, 1: [1], 2: writers, 3: {}})
                 else:
                     self.assertNotIn(name, declarations)
 
@@ -757,7 +761,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
         for role, declarations in self.by_role().items():
             for name in names:
                 if role in (2, 8):
-                    self.assertEqual(declarations[name], {0: name, 1: [1], 2: [], 3: {}})
+                    self.assertEqual(declarations[name], {0: name, 1: [1], 2: [1] if role == 8 else [], 3: {}})
                 else:
                     self.assertNotIn(name, declarations)
 
@@ -773,7 +777,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
         for role, declarations in self.by_role().items():
             name = 'runtime.gateway-settings-consumer-host'
             if role in (2, 4, 6, 8):
-                self.assertEqual(declarations[name], {0: name, 1: versions, 2: [1] if role == 8 else [], 3: {}})
+                self.assertEqual(declarations[name], {0: name, 1: versions, 2: [1, 4] if role == 8 else [], 3: {}})
             else:
                 self.assertNotIn(name, declarations)
 
@@ -790,7 +794,7 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, declarations)
 
-    def test_reader_extensions_limit_completion_and_keep_promotion_and_readiness_read_only(self):
+    def test_retained_storage_writers_are_scoped_to_setup_and_readiness_stays_read_only(self):
         by_role = self.by_role()
         for role in (2, 8):
             self.assertEqual(by_role[role]['authority.installation-preparation'][2], list(range(1, 26)) + ([29] if role == 8 else []))
@@ -800,13 +804,16 @@ class RetainedRuntimeManifestReaderTests(unittest.TestCase):
                              {1: 2, 24: 25} if role == 2 else {24: 25, 28: 29})
             completion = 'authority.retained-setup-completion-intent'
             self.assertEqual(by_role[role][completion], {0: completion, 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
-            for name in ('authority.retained-setup-promotion-intent', 'authority.retained-setup-promotion-ready'):
-                self.assertEqual(by_role[role][name], {0: name, 1: [1], 2: [], 3: {}})
-        for declarations in by_role.values():
+            promotion = 'authority.retained-setup-promotion-intent'
+            self.assertEqual(by_role[role][promotion], {0: promotion, 1: [1], 2: [1] if role == 8 else [], 3: {}})
+            readiness = 'authority.retained-setup-promotion-ready'
+            self.assertEqual(by_role[role][readiness], {0: readiness, 1: [1], 2: [], 3: {}})
+        for role, declarations in by_role.items():
             self.assertNotIn('authority.installed-readiness', declarations)
             for name, declaration in declarations.items():
                 if name.startswith('runtime.retained-setup-'):
-                    self.assertEqual(declaration[2], [], name)
+                    writers = [1] if role == 8 and name != 'runtime.retained-setup-release' else []
+                    self.assertEqual(declaration[2], writers, name)
 
     def test_reader_declarations_stay_sorted_unique_and_reject_an_existing_name(self):
         for role, *_ in MANIFEST.COMPONENTS:
