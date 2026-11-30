@@ -25,10 +25,13 @@ actor AdministrativeSetupLifecycle {
             }
         }
         func move(to state: State) {
-            lock.withLock {
-                guard getpid() == process, current != .closed, current != .retiring || state == .closed else { return }
+            let retiring = lock.withLock { () -> SetupAccountOwner? in
+                guard getpid() == process, current != .closed, current != .retiring || state == .closed else { return nil }
+                let retiring = current == .serving && state != .serving ? owner : nil
                 current = state
+                return retiring
             }
+            retiring?.retireSetupRuns()
         }
         func normalOwner() throws -> SetupAccountOwner {
             try lock.withLock {

@@ -39,11 +39,31 @@ Do not log, persist, export or route them through the phone transport.
 Keep the client session alive until the typed operation finishes. Close it afterwards to destroy its rights.
 Cancellation remains distinct from denial. Session objects reject use after closure, credential changes or a fork.
 
-This gate supplies administrator authorization, not a one-use operation permit.
-The setup controller must independently bind the operation to its authenticated caller, requested scope and retained state.
-It must recheck authorization immediately before a privileged operation.
-It must also enforce freshness and idempotent recovery before any write.
-Authorization alone creates no phone enrollment, account, command grant, file, service or network listener.
+For a standalone operation, Root checks current native rights immediately before the operation.
+Root also checks the caller, the requested scope and the retained state before any write.
+This includes repair. The administrator rule still has a maximum lifetime of 300 seconds.
+
+## Compound Setup admission
+
+The authenticated Setup connection can offer one ordered run after its handshake.
+The offer binds the accepted account, command policy and file custody choices.
+Root checks current native rights when it consumes that offer, then releases its imported reference.
+The app destroys its reference after admission.
+Root keeps the admitted scope in memory and reserves one slot for the installation.
+The scope binds the verified user, process and audit session, the connection incarnation, owner and target identities, and protected installation and release state.
+A later action must use that same scope and satisfy the existing checks at its operation boundary.
+It does not reuse or extend the native rights.
+
+Root uses a 35-minute monotonic deadline. This value is provisional until installed measurement.
+The run expires after 60 seconds while waiting for the next step. This slice admits and revokes the scope. It starts no phase.
+Cancel, a console user change, policy or release drift, and service retirement revoke the scope.
+The run also ends on connection interruption or invalidation. When an audit session ends, its process exits and the invalidated connection revokes the run.
+At a step boundary, Root rechecks the authenticated peer and audit session on the same incarnation.
+A restart starts with an empty slot. Screen lock alone does not change the console user.
+
+The audit records admission, its deadline, and revocation with its cause.
+It contains no external form, caller identifier, run identifier or credential.
+Neither native authorization nor run admission creates a phone enrollment, account, command grant, file, service or network listener.
 
 Six focused controls cover relaxed policy rejection, malformed forms, native uncredentialled references, unavailable exports, closure, ordinary-caller refusal and cancellation.
 Omitting the helper rights check makes the native refusal control fail. Restoring it makes the complete focused suite pass.

@@ -143,6 +143,50 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
             authorization: form) { reply.put($0) }
         guard let bytes = reply.value ?? nil else { return nil }; return try .decode(bytes)
     }
+    func testSetupRunOfferCanOnlyBeConsumedOnceAfterHandshake() throws {
+        try fixture { root in
+            let machine = try store(root, initialize: true), inventory = try inventory(machine)
+            let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
+            let request = try SetupRunWire.Request(targetUID: getuid(),
+                enrollment: .init(allowedTargetUIDs: [], independentPolicyDisclosureAccepted: true), fileCustodyAccepted: true)
+            let identity = LocalAccountIdentity(uid: getuid(), primaryGroupID: getgid(), directoryID: UUID())
+            let peer = XPCPeerCredentials(processID: getpid(), userID: identity.uid, auditSessionID: 1)
+            let binding = SetupRunAdmission.Binding(peer: peer, incarnation: UUID(), installationID: inventory.installationID,
+                releaseDigest: inventory.releaseDigest, inventoryRevision: inventory.revision, enrollmentRevision: nil,
+                owner: identity, target: identity, commandTargets: [], request: request.enrollment, fileCustodyAccepted: true)
+            var imports = 0, revocations: [SetupRunAdmission.Revocation] = []
+            let operations = SetupRunEndpointOperations(offer: {
+                XCTAssertEqual($0, request)
+                return binding
+            }, admit: { offer, _ in
+                XCTAssertEqual(offer, binding)
+                imports += 1
+            }, revoke: { revocations.append($0) })
+            let auth = Data(repeating: 0, count: MemoryLayout<AuthorizationExternalForm>.size)
+            func endpoint() -> AdministrativeSetupXPCEndpoint {
+                .init(owner: owner, verify: { getuid() }, authorize: { _ in XCTFail("Standalone authorization") },
+                    invalidate: {}, setupRun: operations)
+            }
+            let unopened = endpoint(), refused = Reply<Bool>()
+            unopened.admitSetupRun(auth) { refused.put($0) }
+            XCTAssertEqual(refused.value, false)
+            XCTAssertEqual(imports, 0)
+
+            let run = endpoint(), hello = Reply<UInt64>(), offered = Reply<Bool>()
+            run.setupRunHello { hello.put($0) }
+            XCTAssertEqual(hello.value, SetupRunWire.version)
+            run.offerSetupRun(try request.bytes) { offered.put($0) }
+            XCTAssertEqual(offered.value, true)
+            let accepted = Reply<Bool>(), replay = Reply<Bool>()
+            run.admitSetupRun(auth) { accepted.put($0) }
+            run.admitSetupRun(auth) { replay.put($0) }
+            XCTAssertEqual(accepted.value, true)
+            XCTAssertEqual(replay.value, false)
+            XCTAssertEqual(imports, 1)
+            XCTAssertEqual(revocations, [.disconnected, .disconnected])
+        }
+    }
+
     func testHandshakeAndScopedProgressExposeNoCredentialOrStoragePath() throws {
         try fixture { root in
             let machine = try store(root, initialize: true), inventory = try inventory(machine), expected = try begin(root, machine, inventory)

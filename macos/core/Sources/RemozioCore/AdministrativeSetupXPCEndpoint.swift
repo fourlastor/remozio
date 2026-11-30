@@ -64,7 +64,7 @@ public enum AdministrativeSetupInterface {
 /// One authenticated local app connection. A shared owner serializes every machine-store operation.
 /// The listener exports `AdministrativeSetupConnectionFacade`, which builds this endpoint through `openNormal` on the first
 /// normal hello. The public initializer keeps the earlier direct export for fixtures and peers that build it themselves.
-public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, @unchecked Sendable {
+public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, SetupRunAdmissionXPCProtocol, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let owner: SetupAccountOwner
     private let verify: () throws -> uid_t
@@ -74,6 +74,10 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let auditUpgradeOperations: SetupAuditUpgradeEndpointOperations?
     private let retainedActivation: SetupRetainedActivationEndpointOperations?
     private let setupPhasePeer: () -> XPCPeerCredentials?
+    private let setupRun: SetupRunEndpointOperations?
+    private var setupRunReady = false
+    private var setupRunOffered = false
+    private var setupRunOffer: SetupRunAdmission.Binding?
     private var retainedActivationReady = false
     private var retainedActivationOffer: (SetupRetainedActivationContract.Progress, SetupRetainedActivationDispatcher.Frame)?
     private var retainedRepairObservation: (SetupRetainedActivationDispatcher.Frame, SetupRetainedActivationContract.State)?
@@ -121,7 +125,8 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     }
     /// Facade-owned endpoint. The facade has already checked credentials, configured and exported the connection,
     /// and installed connection-lifetime handling. The normal lane keeps the existing construction checks.
-    static func openNormal(invocation: XPCInvocationGuard, owner: SetupAccountOwner, onHandshake: @escaping @Sendable () -> Void,
+    static func openNormal(invocation: XPCInvocationGuard, owner: SetupAccountOwner,
+                           setupRunRelease: SignedReleaseEvidence? = nil, onHandshake: @escaping @Sendable () -> Void,
                            close: @escaping @Sendable () -> Void) throws -> AdministrativeSetupXPCEndpoint {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         // Retained maintenance cleanup runs before normal owner admission. It never resumes an upgrade or starts services.
@@ -131,14 +136,16 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             authorize: { try SetupAdministratorAuthorization.validate(externalForm: $0, invocation: invocation) },
             invalidate: close, onHandshake: onHandshake, auditUpgradeOperations: try .native(owner: owner, invocation: invocation),
             retainedActivation: .native(owner: owner, connection: invocation),
-            setupPhasePeer: { try? invocation.verifyInvocation() })
+            setupPhasePeer: { try? invocation.verifyInvocation() },
+            setupRun: setupRunRelease.map { .native(owner: owner, invocation: invocation, release: $0) })
     }
     // Fixtures prove sequencing and scoped storage only. Product callers cannot inject authorization or invocation checks.
     init(owner: SetupAccountOwner, verify: @escaping () throws -> uid_t,
          authorize: @escaping (Data) throws -> Void, invalidate: @escaping () -> Void,
          onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil,
          retainedActivation: SetupRetainedActivationEndpointOperations? = nil,
-         setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }) {
+         setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }, setupRun: SetupRunEndpointOperations? = nil) {
+        self.setupRun = setupRun
         self.retainedActivation = retainedActivation
         self.setupPhasePeer = setupPhasePeer
         self.auditUpgradeOperations = auditUpgradeOperations
@@ -148,6 +155,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         let changed = lock.withLock { () -> (Bool, [Task<Void, Never>], (@Sendable () -> Void)?) in
             if closed { return (false, [], nil) }
             closed = true; ready = false
+            setupRunOffer = nil
             retainedActivationOffer = nil
             retainedRepairObservation = nil
             activeRetainedActivation = nil
@@ -155,7 +163,60 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         }
         changed.2?()
         for task in changed.1 { task.cancel() }
-        if changed.0 { invalidate() }
+        if changed.0 {
+            setupRun?.revoke(.disconnected)
+            invalidate()
+        }
+    }
+
+    public func setupRunHello(reply: @escaping @Sendable (UInt64) -> Void) {
+        do {
+            let result = try operation(handshake: true) { _ in
+                guard setupRun != nil else { throw AdministrativeSetupError.unavailable }
+                ready = true
+                setupRunReady = true
+            }
+            defer { result.activity?.close() }
+            onHandshake()
+            send { reply(SetupRunWire.version) }
+        } catch { close(); reply(0) }
+    }
+
+    public func offerSetupRun(_ request: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        do {
+            let result = try operation { _ in
+                guard setupRunReady, !setupRunOffered, let setupRun else { throw AdministrativeSetupError.unavailable }
+                setupRunOffered = true
+                setupRunOffer = try setupRun.offer(SetupRunWire.Request.decode(request))
+            }
+            defer { result.activity?.close() }
+            send { reply(true) }
+        } catch { close(); reply(false) }
+    }
+
+    public func admitSetupRun(_ authorization: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        do {
+            let result = try operation { _ in
+                guard setupRunReady, let offer = setupRunOffer, let setupRun else { throw AdministrativeSetupError.unavailable }
+                setupRunOffer = nil
+                try setupRun.admit(offer, authorization)
+            }
+            defer { result.activity?.close() }
+            send { reply(true) }
+        } catch { close(); reply(false) }
+    }
+
+    public func cancelSetupRun(reply: @escaping @Sendable (Bool) -> Void) {
+        do {
+            _ = try verify()
+            try lock.withLock {
+                guard !closed, setupRunReady, let setupRun else { throw AdministrativeSetupError.unavailable }
+                setupRunOffer = nil
+                setupRunOffered = true
+                setupRun.revoke(.cancelled)
+                reply(true)
+            }
+        } catch { close(); reply(false) }
     }
 
     public func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
