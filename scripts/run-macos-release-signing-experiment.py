@@ -34,10 +34,28 @@ def run(arguments, *, timeout=30, check=True):
     return result
 
 
-def fingerprint(bundle):
+def require_installable_mode(relative, mode, expected):
+    actual = stat.S_IMODE(mode)
+    if actual != expected:
+        raise ValueError(f'Release app has mode {actual:04o} at {relative}. Expected {expected:04o}. '
+                         'Remove .build/macos-app/DerivedData/Build, then rebuild Release with umask 022.')
+
+
+def installable_fingerprint(bundle, manifest=None):
+    manifest = load_manifest() if manifest is None else manifest
+    executables = {relative for _, _, relative, _, _ in manifest.COMPONENTS}
+    executables.add(manifest.CLOUDFLARED_PATH)
+    return fingerprint(bundle, installable_executables=executables)
+
+
+def fingerprint(bundle, *, installable_executables=None):
     """Reject aliases and special files before copying or signing the known build output."""
-    if not stat.S_ISDIR(bundle.lstat().st_mode):
+    root_mode = bundle.lstat().st_mode
+    if not stat.S_ISDIR(root_mode):
         raise ValueError('The built app must be a directory without an alias')
+    if installable_executables is not None:
+        require_installable_mode(bundle.name, root_mode, 0o755)
+    missing_executables = set(installable_executables or ())
     digest = hashlib.sha256()
     count = 0
     def unreadable(_):
@@ -53,12 +71,21 @@ def fingerprint(bundle):
                 raise ValueError('The built app exceeds fixture inventory limits')
             if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                 raise ValueError('The signing fixture rejects aliases and special files')
+            if installable_executables is not None:
+                if stat.S_ISDIR(mode):
+                    expected = 0o755
+                else:
+                    expected = 0o755 if relative in installable_executables or mode & 0o111 else 0o644
+                    missing_executables.discard(relative)
+                require_installable_mode(relative, mode, expected)
             digest.update(relative.encode('utf-8') + b'\0' + str(mode).encode('ascii') + b'\0' + str(metadata.st_size if stat.S_ISREG(mode) else 0).encode('ascii') + b'\0')
             if stat.S_ISREG(mode):
                 with path.open('rb') as stream:
                     for block in iter(lambda: stream.read(65536), b''):
                         digest.update(block)
         folders.sort()
+    if missing_executables:
+        raise ValueError('Release app is missing executable ' + min(missing_executables))
     return digest.hexdigest()
 
 
@@ -136,7 +163,8 @@ def measure(probe, *, identity=None, team=None, export_app=None, secure_timestam
         if export_app.exists() or export_app.is_symlink():
             raise ValueError('The export destination must not exist')
     original = ROOT / APP
-    initial = fingerprint(original)
+    manifest = load_manifest() if identity else None
+    initial = installable_fingerprint(original, manifest) if identity else fingerprint(original)
     public = run(['/usr/bin/codesign', '--display', '--verbose=4', original])
     if 'Signature=adhoc' not in public.stderr or 'TeamIdentifier=not set' not in public.stderr:
         raise RuntimeError('Build the ad-hoc Release app before running this experiment')
@@ -145,7 +173,6 @@ def measure(probe, *, identity=None, team=None, export_app=None, secure_timestam
     try:
         cases['adHocRelease'] = inspect(probe, original, team or DEFAULT_TEAM, False)
         if identity:
-            manifest = load_manifest()
             with tempfile.TemporaryDirectory(prefix='remozio-release-signing-') as temporary:
                 directory = Path(temporary).resolve()
                 app = directory / 'Remozio.app'

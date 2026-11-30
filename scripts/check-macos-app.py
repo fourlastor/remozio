@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and inspect the Mac app without launching it or registering services."""
+from importlib import import_module
 from pathlib import Path
 import plistlib
 import os
@@ -26,7 +27,7 @@ def check(configuration):
     result = run('xcodebuild', '-project', str(ROOT / 'macos/app/Remozio.xcodeproj'),
                  '-scheme', 'Remozio', '-configuration', configuration,
                  '-destination', 'generic/platform=macOS', '-derivedDataPath', str(BUILD / 'DerivedData'),
-                 'build', check=False)
+                 'build', check=False, umask=0o022)
     log = BUILD / f'xcodebuild-{configuration.lower()}.log'
     log.write_text(result.stdout + result.stderr)
     require(result.returncode == 0, f'Mac app build failed; see {log}')
@@ -35,6 +36,8 @@ def check(configuration):
 
 def inspect_built_app(configuration):
     app = BUILD / f'DerivedData/Build/Products/{configuration}/Remozio.app'
+    if configuration == 'Release':
+        import_module('run-macos-release-signing-experiment').installable_fingerprint(app)
     identity = 'dev.sebastiano.remozio.macos.debug' if configuration == 'Debug' else 'dev.sebastiano.remozio.macos'
     run('codesign', '--verify', '--deep', '--strict', str(app))
     verify_executable(app / 'Contents/MacOS/Remozio', identity)

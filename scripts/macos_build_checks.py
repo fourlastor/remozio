@@ -7,9 +7,9 @@ import sys
 import time
 
 
-def run(*args, check=True):
+def run(*args, check=True, umask=-1):
     started = time.monotonic()
-    result = subprocess.run(args, text=True, capture_output=True)
+    result = subprocess.run(args, text=True, capture_output=True, umask=umask)
     tool = os.path.basename(os.fspath(args[0]))
     if tool in {"swift", "xcodebuild"}:
         operation = "path query" if "--show-bin-path" in args else "build" if "build" in args else "command"

@@ -15,6 +15,12 @@ RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
 
 
+def set_installable_modes(app, executables):
+    app.chmod(0o755)
+    for path in app.rglob('*'):
+        path.chmod(0o755 if path.is_dir() or path in executables else 0o644)
+
+
 class ReleaseSigningSafetyTests(unittest.TestCase):
     def test_identity_and_trust_must_be_explicit_and_paired(self):
         for identity, team in [(None, 'ABCDEFGHIJ'), ('a' * 40, None), ('-', 'ABCDEFGHIJ'),
@@ -37,7 +43,10 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
             target.write_bytes(b'original')
             link = app / 'helper'
             link.symlink_to(target)
-            with patch.object(RUNNER, 'ROOT', root), patch.object(RUNNER, 'run') as run:
+            app.chmod(0o755)
+            manifest = RUNNER.load_manifest()
+            with patch.object(RUNNER, 'ROOT', root), patch.object(RUNNER, 'load_manifest', return_value=manifest), \
+                 patch.object(RUNNER, 'run') as run:
                 with self.assertRaises(ValueError): RUNNER.measure(Path('/unused'), identity='A' * 40, team='ABCDEFGHIJ')
                 run.assert_not_called()
             self.assertEqual(target.read_bytes(), b'original')
@@ -54,6 +63,31 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
             self.assertNotEqual(before, RUNNER.fingerprint(app))
             before = RUNNER.fingerprint(app); child.chmod(0o700)
             self.assertNotEqual(before, RUNNER.fingerprint(app))
+
+    def test_installable_modes_cover_root_resources_and_known_executables(self):
+        manifest = RUNNER.load_manifest()
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / 'Remozio.app'
+            relatives = [relative for _, _, relative, _, _ in manifest.COMPONENTS] + [manifest.CLOUDFLARED_PATH]
+            executables = [app / relative for relative in relatives]
+            for executable in executables:
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                executable.touch()
+            resource = app / 'Contents/Info.plist'
+            resource.touch()
+            set_installable_modes(app, executables)
+            self.assertEqual(RUNNER.installable_fingerprint(app), RUNNER.fingerprint(app))
+            for path, incorrect, expected in ((app, 0o700, 0o755), (app / 'Contents', 0o700, 0o755),
+                                              (resource, 0o600, 0o644), (executables[0], 0o644, 0o755)):
+                with self.subTest(path=path.name):
+                    path.chmod(incorrect)
+                    with self.assertRaisesRegex(ValueError, f'mode {incorrect:04o} .*Expected {expected:04o}.*'
+                                                r'Remove \.build/macos-app/DerivedData/Build'):
+                        RUNNER.installable_fingerprint(app)
+                    path.chmod(expected)
+            executables[0].unlink()
+            with self.assertRaisesRegex(ValueError, 'missing executable Contents/MacOS/Remozio'):
+                RUNNER.installable_fingerprint(app)
 
     def test_probe_failure_is_not_an_expected_rejection(self):
         for status, output, error in [(70, 'rejected\n', ''), (1, '', ''), (1, 'rejected\n', 'private diagnostic')]:
@@ -93,8 +127,10 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
             root = Path(temporary); app = root / RUNNER.APP
             helper = app / 'Contents/Helpers/child'; helper.parent.mkdir(parents=True)
             helper.write_bytes(b'original helper')
+            connector = app / 'Contents/Helpers/connector'; connector.touch()
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                 'CFBundleShortVersionString': '0.1.0', 'CFBundleVersion': '1'}))
+            set_installable_modes(app, {helper, connector})
             before = RUNNER.fingerprint(app)
             owned = []; signed = []
             make_temporary = tempfile.TemporaryDirectory
@@ -107,7 +143,7 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
                     raise RuntimeError('disposable signing failure')
                 return subprocess.CompletedProcess([], 0, '', 'Signature=adhoc\nTeamIdentifier=not set\n')
             manifest = SimpleNamespace(COMPONENTS=[(11, 'command-child',
-                'Contents/Helpers/child', 'child', 'CommandChild')])
+                'Contents/Helpers/child', 'child', 'CommandChild')], CLOUDFLARED_PATH='Contents/Helpers/connector')
             with patch.object(RUNNER, 'ROOT', root), patch.object(RUNNER, 'run', side_effect=command), \
                  patch.object(RUNNER, 'inspect', return_value={'result': 'rejected'}), \
                  patch.object(RUNNER, 'load_manifest', return_value=manifest), \
@@ -128,6 +164,7 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
             connector.write_bytes(b'ad-hoc connector')
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                 'CFBundleShortVersionString': '0.1.0', 'CFBundleVersion': '1'}))
+            set_installable_modes(app, {helper, connector})
             before = RUNNER.fingerprint(app)
             claims = []
             timestamp_options = []
@@ -166,15 +203,15 @@ class ReleaseSigningSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             app = root / RUNNER.APP
-            for _, _, relative, product, _ in manifest.COMPONENTS:
-                if product:
-                    helper = app / relative
-                    helper.parent.mkdir(parents=True, exist_ok=True)
-                    helper.write_bytes(b'ad-hoc helper')
+            helpers = [app / relative for _, _, relative, _, _ in manifest.COMPONENTS]
+            for helper in helpers:
+                helper.parent.mkdir(parents=True, exist_ok=True)
+                helper.write_bytes(b'ad-hoc helper')
             connector = app / 'Contents/Helpers/RemozioCloudflared'
             connector.write_bytes(b'ad-hoc connector')
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                 'CFBundleShortVersionString': '0.1.0', 'CFBundleVersion': '1'}))
+            set_installable_modes(app, {*helpers, connector})
             connector_signs = []
 
             def command(arguments):
