@@ -3,6 +3,7 @@ import RemozioProtocol
 
 public enum RuntimeActivationError: Error, Equatable {
     case completionIneligible, completionRecoveryRequired
+    case retainedSetupPlanRequiresRetainedReader
     case maintenancePending
     case incomplete, invalidPlan, conflictingPlan, changedScope, unavailable, exhausted
 }
@@ -209,6 +210,12 @@ struct RuntimeActivationPlan: CustomStringConvertible, CustomDebugStringConverti
         try decodings.value(for: bytes) { try decodeUncached(bytes) }
     }
     private static func decodeUncached(_ bytes: Data) throws -> Self {
+        // The canonical v6 map has 11 entries and starts with key 0 and version 6.
+        // The store checks the row digest before this check. The retained reader validates the archive body.
+        if (23...RuntimeRetainedSetupActivationArchive.maximumBytes).contains(bytes.count),
+           bytes.starts(with: [0xab, 0x00, UInt8(RuntimeRetainedSetupActivationArchive.formatVersion)]) {
+            throw RuntimeActivationError.retainedSetupPlanRequiresRetainedReader
+        }
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits),
               case .unsigned(let version) = f[0], supportedVersions.contains(version),
               Set(f.keys) == Set(UInt64(0)...(version + 3)),
