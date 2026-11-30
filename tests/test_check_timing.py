@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -190,12 +191,26 @@ class CapturedBuildTimingTests(unittest.TestCase):
              patch.object(CHECKS.time, "monotonic", side_effect=[10.0, 12.5]), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertIs(CHECKS.run(*arguments), completed)
-        run.assert_called_once_with(arguments, text=True, capture_output=True)
+        run.assert_called_once_with(arguments, text=True, capture_output=True, umask=-1)
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "Command timing: swift build: 2.500s (exit 0)\n")
         self.assertNotIn("private", stderr.getvalue())
         self.assertEqual(completed.stdout, '{"structured":true}\n')
         self.assertEqual(completed.stderr, "private compiler output")
+
+    def test_build_child_can_override_the_private_parent_umask(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "build-product"
+            old = os.umask(0o077)
+            try:
+                CHECKS.run(sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+                           str(output), umask=0o022)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o644)
+                private_log = Path(temporary) / "private-log"
+                private_log.touch()
+                self.assertEqual(private_log.stat().st_mode & 0o777, 0o600)
+            finally:
+                os.umask(old)
 
     def test_failed_build_still_reports_duration_and_keeps_error_behavior(self):
         completed = subprocess.CompletedProcess(("xcodebuild", "build"), 9, "", "original diagnostic")
