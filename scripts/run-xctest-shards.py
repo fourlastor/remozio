@@ -5,11 +5,14 @@ Each shard is one xctest process that runs whole classes serially, as `swift tes
 file lists under "methods" is split instead: each of its selected tests is a unit, so one heavy class can spread over
 several shards. The shards run concurrently in this job: every shard (--concurrent), or only the shards named with
 --index, so that several jobs can share one partition. --only narrows the selection to named classes and tests, as
-a pull request does for the tests it changes. The weights only
+a pull request does for the tests it changes. --pinned-bundle runs a test bundle that an earlier step built: the
+runner then builds nothing, and it fails if the bundle's SHA-256 changes between the first and the last shard. The
+weights only
 balance the shards: every selected test is assigned to a shard and must then report exactly one outcome, so a stale
 or missing weight can make a shard slower but can never drop a test.
 """
 import argparse
+import hashlib
 import heapq
 import json
 import os
@@ -165,6 +168,22 @@ def verify(expected, found, allowed_skips=None):
     return problems, skipped
 
 
+def bundle_digest(path):
+    """SHA-256 of the test binary: the bundle file itself, or the one executable in Contents/MacOS of a bundle directory.
+
+    This is the binary that a relink replaces, and the hash that a local gate pins when it builds the bundle.
+    """
+    path = Path(path)
+    if path.is_dir():
+        executables = sorted((path / 'Contents/MacOS').glob('*'))
+        if len(executables) != 1 or not executables[0].is_file():
+            raise SystemExit(f'Expected one executable in {path / "Contents/MacOS"}, found {[e.name for e in executables]}')
+        path = executables[0]
+    elif not path.is_file():
+        raise SystemExit(f'The pinned test bundle does not exist: {path}')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def swift(package, flags, *arguments):
     started = time.monotonic()
     result = subprocess.run(['swift', *arguments, '--package-path', str(package), *flags], text=True,
@@ -206,7 +225,13 @@ def main(argv):
     parser.add_argument('--only', help='comma-separated Module.Class and Module.Class/method names; run only those '
                         'selected tests. Every name must be in the package\'s test list')
     parser.add_argument('--log-dir', type=Path, default=ROOT / '.build/xctest-shards')
+    parser.add_argument('--pinned-bundle', type=Path, help='run this already built .xctest bundle: build nothing, '
+                        'list the tests with --skip-build, and fail if its SHA-256 changes during the run')
+    parser.add_argument('--expected-sha256', help='with --pinned-bundle, the SHA-256 the bundle must have before the '
+                        'first shard starts')
     args = parser.parse_args(own)
+    if args.expected_sha256 is not None and args.pinned_bundle is None:
+        parser.error('--expected-sha256 requires --pinned-bundle')
     try:
         selected = chosen_shards(args.shards, args.concurrent, args.index)
     except ValueError as error:
@@ -214,7 +239,8 @@ def main(argv):
     allowed_skips = set() if args.forbid_skips else (
         {test.strip() for test in args.allowed_skips.split(',') if test.strip()} if args.allowed_skips is not None else None)
 
-    swift(args.package_path, flags, 'build', '--build-tests')
+    if args.pinned_bundle is None:
+        swift(args.package_path, flags, 'build', '--build-tests')
     tests = listed_tests(swift(args.package_path, flags, 'test', 'list', '--skip-build'))
     if not tests:
         raise SystemExit('swift test list reported no tests')
@@ -222,6 +248,10 @@ def main(argv):
     bundles = sorted(bin_path.glob('*.xctest'))
     if len(bundles) != 1:
         raise SystemExit(f'Expected one test bundle in {bin_path}, found {[b.name for b in bundles]}')
+    pinned_before = None
+    if args.pinned_bundle is not None:
+        if bundles[0].resolve() != args.pinned_bundle.resolve():
+            raise SystemExit(f'The package test bundle {bundles[0]} is not the pinned bundle {args.pinned_bundle}')
     document = json.loads(args.weights.read_text()) if args.weights else {'weights': {}}
     weights, methods = document['weights'], document.get('methods', {})
     classes = select({test.split('/', 1)[0] for test in tests}, args.app_dependent)
@@ -237,6 +267,12 @@ def main(argv):
     assignment, loads = partition(units(classes, selected_tests, methods, partial), weights, args.shards, methods)
     args.log_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.pinned_bundle is not None:
+        # Measured last, just before the first shard starts, so nothing between this check and the shards can relink.
+        pinned_before = bundle_digest(bundles[0])
+        if args.expected_sha256 is not None and pinned_before != args.expected_sha256.lower():
+            raise SystemExit(f'The pinned test bundle has SHA-256 {pinned_before}, expected {args.expected_sha256}')
+        print(f'Pinned test bundle before the first shard: {bundles[0]} sha256 {pinned_before}', flush=True)
     running = []
     for index in selected:
         names = assignment[index]
@@ -287,6 +323,23 @@ def main(argv):
             print(f'  problem: {problem}')
     covered = sum(len(expected) for _, _, expected, _, _, _ in summary)
     print(f'{covered} of {len(selected_tests)} selected tests ({len(tests)} listed) belong to the shards this job ran.')
+    if pinned_before is not None:
+        pinned_after = bundle_digest(bundles[0])
+        print(f'Pinned test bundle after the last shard: {bundles[0]} sha256 {pinned_after}', flush=True)
+        if pinned_after != pinned_before:
+            print('  problem: the pinned test bundle changed during the run')
+            failed = True
+        record = {
+            'command': [sys.executable, str(Path(__file__).resolve()), *argv],
+            'bundle': str(bundles[0]),
+            'sha256_before_first_shard': pinned_before,
+            'sha256_after_last_shard': pinned_after,
+            'shards': [{'index': index + 1, 'tests': len(expected), 'seconds': round(elapsed, 3),
+                        'skipped': skipped, 'problems': problems}
+                       for index, _, expected, elapsed, skipped, problems in summary],
+            'passed': not failed,
+        }
+        (args.log_dir / 'pinned-bundle.json').write_text(json.dumps(record, indent=2) + '\n')
     return 1 if failed else 0
 
 
