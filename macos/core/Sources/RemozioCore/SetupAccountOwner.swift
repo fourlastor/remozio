@@ -1435,13 +1435,22 @@ public final class SetupAccountOwner: @unchecked Sendable {
         outcome.write(.running)
         Task.detached(priority: .utility) { [self] in
             let boundary: () throws -> Void = {
-                try setupRunAdmission.requireCurrent(binding, peer: proof.verify())
+                let peer: XPCPeerCredentials
+                do { peer = try proof.verify() } catch {
+                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .disconnected)
+                    throw error
+                }
+                try self.setupRunAdmission.requireCurrent(binding, peer: peer)
                 guard worker.consoleUser() == binding.owner.uid else {
-                    revokeSetupRun(incarnation: binding.incarnation, reason: .consoleChanged)
+                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .consoleChanged)
                     throw AdministrativeSetupError.wrongAccount
                 }
                 do { try SetupAdministratorNative.validatePolicy() } catch {
-                    revokeSetupRun(incarnation: binding.incarnation, reason: .policyChanged)
+                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .policyChanged)
+                    throw error
+                }
+                do { try self.requireSetupRunAccounts(binding) } catch {
+                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .installationChanged)
                     throw error
                 }
             }
@@ -1460,8 +1469,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
                             outcome: { $0 ? .completed : .incomplete }) {
                             try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
                         }
+                        try boundary()
+                        try self.setupRunAdmission.endStep(binding, peer: binding.peer)
                         state = complete ? .completed : .incomplete
-                        try self.setupRunAdmission.endStep(binding, peer: proof.verify())
                         return complete
                     })
             } catch {
@@ -1523,7 +1533,6 @@ public final class SetupAccountOwner: @unchecked Sendable {
         return try withMachine(admission: worker.token) { machine in
             try verify()
             let inventory = try currentInventory(machine)
-            try requireSetupRunAccounts(binding)
             func selected(_ step: OrdinarySetupStep) -> OrdinarySetupSelection {
                 .init(step: step, inventoryRevision: inventory.revision)
             }
