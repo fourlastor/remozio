@@ -64,7 +64,7 @@ public enum AdministrativeSetupInterface {
 /// One authenticated local app connection. A shared owner serializes every machine-store operation.
 /// The listener exports `AdministrativeSetupConnectionFacade`, which builds this endpoint through `openNormal` on the first
 /// normal hello. The public initializer keeps the earlier direct export for fixtures and peers that build it themselves.
-public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, SetupRunAdmissionXPCProtocol, @unchecked Sendable {
+public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, SetupRunExecutionXPCProtocol, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let owner: SetupAccountOwner
     private let verify: () throws -> uid_t
@@ -214,9 +214,18 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 setupRunOffer = nil
                 setupRunOffered = true
                 setupRun.revoke(.cancelled)
-                reply(true)
             }
+            send { reply(true) }
         } catch { close(); reply(false) }
+    }
+
+    public func setupRunResult(reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            _ = try verify()
+            let result = lock.withLock { !closed && setupRunReady ? setupRun?.result() : nil }
+            let bytes = try result?.bytes
+            send { reply(bytes) }
+        } catch { close(); reply(nil) }
     }
 
     public func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {

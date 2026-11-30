@@ -32,11 +32,20 @@ final class SetupRunAdmission: @unchecked Sendable {
         let binding: Binding
         let deadline: ContinuousClock.Instant
         let release: @Sendable () -> Void
-        let idleDeadline: ContinuousClock.Instant
+        var idleDeadline: ContinuousClock.Instant?
+        var workerAttached = false
+        var revoked = false
         var observers = [Task<Void, Never>]()
     }
 
     private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "setup-run")
+    static func logPhase(_ phase: SetupPhaseStatus.Phase, state: SetupPhaseStatus.State) {
+        logger.notice("setup phase \(phase.rawValue, privacy: .public) state \(state.rawValue, privacy: .public)")
+    }
+    static func logOutcome(_ outcome: SetupRunWire.Outcome) {
+        logger.notice("setup run finished; outcome \(outcome.rawValue, privacy: .public)")
+    }
+
     private static let lifetime: Duration = .seconds(35 * 60)
     private static let idleWindow: Duration = .seconds(60)
     private let process = getpid()
@@ -77,7 +86,7 @@ final class SetupRunAdmission: @unchecked Sendable {
     func addObserver(_ observer: Task<Void, Never>, incarnation: UUID) {
         guard getpid() == process else { observer.cancel(); return }
         let registered = lock.withLock {
-            guard active?.binding.incarnation == incarnation else { return false }
+            guard active?.binding.incarnation == incarnation, active?.revoked == false else { return false }
             active?.observers.append(observer)
             return true
         }
@@ -87,7 +96,7 @@ final class SetupRunAdmission: @unchecked Sendable {
     private func expiration(of run: Run) -> Revocation? {
         let current = now()
         if current >= run.deadline { return .expired }
-        if current >= run.idleDeadline { return .inactive }
+        if let idle = run.idleDeadline, current >= idle { return .inactive }
         return nil
     }
 
@@ -102,15 +111,62 @@ final class SetupRunAdmission: @unchecked Sendable {
 
     private func revoke(incarnation: UUID?, when reason: (Run) -> Revocation?) {
         guard getpid() == process else { return }
-        let retired = lock.withLock { () -> Run? in
-            guard let run = active, incarnation == nil || run.binding.incarnation == incarnation,
+        let retired = lock.withLock { () -> (Run, Bool)? in
+            guard let run = active, !run.revoked, incarnation == nil || run.binding.incarnation == incarnation,
                   let cause = reason(run) else { return nil }
-            active = nil
+            if run.workerAttached {
+                active?.revoked = true
+                active?.observers.removeAll()
+            } else {
+                active = nil
+            }
             report(.revoked(cause))
-            return run
+            return (run, !run.workerAttached)
         }
-        retired?.observers.forEach { $0.cancel() }
-        retired?.release()
+        if let (run, settled) = retired {
+            run.observers.forEach { $0.cancel() }
+            if settled { run.release() }
+        }
+    }
+
+    func attachWorker(_ binding: Binding) throws {
+        try requireCurrent(binding, peer: binding.peer)
+        try lock.withLock {
+            guard !closed, active?.binding == binding, active?.revoked == false,
+                  active?.workerAttached == false else { throw AdministrativeSetupError.unavailable }
+            active?.workerAttached = true
+        }
+    }
+
+    func beginStep(_ binding: Binding, peer: XPCPeerCredentials) throws {
+        try requireCurrent(binding, peer: peer)
+        try lock.withLock {
+            guard !closed, let run = active, run.binding == binding, !run.revoked, run.workerAttached,
+                  run.idleDeadline != nil, expiration(of: run) == nil else { throw AdministrativeSetupError.unavailable }
+            active?.idleDeadline = nil
+        }
+    }
+
+    func endStep(_ binding: Binding, peer: XPCPeerCredentials) throws {
+        try requireCurrent(binding, peer: peer)
+        try lock.withLock {
+            guard !closed, let run = active, run.binding == binding, !run.revoked, run.workerAttached,
+                  run.idleDeadline == nil, expiration(of: run) == nil else { throw AdministrativeSetupError.unavailable }
+            active?.idleDeadline = now() + Self.idleWindow
+        }
+    }
+
+    /// A revoked worker keeps the reservation until its final boundary returns.
+    func finishWorker(_ binding: Binding) -> Bool {
+        checkExpiry(incarnation: binding.incarnation)
+        let settled = lock.withLock { () -> (run: Run, accepted: Bool)? in
+            guard let run = active, run.binding == binding, run.workerAttached else { return nil }
+            active = nil
+            return (run, !closed && !run.revoked && expiration(of: run) == nil)
+        }
+        settled?.run.observers.forEach { $0.cancel() }
+        settled?.run.release()
+        return settled?.accepted == true
     }
 
     func checkEnvironment(_ binding: Binding, consoleUID: uid_t?, verifyPolicy: () throws -> Void,
@@ -146,7 +202,9 @@ final class SetupRunAdmission: @unchecked Sendable {
             throw AdministrativeSetupError.wrongAccount
         }
         try lock.withLock {
-            guard !closed, active?.binding == binding else { throw AdministrativeSetupError.unavailable }
+            guard !closed, let run = active, run.binding == binding, !run.revoked, expiration(of: run) == nil else {
+                throw AdministrativeSetupError.unavailable
+            }
         }
     }
 }

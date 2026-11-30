@@ -16,11 +16,7 @@ final class RuntimeActivationFixture {
          phoneRouting: Bool = false, phoneAudit: Bool = false, auditDelivery: Bool = false,
          phoneUpdateScheduling: Bool = false, materialAuditDelivery: Bool? = nil,
          pairingPolicy: SetupPairingPolicy = .disabled, releaseEdit: (ReleaseComponent) throws -> ReleaseComponent = { $0 }) throws {
-        let roles: [AuthorityCodeRole] = [.app, .authority, .transport, .notificationGateway, .commandFrontend, .commandMonitor, .commandChild, .setupController]
-        let policy = try AuthorityCodePolicy(entries: roles.map { role in
-            try .init(role: role, teamID: "ABCDEFGHIJ", identifier: "dev.remozio.role-\(role.rawValue)",
-                installedGeneration: 1, minimumGeneration: 1, codeDirectoryHash: Data(repeating: UInt8(role.rawValue), count: 20), active: true)
-        })
+        let policy = try Self.codePolicy()
         nativeRelease = nativeConsumerHosts ? try NativeHostReleaseFixture.make(policy: policy,
             phoneRouting: phoneRouting, phoneAudit: phoneAudit, auditDelivery: auditDelivery,
             phoneUpdateScheduling: phoneUpdateScheduling, edit: releaseEdit) : nil
@@ -40,6 +36,13 @@ final class RuntimeActivationFixture {
         try machine.retainRuntimeMaterial(material.reference); try machine.completeRuntimePublication(material.reference)
         plan = try .init(account: account, initialization: machine.initialization(accountID: account.accountID)!,
             runtime: machine.runtimePreparation(accountID: account.accountID), inventory: machine.inventory()!, gatewaySettingsRelease: nativeRelease)
+    }
+    static func codePolicy() throws -> AuthorityCodePolicy {
+        let roles: [AuthorityCodeRole] = [.app, .authority, .transport, .notificationGateway, .commandFrontend, .commandMonitor, .commandChild, .setupController]
+        return try AuthorityCodePolicy(entries: roles.map { role in
+            try .init(role: role, teamID: "ABCDEFGHIJ", identifier: "dev.remozio.role-\(role.rawValue)",
+                installedGeneration: 1, minimumGeneration: 1, codeDirectoryHash: Data(repeating: UInt8(role.rawValue), count: 20), active: true)
+        })
     }
     deinit { try? machine.close() }
 }

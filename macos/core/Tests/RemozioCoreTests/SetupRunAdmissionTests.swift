@@ -15,6 +15,7 @@ final class SetupRunAdmissionTests: XCTestCase {
         }
         private let state: State
         var events: [SetupRunAdmission.Event] { state.events.withLock { $0 } }
+        var releases: Int { state.releases.withLock { $0 } }
         let run: SetupRunAdmission
         let binding: SetupRunAdmission.Binding
 
@@ -81,6 +82,54 @@ final class SetupRunAdmissionTests: XCTestCase {
         f.advance(by: .seconds(35 * 60))
         f.run.checkExpiry(incarnation: f.binding.incarnation)
         f.assertRevoked(.expired)
+    }
+
+    func testLongStepDisarmsIdleAndSettlementStartsANewIdleWindow() throws {
+        let f = try Fixture()
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(90))
+        f.run.checkExpiry(incarnation: f.binding.incarnation)
+        try f.run.requireCurrent(f.binding, peer: f.binding.peer)
+        try f.run.endStep(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(59))
+        try f.run.requireCurrent(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(1))
+        f.run.checkExpiry(incarnation: f.binding.incarnation)
+        XCTAssertEqual(f.events, [.admitted, .revoked(.inactive)])
+        XCTAssertEqual(f.releases, 0)
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        f.assertRevoked(.inactive)
+    }
+
+    func testAbsoluteDeadlineDuringAWorkerKeepsTheSlotUntilSettlement() throws {
+        let f = try Fixture()
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(35 * 60))
+        f.run.checkExpiry(incarnation: f.binding.incarnation)
+        XCTAssertThrowsError(try f.run.requireCurrent(f.binding, peer: f.binding.peer))
+        XCTAssertThrowsError(try f.admit())
+        XCTAssertEqual(f.releases, 0)
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        f.assertRevoked(.expired)
+        try f.admit()
+        f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
+    }
+
+    func testCancellationWhileAWorkerRunsDoesNotReleaseTheInstallSlot() throws {
+        let f = try Fixture()
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
+        XCTAssertThrowsError(try f.run.endStep(f.binding, peer: f.binding.peer))
+        XCTAssertThrowsError(try f.admit())
+        XCTAssertEqual(f.releases, 0)
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        f.assertRevoked(.cancelled)
     }
 
     func testInactivityRevokesAtSixtySeconds() throws {

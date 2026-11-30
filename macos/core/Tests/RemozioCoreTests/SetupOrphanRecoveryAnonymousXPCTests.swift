@@ -215,7 +215,9 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
             "performRetainedActivation:authorization:reply:"]
         let admission: Set<String> = ["setupRunHelloWithReply:", "offerSetupRun:reply:", "admitSetupRun:reply:", "cancelSetupRunWithReply:"]
         XCTAssertEqual(Self.selectors(SetupRunAdmissionXPCProtocol.self), admission)
-        XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self), expectedMain.union(recovery).union(activation).union(admission))
+        let execution = admission.union(["setupRunResultWithReply:"])
+        XCTAssertEqual(Self.selectors(SetupRunExecutionXPCProtocol.self), execution)
+        XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self), expectedMain.union(recovery).union(activation).union(execution))
         XCTAssertEqual(Self.selectors(RetainedActivationSetupXPCProtocol.self), activation)
         XCTAssertEqual(Self.selectors(RetainedSetupRecoveryXPCProtocol.self), recovery)
         let normal = Self.selectors(AdministrativeSetupMaintenanceXPCProtocol.self)

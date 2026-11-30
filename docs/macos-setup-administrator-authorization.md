@@ -55,13 +55,16 @@ A later action must use that same scope and satisfy the existing checks at its o
 It does not reuse or extend the native rights.
 
 Root uses a 35-minute monotonic deadline. This value is provisional until installed measurement.
-The run expires after 60 seconds while waiting for the next step. This slice admits and revokes the scope. It starts no phase.
+The run expires after 60 seconds while waiting for the next step. The idle timer stops while a phase runs and restarts when the worker returns after a verified result.
+Root selects the next ordinary Setup phase from protected progress. It checks the admitted scope at operation boundaries.
+A revoked run has no authority to start another effect. The owner keeps the slot until the worker finishes.
+Retained activation returns a separate result before any phase starts. See #1131.
 Cancel, a console user change, policy or release drift, and service retirement revoke the scope.
 The run also ends on connection interruption or invalidation. When an audit session ends, its process exits and the invalidated connection revokes the run.
 At a step boundary, Root rechecks the authenticated peer and audit session on the same incarnation.
 A restart starts with an empty slot. Screen lock alone does not change the console user.
 
-The audit records admission, its deadline, and revocation with its cause.
+The audit records admission, its deadline, phase results, and revocation with its cause.
 It contains no external form, caller identifier, run identifier or credential.
 Neither native authorization nor run admission creates a phone enrollment, account, command grant, file, service or network listener.
 

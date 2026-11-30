@@ -243,6 +243,12 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
             target.admitSetupRun(authorization, reply: reply)
         }, refuse: { reply(false) })
     }
+    func setupRunResult(reply: @escaping @Sendable (Data?) -> Void) {
+        normal({ endpoint in
+            guard let target = endpoint as? any SetupRunExecutionXPCProtocol else { reply(nil); return }
+            target.setupRunResult(reply: reply)
+        }, refuse: { reply(nil) })
+    }
     func cancelSetupRun(reply: @escaping @Sendable (Bool) -> Void) {
         normal({ endpoint in
             guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(false); return }

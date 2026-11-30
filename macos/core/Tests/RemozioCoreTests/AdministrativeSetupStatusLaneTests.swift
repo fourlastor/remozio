@@ -12,7 +12,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     private typealias Wire = SetupRetainedStatusWire
 
     /// Records every forwarded selector. Hellos answer 1 and data selectors answer one byte, so a forward is visible.
-    private final class Recorder: NSObject, SetupNormalEndpoint, RetainedActivationSetupXPCProtocol, SetupRunAdmissionXPCProtocol, @unchecked Sendable {
+    private final class Recorder: NSObject, SetupNormalEndpoint, RetainedActivationSetupXPCProtocol, SetupRunExecutionXPCProtocol, @unchecked Sendable {
         let calls = Mutex<[String]>([]), closes = Mutex(0)
         private func record(_ name: String) { calls.withLock { $0.append(name) } }
         func close() { closes.withLock { $0 += 1 } }
@@ -22,6 +22,9 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         }
         func admitSetupRun(_ authorization: Data, reply: @escaping @Sendable (Bool) -> Void) {
             record("admitSetupRun:reply:"); reply(true)
+        }
+        func setupRunResult(reply: @escaping @Sendable (Data?) -> Void) {
+            record("setupRunResultWithReply:"); reply(Data([1]))
         }
         func cancelSetupRun(reply: @escaping @Sendable (Bool) -> Void) { record("cancelSetupRunWithReply:"); reply(true) }
         func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
@@ -299,6 +302,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             "offerSetupRun:reply:": flag { $0.offerSetupRun(bytes, reply: $1) },
             "admitSetupRun:reply:": flag { $0.admitSetupRun(bytes, reply: $1) },
             "cancelSetupRunWithReply:": flag { $0.cancelSetupRun(reply: $1) },
+            "setupRunResultWithReply:": data { $0.setupRunResult(reply: $1) },
             "retainedActivationHelloWithReply:": hello { $0.retainedActivationHello(reply: $1) },
             "retainedActivationProgressWithReply:": data { $0.retainedActivationProgress(reply: $1) },
             "performRetainedActivation:authorization:reply:": data { $0.performRetainedActivation(bytes, authorization: bytes, reply: $1) },
