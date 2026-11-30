@@ -12,12 +12,33 @@ final class SetupRetainedInvocationContext: @unchecked Sendable {
     private let process = getpid()
     private var connection: NSXPCConnection?
     private var verifyConnection: (() throws -> Void)?
-    private weak var owner: SetupRetainedInvocation?
+    private var validateLifetime: ((SetupRetainedInvocationContext) throws -> Void)?
     private let lock = NSLock()
     private var active = false, used = false, retired = false
     private var thread: pthread_t?
-    private init(owner: SetupRetainedInvocation, connection: NSXPCConnection, verify: @escaping () throws -> Void) {
-        self.owner = owner; self.connection = connection; verifyConnection = verify
+    private init(connection: NSXPCConnection, verify: @escaping () throws -> Void,
+                 validateLifetime: @escaping (SetupRetainedInvocationContext) throws -> Void) {
+        self.connection = connection; verifyConnection = verify; self.validateLifetime = validateLifetime
+    }
+    private convenience init(owner: SetupRetainedInvocation, connection: NSXPCConnection, verify: @escaping () throws -> Void) {
+        self.init(connection: connection, verify: verify, validateLifetime: { [weak owner] context in
+            guard let owner else { throw JournalLeaseError.invalidated }
+            try owner.validateContextLifetime(context)
+        })
+    }
+    static func openBorrowed(connection: NSXPCConnection, proof: SetupRunConnectionProof,
+        loan: SetupRunAdmission.RetainedLoan, verify: @escaping () throws -> Void) throws -> SetupRetainedInvocationContext {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try proof.requireConnection(connection, loan: loan)
+        return .init(connection: connection, verify: { try proof.requireConnection(connection, loan: loan) },
+            validateLifetime: { _ in try verify() })
+    }
+    static func openBorrowedOwned(connection: NSXPCConnection, loan: SetupRunAdmission.RetainedLoan,
+        verify: @escaping () throws -> Void) throws -> SetupRetainedInvocationContext {
+        try RuntimeMaintenanceOwnedControl.require()
+        return .init(connection: connection, verify: {
+            try loan.verify(peer: loan.binding.peer, incarnation: loan.binding.incarnation)
+        }, validateLifetime: { _ in try verify() })
     }
     static func open(owner: SetupRetainedInvocation, invocation: XPCInvocationGuard) throws -> SetupRetainedInvocationContext {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -56,19 +77,18 @@ final class SetupRetainedInvocationContext: @unchecked Sendable {
     private func check(_ actual: NSXPCConnection?) throws {
         guard getpid() == process else { throw JournalLeaseError.invalidated }
         do {
-            let verify = try lock.withLock {
+            let (verify, validate) = try lock.withLock {
                 guard active, !retired, let thread, pthread_equal(thread, pthread_self()) != 0,
                       let connection, actual == nil || actual === connection,
-                      let verifyConnection else { throw JournalLeaseError.invalidated }
-                return verifyConnection
+                      let verifyConnection, let validateLifetime else { throw JournalLeaseError.invalidated }
+                return (verifyConnection, validateLifetime)
             }
-            guard let owner else { throw JournalLeaseError.invalidated }
-            try owner.validateContextLifetime(self); try verify()
+            try validate(self); try verify()
             try lock.withLock { guard active, !retired else { throw JournalLeaseError.invalidated } }
         } catch { retire(); throw error }
     }
     func retire() {
         guard getpid() == process else { return }
-        lock.withLock { active = false; retired = true; connection = nil; verifyConnection = nil }
+        lock.withLock { active = false; retired = true; connection = nil; verifyConnection = nil; validateLifetime = nil }
     }
 }

@@ -5285,7 +5285,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     private func withRetainedActivationWriterFixture(schema29: Bool = true, writerFormats: Bool = true,
-        completionIncarnationWriters: Set<AuthorityCodeRole>? = nil,
+        completionIncarnationWriters: Set<AuthorityCodeRole>? = nil, promotionProposalFormats: Bool = false,
         _ body: (RetainedSelectionFixture, MachineUpdateRetainedSetupActivationSnapshot, RuntimeRetainedSetupActivationPlan,
             MachineUpdateRetainedSetupRuntimeInputs, ReleaseDestinationLease, UpdateOrdinaryAdmissionLease) throws -> Void) throws {
         func run(_ f: RetainedSelectionFixture) throws {
@@ -5312,7 +5312,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
         if schema29 {
             let readers: Set<AuthorityCodeRole> = completionIncarnationWriters == nil ? [] : [.authority, .setupController]
             try withRetainedActivationCaptureFixture(maintenanceWriterFormats: writerFormats, releasingRestartAdmission: true,
-                completionIncarnationReaders: readers, completionIncarnationWriters: completionIncarnationWriters ?? [], run)
+                completionIncarnationReaders: readers, completionIncarnationWriters: completionIncarnationWriters ?? [],
+                promotionProposalFormats: promotionProposalFormats, run)
         } else {
             try withRetainedSelectionFixture(releasingRestartAdmission: true, run)
         }
@@ -5664,8 +5665,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
         }
     }
 
-    private func withRetainedActivationOutputDirectories(
-        _ body: (ProtectedSetupDirectory, ProtectedSetupDirectory) throws -> Void) throws {
+    private func withRetainedActivationOutputDirectories<Value>(
+        _ body: (ProtectedSetupDirectory, ProtectedSetupDirectory) throws -> Value) throws -> Value {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-retained-activation-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -5674,7 +5675,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
         defer { privateState.close() }
         let jobs = try ProtectedSetupDirectory(anchor: root.path, relativePath: "Jobs", owner: getuid(), visibility: .sharedMetadata)
         defer { jobs.close() }
-        try body(privateState, jobs)
+        return try body(privateState, jobs)
     }
 
     private func publishRetainedActivationFiles(_ f: RetainedSelectionFixture,
@@ -7699,25 +7700,133 @@ final class MachineUpdateReplacementTests: XCTestCase {
     private func withPromotionStartupFixture(_ body: (PromotionStartupFixture) throws -> Void) throws {
         try withRetainedCompletionV2Store(readers: [.authority, .setupController], insertWriting: false,
             writers: [.setupController], promotionProposalFormats: true) { f, writing in
-                let current = try retainedCompletionBoundary(f, record: writing)
-                let recorded = try retainedCompletionProposal(writing, boundary: current)
-                try insertRetainedCompletionV2Fixture(f, record: recorded)
-                let candidate = f.fixture.candidate
-                let absent = try f.fixture.machine.retainedSetupPromotionSnapshot(owner: f.owner, candidate: candidate)
-                let plan = try XCTUnwrap(absent.completion.activation.state.plan)
-                let clients = RuntimeActivationClients(presence: f.bundle.presenceClient, pairing: f.bundle.pairingClient,
-                    frontend: f.bundle.frontendClient)
-                let configuration = try RuntimeRetainedSetupCompletionConfiguration(snapshot: absent.completion,
-                    current: current, candidate: candidate, clients: clients)
-                let publication = try RuntimeRetainedSetupCompletionPublication(configuration: configuration, sourceClients: clients)
-                let prepared = try MachineUpdateRetainedSetupPromotionIntentRecord(publication: publication,
-                    snapshot: absent.completion, current: current, candidate: candidate)
-                let publishing = try prepared.beginningPublication(snapshot: absent.completion, current: current, candidate: candidate)
-                let published = try publishing.recordingPublishedFiles(snapshot: absent.completion, current: current,
-                    candidate: candidate, observation: .init(verify: {}, read: { $0.selected }))
-                try body(.init(source: f, absent: absent, plan: plan, publication: publication, prepared: prepared,
-                    publishing: publishing, published: published))
+                try body(promotionStartupFixture(f, writing: writing))
             }
+    }
+
+    private func promotionStartupFixture(_ f: RetainedSelectionFixture,
+        writing: MachineUpdateRetainedSetupCompletionIntentRecord) throws -> PromotionStartupFixture {
+        let current = try retainedCompletionBoundary(f, record: writing)
+        let recorded = try retainedCompletionProposal(writing, boundary: current)
+        try insertRetainedCompletionV2Fixture(f, record: recorded)
+        let candidate = f.fixture.candidate
+        let absent = try f.fixture.machine.retainedSetupPromotionSnapshot(owner: f.owner, candidate: candidate)
+        let plan = try XCTUnwrap(absent.completion.activation.state.plan)
+        let clients = RuntimeActivationClients(presence: f.bundle.presenceClient, pairing: f.bundle.pairingClient,
+            frontend: f.bundle.frontendClient)
+        let configuration = try RuntimeRetainedSetupCompletionConfiguration(snapshot: absent.completion,
+            current: current, candidate: candidate, clients: clients)
+        let publication = try RuntimeRetainedSetupCompletionPublication(configuration: configuration, sourceClients: clients)
+        let prepared = try MachineUpdateRetainedSetupPromotionIntentRecord(publication: publication,
+            snapshot: absent.completion, current: current, candidate: candidate)
+        let publishing = try prepared.beginningPublication(snapshot: absent.completion, current: current, candidate: candidate)
+        let published = try publishing.recordingPublishedFiles(snapshot: absent.completion, current: current,
+            candidate: candidate, observation: .init(verify: {}, read: { $0.selected }))
+        return .init(source: f, absent: absent, plan: plan, publication: publication, prepared: prepared,
+            publishing: publishing, published: published)
+    }
+
+    func testCompoundRetainedRunReturnsTheLoanAfterProtectedActivation() throws {
+        try checkCompoundRetainedRun(revokeAfterRetention: false)
+    }
+
+    func testCompoundRetainedRunRevokesAfterRetentionAndResumesWithoutAnotherPlan() throws {
+        try checkCompoundRetainedRun(revokeAfterRetention: true)
+    }
+
+    private func checkCompoundRetainedRun(revokeAfterRetention: Bool) throws {
+        typealias Dispatcher = SetupRetainedActivationDispatcher
+        try withRetainedActivationWriterFixture(completionIncarnationWriters: [.setupController], promotionProposalFormats: true) {
+            f, initial, plan, _, directory, admission in
+            let release = f.fixture.candidate
+            let activity = try ReleaseActivityFixture(), installer = try activity.open()
+            let original = try dispatcherFrame(f, incarnation: UUID())
+            let owner = try SetupAccountOwner(machine: f.fixture.machine, expectedReleaseDigest: InstallationInventory.digest(release),
+                resume: { _, value in value }, lookupAccount: { uid in
+                    if uid == original.binding.authorityOwner.uid { return original.binding.authorityOwner }
+                    if uid == original.binding.targetOwner.uid { return original.binding.targetOwner }
+                    throw AdministrativeSetupError.wrongAccount
+                }, releaseActivity: activity.open())
+            defer { try? owner.close() }
+            let request = try SetupRunWire.Request(targetUID: original.binding.targetOwner.uid,
+                enrollment: .init(allowedTargetUIDs: initial.runtime.preparation.commandPolicy.allowedTargetUIDs,
+                    independentPolicyDisclosureAccepted: true), fileCustodyAccepted: true)
+            var phases = [SetupRetainedActivationContract.Phase]()
+            var interrupted = false
+
+            func execute(_ expected: Dispatcher.Frame) throws -> SetupRunWire.Outcome {
+                let binding = try owner.setupRunBinding(request, peer: expected.binding.peer,
+                    incarnation: expected.binding.incarnation, retainedTarget: expected.binding.targetOwner)
+                return try withRetainedActivationOutputDirectories { privateState, jobs in
+                    let connection = NSXPCConnection(machServiceName: "dev.remozio.tests.not-registered")
+                    return try owner.executeRetainedSetupRunOwned(binding, connection: connection) { scope, _ in
+                        XCTAssertThrowsError(try owner.verifyCurrent())
+                        XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+                        let operations = Dispatcher.Operations(retain: { frame, scope in
+                            phases.append(frame.phase)
+                            let retained = try f.fixture.machine.retainRetainedSetupActivationOwned(plan, expected: frame.activation,
+                                inputs: frame.inputs, candidate: release, directory: directory, admission: admission) { _, actual in
+                                    try scope.verify()
+                                    try actual.requirePair(f.boundary())
+                                }
+                            if revokeAfterRetention {
+                                interrupted = true
+                                owner.revokeSetupRun(incarnation: binding.incarnation, reason: .cancelled)
+                                XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+                                XCTAssertThrowsError(try owner.verifyCurrent())
+                            }
+                            return retained
+                        }, enroll: { frame, scope in
+                            phases.append(frame.phase)
+                            return try f.fixture.machine.enrollRetainedSetupInventoryOwned(plan, expected: frame.activation,
+                                inputs: frame.inputs, candidate: release, directory: directory, admission: admission) { _, _ in try scope.verify() }
+                        }, publish: { frame, scope in
+                            phases.append(frame.phase)
+                            try scope.verify()
+                            try self.publishRetainedActivationFiles(f, expected: frame.activation, privateState: privateState, jobs: jobs)
+                            return frame.activation
+                        }, register: { frame, scope in
+                            phases.append(frame.phase)
+                            let registered = try f.fixture.machine.registerRetainedSetupJobsOwned(plan, expected: frame.activation,
+                                inputs: frame.inputs, candidate: release, directory: directory, admission: admission) { _, _ in try scope.verify() }
+                            // The owned fixture supplies the completion and promotion observations in place of the two native processes.
+                            let boundary = try f.boundary()
+                            let prepared = try MachineUpdateRetainedSetupCompletionIntentRecord(snapshot: registered,
+                                source: boundary, candidate: release)
+                            let writing = try self.completionV2Writing(prepared, boundary: boundary)
+                            let promotion = try self.promotionStartupFixture(f, writing: writing)
+                            try scope.verify()
+                            try promotion.store(promotion.published)
+                            try scope.verify()
+                            return try f.fixture.machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: release)
+                        })
+                        let completed = try Dispatcher.runBorrowedOwned(expected: expected, scope: scope, operations: operations) {
+                            try self.dispatcherFrame(f, incarnation: expected.binding.incarnation)
+                        }
+                        XCTAssertEqual(completed.phase, .ordinary)
+                    }
+                }
+            }
+
+            let outcome = try execute(original)
+            if revokeAfterRetention {
+                XCTAssertTrue(interrupted)
+                XCTAssertEqual(outcome, .revoked)
+                XCTAssertEqual(phases, [.plan])
+                let next = try dispatcherFrame(f, incarnation: UUID())
+                XCTAssertEqual(next.phase, .enrollment)
+                XCTAssertEqual(try next.activation.state.plan?.encoded, try plan.encoded)
+                XCTAssertEqual(try execute(next), .completed)
+            } else {
+                XCTAssertEqual(outcome, .completed)
+            }
+            XCTAssertEqual(phases, [.plan, .enrollment, .registration, .registration])
+            let final = try dispatcherFrame(f, incarnation: UUID())
+            XCTAssertEqual(final.phase, .ordinary)
+            XCTAssertEqual(try final.activation.state.plan?.encoded, try plan.encoded)
+            XCTAssertEqual(owner.setupPhaseObservation(authenticatedPeer: original.binding.peer)?.state, .completed)
+            try installer.acquireExclusive().close()
+        }
     }
 
     func testRetainedDispatcherRestoresV6PromotionFromEachDurableMarker() throws {

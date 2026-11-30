@@ -98,47 +98,86 @@ enum SetupRetainedActivationDispatcher {
         return nil
     }
 
+    private typealias Snapshot = MachineUpdateRetainedSetupActivationSnapshot
+    struct Operations {
+        let retain: (Frame, SetupRetainedInvocationContext.Scope) throws -> MachineUpdateRetainedSetupActivationSnapshot
+        let enroll: (Frame, SetupRetainedInvocationContext.Scope) throws -> MachineUpdateRetainedSetupActivationSnapshot
+        let publish: (Frame, SetupRetainedInvocationContext.Scope) throws -> MachineUpdateRetainedSetupActivationSnapshot
+        let register: (Frame, SetupRetainedInvocationContext.Scope) throws -> MachineUpdateRetainedSetupActivationSnapshot
+    }
+
     static func run(_ request: Wire.Request, expected: Frame, owner: SetupAccountOwner, candidate: SignedReleaseEvidence,
         invocation: SetupRetainedInvocation, scope: SetupRetainedInvocationContext.Scope) throws -> Frame {
-        var current = try invocation.activationFrame(owner: owner, candidate: candidate, scope: scope)
+        try advance(expected: expected, phase: request.expected.phase, action: request.action, offeredState: request.expected.state,
+            scope: scope, operations: native(candidate: candidate, repair: request.action == .repairOrdinary), capture: {
+                try invocation.activationFrame(owner: owner, candidate: candidate, scope: scope)
+            })
+    }
+
+    static func runBorrowed(expected: Frame, candidate: SignedReleaseEvidence, scope: SetupRetainedInvocationContext.Scope,
+        capture: () throws -> Frame) throws -> Frame {
+        try advance(expected: expected, phase: expected.phase, action: expected.phase == .plan ? .start : .resume,
+            offeredState: expected.state, scope: scope, operations: native(candidate: candidate, repair: false), capture: capture)
+    }
+
+    static func runBorrowedOwned(expected: Frame, scope: SetupRetainedInvocationContext.Scope, operations: Operations,
+        capture: () throws -> Frame) throws -> Frame {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try advance(expected: expected, phase: expected.phase, action: expected.phase == .plan ? .start : .resume,
+            offeredState: expected.state, scope: scope, operations: operations, capture: capture)
+    }
+
+    private static func advance(expected: Frame, phase: Wire.Phase, action: Wire.Action, offeredState: Wire.State,
+        scope: SetupRetainedInvocationContext.Scope, operations: Operations, capture: () throws -> Frame) throws -> Frame {
+        try scope.verify()
+        var current = try capture()
         try current.requireSame(as: expected)
-        let repair = request.action == .repairOrdinary
-        let state = repair ? request.expected.state : current.state
-        guard request.expected.phase == current.phase,
-              refusal(for: request.action, phase: current.phase, state: state) == nil else {
+        let state = action == .repairOrdinary ? offeredState : current.state
+        guard phase == current.phase, refusal(for: action, phase: current.phase, state: state) == nil else {
             throw RuntimeActivationError.incomplete
         }
-
-        let authorityID = current.binding.authorityAccountID
-        func reconcile(_ actual: MachineUpdateRetainedSetupActivationSnapshot) throws -> Frame {
-            let frame = try invocation.activationFrame(owner: owner, candidate: candidate, scope: scope)
+        func reconcile(_ actual: Snapshot) throws -> Frame {
+            try scope.verify()
+            let frame = try capture()
             try frame.requireScope(of: expected)
             try frame.activation.requireSame(as: actual)
             return frame
         }
         if current.phase == .plan {
-            let retained = try retain(current, candidate: candidate, verify: scope.verify)
-            current = try reconcile(retained)
+            try scope.verify()
+            current = try reconcile(operations.retain(current, scope))
         }
         if current.phase == .enrollment {
             try scope.verify()
-            let enrolled = try Capture.enroll(activation: current.activation, inputs: current.inputs, candidate: candidate,
-                currentAuthorityAccountID: authorityID, verifyInvocation: scope.verify)
-            current = try reconcile(enrolled)
+            current = try reconcile(operations.enroll(current, scope))
         }
         if current.phase == .registration {
             try scope.verify()
-            let published = try MachineUpdateRetainedSetupActivationPublication.publishNative(expected: current.activation,
-                inputs: current.inputs, candidate: candidate, currentAuthorityAccountID: authorityID, verifyInvocation: scope.verify)
-            current = try reconcile(published)
+            current = try reconcile(operations.publish(current, scope))
         }
-        let settled = try MachineUpdateRetainedSetupJobRegistration.runNative(expected: current.activation, inputs: current.inputs,
-            candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope, repairOrdinary: repair)
+        try scope.verify()
+        let settled = try operations.register(current, scope)
         let readback = RuntimeMaintenanceBootstrapGuard.RestartReadWindow(
             deadline: .now.advanced(by: .seconds(5)), verify: scope.verify)
         let ordinary = try readback.read { try reconcile(settled) }
         guard ordinary.phase == .ordinary else { throw RuntimeActivationError.completionRecoveryRequired }
         return ordinary
+    }
+
+    private static func native(candidate: SignedReleaseEvidence, repair: Bool) -> Operations {
+        .init(retain: { try retain($0, candidate: candidate, verify: $1.verify) },
+            enroll: { frame, scope in
+                try Capture.enroll(activation: frame.activation, inputs: frame.inputs, candidate: candidate,
+                    currentAuthorityAccountID: frame.binding.authorityAccountID, verifyInvocation: scope.verify)
+            }, publish: { frame, scope in
+                try MachineUpdateRetainedSetupActivationPublication.publishNative(expected: frame.activation,
+                    inputs: frame.inputs, candidate: candidate, currentAuthorityAccountID: frame.binding.authorityAccountID,
+                    verifyInvocation: scope.verify)
+            }, register: { frame, scope in
+                try MachineUpdateRetainedSetupJobRegistration.runNative(expected: frame.activation, inputs: frame.inputs,
+                    candidate: candidate, currentAuthorityAccountID: frame.binding.authorityAccountID, invocation: scope,
+                    repairOrdinary: repair)
+            })
     }
 
     private static func retain(_ current: Frame, candidate: SignedReleaseEvidence, verify: @escaping () throws -> Void)

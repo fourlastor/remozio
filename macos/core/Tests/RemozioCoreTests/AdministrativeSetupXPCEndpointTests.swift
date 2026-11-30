@@ -184,9 +184,10 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
             var imports = 0, revocations: [SetupRunAdmission.Revocation] = []
             let operations = SetupRunEndpointOperations(offer: {
                 XCTAssertEqual($0, request)
-                return binding
+                return .init(binding: binding, retained: nil)
             }, admit: { offer, _ in
-                XCTAssertEqual(offer, binding)
+                XCTAssertEqual(offer.binding, binding)
+                XCTAssertNil(offer.retained)
                 imports += 1
             }, revoke: { revocations.append($0) })
             let auth = Data(repeating: 0, count: MemoryLayout<AuthorizationExternalForm>.size)
