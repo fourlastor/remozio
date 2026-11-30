@@ -145,12 +145,12 @@ struct RenderSetupPreview {
         app.appearance = NSAppearance(named: .aqua)
         for (name, phases, notice, working) in states {
             let rows = zip(MacOrdinarySetupControls.Phase.allCases, phases).map {
-                MacOrdinarySetupControls.Row(phase: $0, state: $1)
+                MacOrdinarySetupControls.Row(phase: $0, state: $1, elapsedMilliseconds: $1 == .running ? 240_000 : nil)
             }
             let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
                 savedTargets: name == "choices" ? nil : [0], rows: rows,
                 notice: notice, working: working, completed: name == "done", continuing: name != "choices",
-                canStart: !working, canCancel: working, targets: .constant("0"),
+                canStart: !working, canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))

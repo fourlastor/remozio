@@ -133,6 +133,7 @@ public final class MacOrdinarySetupControls {
         self.pause = pause
     }
 
+    public var canClose: Bool { !working }
     public var completed: Bool { progress.loaded && progress.activation?.jobsRegistered == true }
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable

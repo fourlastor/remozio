@@ -174,17 +174,47 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         let attempt = Task { await model.start(offer, custodyAccepted: true) }
         var iterator = entered.stream.makeAsyncIterator()
         _ = await iterator.next()
+        XCTAssertEqual(model.notice, .running)
+        XCTAssertTrue(model.canCancel)
+        XCTAssertFalse(model.canClose)
         model.cancel()
         XCTAssertTrue(model.working)
         XCTAssertFalse(model.canStart)
+        XCTAssertFalse(model.canClose)
         XCTAssertEqual(model.notice, .stopping)
         resume.continuation.yield()
         await attempt.value
         XCTAssertEqual(model.notice, .interrupted)
         XCTAssertTrue(model.canStart)
+        XCTAssertTrue(model.canClose)
         let events = await driver.recorded()
         XCTAssertEqual(events.filter { ["authorize", "result", "cancel", "close"].contains($0) },
             ["authorize", "result", "cancel", "result", "close"])
+    }
+
+    func testReopenedRunningSheetWaitsForSettlementBeforeOfferingClose() async {
+        let waiting = AsyncStream<Void>.makeStream(), next = AsyncStream<Void>.makeStream()
+        let driver = Driver(samples: [
+            .init(phase: .prepareRuntimeFiles, state: .running, elapsedMilliseconds: 240_000),
+            .init(phase: .prepareRuntimeFiles, state: .failed, elapsedMilliseconds: 241_000),
+        ])
+        let model = controls(driver) {
+            waiting.continuation.yield()
+            var iterator = next.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let refresh = Task { await model.refresh() }
+        var iterator = waiting.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertEqual(model.rows[2], .init(phase: .runtimeFiles, state: .running, elapsedMilliseconds: 240_000))
+        XCTAssertFalse(model.canClose)
+        XCTAssertFalse(model.canCancel)
+        next.continuation.yield()
+        await refresh.value
+        XCTAssertTrue(model.canClose)
+        XCTAssertEqual(model.notice, .interrupted)
+        let events = await driver.recorded()
+        XCTAssertFalse(events.contains("authorize"))
     }
 
     private final class WireDriver: SetupClientDriver, Sendable {

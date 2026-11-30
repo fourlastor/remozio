@@ -40,11 +40,11 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
                     notice: controls.notice, working: controls.working, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
-                    canCancel: controls.canCancel, targets: $targets, policyAccepted: $policyAccepted,
+                    canCancel: controls.canCancel, canClose: controls.canClose, targets: $targets, policyAccepted: $policyAccepted,
                     custodyAccepted: $custodyAccepted, onRefresh: { run { await controls.refresh() } },
                     onStart: {
                         if let request { run { await controls.start(request, custodyAccepted: custodyAccepted) } }
-                    }, onCancel: { controls.cancel() }, onClose: { dismiss() })
+                    }, onCancel: { controls.cancel() }, onClose: { if controls.canClose { dismiss() } })
             case .checking, .unavailable:
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Set up command approvals").font(.title2.weight(.semibold))
@@ -63,6 +63,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                 .padding(24).frame(width: 540)
             }
         }
+        .interactiveDismissDisabled(controls.mode == .compound && !controls.canClose)
         .task { await controls.refresh() }
         .onDisappear { work?.cancel() }
     }
@@ -84,6 +85,7 @@ struct OrdinarySetupContent: View {
     let continuing: Bool
     let canStart: Bool
     let canCancel: Bool
+    let canClose: Bool
     @Binding var targets: String
     @Binding var policyAccepted: Bool
     @Binding var custodyAccepted: Bool
@@ -129,13 +131,13 @@ struct OrdinarySetupContent: View {
             HStack(spacing: 10) {
                 Button("Refresh", action: onRefresh).disabled(working)
                 Spacer()
-                if !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
+                if canClose && !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
                 if canCancel {
                     Button("Cancel setup", action: onCancel)
                 } else if !completed && !working {
                     Button(continuing ? "Continue…" : "Start setup…", action: onStart)
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
-                } else if completed {
+                } else if completed && canClose {
                     Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
             }
@@ -195,12 +197,17 @@ struct OrdinarySetupContent: View {
     }
     private func detail(_ row: MacOrdinarySetupControls.Row) -> LocalizedStringKey {
         switch row.state {
-        case .pending: "Pending"
-        case .running: "Running"
-        case .done: row.phase == .startServices ? "Services started" : "Done"
-        case .failed: "Failed"
-        case .incomplete: "Incomplete"
-        case .interrupted: "Interrupted"
+        case .pending: return "Pending"
+        case .running:
+            if let elapsed = row.elapsedMilliseconds {
+                let seconds = elapsed / 1000
+                return seconds < 60 ? "Running · \(seconds) s" : "Running · \(seconds / 60) min"
+            }
+            return "Running"
+        case .done: return row.phase == .startServices ? "Services started" : "Done"
+        case .failed: return "Failed"
+        case .incomplete: return "Incomplete"
+        case .interrupted: return "Interrupted"
         }
     }
     private func icon(_ state: MacOrdinarySetupControls.State) -> String {

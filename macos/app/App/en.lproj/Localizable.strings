@@ -326,6 +326,8 @@
 "Prepare service accounts" = "Prepare service accounts";
 "Review the choices below. macOS asks for administrator approval once for each setup run." = "Review the choices below. macOS asks for administrator approval once for each setup run.";
 "Running" = "Running";
+"Running · %llu s" = "Running · %llu s";
+"Running · %llu min" = "Running · %llu min";
 "Services started" = "Services started";
 "Setup is unavailable. Refresh to check the installed service." = "Setup is unavailable. Refresh to check the installed service.";
 "Setup progress" = "Setup progress";
