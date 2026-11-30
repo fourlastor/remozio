@@ -241,6 +241,9 @@ def main(argv):
 
     if args.pinned_bundle is None:
         swift(args.package_path, flags, 'build', '--build-tests')
+    else:
+        # A record from an earlier run in a reused log directory must not stand for a run that stops before its shards.
+        (args.log_dir / 'pinned-bundle.json').unlink(missing_ok=True)
     tests = listed_tests(swift(args.package_path, flags, 'test', 'list', '--skip-build'))
     if not tests:
         raise SystemExit('swift test list reported no tests')

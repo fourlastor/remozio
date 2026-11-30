@@ -183,8 +183,11 @@ class XCTestShardTests(unittest.TestCase):
 class PinnedBundleTests(unittest.TestCase):
     """--pinned-bundle runs a bundle an earlier step built and rejects a bundle that changes during the run."""
 
-    def run_pinned(self, change_during_run=False, expected=None, extra=()):
+    def run_pinned(self, change_during_run=False, expected=None, extra=(), stale_record=False):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        if stale_record:
+            (work / 'logs').mkdir()
+            (work / 'logs/pinned-bundle.json').write_text(json.dumps({'passed': True}))
         bin_path = work / 'debug'
         bundle = bin_path / 'RemozioCorePackageTests.xctest'
         (bundle / 'Contents/MacOS').mkdir(parents=True)
@@ -252,6 +255,11 @@ class PinnedBundleTests(unittest.TestCase):
         status, _, _, record, _ = self.run_pinned(expected='0' * 64)
         self.assertIsInstance(status, SystemExit)
         self.assertIn('expected ' + '0' * 64, str(status))
+        self.assertIsNone(record)
+
+    def test_a_run_that_stops_before_its_shards_removes_an_earlier_record(self):
+        status, _, _, record, _ = self.run_pinned(expected='0' * 64, stale_record=True)
+        self.assertIsInstance(status, SystemExit)
         self.assertIsNone(record)
 
     def test_the_bundle_digest_is_the_hash_of_the_test_binary(self):
