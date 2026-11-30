@@ -5128,7 +5128,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
                     try actual.requirePair(fixture.boundary())
                 }
             XCTAssertThrowsError(try RuntimeActivationPlan.decode(plan.encoded)) {
-                XCTAssertEqual($0 as? CBORError, .limitExceeded(.items))
+                XCTAssertEqual($0 as? RuntimeActivationError, .retainedSetupPlanRequiresRetainedReader)
             }
             let enrollment = try frame("after plan retention")
             try enrollment.requireScope(of: before)
@@ -6555,8 +6555,51 @@ final class MachineUpdateReplacementTests: XCTestCase {
             XCTAssertThrowsError(try actual.requireRetention(plan, from: actual)) {
                 XCTAssertEqual($0 as? RuntimeActivationError, .changedScope)
             }
-            XCTAssertThrowsError(try f.fixture.machine.runtimeActivation(accountID: plan.accountID)) {
+            let machine = f.fixture.machine
+            let ordinaryAccount = try XCTUnwrap(f.snapshot.activation.runtime.setup.source.actual.inventory.accounts
+                .first { $0.accountID != plan.accountID }).accountID
+            let ordinary = try machine.runtimeActivation(accountID: ordinaryAccount)
+            let ordinaryBytes = try XCTUnwrap(ordinary.plan).encoded
+            var reads: [PreparationIntentStore.InitialRuntimeRead] = []
+            machine.observeStoreRead = { reads.append($0) }
+            defer { machine.observeStoreRead = nil }
+            XCTAssertThrowsError(try machine.runtimeActivation(accountID: plan.accountID)) {
+                XCTAssertEqual($0 as? RuntimeActivationError, .retainedSetupPlanRequiresRetainedReader)
+            }
+            let reread = try machine.runtimeActivation(accountID: ordinaryAccount)
+            XCTAssertEqual(try XCTUnwrap(reread.plan).encoded, ordinaryBytes)
+            XCTAssertEqual(reread.jobsRegistered, ordinary.jobsRegistered)
+            let retained = try machine.retainedSetupActivationSnapshot(owner: f.owner, candidate: f.fixture.candidate)
+            try retained.requireSame(as: actual)
+            XCTAssertFalse(reads.contains(.writeTransaction))
+        }
+    }
+
+    func testOrdinaryActivationDecoderRequiresTheCanonicalRetainedHeader() throws {
+        try withRetainedActivationValueFixture { _, _, plan in
+            let bytes = try plan.encoded
+            var wrongKey = bytes, wrongVersion = bytes
+            wrongKey[bytes.startIndex + 1] = 1
+            wrongVersion[bytes.startIndex + 2] = 5
+            for malformed in [Data(bytes.prefix(2)), wrongKey, wrongVersion] {
+                XCTAssertThrowsError(try RuntimeActivationPlan.decode(malformed)) {
+                    XCTAssertNotEqual($0 as? RuntimeActivationError, .retainedSetupPlanRequiresRetainedReader)
+                }
+            }
+        }
+    }
+
+    func testOrdinaryActivationReaderRejectsTruncatedRetainedRowWithStaleDigest() throws {
+        try withRetainedActivationValueFixture { f, _, plan in
+            let bytes = try plan.encoded
+            try injectRetainedActivationRow(f, bytes: Data(bytes.dropLast()), materialID: plan.reference.materialID,
+                digest: MachineUpdateActivationRecord.digest(bytes))
+            let machine = f.fixture.machine
+            XCTAssertThrowsError(try machine.runtimeActivation(accountID: plan.accountID)) {
                 XCTAssertEqual($0 as? PreparationStoreError, .corruptRecord)
+            }
+            XCTAssertThrowsError(try machine.runtimeActivation(accountID: plan.accountID)) {
+                XCTAssertEqual($0 as? PreparationStoreError, .unavailable)
             }
         }
     }

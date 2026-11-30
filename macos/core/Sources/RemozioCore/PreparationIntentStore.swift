@@ -718,16 +718,21 @@ public final class PreparationIntentStore {
         return try statement("SELECT material,digest,registered,record FROM runtime_activation_v1 WHERE account=?") { row in
             try bind(accountID, column: 1, row: row)
             if try step(row) == SQLITE_DONE { return .init(plan: nil, jobsRegistered: false) }
-            let bytes = try blob(row, column: 3, maximum: 262144), plan: RuntimeActivationPlan
-            do { plan = try .decode(bytes) } catch { throw PreparationStoreError.corruptRecord }
-            guard plan.accountID == accountID, plan.reference.services.macID == macID,
-                  try blob(row, column: 0, maximum: 16) == plan.reference.materialID,
-                  try blob(row, column: 1, maximum: 32) == Data(SHA256.hash(data: bytes)),
+            let bytes = try blob(row, column: 3, maximum: 262144)
+            let material = try blob(row, column: 0, maximum: 16)
+            guard material.count == 16, try blob(row, column: 1, maximum: 32) == Data(SHA256.hash(data: bytes)),
                   sqlite3_column_type(row, 2) == SQLITE_INTEGER, [0, 1].contains(sqlite3_column_int64(row, 2)) else {
                 throw PreparationStoreError.corruptRecord
             }
             let registered = sqlite3_column_int64(row, 2) == 1
             guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+            let plan: RuntimeActivationPlan
+            do { plan = try .decode(bytes) }
+            catch RuntimeActivationError.retainedSetupPlanRequiresRetainedReader {
+                throw RuntimeActivationError.retainedSetupPlanRequiresRetainedReader
+            } catch { throw PreparationStoreError.corruptRecord }
+            guard plan.accountID == accountID, plan.reference.services.macID == macID,
+                  material == plan.reference.materialID else { throw PreparationStoreError.corruptRecord }
             return .init(plan: plan, jobsRegistered: registered)
         }
     }
