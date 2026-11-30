@@ -193,11 +193,13 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         }
     }
 
-    func testSetupPhaseObservationIsBoundToThePeerAndFreezesTerminalTiming() throws {
+    func testSetupPhaseObservationSurvivesProcessReplacementAndFreezesTerminalTiming() throws {
         enum SampleFault: Error { case failed }
         let uid = getuid()
         let peer = XPCPeerCredentials(processID: getpid(), userID: uid, auditSessionID: 1)
+        let reopened = XPCPeerCredentials(processID: getpid() + 1, userID: uid, auditSessionID: 1)
         let differentSession = XPCPeerCredentials(processID: getpid(), userID: uid, auditSessionID: 2)
+        let differentUser = XPCPeerCredentials(processID: getpid(), userID: uid + 1, auditSessionID: 1)
         let owner = LocalAccountIdentity(uid: uid, primaryGroupID: getgid(), directoryID: UUID())
         let replacement = LocalAccountIdentity(uid: uid, primaryGroupID: getgid(), directoryID: UUID())
         let clock = Mutex<UInt64>(1_000_000_000)
@@ -206,11 +208,14 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             clock.withLock { $0 += 3_000_000 }
             XCTAssertEqual(reader.read(peer: peer, owner: owner),
                 .init(phase: .prepareAccount, state: .running, elapsedMilliseconds: 3))
+            XCTAssertEqual(reader.read(peer: reopened, owner: owner),
+                .init(phase: .prepareAccount, state: .running, elapsedMilliseconds: 3))
             XCTAssertNil(reader.read(peer: differentSession, owner: owner))
+            XCTAssertNil(reader.read(peer: differentUser, owner: owner))
             XCTAssertNil(reader.read(peer: peer, owner: replacement))
         }
         clock.withLock { $0 += 7_000_000 }
-        XCTAssertEqual(reader.read(peer: peer, owner: owner),
+        XCTAssertEqual(reader.read(peer: reopened, owner: owner),
             .init(phase: .prepareAccount, state: .completed, elapsedMilliseconds: 3))
         XCTAssertThrowsError(try reader.observe(.startServices, peer: peer, owner: owner, outcome: { (_: Void) in .completed }) {
             clock.withLock { $0 += 6_000_000 }

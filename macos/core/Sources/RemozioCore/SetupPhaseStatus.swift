@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RemozioProtocol
 
@@ -22,7 +23,8 @@ enum SetupPhaseStatus {
     final class Reader: @unchecked Sendable {
         private struct Sample {
             let id: UUID
-            let peer: XPCPeerCredentials
+            let userID: uid_t
+            let auditSessionID: au_asid_t
             let owner: LocalAccountIdentity
             let phase: Phase
             let started: UInt64
@@ -41,7 +43,8 @@ enum SetupPhaseStatus {
             let id = UUID()
             let started = lock.withLock {
                 guard !closed, peer.userID == owner.uid, sample == nil || sample?.end != nil else { return false }
-                sample = Sample(id: id, peer: peer, owner: owner, phase: phase, started: now())
+                sample = Sample(id: id, userID: peer.userID, auditSessionID: peer.auditSessionID,
+                    owner: owner, phase: phase, started: now())
                 return true
             }
             var state = State.failed
@@ -59,7 +62,9 @@ enum SetupPhaseStatus {
 
         func read(peer: XPCPeerCredentials, owner: LocalAccountIdentity) -> Observation? {
             lock.withLock {
-                guard let sample, sample.peer == peer, sample.owner == owner else { return nil }
+                // The signed app can reconnect from a new process in the same login session.
+                guard let sample, sample.userID == peer.userID, sample.auditSessionID == peer.auditSessionID,
+                      sample.owner == owner else { return nil }
                 let elapsed = max(sample.started, sample.end?.1 ?? now()) - sample.started
                 return .init(phase: sample.phase, state: sample.end?.0 ?? .running, elapsedMilliseconds: elapsed / 1_000_000)
             }
