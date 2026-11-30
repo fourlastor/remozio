@@ -25,7 +25,8 @@ final class SetupRunAdmission: @unchecked Sendable {
     }
 
     enum Event: Equatable, Sendable {
-        case admitted, revoked(Revocation)
+        case admitted(deadlineSeconds: Int)
+        case revoked(Revocation)
     }
 
     private struct Run {
@@ -48,7 +49,8 @@ final class SetupRunAdmission: @unchecked Sendable {
         logger.notice("setup run finished; outcome \(outcome.rawValue, privacy: .public)")
     }
 
-    private static let lifetime: Duration = .seconds(35 * 60)
+    private static let ordinaryDeadlineSeconds = 600
+    private static let retainedDeadlineSeconds = 35 * 60
     private static let idleWindow: Duration = .seconds(60)
     private let process = getpid()
     private let lock = NSLock()
@@ -60,8 +62,8 @@ final class SetupRunAdmission: @unchecked Sendable {
     init(now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
          report: @escaping @Sendable (Event) -> Void = { event in
              switch event {
-             case .admitted:
-                 SetupRunAdmission.logger.notice("setup run admitted; deadline 2100 seconds")
+             case .admitted(let deadlineSeconds):
+                 SetupRunAdmission.logger.notice("setup run admitted; deadline \(deadlineSeconds, privacy: .public) seconds")
              case .revoked(let reason):
                  SetupRunAdmission.logger.notice("setup run revoked; cause \(reason.rawValue, privacy: .public)")
              }
@@ -79,9 +81,10 @@ final class SetupRunAdmission: @unchecked Sendable {
         try lock.withLock {
             guard !closed, active == nil else { throw AdministrativeSetupError.unavailable }
             let started = now()
-            active = Run(binding: binding, deadline: started + Self.lifetime, release: release,
+            let deadlineSeconds = binding.target == binding.owner ? Self.ordinaryDeadlineSeconds : Self.retainedDeadlineSeconds
+            active = Run(binding: binding, deadline: started + .seconds(deadlineSeconds), release: release,
                 idleDeadline: started + Self.idleWindow)
-            report(.admitted)
+            report(.admitted(deadlineSeconds: deadlineSeconds))
         }
     }
 
