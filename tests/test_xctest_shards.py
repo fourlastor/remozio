@@ -1,8 +1,13 @@
 """XCTest shards must cover every selected test exactly once and report skips and failures."""
 import importlib.util
+import contextlib
+import hashlib
+import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('xctest_shards', ROOT / 'scripts/run-xctest-shards.py')
@@ -174,6 +179,99 @@ class XCTestShardTests(unittest.TestCase):
             self.assertTrue(table)
             self.assertTrue(all(isinstance(value, (int, float)) and value >= 0 for value in table.values()))
 
+
+class PinnedBundleTests(unittest.TestCase):
+    """--pinned-bundle runs a bundle an earlier step built and rejects a bundle that changes during the run."""
+
+    def run_pinned(self, change_during_run=False, expected=None, extra=(), stale_record=False):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        if stale_record:
+            (work / 'logs').mkdir()
+            (work / 'logs/pinned-bundle.json').write_text(json.dumps({'passed': True}))
+        bin_path = work / 'debug'
+        bundle = bin_path / 'RemozioCorePackageTests.xctest'
+        (bundle / 'Contents/MacOS').mkdir(parents=True)
+        binary = bundle / 'Contents/MacOS/RemozioCorePackageTests'
+        binary.write_bytes(b'linked once')
+        calls = []
+
+        def swift(package, flags, *arguments):
+            calls.append(arguments)
+            if arguments[:2] == ('test', 'list'):
+                return LISTING
+            if '--show-bin-path' in arguments:
+                return f'{bin_path}\n'
+            raise AssertionError(f'unexpected swift {arguments}')
+
+        class Process:
+            def __init__(self, command, stdout, stderr):
+                names = command[command.index('-XCTest') + 1].split(',')
+                for test in SHARDS.listed_tests(LISTING):
+                    if test in names or test.split('/', 1)[0] in names:
+                        stdout.write(outcome(test, 'passed'))
+                stdout.flush()
+                if change_during_run:
+                    binary.write_bytes(b'linked again')
+
+            def wait(self):
+                return 0
+
+        arguments = ['--package-path', str(work), '--shards', '2', '--concurrent', '--forbid-skips',
+                     '--log-dir', str(work / 'logs'), '--pinned-bundle', str(bundle), *extra]
+        if expected is not None:
+            arguments += ['--expected-sha256', expected]
+        output = io.StringIO()
+        with mock.patch.object(SHARDS, 'swift', swift), mock.patch.object(SHARDS.subprocess, 'Popen', Process), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                status = SHARDS.main(arguments)
+            except SystemExit as error:
+                status = error
+        record = work / 'logs/pinned-bundle.json'
+        return status, calls, output.getvalue(), json.loads(record.read_text()) if record.exists() else None, bundle
+
+    def test_a_pinned_bundle_runs_without_a_build_and_records_both_hashes(self):
+        status, calls, output, record, bundle = self.run_pinned()
+        self.assertEqual(status, 0)
+        self.assertNotIn(('build', '--build-tests'), calls)
+        self.assertIn(('test', 'list', '--skip-build'), calls)
+        self.assertEqual(record['sha256_before_first_shard'], SHARDS.bundle_digest(bundle))
+        self.assertEqual(record['sha256_after_last_shard'], record['sha256_before_first_shard'])
+        self.assertTrue(record['passed'])
+        self.assertEqual(sum(shard['tests'] for shard in record['shards']), 5)
+        self.assertIn('--pinned-bundle', record['command'])
+        self.assertIn(f'sha256 {record["sha256_before_first_shard"]}', output)
+
+    def test_a_bundle_that_changes_during_the_run_fails_after_every_shard_passed(self):
+        status, calls, output, record, _ = self.run_pinned(change_during_run=True)
+        self.assertEqual(status, 1)
+        self.assertNotIn(('build', '--build-tests'), calls)
+        self.assertNotEqual(record['sha256_after_last_shard'], record['sha256_before_first_shard'])
+        self.assertFalse(record['passed'])
+        self.assertEqual([shard['problems'] for shard in record['shards']], [[], []])
+        self.assertIn('the pinned test bundle changed during the run', output)
+
+    def test_a_bundle_without_the_expected_hash_starts_no_shard(self):
+        status, _, _, record, _ = self.run_pinned(expected='0' * 64)
+        self.assertIsInstance(status, SystemExit)
+        self.assertIn('expected ' + '0' * 64, str(status))
+        self.assertIsNone(record)
+
+    def test_a_run_that_stops_before_its_shards_removes_an_earlier_record(self):
+        status, _, _, record, _ = self.run_pinned(expected='0' * 64, stale_record=True)
+        self.assertIsInstance(status, SystemExit)
+        self.assertIsNone(record)
+
+    def test_the_bundle_digest_is_the_hash_of_the_test_binary(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = work / 'Tests.xctest/Contents/MacOS/Tests'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'xy')
+        self.assertEqual(SHARDS.bundle_digest(work / 'Tests.xctest'), hashlib.sha256(b'xy').hexdigest())
+        self.assertEqual(SHARDS.bundle_digest(binary), hashlib.sha256(b'xy').hexdigest())
+        (binary.parent / 'Other').write_bytes(b'')
+        with self.assertRaises(SystemExit):
+            SHARDS.bundle_digest(work / 'Tests.xctest')
 
 if __name__ == '__main__':
     unittest.main()
