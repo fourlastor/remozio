@@ -57,6 +57,7 @@ def declarations(role):
     if role in (1, 8):
         values.append(format_declaration('setup.retained-status', [3]))
         values.append(format_declaration('setup.phase-status', [1]))
+        values.append(format_declaration('setup.run-admission', [1]))
         for name in ('setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result'):
             values.append(format_declaration(name, [1]))
     if role in (2, 8):

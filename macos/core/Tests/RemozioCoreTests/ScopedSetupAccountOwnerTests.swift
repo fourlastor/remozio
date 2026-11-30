@@ -73,6 +73,70 @@ final class ScopedSetupAccountOwnerTests: XCTestCase {
         guard getuid() != 0, geteuid() != 0 else { throw XCTSkip("Same-owner protected storage") }
         let f = try Fixture(); defer { f.close() }; try body(f)
     }
+    private func runBinding(_ owner: SetupAccountOwner) throws -> SetupRunAdmission.Binding {
+        let peer = XPCPeerCredentials(processID: getpid(), userID: getuid(), auditSessionID: 1)
+        let request = try SetupRunWire.Request(targetUID: peer.userID,
+            enrollment: .init(allowedTargetUIDs: [], independentPolicyDisclosureAccepted: true), fileCustodyAccepted: true)
+        return try owner.setupRunBinding(request, peer: peer, incarnation: UUID(), retainedTarget: nil)
+    }
+
+    private func assertNextRunCanAdmit(_ owner: SetupAccountOwner, installer: ReleaseActivityBarrier) throws {
+        try owner.verifyCurrent()
+        let idle = try installer.acquireExclusive()
+        idle.close()
+        let next = try runBinding(owner)
+        try owner.admitSetupRunOwned(next, consoleUser: { next.owner.uid }, authorize: {})
+        XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+        owner.revokeSetupRun(incarnation: next.incarnation, reason: .cancelled)
+        let released = try installer.acquireExclusive()
+        released.close()
+        try owner.verifyCurrent()
+    }
+
+    func testRunAdmissionReleasesBothHoldsWhenAuthorizationThrows() throws {
+        try fixture { f in
+            let activity = try ReleaseActivityFixture(), installer = try activity.open(), owner = try f.owner(activity: activity.open())
+            defer { try? owner.close() }
+            let binding = try runBinding(owner)
+            XCTAssertThrowsError(try owner.admitSetupRunOwned(binding, consoleUser: { binding.owner.uid }) {
+                XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+                throw Interrupted()
+            }) { XCTAssertTrue($0 is Interrupted) }
+            try assertNextRunCanAdmit(owner, installer: installer)
+        }
+    }
+
+    func testRunAdmissionReleasesBothHoldsWhenAnotherUserOwnsTheConsole() throws {
+        try fixture { f in
+            let activity = try ReleaseActivityFixture(), installer = try activity.open(), owner = try f.owner(activity: activity.open())
+            defer { try? owner.close() }
+            let binding = try runBinding(owner)
+            XCTAssertThrowsError(try owner.admitSetupRunOwned(binding, consoleUser: { binding.owner.uid + 1 }) {
+                XCTFail("Imported authorization after a console mismatch")
+            }) { XCTAssertEqual($0 as? AdministrativeSetupError, .wrongAccount) }
+            try assertNextRunCanAdmit(owner, installer: installer)
+        }
+    }
+
+    func testRunAdmissionReleasesBothHoldsWhenTheSlotRejectsTheTransfer() throws {
+        try fixture { f in
+            let activity = try ReleaseActivityFixture(), installer = try activity.open(), owner = try f.owner(activity: activity.open())
+            defer { try? owner.close() }
+            let current = try runBinding(owner), next = try runBinding(owner)
+            try owner.withOwnedSetupRunSlot(current) {
+                var authorized = false
+                XCTAssertThrowsError(try owner.admitSetupRunOwned(next, consoleUser: { next.owner.uid }) {
+                    authorized = true
+                }) { XCTAssertEqual($0 as? AdministrativeSetupError, .unavailable) }
+                XCTAssertTrue(authorized)
+                try owner.verifyCurrent()
+                let released = try installer.acquireExclusive()
+                released.close()
+            }
+            try assertNextRunCanAdmit(owner, installer: installer)
+        }
+    }
+
     func testActivityCoversSetupHandshakeAndProgressRepliesWithoutHoldingTheWriter() throws {
         try fixture { f in
             let activity = try ReleaseActivityFixture(), installer = try activity.open(), owner = try f.owner(activity: activity.open())

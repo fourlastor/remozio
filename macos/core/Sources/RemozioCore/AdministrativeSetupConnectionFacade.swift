@@ -225,6 +225,31 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         forward(value)
     }
 
+    func setupRunHello(reply: @escaping @Sendable (UInt64) -> Void) {
+        hello({ endpoint in
+            guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(0); return }
+            target.setupRunHello(reply: reply)
+        }, refuse: { reply(0) })
+    }
+    func offerSetupRun(_ request: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        normal({ endpoint in
+            guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(false); return }
+            target.offerSetupRun(request, reply: reply)
+        }, refuse: { reply(false) })
+    }
+    func admitSetupRun(_ authorization: Data, reply: @escaping @Sendable (Bool) -> Void) {
+        normal({ endpoint in
+            guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(false); return }
+            target.admitSetupRun(authorization, reply: reply)
+        }, refuse: { reply(false) })
+    }
+    func cancelSetupRun(reply: @escaping @Sendable (Bool) -> Void) {
+        normal({ endpoint in
+            guard let target = endpoint as? any SetupRunAdmissionXPCProtocol else { reply(false); return }
+            target.cancelSetupRun(reply: reply)
+        }, refuse: { reply(false) })
+    }
+
     func retainedActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ endpoint in
             guard let activation = endpoint as? any RetainedActivationSetupXPCProtocol else { reply(0); return }

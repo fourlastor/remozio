@@ -71,6 +71,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let setupReplyWork = SetupOwnerAsyncWork()
     private let retainedStatus = SetupRetainedInvocationStatus.Reader()
     private let phaseStatus = SetupPhaseStatus.Reader()
+    private let setupRunAdmission = SetupRunAdmission()
     private var retainedApplicabilityRelease: SignedReleaseEvidence?
     private var retainedQuiescenceTask: Task<Void, Never>?
     private var retainedQuiescenceRefresh = false
@@ -206,6 +207,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             setupReplyWork.closeAdmission()
             return retainedQuiescenceTask
         }
+        setupRunAdmission.close()
         task?.cancel()
     }
 
@@ -1334,6 +1336,136 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
     func verifyCurrent() throws {
         try withMachine { _ = try currentInventory($0) }
+    }
+
+    func setupRunBinding(_ request: SetupRunWire.Request, peer: XPCPeerCredentials, incarnation: UUID,
+                         retainedTarget: LocalAccountIdentity?) throws -> SetupRunAdmission.Binding {
+        try withMachine { machine in
+            let inventory = try currentInventory(machine)
+            let owner = try lookupAccount(peer.userID)
+            let target = try lookupAccount(request.targetUID)
+            guard owner.uid == peer.userID, target.uid == request.targetUID,
+                  target == owner || target == retainedTarget else { throw AdministrativeSetupError.wrongAccount }
+            let enrollment = try machine.accountPreparation(ownerUID: target.uid)
+            if let enrollment {
+                try LocalAccountDirectory.validateOwnership(target, uid: enrollment.ownerUID, directoryID: enrollment.directoryID)
+                guard try enrollment.commandPolicy.allowedTargetUIDs == request.enrollment.allowedTargetUIDs else {
+                    throw AccountPreparationError.conflict
+                }
+            }
+            let targets = try request.enrollment.allowedTargetUIDs.sorted().filter { $0 != 0 }.map(lookupAccount)
+            return .init(peer: peer, incarnation: incarnation, installationID: inventory.installationID,
+                releaseDigest: inventory.releaseDigest, inventoryRevision: inventory.revision,
+                enrollmentRevision: enrollment?.revision, owner: owner,
+                target: target, commandTargets: targets, request: request.enrollment,
+                fileCustodyAccepted: request.fileCustodyAccepted)
+        }
+    }
+
+    private typealias SetupConsoleUser = @Sendable () -> uid_t?
+
+    func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try admitSetupRun(binding, observeConsole: { changed in
+            let console = try SetupRunConsole(changed: changed)
+            return { console.userID }
+        }, authorize: authorize)
+    }
+
+    func admitSetupRunOwned(_ binding: SetupRunAdmission.Binding, consoleUser: @escaping @Sendable () -> uid_t?,
+                            authorize: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try admitSetupRun(binding, observeConsole: { _ in consoleUser }, authorize: authorize)
+    }
+
+    /// Occupies only the run slot so an ordinary-owner test can exercise refusal after acquiring the outer holds.
+    func withOwnedSetupRunSlot(_ binding: SetupRunAdmission.Binding, _ body: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try setupRunAdmission.admit(binding, release: {})
+        defer { setupRunAdmission.revoke(incarnation: binding.incarnation, reason: .cancelled) }
+        try body()
+    }
+
+    private func admitSetupRun(_ binding: SetupRunAdmission.Binding,
+        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser, authorize: () throws -> Void) throws {
+        try lock.withLock {
+            guard getpid() == processID, !closed, !closing, binding.installationID == installationID,
+                  binding.releaseDigest == expectedReleaseDigest else { throw AdministrativeSetupError.unavailable }
+            let token = try admitSetupMutation()
+            var admitted = false
+            defer { if !admitted { token.close() } }
+            let activity = try releaseActivity?.acquireShared()
+            defer { if !admitted { activity?.close() } }
+            let incarnation = binding.incarnation
+            let consoleUser = try observeConsole { [weak self] in
+                self?.revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
+            }
+            guard consoleUser() == binding.owner.uid else { throw AdministrativeSetupError.wrongAccount }
+            let host = RunHostCheck(verify: makeRuntimeHostCheck?())
+            try verifySetupRunInstallation(binding, admission: token, host: host.verify, kind: .boundary)
+            try authorize()
+            try activity?.validate()
+            try setupRunAdmission.admit(binding) {
+                withExtendedLifetime(consoleUser) {
+                    activity?.close()
+                    token.close()
+                }
+            }
+            admitted = true
+            guard consoleUser() == binding.owner.uid else {
+                revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
+                throw AdministrativeSetupError.wrongAccount
+            }
+            monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host)
+        }
+    }
+
+    func retireSetupRuns() { setupRunAdmission.close() }
+
+    func revokeSetupRun(incarnation: UUID, reason: SetupRunAdmission.Revocation) {
+        setupRunAdmission.revoke(incarnation: incarnation, reason: reason)
+    }
+
+    private func verifySetupRunInstallation(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
+        host: RuntimeHostCheck?, kind: RuntimePublicationController.HostCheck.Kind) throws {
+        try withMachine(admission: admission) { machine in
+            let current = try currentInventory(machine, runtimeHostCheck: host.map { verify in { try verify($0, kind) } })
+            guard current.installationID == binding.installationID, current.releaseDigest == binding.releaseDigest,
+                  current.revision == binding.inventoryRevision,
+                  try machine.accountPreparation(ownerUID: binding.target.uid)?.revision == binding.enrollmentRevision,
+                  try lookupAccount(binding.owner.uid) == binding.owner,
+                  try lookupAccount(binding.target.uid) == binding.target,
+                  try binding.commandTargets.allSatisfy({ try lookupAccount($0.uid) == $0 }) else {
+                throw AdministrativeSetupError.changedInstallation
+            }
+        }
+    }
+
+    // The owner lock serializes the pinned host check, including calls from the monitor.
+    private struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
+
+    private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
+                                 consoleUser: @escaping SetupConsoleUser, host: RunHostCheck) {
+        let incarnation = binding.incarnation
+        let timer = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                self.setupRunAdmission.checkExpiry(incarnation: incarnation)
+            }
+        }
+        let validate = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self else { return }
+                self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
+                    verifyPolicy: SetupAdministratorNative.validatePolicy) {
+                    try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current)
+                }
+            }
+        }
+        setupRunAdmission.addObserver(timer, incarnation: incarnation)
+        setupRunAdmission.addObserver(validate, incarnation: incarnation)
     }
     func progress(accountID: Data, callerUID: uid_t) throws -> AuthorityInitializationIntent? {
         try withMachine { machine in

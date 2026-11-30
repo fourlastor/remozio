@@ -101,7 +101,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
             select: { [weak registry] in registry?.select($0, id: id) ?? false },
             openNormal: { [registry] close in
                 try AdministrativeSetupXPCEndpoint.openNormal(invocation: invocation, owner: routing.normalOwner(),
-                    onHandshake: { [weak registry] in registry?.handshake(id) }, close: close)
+                    setupRunRelease: nativeRecoveryContext?.setupRunRelease, onHandshake: { [weak registry] in registry?.handshake(id) }, close: close)
             },
             status: { routing.status($0) },
             statusV3: statusApplicabilityReader(available: nativeRecoveryContext?.supportsStatusApplicability == true, routing: routing),
