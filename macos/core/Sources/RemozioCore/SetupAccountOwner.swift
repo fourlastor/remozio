@@ -1362,32 +1362,61 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
 
+    private typealias SetupConsoleUser = @Sendable () -> uid_t?
+
     func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try admitSetupRun(binding, observeConsole: { changed in
+            let console = try SetupRunConsole(changed: changed)
+            return { console.userID }
+        }, authorize: authorize)
+    }
+
+    func admitSetupRunOwned(_ binding: SetupRunAdmission.Binding, consoleUser: @escaping @Sendable () -> uid_t?,
+                            authorize: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try admitSetupRun(binding, observeConsole: { _ in consoleUser }, authorize: authorize)
+    }
+
+    /// Occupies only the run slot so an ordinary-owner test can exercise refusal after acquiring the outer holds.
+    func withOwnedSetupRunSlot(_ binding: SetupRunAdmission.Binding, _ body: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try setupRunAdmission.admit(binding, release: {})
+        defer { setupRunAdmission.revoke(incarnation: binding.incarnation, reason: .cancelled) }
+        try body()
+    }
+
+    private func admitSetupRun(_ binding: SetupRunAdmission.Binding,
+        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser, authorize: () throws -> Void) throws {
         try lock.withLock {
             guard getpid() == processID, !closed, !closing, binding.installationID == installationID,
                   binding.releaseDigest == expectedReleaseDigest else { throw AdministrativeSetupError.unavailable }
             let token = try admitSetupMutation()
+            var admitted = false
+            defer { if !admitted { token.close() } }
             let activity = try releaseActivity?.acquireShared()
+            defer { if !admitted { activity?.close() } }
             let incarnation = binding.incarnation
-            let console = try SetupRunConsole { [weak self] in
+            let consoleUser = try observeConsole { [weak self] in
                 self?.revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
             }
-            guard console.userID == binding.owner.uid else { throw AdministrativeSetupError.wrongAccount }
+            guard consoleUser() == binding.owner.uid else { throw AdministrativeSetupError.wrongAccount }
             let host = RunHostCheck(verify: makeRuntimeHostCheck?())
             try verifySetupRunInstallation(binding, admission: token, host: host.verify, kind: .boundary)
             try authorize()
             try activity?.validate()
             try setupRunAdmission.admit(binding) {
-                withExtendedLifetime(console) {
+                withExtendedLifetime(consoleUser) {
                     activity?.close()
                     token.close()
                 }
             }
-            guard console.userID == binding.owner.uid else {
+            admitted = true
+            guard consoleUser() == binding.owner.uid else {
                 revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
                 throw AdministrativeSetupError.wrongAccount
             }
-            monitorSetupRun(binding, admission: token, console: console, host: host)
+            monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host)
         }
     }
 
@@ -1416,7 +1445,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
 
     private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
-                                 console: SetupRunConsole, host: RunHostCheck) {
+                                 consoleUser: @escaping SetupConsoleUser, host: RunHostCheck) {
         let incarnation = binding.incarnation
         let timer = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
@@ -1429,7 +1458,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 guard let self else { return }
-                self.setupRunAdmission.checkEnvironment(binding, consoleUID: console.userID,
+                self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
                     verifyPolicy: SetupAdministratorNative.validatePolicy) {
                     try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current)
                 }
