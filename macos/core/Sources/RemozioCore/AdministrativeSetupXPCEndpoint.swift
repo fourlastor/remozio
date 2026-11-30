@@ -73,6 +73,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let onHandshake: @Sendable () -> Void
     private let auditUpgradeOperations: SetupAuditUpgradeEndpointOperations?
     private let retainedActivation: SetupRetainedActivationEndpointOperations?
+    private let setupPhasePeer: () -> XPCPeerCredentials?
     private var retainedActivationReady = false
     private var retainedActivationOffer: (SetupRetainedActivationContract.Progress, SetupRetainedActivationDispatcher.Frame)?
     private var retainedRepairObservation: (SetupRetainedActivationDispatcher.Frame, SetupRetainedActivationContract.State)?
@@ -129,14 +130,17 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         return .init(owner: owner, verify: { try invocation.verifyInvocation().userID },
             authorize: { try SetupAdministratorAuthorization.validate(externalForm: $0, invocation: invocation) },
             invalidate: close, onHandshake: onHandshake, auditUpgradeOperations: try .native(owner: owner, invocation: invocation),
-            retainedActivation: .native(owner: owner, connection: invocation))
+            retainedActivation: .native(owner: owner, connection: invocation),
+            setupPhasePeer: { try? invocation.verifyInvocation() })
     }
     // Fixtures prove sequencing and scoped storage only. Product callers cannot inject authorization or invocation checks.
     init(owner: SetupAccountOwner, verify: @escaping () throws -> uid_t,
          authorize: @escaping (Data) throws -> Void, invalidate: @escaping () -> Void,
          onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil,
-         retainedActivation: SetupRetainedActivationEndpointOperations? = nil) {
+         retainedActivation: SetupRetainedActivationEndpointOperations? = nil,
+         setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }) {
         self.retainedActivation = retainedActivation
+        self.setupPhasePeer = setupPhasePeer
         self.auditUpgradeOperations = auditUpgradeOperations
         self.owner = owner; self.verify = verify; self.authorize = authorize; self.invalidate = invalidate; self.onHandshake = onHandshake
     }
@@ -726,7 +730,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupServiceAccountProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.resumeServiceAccounts(callerUID: uid, expected: progress).bytes
+                let result = try owner.observeSetupPhase(.prepareServiceAccounts, peer: setupPhasePeer(),
+                    outcome: { $0.complete ? .completed : .incomplete }) {
+                    try owner.resumeServiceAccounts(callerUID: uid, expected: progress)
+                }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -761,7 +769,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupActivationProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.resumeActivation(callerUID: uid, expected: progress).bytes
+                let result = try owner.observeSetupPhase(.startServices, peer: setupPhasePeer(),
+                    outcome: { $0.jobsRegistered ? .completed : .incomplete }) {
+                    try owner.resumeActivation(callerUID: uid, expected: progress)
+                }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -796,7 +808,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupRuntimeProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.resumeRuntime(callerUID: uid, expected: progress, fileCustodyAccepted: fileCustodyAccepted).bytes
+                let result = try owner.observeSetupPhase(.prepareRuntimeFiles, peer: setupPhasePeer(),
+                    outcome: { $0.configurationPublished ? .completed : .incomplete }) {
+                    try owner.resumeRuntime(callerUID: uid, expected: progress, fileCustodyAccepted: fileCustodyAccepted)
+                }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -843,8 +859,12 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                     throw AdministrativeSetupError.invalidConfiguration
                 }
                 try authorize(authorization)
-                return try SetupAccountEnrollmentProgress(owner.resumeEnrollment(callerUID: uid, setupID: setupID,
-                    expectedRevision: expectedRevision)).bytes
+                let result = try owner.observeSetupPhase(.prepareAccount, peer: setupPhasePeer(),
+                    outcome: { $0.storagePrepared ? .completed : .incomplete }) {
+                    try SetupAccountEnrollmentProgress(owner.resumeEnrollment(callerUID: uid, setupID: setupID,
+                        expectedRevision: expectedRevision))
+                }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }

@@ -27,7 +27,7 @@ struct SetupRetainedActivationEndpointOperations {
             do { try invocation.bindActivation(frame, owner: owner, invocation: connection, candidate: candidate) }
             catch { try? invocation.close(); throw error }
             let incarnation = connection.incarnation
-            return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: {
+            let run: @Sendable () -> Wire.Result? = {
                 defer { try? invocation.close() }
                 var observed = frame
                 func response(_ state: Wire.State, _ refusal: Wire.Refusal?, _ rights: SetupRetainedInvocation.RightsState) -> Wire.Result? {
@@ -65,6 +65,11 @@ struct SetupRetainedActivationEndpointOperations {
                 } catch {
                     return response(.recoveryRequired, .unavailable, invocation.activationRightsState())
                 }
+            }
+            return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: {
+                if request.action == .repairOrdinary { return run() }
+                return owner.observeSetupPhase(.startServices, peer: frame.binding.peer,
+                    outcome: { $0?.progress.state == .completed ? .completed : .failed }, run)
             })
         })
     }

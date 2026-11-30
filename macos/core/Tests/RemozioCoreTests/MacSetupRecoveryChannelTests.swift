@@ -13,6 +13,7 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
             var pid: pid_t = 20
             var version = Wire.ipcVersion
             var statusVersion: UInt64?
+            var phaseObservation: SetupPhaseStatus.Observation?
             var startCode: Wire.Code = .requestRecorded
             var progressCode: Wire.Code = .pending
             var wrongID = false
@@ -41,6 +42,9 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
                     switch call {
                     case .status(let bytes):
                         state.calls.append("status")
+                        if let request = try? SetupPhaseStatusWire.Request.decode(bytes) {
+                            return .progress(try SetupPhaseStatusWire.reply(request, state.phaseObservation))
+                        }
                         if let request = try? SetupRetainedStatusV3Wire.Request.decode(bytes) {
                             state.statusVersion = SetupRetainedStatusV3Wire.version
                             return .progress(try SetupRetainedStatusV3Wire.reply(request,
@@ -95,6 +99,25 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
 
     private func fails(_ body: () async throws -> Void) async {
         do { try await body(); XCTFail("Expected refusal") } catch {}
+    }
+
+    func testSetupPhaseStatusUsesOneAuthenticatedStatusRead() async throws {
+        let driver = Fixture()
+        let expected = SetupPhaseStatus.Observation(phase: .startServices, state: .running, elapsedMilliseconds: 17)
+        driver.state.withLock { $0.phaseObservation = expected }
+
+        let unsupported = MacSetupRecoveryChannel(lane: .status, driver: driver)
+        await fails { _ = try await unsupported.readSetupPhaseStatus() }
+        let wrongLane = MacSetupRecoveryChannel(lane: .recovery, driver: driver, supportsPhaseStatus: true)
+        await fails { _ = try await wrongLane.readSetupPhaseStatus() }
+        XCTAssertTrue(driver.state.withLock { $0.calls }.isEmpty)
+
+        let status = MacSetupRecoveryChannel(lane: .status, driver: driver, supportsPhaseStatus: true)
+        let value = try await status.readSetupPhaseStatus()
+        XCTAssertEqual(value, expected)
+        await fails { _ = try await status.readSetupPhaseStatus() }
+        XCTAssertEqual(driver.state.withLock { $0.calls }, ["status"])
+        XCTAssertEqual(driver.state.withLock { $0.closeCount }, 1)
     }
 
     func testStatusIsFirstCallOnSeparateConnection() async throws {
