@@ -31,6 +31,22 @@ struct OrdinarySetupSheet<Legacy: View>: View {
         return try? .init(allowedTargetUIDs: selected, independentPolicyDisclosureAccepted: policyAccepted)
     }
 
+    private var startBlockedReason: LocalizedStringKey? {
+        switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
+                                                requestIsValid: request != nil) {
+        case .commandPolicyAndFileCustody:
+            return "Accept the command policy and allow private-file storage for the transport TLS key to start setup."
+        case .commandPolicy:
+            return "Accept the command policy to continue."
+        case .fileCustody:
+            return "Allow private-file storage for the transport TLS key to continue."
+        case .validTargetUIDs:
+            return "Enter valid target UIDs to continue."
+        case nil:
+            return nil
+        }
+    }
+
     var body: some View {
         Group {
             switch controls.mode {
@@ -40,7 +56,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
                     notice: controls.notice, working: controls.working, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
-                    canCancel: controls.canCancel, canClose: controls.canClose, targets: $targets, policyAccepted: $policyAccepted,
+                    startBlockedReason: startBlockedReason, canCancel: controls.canCancel, canClose: controls.canClose,
+                    targets: $targets, policyAccepted: $policyAccepted,
                     custodyAccepted: $custodyAccepted, onRefresh: { run { await controls.refresh() } },
                     onStart: {
                         if let request { run { await controls.start(request, custodyAccepted: custodyAccepted) } }
@@ -84,6 +101,7 @@ struct OrdinarySetupContent: View {
     let completed: Bool
     let continuing: Bool
     let canStart: Bool
+    let startBlockedReason: LocalizedStringKey?
     let canCancel: Bool
     let canClose: Bool
     @Binding var targets: String
@@ -128,17 +146,24 @@ struct OrdinarySetupContent: View {
             }
             .frame(maxHeight: 620)
             Divider()
-            HStack(spacing: 10) {
-                Button("Refresh", action: onRefresh).disabled(working)
-                Spacer()
-                if canClose && !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
-                if canCancel {
-                    Button("Cancel setup", action: onCancel)
-                } else if !completed && !working {
-                    Button(continuing ? "Continue…" : "Start setup…", action: onStart)
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
-                } else if completed && canClose {
-                    Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            VStack(alignment: .trailing, spacing: 8) {
+                if let startBlockedReason {
+                    Text(startBlockedReason)
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                HStack(spacing: 10) {
+                    Button("Refresh", action: onRefresh).disabled(working)
+                    Spacer()
+                    if canClose && !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
+                    if canCancel {
+                        Button("Cancel setup", action: onCancel)
+                    } else if !completed && !working {
+                        Button(continuing ? "Continue…" : "Start setup…", action: onStart)
+                            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
+                    } else if completed && canClose {
+                        Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    }
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
