@@ -7783,6 +7783,114 @@ final class MachineUpdateReplacementTests: XCTestCase {
     func testRepeatedRetainedActivationRejectsOrdinaryProcessDrift() throws { try checkRepeatedRetainedActivation(.changedProcess) }
     func testRepeatedRetainedActivationRejectsSelectedFileDrift() throws { try checkRepeatedRetainedActivation(.changedFiles) }
 
+    static func withOrdinaryRetainedDispatcherFixture(
+        _ body: (SetupAccountOwner, SetupRetainedActivationDispatcher.Frame) throws -> Void) throws {
+        let suite = MachineUpdateReplacementTests(selector: NSSelectorFromString(
+            "testRetainedDispatcherRestoresV6PromotionFromEachDurableMarker"))
+        try suite.withPromotionStartupFixture { fixture in
+            try fixture.store(fixture.published)
+            let frame = try suite.dispatcherFrame(fixture.source, incarnation: UUID())
+            XCTAssertEqual(frame.phase, .ordinary)
+            let owner = try SetupAccountOwner(machine: fixture.source.fixture.machine,
+                expectedReleaseDigest: InstallationInventory.digest(fixture.candidate), resume: { _, value in value })
+            defer { try? owner.close() }
+            try body(owner, frame)
+        }
+    }
+
+    private enum RepairFixture { case silent, missing, recovered, timedOut, healthy, replaced }
+
+    private func checkExplicitOrdinaryRepair(_ fixture: RepairFixture) throws {
+        try withPromotionStartupFixture { f in
+            typealias Registration = MachineUpdateRetainedSetupJobRegistration
+            try f.store(f.published)
+            let machine = f.source.fixture.machine, owner = f.source.owner, candidate = f.candidate
+            func read() throws -> PromotionStartupFixture.Snapshot {
+                try machine.retainedSetupPromotionSnapshot(owner: owner, candidate: candidate)
+            }
+            let published = try read()
+            let boot = UUID()
+            func identity(_ pid: UInt32) throws -> RetainedSetupProcessIdentity {
+                try XCTUnwrap(.init(auditedPeer: audit_token_t(val: (0, 0, 0, 0, 0, pid, 0, 1)), bootSessionID: boot))
+            }
+            let authority = try identity(201), transport = try identity(202), replacement = try identity(203)
+            let target: AuthorityCodeRole = fixture == .missing ? .authority : .transport
+            var processes: [AuthorityCodeRole: RetainedSetupProcessIdentity] = [.authority: authority, .transport: transport]
+            if fixture == .missing { processes[.authority] = nil }
+            var responding = fixture == .healthy
+            var effects = 0
+            var checked: [AuthorityCodeRole] = [], restarted: [AuthorityCodeRole] = [], awaited: [AuthorityCodeRole] = []
+            var now = ContinuousClock.now
+            func rejectEffect<Value>() throws -> Value {
+                effects += 1
+                throw ReplacementFixtureError.injected
+            }
+            let operations = Registration.Operations(verify: {}, read: {
+                try machine.retainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+            }, readPlist: { $0.bytes }, register: { _, _ in try rejectEffect() }, inspect: { _ in .matching },
+                authenticateHealth: { _ in try rejectEffect() }, mark: { _ in try rejectEffect() },
+                captureProcess: { processes[$0.requirement.role] }, kickstart: { _, _, _ in try rejectEffect() },
+                ordinary: { peer, prior, window in
+                    try window.check()
+                    awaited.append(peer.requirement.role)
+                    XCTAssertEqual(prior, fixture == .missing ? nil : transport)
+                    XCTAssertEqual(window.now().duration(to: window.deadline), .seconds(30))
+                    if fixture == .timedOut {
+                        now = window.deadline
+                        throw MachineUpdateConsumerHealthChannelError.timedOut
+                    }
+                    return try XCTUnwrap(processes[peer.requirement.role])
+                }, now: { now }, observeOrdinary: { _, _, _ in try rejectEffect() })
+            let observation = Registration.PublishedObservation(expected: published, read: read, verifySelected: { _, window in
+                try window.check()
+            }, hello: { peer, process, window in
+                try window.check()
+                XCTAssertEqual(process, processes[peer.requirement.role])
+                if peer.requirement.role == target && !responding { throw MachineUpdateConsumerHealthChannelError.timedOut }
+            }, repair: { peer, window, current, shouldRestart in
+                try current()
+                checked.append(peer.requirement.role)
+                if fixture == .recovered { responding = true }
+                if fixture == .replaced { processes[target] = replacement }
+                guard try shouldRestart() else { return false }
+                try window.check()
+                restarted.append(peer.requirement.role)
+                processes[peer.requirement.role] = replacement
+                return true
+            })
+            func run() throws -> Registration.Snapshot {
+                try Registration.runOwned(expected: published.completion.activation, candidate: candidate, operations: operations,
+                    settleCompletion: { _, _, _ in try rejectEffect() }, settlePromotion: { _, _, _ in try rejectEffect() },
+                    published: observation)
+            }
+            switch fixture {
+            case .timedOut:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? Registration.OrdinaryUnavailable, .notResponding) }
+            case .replaced:
+                XCTAssertThrowsError(try run()) { XCTAssertEqual($0 as? RuntimeActivationError, .changedScope) }
+            case .silent, .missing, .recovered, .healthy:
+                try run().requireSame(as: published.completion.activation)
+            }
+            XCTAssertEqual(checked, fixture == .healthy ? [] : [target])
+            let expectedRestarts: [AuthorityCodeRole]
+            switch fixture {
+            case .silent, .missing, .timedOut: expectedRestarts = [target]
+            case .healthy, .recovered, .replaced: expectedRestarts = []
+            }
+            XCTAssertEqual(restarted, expectedRestarts)
+            XCTAssertEqual(awaited, expectedRestarts)
+            XCTAssertEqual(effects, 0)
+            try read().requireSame(as: published)
+        }
+    }
+
+    func testExplicitRetainedRepairRestartsOnlySilentTransport() throws { try checkExplicitOrdinaryRepair(.silent) }
+    func testExplicitRetainedRepairStartsOnlyMissingAuthority() throws { try checkExplicitOrdinaryRepair(.missing) }
+    func testExplicitRetainedRepairSkipsRecoveredProcess() throws { try checkExplicitOrdinaryRepair(.recovered) }
+    func testExplicitRetainedRepairReturnsNotRespondingAfterRestartWindow() throws { try checkExplicitOrdinaryRepair(.timedOut) }
+    func testExplicitRetainedRepairSkipsBothHealthyProcesses() throws { try checkExplicitOrdinaryRepair(.healthy) }
+    func testExplicitRetainedRepairRejectsReplacementOfSilentProcess() throws { try checkExplicitOrdinaryRepair(.replaced) }
+
     func testRetainedPromotionSchema29RequiresExactWriterDeclarations() throws {
         try withPromotionStartupFixture { f in
             try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(f.candidate, sourceSchema: 29,

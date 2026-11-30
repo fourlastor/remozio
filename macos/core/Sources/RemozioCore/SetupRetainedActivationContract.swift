@@ -12,7 +12,12 @@ public enum SetupRetainedActivationContract {
     public static let version = AdministrativeSetupInterface.retainedActivationVersion
     static let maximumBytes = 1024
 
-    public enum Action: UInt64, Sendable { case start = 1, resume }
+    public enum Action: UInt64, Sendable {
+        case start = 1, resume
+        /// A fresh offer follows an ordinary observation on this connection.
+        /// After reconnecting, observe with start before requesting repair.
+        case repairOrdinary = 3
+    }
     public enum Phase: UInt64, Sendable {
         case plan = 1, enrollment, registration, completion, completionRecovery, promotion, ordinary, promotionPublishing, promotionPrepared
     }
@@ -20,9 +25,9 @@ public enum SetupRetainedActivationContract {
         case waiting = 1, inProgress, completed, ineligible, recoveryRequired, ambiguousTarget
         case ordinaryProcessMissing, ordinaryNotResponding
 
-        fileprivate var requiresOrdinary: Bool {
-            self == .completed || self == .ordinaryProcessMissing || self == .ordinaryNotResponding
-        }
+        var offersRepair: Bool { self == .ordinaryProcessMissing || self == .ordinaryNotResponding }
+
+        fileprivate var requiresOrdinary: Bool { self == .completed || offersRepair }
     }
     public enum Refusal: UInt64, Sendable { case stale = 1, incomplete, unavailable }
 
@@ -64,7 +69,12 @@ public enum SetupRetainedActivationContract {
         public var description: String { "SetupRetainedActivationContract.Request(redacted)" }
 
         public init(action: Action, expected: Progress) throws {
-            guard expected.state == .waiting || expected.state == .recoveryRequired else { throw invalid }
+            switch action {
+            case .start, .resume:
+                guard expected.state == .waiting || expected.state == .recoveryRequired else { throw invalid }
+            case .repairOrdinary:
+                guard expected.phase == .ordinary, expected.state.offersRepair else { throw invalid }
+            }
             self.action = action
             self.expected = expected
         }

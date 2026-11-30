@@ -75,6 +75,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let retainedActivation: SetupRetainedActivationEndpointOperations?
     private var retainedActivationReady = false
     private var retainedActivationOffer: (SetupRetainedActivationContract.Progress, SetupRetainedActivationDispatcher.Frame)?
+    private var retainedRepairObservation: (SetupRetainedActivationDispatcher.Frame, SetupRetainedActivationContract.State)?
     private var retainedActivationTask: Task<Void, Never>?
     private var activeRetainedActivation: SetupRetainedActivationContract.Progress?
     private var cancelRetainedActivation: (@Sendable () -> Void)?
@@ -144,6 +145,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             if closed { return (false, [], nil) }
             closed = true; ready = false
             retainedActivationOffer = nil
+            retainedRepairObservation = nil
             activeRetainedActivation = nil
             return (true, [asynchronousTask, auditUpgradeTask, retainedActivationTask].compactMap { $0 }, cancelRetainedActivation)
         }
@@ -178,12 +180,19 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             let completed = try operation { _ in
                 guard retainedActivationReady, let retainedActivation else { throw AdministrativeSetupError.unavailable }
                 retainedActivationOffer = nil
+                let observation = retainedRepairObservation
+                retainedRepairObservation = nil
                 typealias Wire = SetupRetainedActivationContract
                 let frame: SetupRetainedActivationDispatcher.Frame?
                 let state: Wire.State
                 do {
                     frame = try retainedActivation.capture()
-                    state = frame?.state ?? .ineligible
+                    if let frame, let (observed, availability) = observation,
+                       (try? frame.requireSame(as: observed)) != nil {
+                        state = availability
+                    } else {
+                        state = frame?.state ?? .ineligible
+                    }
                 } catch SetupRetainedCallerBinding.ActivationTargetError.ambiguous {
                     frame = nil
                     state = .ambiguousTarget
@@ -216,7 +225,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 do { frame = try retainedActivation.capture() }
                 catch SetupRetainedCallerBinding.ActivationTargetError.ambiguous { return .stale }
                 guard let current = frame, (try? current.requireSame(as: offer.1)) != nil else { return .stale }
-                if let reason = SetupRetainedActivationDispatcher.refusal(for: request.action, phase: current.phase, state: current.state) {
+                if let reason = SetupRetainedActivationDispatcher.refusal(for: request.action, phase: current.phase, state: offer.0.state) {
                     return reason
                 }
                 let active = try Wire.Progress(requestID: request.expected.requestID, token: request.expected.token,
@@ -229,14 +238,19 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 busy = true
                 cancelRetainedActivation = work.cancel
                 retainedActivationTask = Task.detached { [self, work, reply] in
-                    work.run { [self] result in
-                        send { reply(try? result?.bytes) }
-                    }
+                    let result = work.run()
                     lock.withLock {
                         activeRetainedActivation = nil
                         cancelRetainedActivation = nil
                         retainedActivationTask = nil
                         busy = false
+                        guard !closed else { return }
+                        if request.action != .repairOrdinary, current.phase == .ordinary,
+                           let result, result.progress.state.offersRepair, !result.cancelled, !result.expired,
+                           (try? result.requireReply(to: request)) != nil {
+                            retainedRepairObservation = (current, result.progress.state)
+                        }
+                        reply(try? result?.bytes)
                     }
                 }
                 return nil
