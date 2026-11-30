@@ -1465,12 +1465,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
                         SetupRunAdmission.logPhase(step.phase, state: .running)
                         var state = SetupPhaseStatus.State.failed
                         defer { SetupRunAdmission.logPhase(step.phase, state: state) }
-                        let complete = try self.observeSetupPhase(step.phase, peer: binding.peer,
+                        let complete = try self.phaseStatus.observe(step.phase, peer: binding.peer, owner: binding.owner,
                             outcome: { $0 ? .completed : .incomplete }) {
-                            try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                            let complete = try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                            try boundary()
+                            try self.setupRunAdmission.endStep(binding, peer: binding.peer)
+                            return complete
                         }
-                        try boundary()
-                        try self.setupRunAdmission.endStep(binding, peer: binding.peer)
                         state = complete ? .completed : .incomplete
                         return complete
                     })

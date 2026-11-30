@@ -159,14 +159,14 @@ final class SetupRunAdmission: @unchecked Sendable {
     /// A revoked worker keeps the reservation until its final boundary returns.
     func finishWorker(_ binding: Binding) -> Bool {
         checkExpiry(incarnation: binding.incarnation)
-        let settled = lock.withLock { () -> Run? in
+        let settled = lock.withLock { () -> (run: Run, accepted: Bool)? in
             guard let run = active, run.binding == binding, run.workerAttached else { return nil }
             active = nil
-            return run
+            return (run, !closed && !run.revoked && expiration(of: run) == nil)
         }
-        settled?.observers.forEach { $0.cancel() }
-        settled?.release()
-        return settled?.revoked == false
+        settled?.run.observers.forEach { $0.cancel() }
+        settled?.run.release()
+        return settled?.accepted == true
     }
 
     func checkEnvironment(_ binding: Binding, consoleUID: uid_t?, verifyPolicy: () throws -> Void,
