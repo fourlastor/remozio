@@ -261,7 +261,7 @@ private struct SetupOverview: View {
         .sheet(isPresented: $showingSetupPreview) {
             SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
         }
-        .sheet(isPresented: $showingAccountSetup) { AccountSetupSheet() }
+        .sheet(isPresented: $showingAccountSetup) { OrdinarySetupSheet { AccountSetupSheet() } }
         .sheet(isPresented: $showingAuditUpgrade) { AuditUpgradeSheet() }
         .sheet(isPresented: $showingSetupRecovery) { SetupRecoverySheet(controls: recovery) }
     }
@@ -420,11 +420,8 @@ private struct AccountSetupSheet: View {
         if let progress = controls.progress {
             return try? .init(allowedTargetUIDs: progress.allowedTargetUIDs, independentPolicyDisclosureAccepted: true)
         }
-        let parts = targets.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard !parts.isEmpty, parts.count <= 64, parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
-        let values = parts.compactMap(UInt32.init)
-        guard values.count == parts.count, Set(values).count == values.count else { return nil }
-        return try? .init(allowedTargetUIDs: Set(values), independentPolicyDisclosureAccepted: accepted)
+        guard let values = SetupTargetUIDs.parse(targets) else { return nil }
+        return try? .init(allowedTargetUIDs: values, independentPolicyDisclosureAccepted: accepted)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {

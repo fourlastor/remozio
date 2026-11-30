@@ -73,7 +73,12 @@ Omitting the helper rights check makes the native refusal control fail. Restorin
 The tests request no administrator rights and open no authentication prompt.
 They prove refusal under the measured local policy, not successful administrator authorization or Root importer behavior.
 
-The product app still needs the setup controller, protected bootstrap placement, typed IPC and operation composition.
+The ordinary setup sheet shows the account, target users, policy and file custody choices before admission.
+The app requests authorization once for each run if the installed release declares both run formats.
+An older installed Setup uses the standalone controls.
+The app reads the phase on a separate status connection and uses protected progress to confirm what finished.
+An interrupted run can continue only after a new explicit authorization.
+Record phase times, total time and observed prompts during the installed checks in #1062.
 Interactive tests must cover real authorization and cancellation, expiry, session destruction, the Root importer and managed-policy failure.
 They must also verify that one setup operation does not authorize an unrelated later operation.
 
