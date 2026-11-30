@@ -99,8 +99,10 @@ struct OrdinarySetupContent: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Set up command approvals")
                             .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                        Text(completed ? "Pair a phone to use command approvals." : "Review the choices below. macOS asks for administrator approval once for each setup run.")
-                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if !working {
+                            Text(completed ? "Pair a phone to use command approvals." : "Review the choices below. macOS asks for administrator approval once for each setup run.")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if !completed && !working { choices }
                     VStack(alignment: .leading, spacing: 8) {
@@ -127,12 +129,14 @@ struct OrdinarySetupContent: View {
             HStack(spacing: 10) {
                 Button("Refresh", action: onRefresh).disabled(working)
                 Spacer()
-                Button(completed ? "Done" : "Close", action: onClose).keyboardShortcut(.cancelAction)
+                if !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
                 if canCancel {
                     Button("Cancel setup", action: onCancel)
                 } else if !completed && !working {
                     Button(continuing ? "Continue…" : "Start setup…", action: onStart)
-                        .keyboardShortcut(.defaultAction).disabled(!canStart)
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
+                } else if completed {
+                    Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
@@ -149,7 +153,9 @@ struct OrdinarySetupContent: View {
                     Text(verbatim: savedTargets.sorted().map(String.init).joined(separator: ", "))
                 }
             } else {
-                TextField("Allowed target UIDs", text: $targets)
+                LabeledContent("Allowed target UIDs") {
+                    TextField("Allowed target UIDs", text: $targets).labelsHidden()
+                }
                 Text("0 is root. Separate multiple UIDs with commas.")
                     .font(.caption).foregroundStyle(.secondary)
             }
