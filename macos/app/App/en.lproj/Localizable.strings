@@ -345,3 +345,7 @@
 "Use Remozio’s separate command policy for these target users" = "Use Remozio’s separate command policy for these target users";
 "Waiting for administrator approval." = "Waiting for administrator approval.";
 "macOS did not grant administrator approval." = "macOS did not grant administrator approval.";
+"Accept the command policy and allow private-file storage for the transport TLS key to start setup." = "Accept the command policy and allow private-file storage for the transport TLS key to start setup.";
+"Accept the command policy to continue." = "Accept the command policy to continue.";
+"Allow private-file storage for the transport TLS key to continue." = "Allow private-file storage for the transport TLS key to continue.";
+"Enter valid target UIDs to continue." = "Enter valid target UIDs to continue.";
