@@ -66,12 +66,20 @@ final class SetupOrdinaryRunTests: XCTestCase {
     }
 
     func testOwnedSetupContinuesFromProtectedProgressAfterRevocation() throws {
+        try assertOwnedSetupContinuesFromProtectedProgress(after: .cancelled)
+    }
+
+    func testOwnedSetupContinuesFromProtectedProgressAfterExpiry() throws {
+        try assertOwnedSetupContinuesFromProtectedProgress(after: .expired)
+    }
+
+    private func assertOwnedSetupContinuesFromProtectedProgress(after revocation: SetupRunAdmission.Revocation) throws {
         let f = try Fixture(), owner = try f.openOwner()
         defer { try? owner.close() }
 
         let first = try f.binding(owner)
         f.beforeRuntime = {
-            owner.revokeSetupRun(incarnation: first.incarnation, reason: .cancelled)
+            owner.revokeSetupRun(incarnation: first.incarnation, reason: revocation)
             XCTAssertThrowsError(try f.installer.acquireExclusive()) {
                 XCTAssertEqual($0 as? ReleaseActivityError, .busy)
             }
