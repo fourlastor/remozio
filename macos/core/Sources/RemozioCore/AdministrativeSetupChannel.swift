@@ -9,7 +9,12 @@ enum SetupRetainedActivationClientCall: Sendable {
     case hello, progress, perform(SetupRetainedActivationContract.Request, Data)
 }
 
+enum SetupRunClientCall: Sendable {
+    case hello, offer(Data), admit(Data), cancel, result
+}
+
 enum SetupClientCall: Sendable {
+    case setupRun(SetupRunClientCall)
     case retainedActivation(SetupRetainedActivationClientCall)
     case hello, progress(Data), resume(SetupAccountProgress, Data)
     case gatewaySettingsHello, gatewaySettingsProgress, retainGatewaySettings(SetupGatewaySettingsProgress, GatewayRuntimeSettingsSelection, Data), resumeGatewaySettings(SetupGatewaySettingsProgress, Data)
@@ -23,9 +28,13 @@ enum SetupClientCall: Sendable {
         if case .retainedActivation = self { return true }
         return false
     }
-    var handshake: Bool { switch self { case .retainedActivation(.hello), .hello, .enrollmentHello, .serviceAccountsHello, .runtimeHello, .activationHello, .gatewayHello, .gatewayActivationHello, .gatewaySettingsHello: true; default: false } }
+    var setupRun: Bool {
+        if case .setupRun = self { return true }
+        return false
+    }
+    var handshake: Bool { switch self { case .setupRun(.hello), .retainedActivation(.hello), .hello, .enrollmentHello, .serviceAccountsHello, .runtimeHello, .activationHello, .gatewayHello, .gatewayActivationHello, .gatewaySettingsHello: true; default: false } }
 }
-enum SetupClientReply: Sendable { case version(UInt64), progress(Data?), failed }
+enum SetupClientReply: Sendable { case version(UInt64), accepted(Bool), progress(Data?), failed }
 protocol SetupClientDriver: Sendable {
     func start(closed: @escaping @Sendable () -> Void)
     func invoke(_ call: SetupClientCall, reply: @escaping @Sendable (SetupClientReply) -> Void)
@@ -34,12 +43,16 @@ protocol SetupClientDriver: Sendable {
 private final class NativeSetupClientDriver: SetupClientDriver, @unchecked Sendable {
     private let connection: NSXPCConnection
     private let policy: XPCPeerPolicy
-    init(serviceName: String, policy: XPCPeerPolicy, retainedActivation: Bool) {
+    init(serviceName: String, policy: XPCPeerPolicy, retainedActivation: Bool, setupRun: Bool) {
         self.policy = policy
         connection = NSXPCConnection(machServiceName: serviceName, options: .privileged)
-        connection.remoteObjectInterface = retainedActivation
-            ? NSXPCInterface(with: RetainedActivationSetupXPCProtocol.self)
-            : NSXPCInterface(with: AdministrativeSetupXPCProtocol.self)
+        if setupRun {
+            connection.remoteObjectInterface = NSXPCInterface(with: SetupRunExecutionXPCProtocol.self)
+        } else if retainedActivation {
+            connection.remoteObjectInterface = NSXPCInterface(with: RetainedActivationSetupXPCProtocol.self)
+        } else {
+            connection.remoteObjectInterface = NSXPCInterface(with: AdministrativeSetupXPCProtocol.self)
+        }
         policy.configure(connection)
     }
     func start(closed: @escaping @Sendable () -> Void) {
@@ -50,6 +63,10 @@ private final class NativeSetupClientDriver: SetupClientDriver, @unchecked Senda
         if !call.handshake {
             do { _ = try policy.verifyCredentials(connection) } catch { reply(.failed); return }
         }
+        if case .setupRun(let run) = call {
+            invokeSetupRun(run, reply: reply)
+            return
+        }
         if case .retainedActivation(let activation) = call {
             invokeRetainedActivation(activation, reply: reply)
             return
@@ -58,7 +75,7 @@ private final class NativeSetupClientDriver: SetupClientDriver, @unchecked Senda
             reply(.failed); return
         }
         switch call {
-        case .retainedActivation: reply(.failed)
+        case .setupRun, .retainedActivation: reply(.failed)
         case .gatewaySettingsHello: proxy.gatewaySettingsHello { [self] in checked(.version($0), reply: reply) }
         case .gatewaySettingsProgress: proxy.gatewaySettingsProgress { [self] in checked(.progress($0), reply: reply) }
         case .retainGatewaySettings(let expected, let selection, let form):
@@ -108,6 +125,20 @@ private final class NativeSetupClientDriver: SetupClientDriver, @unchecked Senda
                 authorization: authorization) { [self] in checked(.progress($0), reply: reply) }
         }
     }
+    private func invokeSetupRun(_ call: SetupRunClientCall, reply: @escaping @Sendable (SetupClientReply) -> Void) {
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in reply(.failed) }) as? any SetupRunExecutionXPCProtocol else {
+            reply(.failed)
+            return
+        }
+        switch call {
+        case .hello: proxy.setupRunHello { [self] in checked(.version($0), reply: reply) }
+        case .offer(let request): proxy.offerSetupRun(request) { [self] in checked(.accepted($0), reply: reply) }
+        case .admit(let form): proxy.admitSetupRun(form) { [self] in checked(.accepted($0), reply: reply) }
+        case .cancel: proxy.cancelSetupRun { [self] in checked(.accepted($0), reply: reply) }
+        case .result: proxy.setupRunResult { [self] in checked(.progress($0), reply: reply) }
+        }
+    }
+
     private func invokeRetainedActivation(_ call: SetupRetainedActivationClientCall, reply: @escaping @Sendable (SetupClientReply) -> Void) {
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in reply(.failed) }) as? any RetainedActivationSetupXPCProtocol else {
             reply(.failed)
@@ -144,6 +175,7 @@ public actor AdministrativeSetupChannel {
     private let accountID: Data?
     private let ownerUID: uid_t
     private let retainedActivation: Bool
+    private let setupRun: Bool
     private let activation: Bool
     private let gateway: Bool
     private let gatewayActivation: Bool
@@ -159,17 +191,20 @@ public actor AdministrativeSetupChannel {
     private var pending: (id: UUID, continuation: CheckedContinuation<SetupClientReply, any Error>)?
     private var timer: Task<Void, Never>?
 
-    public init(serviceName: String, rootPolicy: XPCPeerPolicy, accountID: Data? = nil, ownerUID: uid_t, serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, retainedActivation: Bool = false,
+    public init(serviceName: String, rootPolicy: XPCPeerPolicy, accountID: Data? = nil, ownerUID: uid_t, serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, retainedActivation: Bool = false, setupRun: Bool = false,
                 gatewayOperationTimeoutMilliseconds: UInt64 = 60_000, timeoutMilliseconds: UInt64 = 5000, onClose: @escaping @Sendable () -> Void = {}) throws {
         guard MacServiceNamespace.accepts(serviceName), (1...255).contains(serviceName.utf8.count),
               serviceName.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46 || $0 == 45 }),
+              (!setupRun || (accountID == nil && !retainedActivation && !serviceAccounts && !runtime && !activation &&
+                  !gateway && !gatewayActivation && !gatewaySettings)),
               (!retainedActivation || (accountID == nil && !serviceAccounts && !runtime && !activation && !gateway && !gatewayActivation && !gatewaySettings)),
               (!(serviceAccounts || runtime || activation || gateway || gatewayActivation || gatewaySettings) || accountID == nil), rootPolicy.expectedUserID == 0, accountID == nil || accountID?.count == 16, ownerUID > 0, ownerUID < UInt32.max,
               (1...60_000).contains(timeoutMilliseconds), (1...300_000).contains(gatewayOperationTimeoutMilliseconds) else { throw AdministrativeSetupChannelError.invalidConfiguration }
         guard getuid() == ownerUID, geteuid() == ownerUID else { throw AdministrativeSetupChannelError.wrongAccount }
         let processID = getpid()
-        driver = NativeSetupClientDriver(serviceName: serviceName, policy: rootPolicy, retainedActivation: retainedActivation)
+        driver = NativeSetupClientDriver(serviceName: serviceName, policy: rootPolicy, retainedActivation: retainedActivation, setupRun: setupRun)
         self.retainedActivation = retainedActivation
+        self.setupRun = setupRun
         self.accountID = accountID; self.ownerUID = ownerUID; self.serviceAccounts = serviceAccounts || runtime || activation || gateway || gatewayActivation || gatewaySettings; self.runtime = runtime || activation || gateway || gatewayActivation || gatewaySettings; self.activation = activation || gateway || gatewayActivation || gatewaySettings; self.gateway = gateway || gatewayActivation || gatewaySettings; self.gatewayActivation = gatewayActivation || gatewaySettings; self.gatewaySettings = gatewaySettings; gatewayOperationTimeout = gatewayOperationTimeoutMilliseconds; timeout = timeoutMilliseconds; self.onClose = onClose
         verifyAccount = {
             guard getpid() == processID, getuid() == ownerUID, geteuid() == ownerUID else {
@@ -178,9 +213,10 @@ public actor AdministrativeSetupChannel {
         }
     }
     // Logical lifecycle controls do not prove native signing, service registration or administrator consent.
-    init(driver: any SetupClientDriver, accountID: Data? = nil, ownerUID: uid_t = getuid(), serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, retainedActivation: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000, timeoutMilliseconds: UInt64 = 5000,
+    init(driver: any SetupClientDriver, accountID: Data? = nil, ownerUID: uid_t = getuid(), serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, retainedActivation: Bool = false, setupRun: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000, timeoutMilliseconds: UInt64 = 5000,
          verifyAccount: @escaping @Sendable () throws -> Void = {}, onClose: @escaping @Sendable () -> Void = {}) {
         self.retainedActivation = retainedActivation
+        self.setupRun = setupRun
         self.driver = driver; self.accountID = accountID; self.ownerUID = ownerUID; self.serviceAccounts = serviceAccounts || runtime || activation || gateway || gatewayActivation || gatewaySettings; self.runtime = runtime || activation || gateway || gatewayActivation || gatewaySettings; self.activation = activation || gateway || gatewayActivation || gatewaySettings; self.gateway = gateway || gatewayActivation || gatewaySettings; self.gatewayActivation = gatewayActivation || gatewaySettings; self.gatewaySettings = gatewaySettings; gatewayOperationTimeout = gatewayOperationTimeoutMilliseconds; timeout = timeoutMilliseconds
         self.verifyAccount = verifyAccount; self.onClose = onClose
     }
@@ -189,15 +225,44 @@ public actor AdministrativeSetupChannel {
         guard state == .new else { throw AdministrativeSetupChannelError.closed }
         state = .opening
         do {
-            let expected = retainedActivation ? SetupRetainedActivationContract.version : gatewaySettings ? AdministrativeSetupInterface.gatewaySettingsVersion : gatewayActivation ? AdministrativeSetupInterface.gatewayActivationVersion : gateway ? AdministrativeSetupInterface.gatewayVersion : activation ? AdministrativeSetupInterface.activationVersion : runtime ? AdministrativeSetupInterface.runtimeVersion : serviceAccounts ? AdministrativeSetupInterface.serviceAccountsVersion :
+            let expected = setupRun ? SetupRunWire.version : retainedActivation ? SetupRetainedActivationContract.version : gatewaySettings ? AdministrativeSetupInterface.gatewaySettingsVersion : gatewayActivation ? AdministrativeSetupInterface.gatewayActivationVersion : gateway ? AdministrativeSetupInterface.gatewayVersion : activation ? AdministrativeSetupInterface.activationVersion : runtime ? AdministrativeSetupInterface.runtimeVersion : serviceAccounts ? AdministrativeSetupInterface.serviceAccountsVersion :
                 (accountID == nil ? AdministrativeSetupInterface.enrollmentVersion : AdministrativeSetupInterface.storageVersion)
-            let call: SetupClientCall = retainedActivation ? .retainedActivation(.hello) : gatewaySettings ? .gatewaySettingsHello : gatewayActivation ? .gatewayActivationHello : gateway ? .gatewayHello : activation ? .activationHello : runtime ? .runtimeHello : serviceAccounts ? .serviceAccountsHello : (accountID == nil ? .enrollmentHello : .hello)
+            let call: SetupClientCall = setupRun ? .setupRun(.hello) : retainedActivation ? .retainedActivation(.hello) : gatewaySettings ? .gatewaySettingsHello : gatewayActivation ? .gatewayActivationHello : gateway ? .gatewayHello : activation ? .activationHello : runtime ? .runtimeHello : serviceAccounts ? .serviceAccountsHello : (accountID == nil ? .enrollmentHello : .hello)
             guard case .version(let version) = try await perform(call), version == expected else {
                 throw AdministrativeSetupChannelError.unsupportedVersion
             }
             state = .open
         } catch { close(); throw error }
     }
+    func offerSetupRun(_ request: SetupRunWire.Request) async throws {
+        guard request.targetUID == ownerUID else { throw AdministrativeSetupChannelError.wrongAccount }
+        try await expectSetupRunAcceptance(.offer(request.bytes))
+    }
+
+    func admitSetupRun(_ form: Data) async throws {
+        guard form.count == MemoryLayout<AuthorizationExternalForm>.size else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        try await expectSetupRunAcceptance(.admit(form))
+    }
+
+    func cancelSetupRun() async throws { try await expectSetupRunAcceptance(.cancel) }
+
+    func setupRunResult() async throws -> SetupRunWire.Outcome {
+        let response = try await perform(.setupRun(.result))
+        do {
+            guard case .progress(let bytes?) = response else { throw AdministrativeSetupChannelError.invalidMessage }
+            return try .decode(bytes)
+        } catch { finish(.invalidMessage); throw AdministrativeSetupChannelError.invalidMessage }
+    }
+
+    private func expectSetupRunAcceptance(_ call: SetupRunClientCall) async throws {
+        guard case .accepted(true) = try await perform(.setupRun(call)) else {
+            close()
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+    }
+
     public func retainedActivationProgress() async throws -> SetupRetainedActivationContract.Progress {
         let response = try await perform(.retainedActivation(.progress))
         do {
@@ -478,11 +543,10 @@ public actor AdministrativeSetupChannel {
     private func perform(_ call: SetupClientCall) async throws -> SetupClientReply {
         do { try verifyAccount() } catch { close(); throw error }
         try Task.checkCancellation()
-        guard call.retainedActivation == retainedActivation else { throw AdministrativeSetupChannelError.unsupportedVersion }
-        switch call {
-        case .retainedActivation(.hello), .hello, .enrollmentHello, .serviceAccountsHello, .runtimeHello, .activationHello, .gatewayHello, .gatewayActivationHello, .gatewaySettingsHello: guard state == .opening else { throw AdministrativeSetupChannelError.closed }
-        case .retainedActivation(.progress), .retainedActivation(.perform), .gatewaySettingsProgress, .retainGatewaySettings, .resumeGatewaySettings, .gatewayActivationProgress, .activateGateway, .gatewayProgress, .prepareGateway, .resumeGatewayJournal, .progress, .resume, .enrollmentProgress, .beginEnrollment, .resumeEnrollment, .serviceAccountsProgress, .prepareServiceAccounts, .runtimeProgress, .prepareRuntime, .activationProgress, .activateRuntime: guard state == .open else { throw AdministrativeSetupChannelError.closed }
+        guard call.retainedActivation == retainedActivation, call.setupRun == setupRun else {
+            throw AdministrativeSetupChannelError.unsupportedVersion
         }
+        guard call.handshake ? state == .opening : state == .open else { throw AdministrativeSetupChannelError.closed }
         guard pending == nil else { throw AdministrativeSetupChannelError.busy }
         let requestTimeout: UInt64
         switch call { case .retainedActivation(.perform), .prepareGateway, .resumeGatewayJournal, .activateGateway, .retainGatewaySettings, .resumeGatewaySettings: requestTimeout = gatewayOperationTimeout; default: requestTimeout = timeout }

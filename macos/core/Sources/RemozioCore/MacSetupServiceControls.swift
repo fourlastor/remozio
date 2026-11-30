@@ -94,6 +94,17 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
         guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
         return channel
     }
+    func ordinarySetupTransport() throws -> MacOrdinarySetupTransport? {
+        var transport: MacOrdinarySetupTransport?
+        let state = try perform(registering: false) { release in
+            if MacOrdinarySetupTransport.supports(release) {
+                transport = .init(release: release)
+            }
+        }
+        guard state == .enabled else { throw SetupRegistrationError.unavailable }
+        return transport
+    }
+
     func recoveryClient(lane: MacSetupRecoveryLane) throws -> MacSetupRecoveryChannel {
         var channel: MacSetupRecoveryChannel?
         let state = try perform(registering: false) { release in
@@ -229,6 +240,10 @@ public final class MacSetupServiceControls {
 
 /// Verifies protected placement and the running app before opening a pinned Root setup connection.
 public enum MacAccountSetupConnection {
+    static func ordinarySetupTransport() async throws -> MacOrdinarySetupTransport? {
+        try await NativeMacSetupServiceDriver().ordinarySetupTransport()
+    }
+
     static func openRecoveryClient(lane: MacSetupRecoveryLane) async throws -> MacSetupRecoveryChannel {
         try await NativeMacSetupServiceDriver().recoveryClient(lane: lane)
     }

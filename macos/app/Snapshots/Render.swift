@@ -132,16 +132,64 @@ struct RenderSetupPreview {
         }
     }
 
+    @MainActor static func renderOrdinarySetup(output: URL, app: NSApplication) throws {
+        typealias State = MacOrdinarySetupControls.State
+        typealias Notice = MacOrdinarySetupControls.Notice
+        let states: [(String, [State], Notice?, Bool)] = [
+            ("choices", [.pending, .pending, .pending, .pending], nil, false),
+            ("running", [.done, .done, .running, .pending], .running, true),
+            ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
+            ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
+            ("done", [.done, .done, .done, .done], nil, false),
+        ]
+        app.appearance = NSAppearance(named: .aqua)
+        for (name, phases, notice, working) in states {
+            let rows = zip(MacOrdinarySetupControls.Phase.allCases, phases).map {
+                MacOrdinarySetupControls.Row(phase: $0, state: $1, elapsedMilliseconds: $1 == .running ? 240_000 : nil)
+            }
+            let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
+                savedTargets: name == "choices" ? nil : [0], rows: rows,
+                notice: notice, working: working, completed: name == "done", continuing: name != "choices",
+                canStart: !working, canCancel: working, canClose: !working, targets: .constant("0"),
+                policyAccepted: .constant(true), custodyAccepted: .constant(true),
+                onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
+            let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))
+            host.appearance = app.appearance
+            let height: CGFloat = working || name == "done" ? 330 : 630
+            host.frame = NSRect(x: 0, y: 0, width: 560, height: height)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            host.displayIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let file = "ordinary-setup-" + name + ".png"
+            try png.write(to: output.appendingPathComponent(file))
+            window.contentView = nil
+            print(file + " rendered from an inert setup state")
+        }
+    }
+
     @MainActor static func main() throws {
         let mode = CommandLine.arguments.dropFirst(2)
         guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--audit-only"])
-            || mode.elementsEqual(["--recovery-only"]) else {
-            fatalError("Supply a snapshot output directory and optional --audit-only or --recovery-only")
+            || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) else {
+            fatalError("Supply a snapshot output directory and optional --audit-only, --recovery-only or --ordinary-setup-only")
         }
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        if mode.first == "--ordinary-setup-only" {
+            try renderOrdinarySetup(output: output, app: app)
+            return
+        }
         if mode.first == "--audit-only" {
             try renderAudit(output: output, app: app)
             try renderAuditSizing(output: output, app: app)
@@ -150,6 +198,7 @@ struct RenderSetupPreview {
         }
         try renderRecovery(output: output)
         if mode.first == "--recovery-only" { return }
+        try renderOrdinarySetup(output: output, app: app)
         let defaults = try SharedSetupDefaults(
             presence: PresenceConfiguration(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000),
             wake: GatewayWakePolicy(maximumEntries: 8, maximumAttempts: 2, minimumEnrollmentIntervalMillis: 1000, maximumLifetimeMillis: 60_000, maximumTTLSeconds: 60),
