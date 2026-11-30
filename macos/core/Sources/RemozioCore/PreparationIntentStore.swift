@@ -100,6 +100,9 @@ public final class PreparationIntentStore {
         do {
             guard macID.count == 16, (1...4096).contains(maximumRecords),
                   (32_768...278_528).contains(inventoryRecordLimit), !initialize || opening == .mutable else { throw PreparationStoreError.invalidConfiguration }
+            guard !lease.isReadOnlySnapshot || opening == .retainedPolicyVerification else {
+                throw PreparationStoreError.invalidConfiguration
+            }
             try lease.validate()
             var connection: OpaquePointer?
             let result = sqlite3_open_v2(lease.databasePath, &connection,
@@ -197,6 +200,28 @@ public final class PreparationIntentStore {
     func inventory() throws -> InstallationInventory? {
         try transaction(write: false) { try requireInventorySchema(); return try loadInventoryRecord() }
     }
+    func uninstallPreviewScope() throws -> UninstallPreview.MachineScope {
+        _ = try lease.uninstallSnapshotStamp()
+        guard opening == .retainedPolicyVerification, let db, sqlite3_db_readonly(db, "main") == 1 else {
+            throw PreparationStoreError.invalidConfiguration
+        }
+        return try transaction(write: false) {
+            try requireInventorySchema()
+            guard let inventory = try loadInventoryRecord() else { throw UninstallPreviewError.unsupportedScope }
+            let version = try scalar("PRAGMA user_version")
+            let preparations = version >= 4 ? try loadAccountPreparations() : []
+            var plans: [Data: ServiceAccountPlan] = [:]
+            if version >= 5 {
+                for account in preparations {
+                    plans[account.accountID] = try loadServiceAccountPlan(accountID: account.accountID).plan
+                }
+                let numbers = Set(plans.values.flatMap { $0.claims.map(\.number) })
+                guard try loadReservedServiceAccountNumbers() == numbers else { throw UninstallPreviewError.unsupportedScope }
+            }
+            return .init(inventory: inventory, preparations: preparations, servicePlans: plans)
+        }
+    }
+
     @discardableResult
     func writeInventory(_ value: InstallationInventory, expectedRevision: Data?) throws -> InstallationInventory {
         guard value.macID == macID, expectedRevision == nil || expectedRevision?.count == 16 else {
