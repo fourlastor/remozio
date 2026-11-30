@@ -1434,55 +1434,73 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try setupRunAdmission.attachWorker(binding)
         outcome.write(.running)
         Task.detached(priority: .utility) { [self] in
-            let boundary: () throws -> Void = {
-                let peer: XPCPeerCredentials
-                do { peer = try proof.verify() } catch {
-                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .disconnected)
-                    throw error
-                }
-                try self.setupRunAdmission.requireCurrent(binding, peer: peer)
-                guard worker.consoleUser() == binding.owner.uid else {
-                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .consoleChanged)
-                    throw AdministrativeSetupError.wrongAccount
-                }
-                do { try SetupAdministratorNative.validatePolicy() } catch {
-                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .policyChanged)
-                    throw error
-                }
-                do { try self.requireSetupRunAccounts(binding) } catch {
-                    self.revokeSetupRun(incarnation: binding.incarnation, reason: .installationChanged)
-                    throw error
-                }
-            }
-            let result: SetupRunWire.Outcome
-            do {
-                let ordinary = try self.isOrdinarySetupRun(worker, verify: boundary)
-                result = try SetupOrdinaryRun.execute(ordinary: ordinary,
-                    next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
-                    perform: { selection in
-                        let step = selection.step
-                        try self.setupRunAdmission.beginStep(binding, peer: proof.verify())
-                        SetupRunAdmission.logPhase(step.phase, state: .running)
-                        var state = SetupPhaseStatus.State.failed
-                        defer { SetupRunAdmission.logPhase(step.phase, state: state) }
-                        let complete = try self.phaseStatus.observe(step.phase, peer: binding.peer, owner: binding.owner,
-                            outcome: { $0 ? .completed : .incomplete }) {
-                            let complete = try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
-                            try boundary()
-                            try self.setupRunAdmission.endStep(binding, peer: binding.peer)
-                            return complete
-                        }
-                        state = complete ? .completed : .incomplete
-                        return complete
-                    })
-            } catch {
-                result = .failed
-            }
-            let settled = setupRunAdmission.finishWorker(binding)
-            let terminal: SetupRunWire.Outcome = settled ? result : .revoked
-            SetupRunAdmission.logOutcome(terminal)
-            outcome.write(terminal)
+            outcome.write(executeSetupRun(worker, verifyPeer: proof.verify, verifyPolicy: SetupAdministratorNative.validatePolicy))
         }
+    }
+
+    /// An ordinary owner can exercise the same work against owned fixtures. Root always enters through native admission.
+    func executeSetupRunOwned(_ binding: SetupRunAdmission.Binding) throws -> SetupRunWire.Outcome {
+        try RuntimeMaintenanceOwnedControl.require()
+        guard binding.peer.userID == getuid(), binding.target == binding.owner else { throw AdministrativeSetupError.wrongAccount }
+        let worker = try admitSetupRun(binding, observeConsole: { _ in { binding.owner.uid } }, authorize: {})
+        do { try setupRunAdmission.attachWorker(binding) } catch {
+            revokeSetupRun(incarnation: binding.incarnation, reason: .disconnected)
+            throw error
+        }
+        return executeSetupRun(worker, verifyPeer: { binding.peer }, verifyPolicy: {})
+    }
+
+    private func executeSetupRun(_ worker: SetupRunWorker, verifyPeer: @escaping () throws -> XPCPeerCredentials,
+        verifyPolicy: @escaping () throws -> Void) -> SetupRunWire.Outcome {
+        let binding = worker.binding
+        let boundary: () throws -> Void = {
+            let peer: XPCPeerCredentials
+            do { peer = try verifyPeer() } catch {
+                self.revokeSetupRun(incarnation: binding.incarnation, reason: .disconnected)
+                throw error
+            }
+            try self.setupRunAdmission.requireCurrent(binding, peer: peer)
+            guard worker.consoleUser() == binding.owner.uid else {
+                self.revokeSetupRun(incarnation: binding.incarnation, reason: .consoleChanged)
+                throw AdministrativeSetupError.wrongAccount
+            }
+            do { try verifyPolicy() } catch {
+                self.revokeSetupRun(incarnation: binding.incarnation, reason: .policyChanged)
+                throw error
+            }
+            do { try self.requireSetupRunAccounts(binding) } catch {
+                self.revokeSetupRun(incarnation: binding.incarnation, reason: .installationChanged)
+                throw error
+            }
+        }
+        let result: SetupRunWire.Outcome
+        do {
+            let ordinary = try self.isOrdinarySetupRun(worker, verify: boundary)
+            result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
+                perform: { selection in
+                    let step = selection.step
+                    try self.setupRunAdmission.beginStep(binding, peer: verifyPeer())
+                    SetupRunAdmission.logPhase(step.phase, state: .running)
+                    var state = SetupPhaseStatus.State.failed
+                    defer { SetupRunAdmission.logPhase(step.phase, state: state) }
+                    let complete = try self.phaseStatus.observe(step.phase, peer: binding.peer, owner: binding.owner,
+                        outcome: { $0 ? .completed : .incomplete }) {
+                        let complete = try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                        try boundary()
+                        try self.setupRunAdmission.endStep(binding, peer: binding.peer)
+                        return complete
+                    }
+                    state = complete ? .completed : .incomplete
+                    return complete
+                })
+        } catch {
+            result = .failed
+        }
+        let settled = setupRunAdmission.finishWorker(binding)
+        let terminal: SetupRunWire.Outcome = settled ? result : .revoked
+        SetupRunAdmission.logOutcome(terminal)
+        return terminal
     }
 
     private func isOrdinarySetupRun(_ worker: SetupRunWorker, verify: () throws -> Void) throws -> Bool {
