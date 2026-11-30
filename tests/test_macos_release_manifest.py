@@ -29,7 +29,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                  'routing.away-control', 'routing.status-response', 'authority.audit-ipc',
                  'phone.audit-frame', 'audit.history-status', 'audit.batch', 'runtime.audit-upgrade-record',
                  'runtime.audit-upgrade-graph', 'runtime.audit-upgrade-graph-record', 'runtime.audit-upgrade-cutover-record',
-                 'runtime.audit-upgrade-startup-fence', 'command.monitor-activity', 'setup.audit-upgrade-progress', 'setup.retained-status',
+                 'runtime.audit-upgrade-startup-fence', 'command.monitor-activity', 'setup.audit-upgrade-progress', 'setup.retained-status', 'setup.phase-status',
                  'setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result',
                  'authority.update-scheduling-candidate', 'authority.update-admission-registration',
                  'authority.machine-update-activation', 'authority.machine-update-replacement',
@@ -81,6 +81,15 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             formats = {value[0]: value for value in MANIFEST.declarations(role)}
             if role in (1, 8):
                 self.assertEqual(formats[name], {0: name, 1: [3], 2: [3], 3: {}})
+            else:
+                self.assertNotIn(name, formats)
+
+    def test_setup_phase_status_is_declared_only_by_app_and_setup(self):
+        name = 'setup.phase-status'
+        for role, *_ in MANIFEST.COMPONENTS:
+            formats = {value[0]: value for value in MANIFEST.declarations(role)}
+            if role in (1, 8):
+                self.assertEqual(formats[name], {0: name, 1: [1], 2: [1], 3: {}})
             else:
                 self.assertNotIn(name, formats)
 

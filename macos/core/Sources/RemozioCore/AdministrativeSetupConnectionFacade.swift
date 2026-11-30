@@ -28,6 +28,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private var recoveryEndpoint: (any SetupRecoveryEndpoint)?
     private let status: (XPCPeerCredentials) -> SetupRetainedInvocationStatus
     private let statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)?
+    private let phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)?
     private let check: () -> SetupAccountOwner.StatusLaneCheck
     private let touch: () -> Void
     private let invalidate: () -> Void
@@ -44,6 +45,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          openNormal: @escaping (_ close: @escaping @Sendable () -> Void) throws -> any SetupNormalEndpoint,
          status: @escaping (XPCPeerCredentials) -> SetupRetainedInvocationStatus,
          statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)? = nil,
+         phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? = nil,
          check: @escaping () -> SetupAccountOwner.StatusLaneCheck = { .verified }, touch: @escaping () -> Void = {},
          now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }, normalAllowed: @escaping () -> Bool = { true },
          openRecovery: ((_ close: @escaping @Sendable () -> Void) throws -> any SetupRecoveryEndpoint)? = nil,
@@ -51,6 +53,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          onRecoveryHandshake: @escaping () -> Void = {},
          invalidate: @escaping () -> Void) {
         self.verify = verify; self.select = select; self.openNormal = openNormal; self.status = status; self.statusV3 = statusV3
+        self.phaseStatus = phaseStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
         self.recoveryAllowed = recoveryAllowed; self.onRecoveryHandshake = onRecoveryHandshake
         self.check = check; self.touch = touch; self.now = now; self.normalAllowed = normalAllowed; self.invalidate = invalidate
@@ -95,8 +98,10 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         }
         // Installation and configuration drift are checked when status is selected, then at most every
         // `checkInterval` on this connection, so repeated status calls cannot keep mutations waiting on the owner lock.
-        let versioned = try? SetupRetainedStatusV3Wire.Request.decode(request)
-        guard checkInstallation(), versioned == nil || statusV3 != nil else { close(); reply(nil); return }
+        let phase = try? SetupPhaseStatusWire.Request.decode(request)
+        let versioned = phase == nil ? try? SetupRetainedStatusV3Wire.Request.decode(request) : nil
+        guard checkInstallation(), phase == nil || phaseStatus != nil,
+              versioned == nil || statusV3 != nil else { close(); reply(nil); return }
         let admitted = lock.withLock { () -> Bool in
             guard !statusInFlight else { return false }
             switch current {
@@ -114,7 +119,9 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         defer { lock.withLock { statusInFlight = false }; touch() }
         do {
             let bytes: Data
-            if let versioned, let statusV3 {
+            if let phase, let phaseStatus {
+                bytes = try SetupPhaseStatusWire.reply(phase, phaseStatus(peer))
+            } else if let versioned, let statusV3 {
                 // Both versions share the installation check. The projection itself only reads published evidence.
                 bytes = try SetupRetainedStatusV3Wire.reply(versioned, statusV3(peer))
             } else {

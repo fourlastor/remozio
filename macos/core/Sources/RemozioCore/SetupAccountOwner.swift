@@ -70,6 +70,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let asynchronousWork = SetupOwnerAsyncWork()
     private let setupReplyWork = SetupOwnerAsyncWork()
     private let retainedStatus = SetupRetainedInvocationStatus.Reader()
+    private let phaseStatus = SetupPhaseStatus.Reader()
     private var retainedApplicabilityRelease: SignedReleaseEvidence?
     private var retainedQuiescenceTask: Task<Void, Never>?
     private var retainedQuiescenceRefresh = false
@@ -184,7 +185,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try lock.withLock {
             guard !closed else { return }
             guard asynchronousWork.isIdle, setupReplyWork.isIdle else { throw AdministrativeSetupError.unavailable }
-            try machines.close(); closed = true; retainedStatus.close()
+            try machines.close(); closed = true; retainedStatus.close(); phaseStatus.close()
         }
     }
     func closeWhenIdle() async throws {
@@ -730,6 +731,17 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard getpid() == processID, let currentOwner = try? lookupAccount(authenticatedPeer.userID) else { return .unavailable }
         return retainedStatus.read(authenticatedPeer: authenticatedPeer, currentOwner: currentOwner)
     }
+    func observeSetupPhase<Value>(_ phase: SetupPhaseStatus.Phase, peer: XPCPeerCredentials?,
+        completed: (Value) -> Bool = { _ in true }, _ body: () throws -> Value) rethrows -> Value {
+        guard getpid() == processID, let peer, let account = try? lookupAccount(peer.userID) else { return try body() }
+        return try phaseStatus.observe(phase, peer: peer, owner: account, completed: completed, body)
+    }
+
+    func setupPhaseObservation(authenticatedPeer: XPCPeerCredentials) -> SetupPhaseStatus.Observation? {
+        guard getpid() == processID, let account = try? lookupAccount(authenticatedPeer.userID) else { return nil }
+        return phaseStatus.read(peer: authenticatedPeer, owner: account)
+    }
+
     func retainedInvocationState() throws -> SetupRetainedInvocationReservation.State? {
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         let reservation = lock.withLock { retainedInvocationReservation }

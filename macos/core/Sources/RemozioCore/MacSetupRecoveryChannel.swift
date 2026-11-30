@@ -68,6 +68,7 @@ actor MacSetupRecoveryChannel {
 
     private let lane: MacSetupRecoveryLane
     private let statusV3: Bool
+    private let supportsPhaseStatus: Bool
     private let driver: any MacSetupRecoveryChannelDriver
     private let scheduleTimeout: ScheduleTimeout
     private let verifyAccount: @Sendable () throws -> Void
@@ -93,6 +94,7 @@ actor MacSetupRecoveryChannel {
             approvedCodeDirectoryHashes: [hash], expectedUserID: 0)
         self.init(lane: lane, driver: NativeMacSetupRecoveryChannelDriver(lane: lane, policy: policy),
             statusV3: SetupRetainedStatusV3Wire.supports(verifiedRelease),
+            supportsPhaseStatus: SetupPhaseStatusWire.supports(verifiedRelease),
             verifyAccount: {
                 guard getpid() == pid, getuid() == uid, geteuid() == uid else {
                     throw AdministrativeSetupChannelError.wrongAccount
@@ -105,6 +107,7 @@ actor MacSetupRecoveryChannel {
     }
 
     init(lane: MacSetupRecoveryLane, driver: any MacSetupRecoveryChannelDriver, statusV3: Bool = false,
+         supportsPhaseStatus: Bool = false,
          scheduleTimeout: @escaping ScheduleTimeout = { expire in
              Task {
                  do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -113,6 +116,7 @@ actor MacSetupRecoveryChannel {
          }, verifyAccount: @escaping @Sendable () throws -> Void = {}) {
         self.lane = lane
         self.statusV3 = statusV3
+        self.supportsPhaseStatus = supportsPhaseStatus
         self.driver = driver
         self.scheduleTimeout = scheduleTimeout
         self.verifyAccount = verifyAccount
@@ -132,6 +136,18 @@ actor MacSetupRecoveryChannel {
         }
         if statusV3 { return try SetupRetainedStatusV3Wire.decodeReply(data, matching: versioned) }
         return try SetupRetainedStatusWire.decodeReply(data, matching: request)
+    }
+
+    func readSetupPhaseStatus() async throws -> SetupPhaseStatus.Observation? {
+        guard lane == .status, state == .new else { throw AdministrativeSetupChannelError.closed }
+        guard supportsPhaseStatus else { throw AdministrativeSetupChannelError.unsupportedVersion }
+        state = .opening
+        defer { close() }
+        let request = try SetupPhaseStatusWire.Request(requestID: AccountPreparationIntent.randomID())
+        guard case .progress(let data) = try await invoke(.status(request.bytes), opening: true), let data else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        return try SetupPhaseStatusWire.decodeReply(data, matching: request)
     }
 
     func open(onClose: (@Sendable () -> Void)? = nil) async throws {

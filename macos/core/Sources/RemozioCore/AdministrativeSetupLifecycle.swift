@@ -59,6 +59,13 @@ actor AdministrativeSetupLifecycle {
             let owner = current == .closed ? nil : self.owner; lock.unlock()
             return owner?.retainedInvocationStatus(authenticatedPeer: peer) ?? .unavailable
         }
+        func setupPhaseStatus(_ peer: XPCPeerCredentials) -> SetupPhaseStatus.Observation? {
+            guard getpid() == process, lock.try() else { return nil }
+            let owner = current == .serving ? self.owner : nil
+            lock.unlock()
+            return owner?.setupPhaseObservation(authenticatedPeer: peer)
+        }
+
         func statusApplicability(_ peer: XPCPeerCredentials) -> SetupRetainedStatusProjection {
             guard getpid() == process, lock.try() else { return .unavailable }
             let state = current

@@ -112,9 +112,20 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let recoveryAllowed = Mutex(true), recoveryOpens = Mutex(0), recoveryHandshakes = Mutex(0)
         let closeRecoveryWhileOpening = Mutex(false)
         let source = Mutex<Status>(.unavailable)
+        let phases = Mutex<SetupPhaseStatus.Observation?>(nil)
+        let phaseStatusSupported: Bool
+        init(phaseStatusSupported: Bool = false) { self.phaseStatusSupported = phaseStatusSupported }
         let checks = Mutex(SetupAccountOwner.StatusLaneCheck.verified), touches = Mutex(0)
         let dispatchAllowed = Mutex(true), closeWhileOpening = Mutex(false)
         let clock = Mutex<UInt64>(1)
+        var phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? {
+            guard phaseStatusSupported else { return nil }
+            return { [unowned self] value in
+                XCTAssertEqual(value, self.peer)
+                return self.phases.withLock { $0 }
+            }
+        }
+
         lazy var facade = Facade(
             verify: { [unowned self] in
                 guard self.verified.withLock({ $0 }) else { throw XPCPeerPolicyError.wrongConnection }
@@ -134,6 +145,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
                 XCTAssertEqual(value, self.peer)
                 return self.source.withLock { $0 }
             },
+            phaseStatus: phaseStatus,
             check: { [unowned self] in self.checks.withLock { $0 } },
             touch: { [unowned self] in self.touches.withLock { $0 += 1 } },
             now: { [unowned self] in self.clock.withLock { $0 } },
@@ -152,6 +164,78 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let values = Mutex<[Value]>([])
         var callback: @Sendable (Value) -> Void { { [self] value in values.withLock { $0.append(value) } } }
         var only: Value? { values.withLock { $0.count == 1 ? $0[0] : nil } }
+    }
+
+    func testSetupPhaseStatusReportsRunningWhileTheOwnerIsBusy() throws {
+        let h = Harness(phaseStatusSupported: true)
+        let value = SetupPhaseStatus.Observation(phase: .prepareRuntimeFiles, state: .running, elapsedMilliseconds: 61_000)
+        h.phases.withLock { $0 = value }
+        h.checks.withLock { $0 = .busy }
+        let request = try SetupPhaseStatusWire.Request(requestID: Data(repeating: 8, count: 16))
+        let reply = Reply<Data?>()
+        h.facade.retainedInvocationStatus(try request.bytes, reply: reply.callback)
+        XCTAssertEqual(try SetupPhaseStatusWire.decodeReply(XCTUnwrap(reply.only ?? nil), matching: request), value)
+        XCTAssertEqual(h.selections.withLock { $0 }, [.statusOnly])
+        XCTAssertEqual(h.opens.withLock { $0 }, 0)
+        XCTAssertEqual(h.statusReads.withLock { $0 }, 0)
+    }
+
+    func testSetupPhaseStatusRequiresAnAuthenticatedConnectionAndAdvertisedFormat() throws {
+        let request = try SetupPhaseStatusWire.Request(requestID: Data(repeating: 4, count: 16))
+        for supported in [false, true] {
+            let h = Harness(phaseStatusSupported: supported)
+            h.verified.withLock { $0 = !supported }
+            let reply = Reply<Data?>()
+            h.facade.retainedInvocationStatus(try request.bytes, reply: reply.callback)
+            XCTAssertEqual(try XCTUnwrap(reply.only), nil)
+            XCTAssertEqual(h.opens.withLock { $0 }, 0)
+            XCTAssertEqual(h.invalidations.withLock { $0 }, 1)
+        }
+    }
+
+    func testSetupPhaseObservationIsBoundToThePeerAndFreezesTerminalTiming() throws {
+        enum SampleFault: Error { case failed }
+        let uid = getuid()
+        let peer = XPCPeerCredentials(processID: getpid(), userID: uid, auditSessionID: 1)
+        let differentSession = XPCPeerCredentials(processID: getpid(), userID: uid, auditSessionID: 2)
+        let owner = LocalAccountIdentity(uid: uid, primaryGroupID: getgid(), directoryID: UUID())
+        let replacement = LocalAccountIdentity(uid: uid, primaryGroupID: getgid(), directoryID: UUID())
+        let clock = Mutex<UInt64>(1_000_000_000)
+        let reader = SetupPhaseStatus.Reader(now: { clock.withLock { $0 } })
+        reader.observe(.prepareAccount, peer: peer, owner: owner, completed: { _ in true }) {
+            clock.withLock { $0 += 3_000_000 }
+            XCTAssertEqual(reader.read(peer: peer, owner: owner),
+                .init(phase: .prepareAccount, state: .running, elapsedMilliseconds: 3))
+            XCTAssertNil(reader.read(peer: differentSession, owner: owner))
+            XCTAssertNil(reader.read(peer: peer, owner: replacement))
+        }
+        clock.withLock { $0 += 7_000_000 }
+        XCTAssertEqual(reader.read(peer: peer, owner: owner),
+            .init(phase: .prepareAccount, state: .completed, elapsedMilliseconds: 3))
+        XCTAssertThrowsError(try reader.observe(.startServices, peer: peer, owner: owner, completed: { (_: Void) in true }) {
+            clock.withLock { $0 += 6_000_000 }
+            throw SampleFault.failed
+        })
+        XCTAssertEqual(reader.read(peer: peer, owner: owner),
+            .init(phase: .startServices, state: .failed, elapsedMilliseconds: 6))
+        reader.close()
+        XCTAssertNil(reader.read(peer: peer, owner: owner))
+    }
+
+    func testSetupPhaseStatusWireRejectsAnotherRequestIDAndUnknownStates() throws {
+        let request = try SetupPhaseStatusWire.Request(requestID: Data(repeating: 1, count: 16))
+        let other = try SetupPhaseStatusWire.Request(requestID: Data(repeating: 2, count: 16))
+        let value = SetupPhaseStatus.Observation(phase: .prepareServiceAccounts, state: .completed, elapsedMilliseconds: 17)
+        let bytes = try SetupPhaseStatusWire.reply(request, value)
+        XCTAssertEqual(try SetupPhaseStatusWire.decodeReply(bytes, matching: request), value)
+        XCTAssertNil(try SetupPhaseStatusWire.decodeReply(SetupPhaseStatusWire.reply(request, nil), matching: request))
+        XCTAssertThrowsError(try SetupPhaseStatusWire.decodeReply(bytes, matching: other))
+        let limits = try CBORLimits(maxBytes: 1024, maxDepth: 2, maxItems: 16)
+        guard case .map(var fields) = try DeterministicCBOR.decode(bytes, limits: limits) else {
+            return XCTFail("Missing status map")
+        }
+        fields[3] = .array([.unsigned(2), .unsigned(9), .unsigned(17)])
+        XCTAssertThrowsError(try SetupPhaseStatusWire.decodeReply(DeterministicCBOR.encode(.map(fields), limits: limits), matching: request))
     }
 
     /// Every exported normal selector, keyed by its Objective-C name. Hello selectors are the only ones that may open the lane.
