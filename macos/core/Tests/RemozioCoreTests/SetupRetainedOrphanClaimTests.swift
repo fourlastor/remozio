@@ -15,15 +15,17 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
     private final class Gate: @unchecked Sendable {
         private let state = Mutex<(Bool, CheckedContinuation<Void, Never>?)>((false, nil))
         let parked = DispatchSemaphore(value: 0)
-        func worker() -> Task<Void, Never> {
+        func worker(onCancel: @escaping @Sendable () -> Void = {}) -> Task<Void, Never> {
             Task {
-                await withCheckedContinuation { continuation in
-                    let ready = state.withLock { state in
-                        if state.0 { return true }; state.1 = continuation; return false
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        let ready = state.withLock { state in
+                            if state.0 { return true }; state.1 = continuation; return false
+                        }
+                        if ready { continuation.resume() }
+                        parked.signal()
                     }
-                    if ready { continuation.resume() }
-                    parked.signal()
-                }
+                } onCancel: { onCancel() }
             }
         }
         func finish() {
@@ -746,19 +748,24 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
     func testShutdownKeepsBothLeasesWhileTheOriginalClaimWorkerHasNotReturned() throws {
         try withShutdownFrame { f, shutdown, process, placement in
             let gate = Gate(); defer { gate.finish() }
-            var invocation: Invocation? = try f.invocation(), original = gate.worker()
+            let joinEntered = DispatchSemaphore(value: 0), shutdownRequested = DispatchSemaphore(value: 0)
+            var invocation: Invocation? = try f.invocation()
+            let original = gate.worker { joinEntered.signal() }
             try invocation?.retainWorker(original)
             XCTAssertEqual(gate.parked.wait(timeout: .now() + 3), .success); try f.lose(&invocation)
             let session = try shutdown.registerRecoverySession(owner: f.owner)
             XCTAssertTrue(session.reservePublication())
             let claim = try f.claim(shutdownSession: session), cancelled = Mutex(false)
-            session.bindEndpointClose { claim.abandon() }
+            session.bindEndpointClose { claim.abandon(); shutdownRequested.signal() }
             let actual = Task {
                 do { _ = try await claim.join() } catch {}
                 cancelled.withLock { $0 = Task.isCancelled }
             }
             session.publish(actual)
+            // The ledger cancels the original worker when its join starts. Keep the worker suspended.
+            XCTAssertEqual(joinEntered.wait(timeout: .now() + 30), .success)
             let finalizer = VoidProbe { await shutdown.joinRecoverySessions() }
+            XCTAssertEqual(shutdownRequested.wait(timeout: .now() + 30), .success)
             XCTAssertEqual(finalizer.done.wait(timeout: .now() + 0.05), .timedOut)
             XCTAssertNoThrow(try process.validate()); XCTAssertNoThrow(try placement.validate()); f.assertHeld()
             gate.finish(); try finalizer.wait()
