@@ -27,6 +27,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
 
     private actor Driver: MacOrdinarySetupDriver, MacAccountSetupDriver {
         let supported: Bool
+        let failsCapabilityCheck: Bool
         let completion: Readback?
         let loseResult: Bool
         private var results: [SetupRunWire.Outcome]
@@ -34,14 +35,19 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         private var retained: Readback?
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
-             completion: Readback? = nil, loseResult: Bool = false) {
+             completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false) {
             self.supported = supported
+            self.failsCapabilityCheck = failsCapabilityCheck
             self.results = results
             self.samples = samples
             self.completion = completion
             self.loseResult = loseResult
         }
-        func supportsRun() -> Bool { events.append("capability"); return supported }
+        func supportsRun() throws -> Bool {
+            events.append("capability")
+            if failsCapabilityCheck { throw Failure.lostReply }
+            return supported
+        }
         func phase() -> SetupPhaseStatus.Observation? {
             events.append("phase")
             return samples.count > 1 ? samples.removeFirst() : samples.first
@@ -106,6 +112,29 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         try await model.start(request(), custodyAccepted: true)
         let events = await driver.recorded()
         XCTAssertEqual(events, ["capability"])
+    }
+
+    func testStartRequirementExplainsMissingConsentOrInvalidTargets() async {
+        let model = controls(Driver())
+        XCTAssertNil(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false))
+        await model.refresh()
+        XCTAssertTrue(model.canStart)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false),
+            .commandPolicyAndFileCustody)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: false, custodyAccepted: true, requestIsValid: false),
+            .commandPolicy)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: false, requestIsValid: true),
+            .fileCustody)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: false),
+            .validTargetUIDs)
+        XCTAssertNil(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true))
+    }
+
+    func testUnavailableSetupDoesNotExplainStartInTermsOfConsent() async {
+        let model = controls(Driver(failsCapabilityCheck: true))
+        await model.refresh()
+        XCTAssertEqual(model.mode, .unavailable)
+        XCTAssertNil(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false))
     }
 
     func testRefreshAndMissingCustodyNeverAuthorizeAndContinueIsExplicit() async throws {

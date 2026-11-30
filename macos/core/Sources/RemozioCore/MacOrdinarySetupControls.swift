@@ -103,6 +103,9 @@ public final class MacOrdinarySetupControls {
     public enum Notice: Equatable, Sendable {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
+    public enum StartRequirement: Equatable, Sendable {
+        case commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
+    }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
         public let state: State
@@ -137,6 +140,16 @@ public final class MacOrdinarySetupControls {
     public var completed: Bool { progress.loaded && progress.activation?.jobsRegistered == true }
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
+    }
+    public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
+                                        requestIsValid: Bool) -> StartRequirement? {
+        guard canStart else { return nil }
+        switch (policyAccepted, custodyAccepted) {
+        case (false, false): return .commandPolicyAndFileCustody
+        case (false, true): return .commandPolicy
+        case (true, false): return .fileCustody
+        case (true, true): return requestIsValid ? nil : .validTargetUIDs
+        }
     }
     public var isContinuing: Bool {
         progress.progress != nil || notice == .interrupted || notice == .incomplete
