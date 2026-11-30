@@ -35,6 +35,7 @@ enum MachineUpdateRetainedSetupJobRegistration {
         let read: () throws -> Promotion
         let verifySelected: (RuntimeRetainedSetupCompletionPublication, RestartReadWindow) throws -> Void
         let hello: (MachineUpdateRetainedSetupHealthPin, RetainedSetupProcessIdentity, RestartReadWindow) throws -> Void
+        var repair: ((MachineUpdateRetainedSetupHealthPin, RestartReadWindow, Verify, () throws -> Bool) throws -> Bool)?
     }
 
     /// Ordinary-owner fixtures exercise the sequence and the actual marker writer without native jobs.
@@ -100,15 +101,16 @@ enum MachineUpdateRetainedSetupJobRegistration {
 
         let restartWindow = RestartReadWindow(now: operations.now, pause: operations.pause,
             deadline: operations.now().advanced(by: .seconds(30)), verify: operations.verify)
-        func requireRegistered() throws {
-            try restartWindow.read(operations.read).requireSame(as: registered)
+        func requireRegistered(in window: RestartReadWindow) throws {
+            try window.read(operations.read).requireSame(as: registered)
             try exactJobs()
-            try restartWindow.check()
+            try window.check()
         }
+        func requireRegistered() throws { try requireRegistered(in: restartWindow) }
         try requireRegistered()
         if let published {
             try observePublished(published, registered: registered, peers: peers, operations: operations,
-                window: restartWindow, verifyJobs: requireRegistered)
+                window: restartWindow, verifyJobs: requireRegistered(in:))
             return registered
         }
         if let settleCompletion {
@@ -147,7 +149,7 @@ enum MachineUpdateRetainedSetupJobRegistration {
 
     private static func observePublished(_ published: PublishedObservation, registered: Snapshot,
         peers: [MachineUpdateRetainedSetupHealthPin], operations: Operations, window: RestartReadWindow,
-        verifyJobs: Verify) throws {
+        verifyJobs: (RestartReadWindow) throws -> Void) throws {
         try published.expected.completion.activation.requireSame(as: registered)
         guard let record = published.expected.intent, record.phase == .filesPublished,
               registered.runtime.setup.source.actual.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
@@ -155,43 +157,77 @@ enum MachineUpdateRetainedSetupJobRegistration {
             throw RuntimeActivationError.incomplete
         }
         let publication = try record.publication()
-        func verifyPublication() throws {
-            try window.read(published.read).requireSame(as: published.expected)
-            try published.verifySelected(publication, window)
-            try verifyJobs()
+        func verifyPublication(in readWindow: RestartReadWindow) throws {
+            try readWindow.read(published.read).requireSame(as: published.expected)
+            try published.verifySelected(publication, readWindow)
+            try verifyJobs(readWindow)
         }
-        try verifyPublication()
-        let processes = try peers.map { peer in
+        func probe(_ peer: MachineUpdateRetainedSetupHealthPin, process: RetainedSetupProcessIdentity?) throws -> OrdinaryUnavailable? {
+            try window.check()
+            guard let process else { return .processMissing }
+            do {
+                try published.hello(peer, process, window)
+                return nil
+            } catch MachineUpdateConsumerHealthChannelError.closed {
+                return .notResponding
+            } catch MachineUpdateConsumerHealthChannelError.timedOut {
+                return .notResponding
+            }
+        }
+        try verifyPublication(in: window)
+        var processes = try peers.map { peer in
             try window.check()
             return try operations.captureProcess(peer)
         }
-        var unavailable: OrdinaryUnavailable?
-        for (peer, process) in zip(peers, processes) {
-            guard let process else {
-                unavailable = .processMissing
-                continue
+        var availability = try zip(peers, processes).map { try probe($0.0, process: $0.1) }
+        if let repair = published.repair {
+            var restarted: [Int] = []
+            for index in peers.indices where availability[index] != nil {
+                let peer = peers[index]
+                try verifyPublication(in: window)
+                let didRestart = try repair(peer, window, { try verifyJobs(window) }, {
+                    let current = try operations.captureProcess(peer)
+                    guard let unavailable = try probe(peer, process: current) else {
+                        processes[index] = current
+                        availability[index] = nil
+                        return false
+                    }
+                    guard current == processes[index] else { throw RuntimeActivationError.changedScope }
+                    availability[index] = unavailable
+                    return true
+                })
+                if didRestart { restarted.append(index) }
             }
-            do {
-                try published.hello(peer, process, window)
-            } catch MachineUpdateConsumerHealthChannelError.closed {
-                unavailable = unavailable ?? .notResponding
-            } catch MachineUpdateConsumerHealthChannelError.timedOut {
-                unavailable = unavailable ?? .notResponding
+            for index in restarted {
+                let previous = processes[index]
+                do {
+                    let ready = try operations.ordinary(peers[index], previous, window)
+                    guard ready != previous else { throw RuntimeActivationError.changedScope }
+                    processes[index] = ready
+                    availability[index] = nil
+                } catch MachineUpdateConsumerHealthChannelError.timedOut {
+                    let readback = RestartReadWindow(now: operations.now, pause: operations.pause,
+                        deadline: operations.now().advanced(by: .seconds(5)), verify: operations.verify)
+                    try verifyPublication(in: readback)
+                    throw OrdinaryUnavailable.notResponding
+                }
             }
         }
-        try verifyPublication()
+        try verifyPublication(in: window)
         for (peer, process) in zip(peers, processes) {
             guard try operations.captureProcess(peer) == process else { throw RuntimeActivationError.changedScope }
         }
         try window.check()
-        if let unavailable { throw unavailable }
+        if availability.contains(.processMissing) { throw OrdinaryUnavailable.processMissing }
+        if availability.contains(.notResponding) { throw OrdinaryUnavailable.notResponding }
     }
 
     /// The invocation supplies the existing worker loan. It stays on the worker across both RPCs and the marker.
     static func runNative(expected: Snapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
-        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope)
-        throws -> Snapshot {
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, invocation: SetupRetainedInvocationContext.Scope,
+        repairOrdinary: Bool) throws -> Snapshot {
         try invocation.verify()
+        guard !repairOrdinary || expected.state.jobsRegistered else { throw RuntimeActivationError.incomplete }
         guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
         try expected.requireExactEnrolledInventory(plan)
         let runtime = expected.runtime
@@ -238,7 +274,14 @@ enum MachineUpdateRetainedSetupJobRegistration {
                             published = PublishedObservation(expected: promotion, read: readPromotion, verifySelected: { publication, window in
                                 try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative(publication, verify: window.check)
                             }, hello: RetainedSetupJobReadiness.authenticateOrdinary)
+                            if repairOrdinary {
+                                published?.repair = { peer, window, current, shouldRestart in
+                                    try authority.verifyRelease(runtime: runtime, candidate: candidate)
+                                    return try restart(peer.job, window: window, verifyRegistered: current, shouldRestart: shouldRestart)
+                                }
+                            }
                         } else {
+                            guard !repairOrdinary else { throw RuntimeActivationError.incomplete }
                             let pins = try MachineUpdateRetainedSetupHealthScope(registration: expected, candidate: candidate)
                             for pin in [pins.authority, pins.transport] {
                                 if try RetainedSetupJobReadiness.observeOrdinary(pin, previous: nil, window: window) != nil {
@@ -411,11 +454,17 @@ enum MachineUpdateRetainedSetupJobRegistration {
     }
 
     /// This path only receives either job from the verified retained v6 plan.
-    private static func restart(_ job: InstalledAccountJobManifest, window: RestartReadWindow, verifyRegistered: Verify) throws {
+    @discardableResult
+    private static func restart(_ job: InstalledAccountJobManifest, window: RestartReadWindow, verifyRegistered: Verify,
+        shouldRestart: () throws -> Bool = { true }) throws -> Bool {
+        var restarted = false
         try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job, restart: window) { verifyAdmission in
             try verifyRegistered(); try verifyAdmission()
             guard try RuntimeJobRegistration.inspect(job) == .matching else { throw RuntimeActivationError.changedScope }
             try verifyRegistered(); try verifyAdmission()
+            try window.check()
+            guard try shouldRestart() else { return }
+            try verifyAdmission(); try verifyRegistered()
             try window.check()
             let remaining = window.now().duration(to: window.deadline).components
             let milliseconds = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
@@ -424,6 +473,8 @@ enum MachineUpdateRetainedSetupJobRegistration {
                 arguments: ["kickstart", "-k", "system/" + job.declaration.label], timeoutMilliseconds: UInt64(min(milliseconds, 10_000)))
             guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
             try verifyAdmission(); try verifyRegistered()
+            restarted = true
         }
+        return restarted
     }
 }

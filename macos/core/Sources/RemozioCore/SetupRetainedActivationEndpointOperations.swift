@@ -6,7 +6,7 @@ struct SetupRetainedActivationEndpointOperations {
 
     struct Work: Sendable {
         let cancel: @Sendable () -> Void
-        let run: @Sendable (@escaping @Sendable (Wire.Result?) -> Void) -> Void
+        let run: @Sendable () -> Wire.Result?
     }
     let requireRelease: () throws -> Void
     let capture: () throws -> Dispatcher.Frame?
@@ -27,7 +27,7 @@ struct SetupRetainedActivationEndpointOperations {
             do { try invocation.bindActivation(frame, owner: owner, invocation: connection, candidate: candidate) }
             catch { try? invocation.close(); throw error }
             let incarnation = connection.incarnation
-            return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: { reply in
+            return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: {
                 defer { try? invocation.close() }
                 var observed = frame
                 func response(_ state: Wire.State, _ refusal: Wire.Refusal?, _ rights: SetupRetainedInvocation.RightsState) -> Wire.Result? {
@@ -38,6 +38,7 @@ struct SetupRetainedActivationEndpointOperations {
                     }
                 }
                 do {
+                    var result: Wire.Result?
                     try invocation.run(work: {
                         try invocation.withWorkerContext { scope -> Wire.State in
                             do {
@@ -58,10 +59,11 @@ struct SetupRetainedActivationEndpointOperations {
                         }
                     }, reply: { state, rights in
                         let settled: Wire.State = rights.cancelled || rights.expired ? .recoveryRequired : state
-                        reply(response(settled, settled == .completed ? nil : .unavailable, rights))
+                        result = response(settled, settled == .completed ? nil : .unavailable, rights)
                     })
+                    return result
                 } catch {
-                    reply(response(.recoveryRequired, .unavailable, invocation.activationRightsState()))
+                    return response(.recoveryRequired, .unavailable, invocation.activationRightsState())
                 }
             })
         })

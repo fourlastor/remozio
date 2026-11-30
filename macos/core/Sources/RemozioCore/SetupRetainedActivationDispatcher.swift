@@ -90,6 +90,9 @@ enum SetupRetainedActivationDispatcher {
     }
 
     static func refusal(for action: Wire.Action, phase: Wire.Phase, state: Wire.State) -> Wire.Refusal? {
+        if action == .repairOrdinary {
+            return phase == .ordinary && state.offersRepair ? nil : .incomplete
+        }
         if phase == .plan && action == .resume { return .incomplete }
         if state == .ineligible { return .unavailable }
         return nil
@@ -99,7 +102,10 @@ enum SetupRetainedActivationDispatcher {
         invocation: SetupRetainedInvocation, scope: SetupRetainedInvocationContext.Scope) throws -> Frame {
         var current = try invocation.activationFrame(owner: owner, candidate: candidate, scope: scope)
         try current.requireSame(as: expected)
-        guard refusal(for: request.action, phase: current.phase, state: current.state) == nil else {
+        let repair = request.action == .repairOrdinary
+        let state = repair ? request.expected.state : current.state
+        guard request.expected.phase == current.phase,
+              refusal(for: request.action, phase: current.phase, state: state) == nil else {
             throw RuntimeActivationError.incomplete
         }
 
@@ -127,7 +133,7 @@ enum SetupRetainedActivationDispatcher {
             current = try reconcile(published)
         }
         let settled = try MachineUpdateRetainedSetupJobRegistration.runNative(expected: current.activation, inputs: current.inputs,
-            candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope)
+            candidate: candidate, currentAuthorityAccountID: authorityID, invocation: scope, repairOrdinary: repair)
         let readback = RuntimeMaintenanceBootstrapGuard.RestartReadWindow(
             deadline: .now.advanced(by: .seconds(5)), verify: scope.verify)
         let ordinary = try readback.read { try reconcile(settled) }

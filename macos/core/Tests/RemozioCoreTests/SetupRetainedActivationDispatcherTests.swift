@@ -79,7 +79,8 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
 
     private func facade(owner: SetupAccountOwner, frame: Dispatcher.Frame, verified: Bool = true,
         capture: (() throws -> Dispatcher.Frame?)? = nil, opened: @escaping () -> Void = {},
-        work: @escaping () -> Void = { XCTFail("Unexpected authorization import") }) -> Facade {
+        work: @escaping () -> Void = { XCTFail("Unexpected authorization import") },
+        activationWork: ((Wire.Request) throws -> SetupRetainedActivationEndpointOperations.Work)? = nil) -> Facade {
         Facade(verify: {
             guard verified else { throw XPCPeerPolicyError.wrongPeer }
             return frame.binding.peer
@@ -87,7 +88,8 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
             opened()
             return AdministrativeSetupXPCEndpoint(owner: owner, verify: { frame.binding.peer.userID },
                 authorize: { _ in XCTFail("Legacy authorization") }, invalidate: close,
-                retainedActivation: .init(requireRelease: {}, capture: capture ?? { frame }, open: { _, _, _ in
+                retainedActivation: .init(requireRelease: {}, capture: capture ?? { frame }, open: { request, _, _ in
+                    if let activationWork { return try activationWork(request) }
                     work()
                     throw AdministrativeSetupError.unavailable
                 }))
@@ -117,6 +119,81 @@ final class SetupRetainedActivationDispatcherTests: XCTestCase {
         }
         XCTAssertEqual(Wire.State.ordinaryProcessMissing.rawValue, 7)
         XCTAssertEqual(Wire.State.ordinaryNotResponding.rawValue, 8)
+    }
+
+    func testVersionFourteenRepairOnlyAcceptsUnavailableOrdinaryOffers() throws {
+        XCTAssertEqual(Wire.Action.repairOrdinary.rawValue, 3)
+        for state in [Wire.State.ordinaryProcessMissing, .ordinaryNotResponding] {
+            let request = try Wire.Request(action: .repairOrdinary, expected: progress(phase: .ordinary, state: state))
+            XCTAssertEqual(try Wire.Request.decode(request.bytes), request)
+        }
+        for state in [Wire.State.completed, .waiting, .recoveryRequired] {
+            XCTAssertThrowsError(try Wire.Request(action: .repairOrdinary, expected: progress(phase: .ordinary, state: state)))
+        }
+        XCTAssertThrowsError(try Wire.Request(action: .repairOrdinary, expected: progress()))
+    }
+
+    private func workerResult(_ request: Wire.Request, through facade: Facade) throws -> Wire.Result {
+        let done = expectation(description: "Retained activation worker reply")
+        let response = Reply<Data?>()
+        facade.performRetainedActivation(try request.bytes, authorization: form) { bytes in
+            response.record(bytes)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        let result = try Wire.Result.decode(XCTUnwrap(response.only()))
+        try result.requireReply(to: request)
+        return result
+    }
+
+    func testRetainedRepairOfferNeedsFreshTokenOnTheObservingConnection() throws {
+        try MachineUpdateReplacementTests.withOrdinaryRetainedDispatcherFixture { owner, frame in
+            var actions: [Wire.Action] = []
+            let observing = facade(owner: owner, frame: frame, activationWork: { request in
+                actions.append(request.action)
+                return .init(cancel: {}, run: {
+                    let state: Wire.State = request.action == .repairOrdinary ? .completed : .ordinaryNotResponding
+                    let progress = try? Wire.Progress(requestID: request.expected.requestID, token: request.expected.token,
+                        phase: .ordinary, state: state)
+                    return progress.flatMap { try? Wire.Result(progress: $0) }
+                })
+            })
+            defer { observing.close() }
+            XCTAssertEqual(try hello(observing), 14)
+            let initial = try Wire.Progress.decode(XCTUnwrap(readProgress(observing)))
+            let observed = try workerResult(Wire.Request(action: .start, expected: initial), through: observing)
+            XCTAssertEqual(observed.progress.state, .ordinaryNotResponding)
+            let consumed = try Wire.Request(action: .repairOrdinary, expected: observed.progress)
+            XCTAssertEqual(try workerResult(consumed, through: observing).refusal, .stale)
+            let offered = try Wire.Progress.decode(XCTUnwrap(readProgress(observing)))
+            XCTAssertEqual(offered.state, .ordinaryNotResponding)
+            XCTAssertNotEqual(offered.token, initial.token)
+            let repair = try Wire.Request(action: .repairOrdinary, expected: offered)
+
+            let reconnected = facade(owner: owner, frame: frame)
+            defer { reconnected.close() }
+            XCTAssertEqual(try hello(reconnected), 14)
+            XCTAssertEqual(try Wire.Progress.decode(XCTUnwrap(readProgress(reconnected))).state, .waiting)
+            XCTAssertEqual(try workerResult(repair, through: reconnected).refusal, .stale)
+
+            XCTAssertEqual(try workerResult(repair, through: observing).progress.state, .completed)
+            XCTAssertEqual(try workerResult(repair, through: observing).refusal, .stale)
+            XCTAssertEqual(actions, [.start, .repairOrdinary])
+        }
+    }
+
+    func testRetainedRepairOnCompletedOfferRefusesBeforeImport() throws {
+        try MachineUpdateReplacementTests.withOrdinaryRetainedDispatcherFixture { owner, frame in
+            let server = facade(owner: owner, frame: frame)
+            defer { server.close() }
+            XCTAssertEqual(try hello(server), 14)
+            let offered = try Wire.Progress.decode(XCTUnwrap(readProgress(server)))
+            let completed = try Wire.Progress(requestID: offered.requestID, token: offered.token, phase: .ordinary, state: .completed)
+            let limits = try CBORLimits(maxBytes: Wire.maximumBytes, maxDepth: 1, maxItems: 13)
+            let bytes = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text(Wire.Request.formatName),
+                2: .unsigned(Wire.Action.repairOrdinary.rawValue), 3: .bytes(completed.bytes)]), limits: limits)
+            XCTAssertNil(try request(bytes, through: server))
+        }
     }
 
     func testRequestRejectsAnExtraTargetField() throws {
