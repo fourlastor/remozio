@@ -54,7 +54,9 @@ The scope binds the verified user, process and audit session, the connection inc
 A later action must use that same scope and satisfy the existing checks at its operation boundary.
 It does not reuse or extend the native rights.
 
-Root uses a 35-minute monotonic deadline. This value is provisional until installed measurement.
+Root uses a 10-minute monotonic deadline for ordinary Setup, measured from admission.
+The first attended run finished in 131.5 seconds, leaving 468.5 seconds of margin at that observed time.
+The retained-target run keeps its 35-minute deadline pending a separate attended measurement. [Attended result](https://github.com/rock3r/remozio/issues/1062#issuecomment-7285586193)
 The run expires after 60 seconds while waiting for the next step. The idle timer stops while a phase runs and restarts when the worker returns after a verified result.
 Root selects the next ordinary Setup phase from protected progress. It checks the admitted scope at operation boundaries.
 A revoked run has no authority to start another effect. The owner keeps the slot until the worker finishes.

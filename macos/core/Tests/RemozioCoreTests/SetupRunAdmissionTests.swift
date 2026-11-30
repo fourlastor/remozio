@@ -17,9 +17,11 @@ final class SetupRunAdmissionTests: XCTestCase {
         var events: [SetupRunAdmission.Event] { state.events.withLock { $0 } }
         var releases: Int { state.releases.withLock { $0 } }
         let run: SetupRunAdmission
+        let admittedEvent: SetupRunAdmission.Event
         let binding: SetupRunAdmission.Binding
 
         init(retained: Bool = false) throws {
+            admittedEvent = .admitted(deadlineSeconds: retained ? 2100 : 600)
             let peer = XPCPeerCredentials(processID: getpid(), userID: 502, auditSessionID: 3)
             let owner = LocalAccountIdentity(uid: peer.userID, primaryGroupID: 20, directoryID: UUID())
             let request = try AccountEnrollmentRequest(allowedTargetUIDs: [], independentPolicyDisclosureAccepted: true)
@@ -38,7 +40,7 @@ final class SetupRunAdmissionTests: XCTestCase {
         func advance(by duration: Duration) { state.clock.withLock { $0 += duration } }
 
         func assertRevoked(_ reason: SetupRunAdmission.Revocation, file: StaticString = #filePath, line: UInt = #line) {
-            XCTAssertEqual(events, [.admitted, .revoked(reason)], file: file, line: line)
+            XCTAssertEqual(events, [admittedEvent, .revoked(reason)], file: file, line: line)
             XCTAssertEqual(state.releases.withLock { $0 }, 1, file: file, line: line)
             XCTAssertThrowsError(try run.requireCurrent(binding, peer: binding.peer), file: file, line: line)
         }
@@ -80,7 +82,7 @@ final class SetupRunAdmissionTests: XCTestCase {
     func testAbsoluteDeadlineRevokesEvenIfTheClockJumpsPastIdle() throws {
         let f = try Fixture()
         try f.admit()
-        f.advance(by: .seconds(35 * 60))
+        f.advance(by: .seconds(600))
         f.run.checkExpiry(incarnation: f.binding.incarnation)
         f.assertRevoked(.expired)
     }
@@ -98,7 +100,7 @@ final class SetupRunAdmissionTests: XCTestCase {
         try f.run.requireCurrent(f.binding, peer: f.binding.peer)
         f.advance(by: .seconds(1))
         f.run.checkExpiry(incarnation: f.binding.incarnation)
-        XCTAssertEqual(f.events, [.admitted, .revoked(.inactive)])
+        XCTAssertEqual(f.events, [f.admittedEvent, .revoked(.inactive)])
         XCTAssertEqual(f.releases, 0)
         XCTAssertFalse(f.run.finishWorker(f.binding))
         f.assertRevoked(.inactive)
@@ -109,7 +111,9 @@ final class SetupRunAdmissionTests: XCTestCase {
         try f.admit()
         try f.run.attachWorker(f.binding)
         try f.run.beginStep(f.binding, peer: f.binding.peer)
-        f.advance(by: .seconds(35 * 60))
+        f.advance(by: .milliseconds(599_999))
+        try f.run.requireCurrent(f.binding, peer: f.binding.peer)
+        f.advance(by: .milliseconds(1))
         f.run.checkExpiry(incarnation: f.binding.incarnation)
         XCTAssertThrowsError(try f.run.requireCurrent(f.binding, peer: f.binding.peer))
         XCTAssertThrowsError(try f.admit())
@@ -118,6 +122,20 @@ final class SetupRunAdmissionTests: XCTestCase {
         f.assertRevoked(.expired)
         try f.admit()
         f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
+    }
+
+    func testRetainedRunKeepsTheLongerDeadline() throws {
+        let f = try Fixture(retained: true)
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(600))
+        try f.run.requireCurrent(f.binding, peer: f.binding.peer)
+        f.advance(by: .seconds(1500))
+        f.run.checkExpiry(incarnation: f.binding.incarnation)
+        XCTAssertEqual(f.releases, 0)
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        f.assertRevoked(.expired)
     }
 
     func testCancellationWhileAWorkerRunsDoesNotReleaseTheInstallSlot() throws {
@@ -221,7 +239,7 @@ final class SetupRunAdmissionTests: XCTestCase {
         try f.admit()
         f.run.checkEnvironment(f.binding, consoleUID: f.binding.owner.uid, verifyPolicy: {}, verifyInstallation: {})
         try f.run.requireCurrent(f.binding, peer: f.binding.peer)
-        XCTAssertEqual(f.events, [.admitted])
+        XCTAssertEqual(f.events, [f.admittedEvent])
     }
 
     func testChangedAdministratorPolicyRevokes() throws {
@@ -247,7 +265,7 @@ final class SetupRunAdmissionTests: XCTestCase {
             if (try? f.admit()) != nil { successes.withLock { $0 += 1 } }
         }
         XCTAssertEqual(successes.withLock { $0 }, 1)
-        XCTAssertEqual(f.events, [.admitted])
+        XCTAssertEqual(f.events, [f.admittedEvent])
         f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
         f.assertRevoked(.cancelled)
     }
