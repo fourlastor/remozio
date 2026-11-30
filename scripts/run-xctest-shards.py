@@ -232,6 +232,9 @@ def main(argv):
     args = parser.parse_args(own)
     if args.expected_sha256 is not None and args.pinned_bundle is None:
         parser.error('--expected-sha256 requires --pinned-bundle')
+    if args.pinned_bundle is not None:
+        # A record from an earlier run in a reused log directory must not stand for a run that stops before its shards.
+        (args.log_dir / 'pinned-bundle.json').unlink(missing_ok=True)
     try:
         selected = chosen_shards(args.shards, args.concurrent, args.index)
     except ValueError as error:
@@ -241,9 +244,6 @@ def main(argv):
 
     if args.pinned_bundle is None:
         swift(args.package_path, flags, 'build', '--build-tests')
-    else:
-        # A record from an earlier run in a reused log directory must not stand for a run that stops before its shards.
-        (args.log_dir / 'pinned-bundle.json').unlink(missing_ok=True)
     tests = listed_tests(swift(args.package_path, flags, 'test', 'list', '--skip-build'))
     if not tests:
         raise SystemExit('swift test list reported no tests')
