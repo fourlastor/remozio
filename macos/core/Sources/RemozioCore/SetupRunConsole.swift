@@ -26,8 +26,8 @@ final class SetupRunConsole: @unchecked Sendable {
                 _ = Unmanaged<Observer>.fromOpaque(info).retain()
                 return info
             }, release: { info in Unmanaged<Observer>.fromOpaque(info).release() }, copyDescription: nil)
-        guard let key = SCDynamicStoreKeyCreateConsoleUser(nil),
-              let store = SCDynamicStoreCreate(nil, "dev.sebastiano.remozio.setup-run" as CFString, { _, _, info in
+        let key = SCDynamicStoreKeyCreateConsoleUser(nil)
+        guard let store = SCDynamicStoreCreate(nil, "dev.sebastiano.remozio.setup-run" as CFString, { _, _, info in
                   guard let info else { return }
                   Unmanaged<Observer>.fromOpaque(info).takeUnretainedValue().invalidate()
               }, &context),
