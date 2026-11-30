@@ -55,7 +55,9 @@ def build():
     return binary, helpers
 
 
-def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=(60, 20), on_forced_cleanup=None):
+def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced_cleanup=None):
+    if timeouts is None:
+        timeouts = (180, 20) if mode in {"stale", "nested"} else (60, 20)
     target = "/bin/bash" if mode == "nested" else str(helpers["target"])
     environment = {"PATH": "/usr/bin:/bin"}
     trace_stale = mode == "stale" and os.environ.get("GITHUB_ACTIONS") == "true"

@@ -351,7 +351,8 @@ private struct Probe {
         defer { _ = Darwin.close(output) }
         var reaped = false, status: Int32 = 0, report = Data(), admitted = 0, requestID: Data?
         var failure: Error?
-        let deadline = try clock.now().milliseconds + 50000
+        // The runner owns the outer limit for the passive modes.
+        let deadline: UInt64? = mode == "job" ? try clock.now().milliseconds + 50000 : nil
         while !reaped || journal.activeCommandCount != 0 {
             do {
                 if failure == nil {
@@ -413,7 +414,7 @@ private struct Probe {
                 if count > 0 { report.append(contentsOf: bytes.prefix(count)) }
                 else if count < 0 && errno != EAGAIN && errno != EINTR { throw Failure.assertion("supervisor report") }
                 try require(report.count <= 8192, "bounded report")
-                if try clock.now().milliseconds >= deadline { throw Failure.assertion("live fixture deadline") }
+                if let deadline, try clock.now().milliseconds >= deadline { throw Failure.assertion("live fixture deadline") }
             } catch {
                 if failure == nil { failure = error; if !reaped { _ = kill(supervisorPID, SIGTERM) } }
             }

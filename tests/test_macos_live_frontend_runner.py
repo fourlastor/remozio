@@ -84,7 +84,7 @@ class StaleTraceTests(unittest.TestCase):
         },
     }
 
-    def invoke(self, output, *, actions, returncode=0):
+    def invoke(self, output, *, actions, returncode=0, mode="stale"):
         process = Mock(returncode=returncode)
         process.poll.return_value = returncode
         process.communicate.return_value = output, b"STALE_TRACE frontend started\nother fixture log\n"
@@ -94,9 +94,10 @@ class StaleTraceTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), redirect_stderr(stderr), \
                 patch.object(RUNNER.subprocess, "Popen", return_value=process) as popen:
             try:
-                RUNNER.invoke(Path("/unused"), helpers, "stale")
+                RUNNER.invoke(Path("/unused"), helpers, mode)
             except (ValueError, RuntimeError) as error:
                 failure = error
+        self.assertEqual(process.communicate.call_args.kwargs["timeout"], 180)
         return popen.call_args.kwargs["env"], stderr.getvalue(), failure
 
     def test_ci_success_keeps_trace_quiet(self):
@@ -115,6 +116,12 @@ class StaleTraceTests(unittest.TestCase):
         _, trace, failure = self.invoke(b"", actions="true", returncode=1)
         self.assertEqual(trace, "")
         self.assertIn("STALE_TRACE frontend started", str(failure))
+
+    def test_nested_uses_the_passive_outer_limit_without_stale_trace(self):
+        env, trace, failure = self.invoke(b"{}", actions="true", mode="nested")
+        self.assertNotIn("REMOZIO_CI_STALE_TRACE", env)
+        self.assertEqual(trace, "")
+        self.assertIsInstance(failure, RuntimeError)
 
     def test_local_run_keeps_trace_disabled(self):
         env, trace, failure = self.invoke(b"{}", actions="false")
