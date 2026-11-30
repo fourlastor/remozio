@@ -143,7 +143,7 @@ final class RuntimeAuditUpgradeWorkerTests: XCTestCase {
         let rights = try SetupRetainedRecoveryAuthorization.openOwned(
             peer: .init(processID: getpid(), userID: identity.uid, auditSessionID: 1), currentOwner: identity,
             incarnation: UUID(), verifyRights: { checks.withLock { $0 += 1 } })
-        let baseline = checks.withLock { $0 }, started = ContinuousClock.now
+        let baseline = checks.withLock { $0 }
         let refused = expectation(description: "Failed cleanup refuses another claim")
         Task.detached {
             do {
@@ -153,8 +153,10 @@ final class RuntimeAuditUpgradeWorkerTests: XCTestCase {
             } catch { XCTAssertEqual(error as? AdministrativeSetupError, .unavailable) }
             refused.fulfill()
         }
-        wait(for: [refused], timeout: 3)
-        XCTAssertLessThan(started.duration(to: .now), .milliseconds(100)); XCTAssertEqual(checks.withLock { $0 }, baseline)
+        // An executor wait reaches the claim deadline and throws CancellationError.
+        // The held cleanup must instead refuse without checking the claim's authorization.
+        wait(for: [refused], timeout: 30)
+        XCTAssertEqual(checks.withLock { $0 }, baseline)
         XCTAssertFalse(owner.retryAuditUpgradeCleanup())
         try XCTUnwrap(h.q).closeFails = false
         XCTAssertTrue(owner.retryAuditUpgradeCleanup()); try owner.verifyCurrent(); try h.machine { _ in () }
