@@ -6,7 +6,11 @@ enum SetupPhaseStatus {
     enum Phase: UInt64, Equatable, Sendable {
         case prepareAccount = 1, prepareServiceAccounts, prepareRuntimeFiles, startServices
     }
-    enum State: UInt64, Equatable, Sendable { case running = 1, completed, failed }
+    enum State: UInt64, Equatable, Sendable {
+        case running = 1, completed, failed
+        /// The attempt returned successfully but the phase still has work.
+        case incomplete
+    }
 
     struct Observation: Equatable, Sendable {
         let phase: Phase
@@ -33,7 +37,7 @@ enum SetupPhaseStatus {
         init(now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) { self.now = now }
 
         func observe<Value>(_ phase: Phase, peer: XPCPeerCredentials, owner: LocalAccountIdentity,
-            completed: (Value) -> Bool, _ body: () throws -> Value) rethrows -> Value {
+            outcome: (Value) -> State, _ body: () throws -> Value) rethrows -> Value {
             let id = UUID()
             let started = lock.withLock {
                 guard !closed, peer.userID == owner.uid, sample == nil || sample?.end != nil else { return false }
@@ -49,7 +53,7 @@ enum SetupPhaseStatus {
                 }
             }
             let value = try body()
-            if completed(value) { state = .completed }
+            state = outcome(value)
             return value
         }
 

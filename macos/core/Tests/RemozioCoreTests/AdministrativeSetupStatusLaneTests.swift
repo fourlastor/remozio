@@ -202,7 +202,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let replacement = LocalAccountIdentity(uid: uid, primaryGroupID: getgid(), directoryID: UUID())
         let clock = Mutex<UInt64>(1_000_000_000)
         let reader = SetupPhaseStatus.Reader(now: { clock.withLock { $0 } })
-        reader.observe(.prepareAccount, peer: peer, owner: owner, completed: { _ in true }) {
+        reader.observe(.prepareAccount, peer: peer, owner: owner, outcome: { _ in .completed }) {
             clock.withLock { $0 += 3_000_000 }
             XCTAssertEqual(reader.read(peer: peer, owner: owner),
                 .init(phase: .prepareAccount, state: .running, elapsedMilliseconds: 3))
@@ -212,7 +212,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         clock.withLock { $0 += 7_000_000 }
         XCTAssertEqual(reader.read(peer: peer, owner: owner),
             .init(phase: .prepareAccount, state: .completed, elapsedMilliseconds: 3))
-        XCTAssertThrowsError(try reader.observe(.startServices, peer: peer, owner: owner, completed: { (_: Void) in true }) {
+        XCTAssertThrowsError(try reader.observe(.startServices, peer: peer, owner: owner, outcome: { (_: Void) in .completed }) {
             clock.withLock { $0 += 6_000_000 }
             throw SampleFault.failed
         })
@@ -220,6 +220,33 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             .init(phase: .startServices, state: .failed, elapsedMilliseconds: 6))
         reader.close()
         XCTAssertNil(reader.read(peer: peer, owner: owner))
+    }
+
+    func testSetupPhaseWithPartialProgressFreezesAsIncomplete() throws {
+        let owner = LocalAccountIdentity(uid: 502, primaryGroupID: 20, directoryID: UUID())
+        let peer = XPCPeerCredentials(processID: getpid(), userID: owner.uid, auditSessionID: 1)
+        let clock = Mutex<UInt64>(1_000_000)
+        let reader = SetupPhaseStatus.Reader(now: { clock.withLock { $0 } })
+        let id = Data(repeating: 1, count: 16)
+        let limits = try CBORLimits(maxBytes: 384, maxDepth: 2, maxItems: 24)
+        let bytes = try DeterministicCBOR.encode(.map([
+            0: .unsigned(1), 1: .bytes(id), 2: .bytes(id), 3: .bytes(id), 4: .bytes(id),
+            5: .unsigned(UInt64(owner.uid)), 6: .bytes(id), 7: .bytes(id), 8: .boolean(false),
+        ]), limits: limits)
+        let partial = try SetupRuntimeProgress.decode(bytes)
+        let returned = reader.observe(.prepareRuntimeFiles, peer: peer, owner: owner,
+            outcome: { $0.configurationPublished ? .completed : .incomplete }) {
+            clock.withLock { $0 += 10_000_000 }
+            return partial
+        }
+        XCTAssertEqual(returned, partial)
+        clock.withLock { $0 += 5_000_000 }
+        let expected = SetupPhaseStatus.Observation(phase: .prepareRuntimeFiles, state: .incomplete, elapsedMilliseconds: 10)
+        let observation = reader.read(peer: peer, owner: owner)
+        XCTAssertEqual(observation, expected)
+        let request = try SetupPhaseStatusWire.Request(requestID: id)
+        let reply = try SetupPhaseStatusWire.reply(request, observation)
+        XCTAssertEqual(try SetupPhaseStatusWire.decodeReply(reply, matching: request), expected)
     }
 
     func testSetupPhaseStatusWireRejectsAnotherRequestIDAndUnknownStates() throws {

@@ -69,7 +69,7 @@ struct SetupRetainedActivationEndpointOperations {
             return Work(cancel: { invocation.cancel(incarnation: incarnation) }, run: {
                 if request.action == .repairOrdinary { return run() }
                 return owner.observeSetupPhase(.startServices, peer: frame.binding.peer,
-                    completed: { $0?.progress.state == .completed }, run)
+                    outcome: { $0?.progress.state == .completed ? .completed : .failed }, run)
             })
         })
     }

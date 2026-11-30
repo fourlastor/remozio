@@ -730,9 +730,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupServiceAccountProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.observeSetupPhase(.prepareServiceAccounts, peer: setupPhasePeer()) {
-                    try owner.resumeServiceAccounts(callerUID: uid, expected: progress).bytes
+                let result = try owner.observeSetupPhase(.prepareServiceAccounts, peer: setupPhasePeer(),
+                    outcome: { $0.complete ? .completed : .incomplete }) {
+                    try owner.resumeServiceAccounts(callerUID: uid, expected: progress)
                 }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -767,9 +769,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupActivationProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.observeSetupPhase(.startServices, peer: setupPhasePeer()) {
-                    try owner.resumeActivation(callerUID: uid, expected: progress).bytes
+                let result = try owner.observeSetupPhase(.startServices, peer: setupPhasePeer(),
+                    outcome: { $0.jobsRegistered ? .completed : .incomplete }) {
+                    try owner.resumeActivation(callerUID: uid, expected: progress)
                 }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -804,9 +808,11 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                 let progress = try SetupRuntimeProgress.decode(expected)
                 guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
                 try authorize(authorization)
-                return try owner.observeSetupPhase(.prepareRuntimeFiles, peer: setupPhasePeer()) {
-                    try owner.resumeRuntime(callerUID: uid, expected: progress, fileCustodyAccepted: fileCustodyAccepted).bytes
+                let result = try owner.observeSetupPhase(.prepareRuntimeFiles, peer: setupPhasePeer(),
+                    outcome: { $0.configurationPublished ? .completed : .incomplete }) {
+                    try owner.resumeRuntime(callerUID: uid, expected: progress, fileCustodyAccepted: fileCustodyAccepted)
                 }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -853,10 +859,12 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                     throw AdministrativeSetupError.invalidConfiguration
                 }
                 try authorize(authorization)
-                return try owner.observeSetupPhase(.prepareAccount, peer: setupPhasePeer()) {
+                let result = try owner.observeSetupPhase(.prepareAccount, peer: setupPhasePeer(),
+                    outcome: { $0.storagePrepared ? .completed : .incomplete }) {
                     try SetupAccountEnrollmentProgress(owner.resumeEnrollment(callerUID: uid, setupID: setupID,
-                        expectedRevision: expectedRevision)).bytes
+                        expectedRevision: expectedRevision))
                 }
+                return try result.bytes
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }

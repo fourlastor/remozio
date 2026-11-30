@@ -732,9 +732,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
         return retainedStatus.read(authenticatedPeer: authenticatedPeer, currentOwner: currentOwner)
     }
     func observeSetupPhase<Value>(_ phase: SetupPhaseStatus.Phase, peer: XPCPeerCredentials?,
-        completed: (Value) -> Bool = { _ in true }, _ body: () throws -> Value) rethrows -> Value {
+        outcome: (Value) -> SetupPhaseStatus.State, _ body: () throws -> Value) rethrows -> Value {
         guard getpid() == processID, let peer, let account = try? lookupAccount(peer.userID) else { return try body() }
-        return try phaseStatus.observe(phase, peer: peer, owner: account, completed: completed, body)
+        return try phaseStatus.observe(phase, peer: peer, owner: account, outcome: outcome, body)
     }
 
     func setupPhaseObservation(authenticatedPeer: XPCPeerCredentials) -> SetupPhaseStatus.Observation? {
