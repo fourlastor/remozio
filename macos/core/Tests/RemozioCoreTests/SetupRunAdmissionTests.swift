@@ -19,13 +19,14 @@ final class SetupRunAdmissionTests: XCTestCase {
         let run: SetupRunAdmission
         let binding: SetupRunAdmission.Binding
 
-        init() throws {
+        init(retained: Bool = false) throws {
             let peer = XPCPeerCredentials(processID: getpid(), userID: 502, auditSessionID: 3)
             let owner = LocalAccountIdentity(uid: peer.userID, primaryGroupID: 20, directoryID: UUID())
             let request = try AccountEnrollmentRequest(allowedTargetUIDs: [], independentPolicyDisclosureAccepted: true)
+            let target = retained ? LocalAccountIdentity(uid: 503, primaryGroupID: 20, directoryID: UUID()) : owner
             binding = .init(peer: peer, incarnation: UUID(), installationID: Data(repeating: 1, count: 16),
                 releaseDigest: Data(repeating: 2, count: 32), inventoryRevision: Data(repeating: 3, count: 16),
-                enrollmentRevision: nil, owner: owner, target: owner, commandTargets: [], request: request,
+                enrollmentRevision: nil, owner: owner, target: target, commandTargets: [], request: request,
                 fileCustodyAccepted: true)
             let state = State()
             self.state = state
@@ -127,6 +128,46 @@ final class SetupRunAdmissionTests: XCTestCase {
         f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
         XCTAssertThrowsError(try f.run.endStep(f.binding, peer: f.binding.peer))
         XCTAssertThrowsError(try f.admit())
+        XCTAssertEqual(f.releases, 0)
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        f.assertRevoked(.cancelled)
+    }
+
+    func testRetainedLoanReturnsWithoutReleasingAndCannotBeBorrowedAgain() throws {
+        let f = try Fixture(retained: true)
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        let loan = try f.run.withRetainedLoan(f.binding, peer: f.binding.peer) { loan in
+            try loan.verify(peer: f.binding.peer, incarnation: f.binding.incarnation)
+            XCTAssertThrowsError(try loan.verify(peer: f.binding.peer, incarnation: UUID()))
+            XCTAssertThrowsError(try f.run.withRetainedLoan(f.binding, peer: f.binding.peer) { _ in XCTFail("Second loan") })
+            XCTAssertThrowsError(try f.run.endStep(f.binding, peer: f.binding.peer))
+            XCTAssertFalse(f.run.finishWorker(f.binding))
+            XCTAssertEqual(f.releases, 0)
+            return loan
+        }
+        XCTAssertThrowsError(try loan.verify(peer: f.binding.peer, incarnation: f.binding.incarnation))
+        XCTAssertThrowsError(try f.run.withRetainedLoan(f.binding, peer: f.binding.peer) { _ in XCTFail("Reused loan") })
+        XCTAssertEqual(f.releases, 0)
+        try f.run.endStep(f.binding, peer: f.binding.peer)
+        XCTAssertTrue(f.run.finishWorker(f.binding))
+        XCTAssertFalse(f.run.finishWorker(f.binding))
+        XCTAssertEqual(f.releases, 1)
+    }
+
+    func testRetainedLoanRevocationKeepsReleaseWithTheWorker() throws {
+        let f = try Fixture(retained: true)
+        try f.admit()
+        try f.run.attachWorker(f.binding)
+        try f.run.beginStep(f.binding, peer: f.binding.peer)
+        XCTAssertThrowsError(try f.run.withRetainedLoan(f.binding, peer: f.binding.peer) { loan in
+            f.run.revoke(incarnation: f.binding.incarnation, reason: .cancelled)
+            XCTAssertThrowsError(try loan.verify(peer: f.binding.peer, incarnation: f.binding.incarnation))
+            XCTAssertThrowsError(try f.admit())
+            XCTAssertFalse(f.run.finishWorker(f.binding))
+            XCTAssertEqual(f.releases, 0)
+        })
         XCTAssertEqual(f.releases, 0)
         XCTAssertFalse(f.run.finishWorker(f.binding))
         f.assertRevoked(.cancelled)

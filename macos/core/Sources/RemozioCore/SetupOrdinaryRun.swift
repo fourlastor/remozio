@@ -35,6 +35,18 @@ final class SetupRunConnectionProof: @unchecked Sendable {
         try invocation.requireRetainedConnection(connection, peer: peer, policy: policy)
         return peer
     }
+
+    func requireConnection(_ actual: NSXPCConnection, loan: SetupRunAdmission.RetainedLoan) throws {
+        guard let connection, actual === connection else { throw XPCPeerPolicyError.wrongConnection }
+        try loan.verify(peer: verify(), incarnation: invocation.incarnation)
+    }
+
+    func withRetainedWorker<Value>(loan: SetupRunAdmission.RetainedLoan, verify: @escaping () throws -> Void,
+        _ body: (SetupRetainedInvocationContext.Scope, XPCPeerPolicy) throws -> Value) throws -> Value {
+        guard let connection else { throw XPCPeerPolicyError.wrongConnection }
+        let context = try SetupRetainedInvocationContext.openBorrowed(connection: connection, proof: self, loan: loan, verify: verify)
+        return try context.withWorker { try body($0, policy) }
+    }
 }
 
 final class SetupRunOutcomeCell: @unchecked Sendable {

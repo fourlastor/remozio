@@ -77,7 +77,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let setupRun: SetupRunEndpointOperations?
     private var setupRunReady = false
     private var setupRunOffered = false
-    private var setupRunOffer: SetupRunAdmission.Binding?
+    private var setupRunOffer: SetupRunEndpointOperations.Offer?
     private var retainedActivationReady = false
     private var retainedActivationOffer: (SetupRetainedActivationContract.Progress, SetupRetainedActivationDispatcher.Frame)?
     private var retainedRepairObservation: (SetupRetainedActivationDispatcher.Frame, SetupRetainedActivationContract.State)?

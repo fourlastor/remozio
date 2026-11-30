@@ -35,6 +35,8 @@ final class SetupRunAdmission: @unchecked Sendable {
         var idleDeadline: ContinuousClock.Instant?
         var workerAttached = false
         var revoked = false
+        var retainedLoanUsed = false
+        var retainedLoanID: UUID?
         var observers = [Task<Void, Never>]()
     }
 
@@ -151,16 +153,53 @@ final class SetupRunAdmission: @unchecked Sendable {
         try requireCurrent(binding, peer: peer)
         try lock.withLock {
             guard !closed, let run = active, run.binding == binding, !run.revoked, run.workerAttached,
-                  run.idleDeadline == nil, expiration(of: run) == nil else { throw AdministrativeSetupError.unavailable }
+                  run.idleDeadline == nil, run.retainedLoanID == nil, expiration(of: run) == nil else { throw AdministrativeSetupError.unavailable }
             active?.idleDeadline = now() + Self.idleWindow
         }
+    }
+
+    /// One retained worker borrows the run without taking ownership of its release callback.
+    struct RetainedLoan {
+        let binding: Binding
+        fileprivate let id: UUID
+        fileprivate let admission: SetupRunAdmission
+
+        func verify(peer: XPCPeerCredentials, incarnation: UUID) throws {
+            guard binding.incarnation == incarnation else { throw XPCPeerPolicyError.wrongConnection }
+            try admission.requireCurrent(binding, peer: peer)
+            try admission.lock.withLock {
+                guard !admission.closed, let run = admission.active, run.retainedLoanID == id,
+                      !run.revoked, admission.expiration(of: run) == nil else { throw JournalLeaseError.invalidated }
+            }
+        }
+    }
+
+    func withRetainedLoan<Value>(_ binding: Binding, peer: XPCPeerCredentials,
+        _ body: (RetainedLoan) throws -> Value) throws -> Value {
+        try requireCurrent(binding, peer: peer)
+        let loan = try lock.withLock {
+            guard !closed, let run = active, run.binding == binding, !run.revoked, run.workerAttached,
+                  run.idleDeadline == nil, !run.retainedLoanUsed, binding.target != binding.owner,
+                  expiration(of: run) == nil else { throw AdministrativeSetupError.unavailable }
+            let id = UUID()
+            active?.retainedLoanUsed = true
+            active?.retainedLoanID = id
+            return RetainedLoan(binding: binding, id: id, admission: self)
+        }
+        defer {
+            lock.withLock { if active?.retainedLoanID == loan.id { active?.retainedLoanID = nil } }
+        }
+        try loan.verify(peer: peer, incarnation: binding.incarnation)
+        let value = try body(loan)
+        try loan.verify(peer: peer, incarnation: binding.incarnation)
+        return value
     }
 
     /// A revoked worker keeps the reservation until its final boundary returns.
     func finishWorker(_ binding: Binding) -> Bool {
         checkExpiry(incarnation: binding.incarnation)
         let settled = lock.withLock { () -> (run: Run, accepted: Bool)? in
-            guard let run = active, run.binding == binding, run.workerAttached else { return nil }
+            guard let run = active, run.binding == binding, run.workerAttached, run.retainedLoanID == nil else { return nil }
             active = nil
             return (run, !closed && !run.revoked && expiration(of: run) == nil)
         }

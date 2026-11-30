@@ -1382,7 +1382,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func admitSetupRunOwned(_ binding: SetupRunAdmission.Binding, consoleUser: @escaping @Sendable () -> uid_t?,
                             authorize: () throws -> Void) throws {
         try RuntimeMaintenanceOwnedControl.require()
-        _ = try admitSetupRun(binding, observeConsole: { _ in consoleUser }, authorize: authorize)
+        _ = try admitSetupRun(binding, observeConsole: { _ in consoleUser }, verifyPolicy: {}, authorize: authorize)
     }
 
     /// Occupies only the run slot so an ordinary-owner test can exercise refusal after acquiring the outer holds.
@@ -1394,7 +1394,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
 
     private func admitSetupRun(_ binding: SetupRunAdmission.Binding,
-        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser, authorize: () throws -> Void) throws -> SetupRunWorker {
+        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser,
+        verifyPolicy: @escaping @Sendable () throws -> Void = SetupAdministratorNative.validatePolicy,
+        authorize: () throws -> Void) throws -> SetupRunWorker {
         try lock.withLock {
             guard getpid() == processID, !closed, !closing, binding.installationID == installationID,
                   binding.releaseDigest == expectedReleaseDigest else { throw AdministrativeSetupError.unavailable }
@@ -1423,18 +1425,35 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
                 throw AdministrativeSetupError.wrongAccount
             }
-            monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host)
+            monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host, verifyPolicy: verifyPolicy)
             return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host)
         }
     }
 
-    func startSetupRun(_ worker: SetupRunWorker, proof: SetupRunConnectionProof, outcome: SetupRunOutcomeCell) throws {
+    private typealias RetainedSetupOperation = (SetupRunAdmission.RetainedLoan, @escaping () throws -> Void) throws -> Void
+
+    func startSetupRun(_ worker: SetupRunWorker, proof: SetupRunConnectionProof, outcome: SetupRunOutcomeCell,
+        retained: SetupRetainedActivationDispatcher.Frame?, release: SignedReleaseEvidence) throws {
         let binding = worker.binding
         try setupRunAdmission.requireCurrent(binding, peer: proof.verify())
         try setupRunAdmission.attachWorker(binding)
         outcome.write(.running)
         Task.detached(priority: .utility) { [self] in
-            outcome.write(executeSetupRun(worker, verifyPeer: proof.verify, verifyPolicy: SetupAdministratorNative.validatePolicy))
+            let activate: RetainedSetupOperation? = retained.map { expected in
+                { loan, verify in
+                    try proof.withRetainedWorker(loan: loan, verify: verify) { scope, policy in
+                        _ = try SetupRetainedActivationDispatcher.runBorrowed(expected: expected, candidate: release, scope: scope) {
+                            guard let frame = try self.retainedActivationFrame(peer: binding.peer, incarnation: binding.incarnation,
+                                policy: policy, candidate: release, admission: worker.token, verify: scope.verify) else {
+                                throw PreparationStoreError.staleRevision
+                            }
+                            return frame
+                        }
+                    }
+                }
+            }
+            outcome.write(executeSetupRun(worker, verifyPeer: proof.verify, verifyPolicy: SetupAdministratorNative.validatePolicy,
+                retained: activate))
         }
     }
 
@@ -1442,16 +1461,30 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func executeSetupRunOwned(_ binding: SetupRunAdmission.Binding) throws -> SetupRunWire.Outcome {
         try RuntimeMaintenanceOwnedControl.require()
         guard binding.peer.userID == getuid(), binding.target == binding.owner else { throw AdministrativeSetupError.wrongAccount }
-        let worker = try admitSetupRun(binding, observeConsole: { _ in { binding.owner.uid } }, authorize: {})
+        return try executeSetupRunOwned(binding, retained: nil)
+    }
+
+    func executeRetainedSetupRunOwned(_ binding: SetupRunAdmission.Binding, connection: NSXPCConnection,
+        perform: @escaping (SetupRetainedInvocationContext.Scope, SetupRunAdmission.RetainedLoan) throws -> Void) throws -> SetupRunWire.Outcome {
+        try RuntimeMaintenanceOwnedControl.require()
+        guard binding.peer.processID == getpid(), binding.target != binding.owner else { throw AdministrativeSetupError.wrongAccount }
+        return try executeSetupRunOwned(binding, retained: { loan, verify in
+            let context = try SetupRetainedInvocationContext.openBorrowedOwned(connection: connection, loan: loan, verify: verify)
+            try context.withWorker { try perform($0, loan) }
+        })
+    }
+
+    private func executeSetupRunOwned(_ binding: SetupRunAdmission.Binding, retained: RetainedSetupOperation?) throws -> SetupRunWire.Outcome {
+        let worker = try admitSetupRun(binding, observeConsole: { _ in { binding.owner.uid } }, verifyPolicy: {}, authorize: {})
         do { try setupRunAdmission.attachWorker(binding) } catch {
             revokeSetupRun(incarnation: binding.incarnation, reason: .disconnected)
             throw error
         }
-        return executeSetupRun(worker, verifyPeer: { binding.peer }, verifyPolicy: {})
+        return executeSetupRun(worker, verifyPeer: { binding.peer }, verifyPolicy: {}, retained: retained)
     }
 
     private func executeSetupRun(_ worker: SetupRunWorker, verifyPeer: @escaping () throws -> XPCPeerCredentials,
-        verifyPolicy: @escaping () throws -> Void) -> SetupRunWire.Outcome {
+        verifyPolicy: @escaping () throws -> Void, retained: RetainedSetupOperation?) -> SetupRunWire.Outcome {
         let binding = worker.binding
         let boundary: () throws -> Void = {
             let peer: XPCPeerCredentials
@@ -1473,27 +1506,42 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw error
             }
         }
+        func performPhase(_ phase: SetupPhaseStatus.Phase, _ perform: () throws -> Bool) throws -> Bool {
+            try boundary()
+            try setupRunAdmission.beginStep(binding, peer: binding.peer)
+            SetupRunAdmission.logPhase(phase, state: .running)
+            var state = SetupPhaseStatus.State.failed
+            defer { SetupRunAdmission.logPhase(phase, state: state) }
+            let complete = try phaseStatus.observe(phase, peer: binding.peer, owner: binding.owner,
+                outcome: { $0 ? .completed : .incomplete }) {
+                let complete = try perform()
+                try boundary()
+                try setupRunAdmission.endStep(binding, peer: binding.peer)
+                return complete
+            }
+            state = complete ? .completed : .incomplete
+            return complete
+        }
         let result: SetupRunWire.Outcome
         do {
-            let ordinary = try self.isOrdinarySetupRun(worker, verify: boundary)
-            result = try SetupOrdinaryRun.execute(ordinary: ordinary,
-                next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
-                perform: { selection in
-                    let step = selection.step
-                    try self.setupRunAdmission.beginStep(binding, peer: verifyPeer())
-                    SetupRunAdmission.logPhase(step.phase, state: .running)
-                    var state = SetupPhaseStatus.State.failed
-                    defer { SetupRunAdmission.logPhase(step.phase, state: state) }
-                    let complete = try self.phaseStatus.observe(step.phase, peer: binding.peer, owner: binding.owner,
-                        outcome: { $0 ? .completed : .incomplete }) {
-                        let complete = try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
-                        try boundary()
-                        try self.setupRunAdmission.endStep(binding, peer: binding.peer)
-                        return complete
+            let ordinary = try isOrdinarySetupRun(worker, verify: boundary)
+            if !ordinary, let retained {
+                _ = try performPhase(.startServices) {
+                    try setupRunAdmission.withRetainedLoan(binding, peer: binding.peer) { loan in
+                        try retained(loan, boundary)
                     }
-                    state = complete ? .completed : .incomplete
-                    return complete
-                })
+                    return true
+                }
+                result = .completed
+            } else {
+                result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                    next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
+                    perform: { selection in
+                        try performPhase(selection.step.phase) {
+                            try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                        }
+                    })
+            }
         } catch {
             result = .failed
         }
@@ -1641,7 +1689,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     fileprivate struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
 
     private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
-                                 consoleUser: @escaping SetupConsoleUser, host: RunHostCheck) {
+                                 consoleUser: @escaping SetupConsoleUser, host: RunHostCheck, verifyPolicy: @escaping @Sendable () throws -> Void) {
         let incarnation = binding.incarnation
         let timer = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
@@ -1655,7 +1703,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 guard let self else { return }
                 self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
-                    verifyPolicy: SetupAdministratorNative.validatePolicy) {
+                    verifyPolicy: verifyPolicy) {
                     try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
                 }
             }
