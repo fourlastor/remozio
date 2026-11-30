@@ -1362,11 +1362,18 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
 
-    private typealias SetupConsoleUser = @Sendable () -> uid_t?
+    fileprivate typealias SetupConsoleUser = @Sendable () -> uid_t?
 
-    func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws {
+    struct SetupRunWorker: Sendable {
+        fileprivate let binding: SetupRunAdmission.Binding
+        fileprivate let token: SetupOwnerAsyncWork.Token
+        fileprivate let consoleUser: SetupConsoleUser
+        fileprivate let host: RunHostCheck
+    }
+
+    func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws -> SetupRunWorker {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        try admitSetupRun(binding, observeConsole: { changed in
+        return try admitSetupRun(binding, observeConsole: { changed in
             let console = try SetupRunConsole(changed: changed)
             return { console.userID }
         }, authorize: authorize)
@@ -1375,7 +1382,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func admitSetupRunOwned(_ binding: SetupRunAdmission.Binding, consoleUser: @escaping @Sendable () -> uid_t?,
                             authorize: () throws -> Void) throws {
         try RuntimeMaintenanceOwnedControl.require()
-        try admitSetupRun(binding, observeConsole: { _ in consoleUser }, authorize: authorize)
+        _ = try admitSetupRun(binding, observeConsole: { _ in consoleUser }, authorize: authorize)
     }
 
     /// Occupies only the run slot so an ordinary-owner test can exercise refusal after acquiring the outer holds.
@@ -1387,7 +1394,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
 
     private func admitSetupRun(_ binding: SetupRunAdmission.Binding,
-        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser, authorize: () throws -> Void) throws {
+        observeConsole: (@escaping @Sendable () -> Void) throws -> SetupConsoleUser, authorize: () throws -> Void) throws -> SetupRunWorker {
         try lock.withLock {
             guard getpid() == processID, !closed, !closing, binding.installationID == installationID,
                   binding.releaseDigest == expectedReleaseDigest else { throw AdministrativeSetupError.unavailable }
@@ -1417,6 +1424,158 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw AdministrativeSetupError.wrongAccount
             }
             monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host)
+            return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host)
+        }
+    }
+
+    func startSetupRun(_ worker: SetupRunWorker, proof: SetupRunConnectionProof, outcome: SetupRunOutcomeCell) throws {
+        let binding = worker.binding
+        try setupRunAdmission.requireCurrent(binding, peer: proof.verify())
+        try setupRunAdmission.attachWorker(binding)
+        outcome.write(.running)
+        Task.detached(priority: .utility) { [self] in
+            let boundary: () throws -> Void = {
+                try setupRunAdmission.requireCurrent(binding, peer: proof.verify())
+                guard worker.consoleUser() == binding.owner.uid else {
+                    revokeSetupRun(incarnation: binding.incarnation, reason: .consoleChanged)
+                    throw AdministrativeSetupError.wrongAccount
+                }
+                do { try SetupAdministratorNative.validatePolicy() } catch {
+                    revokeSetupRun(incarnation: binding.incarnation, reason: .policyChanged)
+                    throw error
+                }
+            }
+            let result: SetupRunWire.Outcome
+            do {
+                let ordinary = try self.isOrdinarySetupRun(worker, verify: boundary)
+                result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                    next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
+                    perform: { selection in
+                        let step = selection.step
+                        try self.setupRunAdmission.beginStep(binding, peer: proof.verify())
+                        SetupRunAdmission.logPhase(step.phase, state: .running)
+                        var state = SetupPhaseStatus.State.failed
+                        defer { SetupRunAdmission.logPhase(step.phase, state: state) }
+                        let complete = try self.observeSetupPhase(step.phase, peer: binding.peer,
+                            outcome: { $0 ? .completed : .incomplete }) {
+                            try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                        }
+                        state = complete ? .completed : .incomplete
+                        try self.setupRunAdmission.endStep(binding, peer: proof.verify())
+                        return complete
+                    })
+            } catch {
+                result = .failed
+            }
+            let settled = setupRunAdmission.finishWorker(binding)
+            let terminal: SetupRunWire.Outcome = settled ? result : .revoked
+            SetupRunAdmission.logOutcome(terminal)
+            outcome.write(terminal)
+        }
+    }
+
+    private func isOrdinarySetupRun(_ worker: SetupRunWorker, verify: () throws -> Void) throws -> Bool {
+        guard worker.binding.target == worker.binding.owner else { return false }
+        return try withMachine(admission: worker.token) { machine in
+            try verify()
+            let inventory = try currentInventory(machine)
+            let account = try machine.accountPreparation(ownerUID: worker.binding.owner.uid)
+            guard inventory.revision == worker.binding.inventoryRevision, account?.revision == worker.binding.enrollmentRevision else {
+                throw AdministrativeSetupError.staleProgress
+            }
+            guard let account else { return true }
+            do { return try SharedSetupImportActivationScope.current(machine: machine, account: account) == nil }
+            catch RuntimeActivationError.incomplete { return false }
+        }
+    }
+
+    struct SetupRunStepScope {
+        fileprivate let token: SetupOwnerAsyncWork.Token
+        fileprivate let inventoryRevision: Data
+        fileprivate let host: RunHostCheck
+        fileprivate let verify: () throws -> Void
+    }
+
+    private enum OrdinarySetupStep {
+        case account(AccountPreparationIntent?)
+        case services(SetupServiceAccountProgress)
+        case runtime(SetupRuntimeProgress)
+        case activation(SetupActivationProgress)
+
+        var phase: SetupPhaseStatus.Phase {
+            switch self {
+            case .account: .prepareAccount
+            case .services: .prepareServiceAccounts
+            case .runtime: .prepareRuntimeFiles
+            case .activation: .startServices
+            }
+        }
+    }
+
+    private struct OrdinarySetupSelection {
+        let step: OrdinarySetupStep
+        let inventoryRevision: Data
+    }
+
+    private func nextOrdinarySetupStep(_ worker: SetupRunWorker, verify: () throws -> Void) throws -> OrdinarySetupSelection? {
+        let binding = worker.binding
+        let uid = binding.owner.uid
+        return try withMachine(admission: worker.token) { machine in
+            try verify()
+            let inventory = try currentInventory(machine)
+            try requireSetupRunAccounts(binding)
+            func selected(_ step: OrdinarySetupStep) -> OrdinarySetupSelection {
+                .init(step: step, inventoryRevision: inventory.revision)
+            }
+            guard let account = try machine.accountPreparation(ownerUID: uid) else { return selected(.account(nil)) }
+            try verifyEnrollment(account, callerUID: uid, machine: machine)
+            guard try account.commandPolicy.allowedTargetUIDs == binding.request.allowedTargetUIDs else {
+                throw AdministrativeSetupError.staleProgress
+            }
+            guard account.storagePrepared else { return selected(.account(account)) }
+            let serviceState = try machine.serviceAccountPlan(accountID: account.accountID)
+            if !serviceState.complete {
+                return selected(.services(try SetupServiceAccountProgress(account: account, state: serviceState)))
+            }
+            let runtime = try machine.runtimePreparation(accountID: account.accountID)
+            if !runtime.configurationPublished {
+                return selected(.runtime(try SetupRuntimeProgress(account: account, services: serviceState, state: runtime)))
+            }
+            let activation = try machine.runtimeActivation(accountID: account.accountID)
+            if !activation.jobsRegistered {
+                return selected(.activation(try SetupActivationProgress(account: account, runtime: runtime, state: activation)))
+            }
+            return nil
+        }
+    }
+
+    private func performOrdinarySetupStep(_ selection: OrdinarySetupSelection, worker: SetupRunWorker,
+                                          verify: @escaping () throws -> Void) throws -> Bool {
+        let binding = worker.binding, uid = worker.binding.owner.uid
+        let scope = SetupRunStepScope(token: worker.token, inventoryRevision: selection.inventoryRevision, host: worker.host, verify: verify)
+        switch selection.step {
+        case .account(let expected):
+            let account: AccountPreparationIntent
+            if let expected { account = expected }
+            else {
+                account = try beginEnrollment(callerUID: uid, allowedTargetUIDs: binding.request.allowedTargetUIDs,
+                    disclosureAccepted: binding.request.independentPolicyDisclosureAccepted, run: scope)
+            }
+            return try resumeEnrollment(callerUID: uid, setupID: account.setupID, expectedRevision: account.revision,
+                run: scope).storagePrepared
+        case .services(let expected):
+            return try resumeServiceAccounts(callerUID: uid, expected: expected, run: scope).complete
+        case .runtime(let expected):
+            return try resumeRuntime(callerUID: uid, expected: expected, fileCustodyAccepted: binding.fileCustodyAccepted,
+                run: scope).configurationPublished
+        case .activation(let expected):
+            return try resumeActivation(callerUID: uid, expected: expected, run: scope).jobsRegistered
+        }
+    }
+
+    private func requireSetupRunInventory(_ run: SetupRunStepScope?, machine: PreparationIntentStore) throws {
+        if let run, try machine.inventory()?.revision != run.inventoryRevision {
+            throw AdministrativeSetupError.staleProgress
         }
     }
 
@@ -1427,22 +1586,31 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
 
     private func verifySetupRunInstallation(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
-        host: RuntimeHostCheck?, kind: RuntimePublicationController.HostCheck.Kind) throws {
+        host: RuntimeHostCheck?, kind: RuntimePublicationController.HostCheck.Kind, exactProgress: Bool = true) throws {
         try withMachine(admission: admission) { machine in
             let current = try currentInventory(machine, runtimeHostCheck: host.map { verify in { try verify($0, kind) } })
-            guard current.installationID == binding.installationID, current.releaseDigest == binding.releaseDigest,
-                  current.revision == binding.inventoryRevision,
-                  try machine.accountPreparation(ownerUID: binding.target.uid)?.revision == binding.enrollmentRevision,
-                  try lookupAccount(binding.owner.uid) == binding.owner,
-                  try lookupAccount(binding.target.uid) == binding.target,
-                  try binding.commandTargets.allSatisfy({ try lookupAccount($0.uid) == $0 }) else {
+            guard current.installationID == binding.installationID, current.releaseDigest == binding.releaseDigest else {
                 throw AdministrativeSetupError.changedInstallation
             }
+            if exactProgress {
+                guard current.revision == binding.inventoryRevision,
+                      try machine.accountPreparation(ownerUID: binding.target.uid)?.revision == binding.enrollmentRevision else {
+                    throw AdministrativeSetupError.staleProgress
+                }
+            }
+            try requireSetupRunAccounts(binding)
+        }
+    }
+
+    private func requireSetupRunAccounts(_ binding: SetupRunAdmission.Binding) throws {
+        guard try lookupAccount(binding.owner.uid) == binding.owner, try lookupAccount(binding.target.uid) == binding.target,
+              try binding.commandTargets.allSatisfy({ try lookupAccount($0.uid) == $0 }) else {
+            throw AdministrativeSetupError.changedInstallation
         }
     }
 
     // The owner lock serializes the pinned host check, including calls from the monitor.
-    private struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
+    fileprivate struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
 
     private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
                                  consoleUser: @escaping SetupConsoleUser, host: RunHostCheck) {
@@ -1460,7 +1628,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 guard let self else { return }
                 self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
                     verifyPolicy: SetupAdministratorNative.validatePolicy) {
-                    try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current)
+                    try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
                 }
             }
         }
@@ -1498,12 +1666,19 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     // The endpoint supplies the kernel-authenticated UID and validates current administrator rights first.
-    func beginEnrollment(callerUID: uid_t, allowedTargetUIDs: Set<UInt32>, disclosureAccepted: Bool) throws -> AccountPreparationIntent {
-        try withMachine { machine in
+    func beginEnrollment(callerUID: uid_t, allowedTargetUIDs: Set<UInt32>, disclosureAccepted: Bool,
+        run: SetupRunStepScope? = nil) throws -> AccountPreparationIntent {
+        try withMachine(admission: run?.token) { machine in
+            try run?.verify()
+            try requireSetupRunInventory(run, machine: machine)
             let inventory = try currentInventory(machine)
             guard let policy = accountCodePolicy else { throw AdministrativeSetupError.unavailable }
             let owner = try lookupAccount(callerUID)
             guard owner.uid == callerUID else { throw AdministrativeSetupError.wrongAccount }
+            if run != nil, try machine.accountPreparation(ownerUID: callerUID) != nil {
+                throw AdministrativeSetupError.staleProgress
+            }
+            try run?.verify()
             let intent = try machine.beginAccountPreparation(owner: owner, allowedTargetUIDs: allowedTargetUIDs,
                 disclosureAccepted: disclosureAccepted, expectedInventoryRevision: inventory.revision, pairingPolicy: pairingPolicy,
                 makeInitial: { mac, account in try Self.initialAuthority(macID: mac, accountID: account, codePolicy: policy) })
@@ -1511,13 +1686,19 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return intent
         }
     }
-    func resumeEnrollment(callerUID: uid_t, setupID: Data, expectedRevision: Data) throws -> AccountPreparationIntent {
-        try withMachine { machine in
+    func resumeEnrollment(callerUID: uid_t, setupID: Data, expectedRevision: Data,
+        run: SetupRunStepScope? = nil) throws -> AccountPreparationIntent {
+        try withMachine(admission: run?.token) { machine in
+            try run?.verify()
+            try requireSetupRunInventory(run, machine: machine)
             guard setupID.count == 16, expectedRevision.count == 16,
                   let expected = try machine.accountPreparation(ownerUID: callerUID), expected.setupID == setupID,
                   expected.revision == expectedRevision else { throw AdministrativeSetupError.staleProgress }
             try verifyEnrollment(expected, callerUID: callerUID, machine: machine)
-            let result = try prepareAccount(machine, expected, { try self.verifyEnrollment(expected, callerUID: callerUID, machine: machine) })
+            let result = try prepareAccount(machine, expected) {
+                try run?.verify()
+                try self.verifyEnrollment(expected, callerUID: callerUID, machine: machine)
+            }
             try verifyEnrollment(result, callerUID: callerUID, machine: machine)
             return result
         }
@@ -1533,8 +1714,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return result
         }
     }
-    func resumeServiceAccounts(callerUID: uid_t, expected: SetupServiceAccountProgress) throws -> SetupServiceAccountProgress {
-        try withMachine { machine in
+    func resumeServiceAccounts(callerUID: uid_t, expected: SetupServiceAccountProgress,
+        run: SetupRunStepScope? = nil) throws -> SetupServiceAccountProgress {
+        try withMachine(admission: run?.token) { machine in
+            try run?.verify()
+            try requireSetupRunInventory(run, machine: machine)
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
@@ -1542,7 +1726,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard try SetupServiceAccountProgress(account: account, state: machine.serviceAccountPlan(accountID: account.accountID)) == expected else {
                 throw AdministrativeSetupError.staleProgress
             }
-            let state = try prepareServices(machine, account, { try self.verifyEnrollment(account, callerUID: callerUID, machine: machine) })
+            let state = try prepareServices(machine, account) {
+                try run?.verify()
+                try self.verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            }
             try verifyEnrollment(account, callerUID: callerUID, machine: machine)
             let result = try SetupServiceAccountProgress(account: account, state: state)
             try result.validateCompletion(of: expected)
@@ -1561,18 +1748,23 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return value
         }
     }
-    func resumeRuntime(callerUID: uid_t, expected: SetupRuntimeProgress, fileCustodyAccepted: Bool) throws -> SetupRuntimeProgress {
-        try withMachine { machine in
+    func resumeRuntime(callerUID: uid_t, expected: SetupRuntimeProgress, fileCustodyAccepted: Bool,
+        run: SetupRunStepScope? = nil) throws -> SetupRuntimeProgress {
+        try withMachine(admission: run?.token) { machine in
+            try run?.verify()
+            try requireSetupRunInventory(run, machine: machine)
             guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
-            let host = makeRuntimeHostCheck?()
+            let host = run?.host.verify ?? makeRuntimeHostCheck?()
             func verifyBoundary() throws {
+                try run?.verify()
                 try verifyEnrollment(account, callerUID: callerUID, machine: machine,
                     runtimeHostCheck: host.map { check in { try check($0, .boundary) } })
             }
             func verifyCurrent() throws {
+                try run?.verify()
                 try verifyEnrollment(account, callerUID: callerUID, machine: machine,
                     runtimeHostCheck: host.map { check in { try check($0, .current) } })
             }
@@ -3070,19 +3262,22 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return result
         }
     }
-    func resumeActivation(callerUID: uid_t, expected: SetupActivationProgress) throws -> SetupActivationProgress {
+    func resumeActivation(callerUID: uid_t, expected: SetupActivationProgress,
+        run: SetupRunStepScope? = nil) throws -> SetupActivationProgress {
         try lock.withLock {
-            guard !closed, !closing, asynchronousWork.permits(nil) else { throw AdministrativeSetupError.unavailable }
+            guard !closed, !closing, asynchronousWork.permits(run?.token) else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+            try run?.verify()
             let activity = try releaseActivity?.acquireShared()
             defer { activity?.close() }
-            let host = makeRuntimeHostCheck?()
+            let host = run?.host.verify ?? makeRuntimeHostCheck?()
             func verifyHost(_ kind: RuntimePublicationController.HostCheck.Kind) -> ((InstallationInventory) throws -> Void)? {
                 host.map { check in { try check($0, kind) } }
             }
             // Activity spans both writer scopes and native registration between them.
             // No native command runs within this first machine-writer scope.
             let context = try machines.useActivation { machine -> (AccountPreparationIntent, AuthorityInitializationIntent, RuntimeActivationPlan, SharedSetupImportIntent?) in
+                try requireSetupRunInventory(run, machine: machine)
                 guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                     throw AdministrativeSetupError.wrongAccount
                 }
@@ -3095,6 +3290,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     throw AdministrativeSetupError.staleProgress
                 }
                 let imported = try SharedSetupImportActivationScope.current(machine: machine, account: account)
+                guard run == nil || imported == nil else { throw AdministrativeSetupError.staleProgress }
                 let relayPlan = try imported.flatMap { try machine.sharedImportRelayPlan(expected: $0) }
                 let selectedRelease: SignedReleaseEvidence?
                 if state.plan == nil, runtime.reference?.serviceActivity != nil {
@@ -3107,8 +3303,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 let plan = try state.plan ?? RuntimeActivationPlan(account: account, initialization: initial,
                     runtime: runtime, inventory: inventory, gatewaySettingsRelease: selectedRelease, importIntent: imported, relayPlan: relayPlan)
                 _ = try currentInventory(machine, runtimeHostCheck: verifyHost(.boundary))
+                try run?.verify()
                 try machine.retainRuntimeActivation(plan)
                 func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                    try run?.verify()
                     _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan,
                         callerUID: callerUID, enrolled: false, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
                 }
@@ -3124,7 +3322,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
             }
             let (account, initial, plan, imported) = context
             func verifyEnrolled(_ machine: PreparationIntentStore, _ kind: RuntimePublicationController.HostCheck.Kind) throws -> InstallationInventory {
-                try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID,
+                try run?.verify()
+                return try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan, callerUID: callerUID,
                     enrolled: true, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
             }
             func verifyReady(_ kind: RuntimePublicationController.HostCheck.Kind) throws {

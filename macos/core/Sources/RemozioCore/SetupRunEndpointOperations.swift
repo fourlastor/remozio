@@ -5,9 +5,21 @@ struct SetupRunEndpointOperations {
     let offer: (SetupRunWire.Request) throws -> SetupRunAdmission.Binding
     let admit: (SetupRunAdmission.Binding, Data) throws -> Void
     let revoke: (SetupRunAdmission.Revocation) -> Void
+    let result: () -> SetupRunWire.Outcome?
+
+    init(offer: @escaping (SetupRunWire.Request) throws -> SetupRunAdmission.Binding,
+         admit: @escaping (SetupRunAdmission.Binding, Data) throws -> Void,
+         revoke: @escaping (SetupRunAdmission.Revocation) -> Void,
+         result: @escaping () -> SetupRunWire.Outcome? = { nil }) {
+        self.offer = offer
+        self.admit = admit
+        self.revoke = revoke
+        self.result = result
+    }
 
     static func native(owner: SetupAccountOwner, invocation: XPCInvocationGuard,
                        release: SignedReleaseEvidence) -> Self {
+        let outcome = SetupRunOutcomeCell()
         func capture(_ request: SetupRunWire.Request, peer: XPCPeerCredentials) throws -> SetupRunAdmission.Binding {
             let target: LocalAccountIdentity?
             if request.targetUID != peer.userID {
@@ -28,13 +40,18 @@ struct SetupRunEndpointOperations {
             try invocation.withRetainedConnection { _, _, peer in try capture(request, peer: peer) }
         }, admit: { offer, authorization in
             do {
-                try invocation.withRetainedConnection { _, _, peer in
+                let (worker, proof) = try invocation.withRetainedConnection { connection, policy, peer in
                     let request = try SetupRunWire.Request(targetUID: offer.target.uid, enrollment: offer.request,
                         fileCustodyAccepted: offer.fileCustodyAccepted)
                     guard try capture(request, peer: peer) == offer else { throw AdministrativeSetupError.staleProgress }
-                    try owner.admitSetupRun(offer) {
+                    let worker = try owner.admitSetupRun(offer) {
                         try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                     }
+                    let proof = SetupRunConnectionProof(connection: connection, invocation: invocation, policy: policy, peer: peer)
+                    return (worker, proof)
+                }
+                if SetupRunWire.supportsExecution(release) {
+                    try owner.startSetupRun(worker, proof: proof, outcome: outcome)
                 }
             } catch {
                 owner.revokeSetupRun(incarnation: invocation.incarnation, reason: .disconnected)
@@ -42,6 +59,6 @@ struct SetupRunEndpointOperations {
             }
         }, revoke: { reason in
             owner.revokeSetupRun(incarnation: invocation.incarnation, reason: reason)
-        })
+        }, result: outcome.read)
     }
 }

@@ -143,6 +143,33 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
             authorization: form) { reply.put($0) }
         guard let bytes = reply.value ?? nil else { return nil }; return try .decode(bytes)
     }
+    func testSetupRunCancelRepliesOnceAndReadsTheTypedResult() throws {
+        try fixture { root in
+            let machine = try store(root, initialize: true), inventory = try inventory(machine)
+            let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
+            var revocations: [SetupRunAdmission.Revocation] = []
+            let cell = SetupRunOutcomeCell()
+            let operations = SetupRunEndpointOperations(offer: { _ in throw Interrupted() },
+                admit: { _, _ in XCTFail("Unexpected admission") }, revoke: { reason in
+                    revocations.append(reason)
+                    cell.write(.revoked)
+                }, result: cell.read)
+            let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { getuid() },
+                authorize: { _ in XCTFail("Unexpected standalone authorization") }, invalidate: {}, setupRun: operations)
+            let hello = Reply<UInt64>()
+            endpoint.setupRunHello { hello.put($0) }
+            XCTAssertEqual(hello.value, SetupRunWire.version)
+            let cancellation = Reply<Bool>()
+            endpoint.cancelSetupRun { cancellation.put($0) }
+            XCTAssertEqual(cancellation.value, true)
+            XCTAssertEqual(revocations, [.cancelled])
+            let readback = Reply<Data?>()
+            endpoint.setupRunResult { readback.put($0) }
+            let bytes = try XCTUnwrap(readback.value ?? nil)
+            XCTAssertEqual(try SetupRunWire.Outcome.decode(bytes), .revoked)
+        }
+    }
+
     func testSetupRunOfferCanOnlyBeConsumedOnceAfterHandshake() throws {
         try fixture { root in
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
