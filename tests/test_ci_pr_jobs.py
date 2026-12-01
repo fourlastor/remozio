@@ -541,6 +541,11 @@ class CoreTestSelectionTests(unittest.TestCase):
                 self.assertTrue((ROOT / f'macos/core/Tests/RemozioCoreTests/{test_class}.swift').is_file())
         self.assertLess(JOBS.estimate(JOBS.SMOKE_CLASSES, json.loads((ROOT / JOBS.WEIGHTS).read_text())), 60)
 
+    def test_admission_barriers_are_existing_core_sources(self):
+        for path in JOBS.ADMISSION_BARRIERS:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+
     def test_pull_request_merges_choose_full_selected_or_no_core_tests(self):
         with tempfile.TemporaryDirectory() as directory, working_directory(directory):
             repository = GitRepository(directory)
@@ -548,6 +553,7 @@ class CoreTestSelectionTests(unittest.TestCase):
             repository.write(core + 'HeavyTests.swift', TEST_FILE)
             repository.write(core + 'Other.swift', 'func useShared() { _ = SharedFixture() }\n')
             repository.write('macos/core/Sources/A.swift', 'let a = 1\n')
+            repository.write(JOBS.ADMISSION_BARRIERS[0], 'let barrier = 1\n')
             repository.write('macos/app/App/A.swift', 'let a = 1\n')
             repository.write('android/A.kt', 'class A\n')
             repository.commit('base')
@@ -558,6 +564,7 @@ class CoreTestSelectionTests(unittest.TestCase):
                                    '    func testNew() {}\n}\n'), ('selected', ['RemozioCoreTests.NewTests'])),
                 'core-source': (('macos/core/Sources/A.swift', 'let a = 2\n'),
                                 ('selected', sorted(JOBS.SMOKE_CLASSES))),
+                'admission-barrier': ((JOBS.ADMISSION_BARRIERS[0], 'let barrier = 2\n'), ('full', [])),
                 'shared-support': ((core + 'HeavyTests.swift', TEST_FILE.replace('value = 2', 'value = 3')),
                                    ('full', [])),
                 'fixture': ((core + 'Fixtures/tls/cert.pem', 'pem\n'), ('full', [])),
