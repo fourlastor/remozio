@@ -134,6 +134,58 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(journal.previewDigest, offer.request.previewDigest)
     }
 
+    func testDisconnectKeepsTheServiceDrainAndRequiresFreshCancellationAuthorization() throws {
+        let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
+        let offer = try host.offerOwned(observe: { peer })
+        let session = try host.beginOwned(offer.request, offer: offer) {}
+        session.detachCaller(peer.incarnation)
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+        XCTAssertThrowsError(try session.cancelOwned(observe: { peer })) {
+            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
+        }
+        let reconnected = caller()
+        var authorizations = 0
+        try session.cancelOwned(observe: { reconnected }, authorizeRecovery: { authorizations += 1 })
+        XCTAssertEqual(authorizations, 1)
+        // The service still holds the Session, so ARC alone cannot satisfy this check.
+        try requireAdmissionOpen(f)
+        try f.activity.open().acquireShared().close()
+    }
+
+    func testTransientPreviewReadOffersRetryAndDoesNotReopenAdmission() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var unstable = false
+        let host = try coordinator(f) {
+            if unstable { throw JournalLeaseError.system(EIO) }
+            return self.preview()
+        }
+        let offer = try host.offerOwned(observe: { peer })
+        let session = try host.beginOwned(offer.request, offer: offer) {}
+        unstable = true
+        XCTAssertEqual(try host.statusOwned(), .retry)
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+        unstable = false
+        XCTAssertEqual(try host.statusOwned(), .admissionClosed)
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+    }
+
+    func testDeniedCancelBeforeRecoveryTickDoesNotStrandTheDrain() throws {
+        let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
+        let offer = try host.offerOwned(observe: { peer })
+        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+        XCTAssertThrowsError(try service.cancelOwned(observe: { peer }, authorizeRecovery: { throw Fault.denied })) {
+            XCTAssertEqual($0 as? Fault, .denied)
+        }
+        XCTAssertEqual(try host.statusOwned(), .admissionClosed)
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
+        XCTAssertThrowsError(try f.activity.open().acquireShared()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
+    }
+
     func testQuiescedRecordRequiresFreshKernelQuiescenceOnRestart() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let offer = try host.offerOwned(observe: { peer })
@@ -141,7 +193,7 @@ final class UninstallDrainTests: XCTestCase {
             let session = try host.beginOwned(offer.request, offer: offer) {}
             XCTAssertEqual(try session.poll(), .activityQuiesced)
         }
-        let independent = try f.activity.open().acquireShared()
+        let independent = try f.activity.open().acquireSetupStartupInspection()
         let resumed = try XCTUnwrap(coordinator(f) { self.preview() }.resume())
         XCTAssertEqual(try resumed.poll(), .waitingForActivity)
         independent.close()
@@ -185,7 +237,7 @@ final class UninstallDrainTests: XCTestCase {
         let offer = try host.offerOwned(observe: { peer })
         let session = try host.beginOwned(offer.request, offer: offer) {}
         XCTAssertEqual(try host.statusOwned(), .admissionClosed)
-        try session.cancelOwned(.init(previewDigest: offer.request.previewDigest), observe: { peer },
+        try session.cancelOwned(observe: { peer },
             authorizeRecovery: { XCTFail("The original connection does not need another prompt") })
         XCTAssertEqual(try host.statusOwned(), .inactive)
         try requireAdmissionOpen(f)
@@ -200,7 +252,7 @@ final class UninstallDrainTests: XCTestCase {
         let session = try host.beginOwned(offer.request, offer: offer) {}
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
-        try session.cancelOwned(.init(previewDigest: offer.request.previewDigest), observe: { peer })
+        try session.cancelOwned(observe: { peer })
         XCTAssertEqual(try host.statusOwned(), .inactive)
         try requireAdmissionOpen(f)
         let active = try f.activity.open().acquireShared()
@@ -210,15 +262,14 @@ final class UninstallDrainTests: XCTestCase {
     func testCancelRejectsDifferentConnectionAndReassignedOwner() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let offer = try host.offerOwned(observe: { peer })
-        let request = UninstallCancelRequest(previewDigest: offer.request.previewDigest)
         do {
             let session = try host.beginOwned(offer.request, offer: offer) {}
-            XCTAssertThrowsError(try session.cancelOwned(request, observe: { self.caller() })) {
+            XCTAssertThrowsError(try session.cancelOwned(observe: { self.caller() })) {
                 XCTAssertEqual($0 as? UninstallDrainError, .wrongPeer)
             }
         }
         let resumed = try XCTUnwrap(host.resumeForCancellation())
-        XCTAssertThrowsError(try resumed.cancelOwned(request, observe: { self.caller(directoryID: UUID()) },
+        XCTAssertThrowsError(try resumed.cancelOwned(observe: { self.caller(directoryID: UUID()) },
             authorizeRecovery: { XCTFail("A reassigned UID must not reach Authorization Services") })) {
             XCTAssertEqual($0 as? UninstallDrainError, .wrongPeer)
         }
@@ -228,11 +279,10 @@ final class UninstallDrainTests: XCTestCase {
     func testCancelInterruptedBetweenRecordsRemainsClosedAndCanRetry() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let offer = try host.offerOwned(observe: { peer })
-        let request = UninstallCancelRequest(previewDigest: offer.request.previewDigest)
         do {
             let session = try host.beginOwned(offer.request, offer: offer) {}
             XCTAssertEqual(try session.poll(), .activityQuiesced)
-            XCTAssertThrowsError(try session.cancelOwned(request, observe: { peer },
+            XCTAssertThrowsError(try session.cancelOwned(observe: { peer },
                 afterQuiescedRemoval: { throw Fault.denied })) {
                 XCTAssertEqual($0 as? Fault, .denied)
             }
@@ -243,11 +293,11 @@ final class UninstallDrainTests: XCTestCase {
         let reopened = try coordinator(f) { self.preview() }
         XCTAssertEqual(try reopened.statusOwned(), .admissionClosed)
         let pending = try XCTUnwrap(reopened.resumeForCancellation()), reconnected = caller()
-        XCTAssertThrowsError(try pending.cancelOwned(request, observe: { reconnected })) {
+        XCTAssertThrowsError(try pending.cancelOwned(observe: { reconnected })) {
             XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
         }
         var prompts = 0
-        try pending.cancelOwned(request, observe: { reconnected }, authorizeRecovery: { prompts += 1 })
+        try pending.cancelOwned(observe: { reconnected }, authorizeRecovery: { prompts += 1 })
         XCTAssertEqual(prompts, 1)
         XCTAssertEqual(try reopened.statusOwned(), .inactive)
         try requireAdmissionOpen(f)
@@ -263,7 +313,7 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(try changed.statusOwned(), .recoveryRequired)
         let recovery = try XCTUnwrap(changed.resumeForCancellation())
         XCTAssertThrowsError(try recovery.poll())
-        try recovery.cancelOwned(.init(previewDigest: offer.request.previewDigest), observe: { peer },
+        try recovery.cancelOwned(observe: { peer },
             authorizeRecovery: {})
         try requireAdmissionOpen(f)
     }

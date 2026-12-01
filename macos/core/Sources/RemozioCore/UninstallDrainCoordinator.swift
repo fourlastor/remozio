@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 
 /// The caller echoes an opaque offer ID and the displayed preview commitment.
 struct UninstallDrainRequest: Equatable, Sendable {
@@ -7,12 +8,19 @@ struct UninstallDrainRequest: Equatable, Sendable {
     let previewDigest: Data
 }
 
-struct UninstallCancelRequest: Equatable, Sendable {
-    let previewDigest: Data
-}
-
 enum UninstallDrainStatus: Equatable, Sendable {
-    case inactive, admissionClosed, activityQuiesced, recoveryRequired
+    case inactive, admissionClosed, activityQuiesced, retry, recoveryRequired
+
+    static func readFailure(_ error: Error) -> Self {
+        if let lease = error as? JournalLeaseError {
+            if lease == .busy { return .retry }
+            if case .system(let code) = lease, [EAGAIN, EINTR, EIO, ETIMEDOUT].contains(code) { return .retry }
+        }
+        if let storage = error as? PreparationStoreError, case .storage(let code) = storage,
+           [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
+        if (error as? UninstallPreviewError) == .unstable { return .retry }
+        return .recoveryRequired
+    }
 }
 
 final class UninstallDrainCoordinator {
@@ -131,12 +139,17 @@ final class UninstallDrainCoordinator {
     }
 
     private static func caller(invocation: XPCInvocationGuard, console: SetupRunConsole) throws -> Caller {
-        let peer = try invocation.verifyInvocation()
+        let peer = try invocation.withRetainedConnection { _, _, peer in peer }
         let owner = try LocalAccountDirectory.lookup(uid: peer.userID)
         let result = Caller(peer: peer, incarnation: invocation.incarnation, consoleUID: console.userID,
             directoryID: owner.directoryID)
         try result.requireConsoleUser()
         return result
+    }
+
+    static func requireOperator(_ invocation: XPCInvocationGuard) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        _ = try caller(invocation: invocation, console: SetupRunConsole(changed: {}))
     }
 
     func status(invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
@@ -162,13 +175,13 @@ final class UninstallDrainCoordinator {
             case .admissionClosed: return .admissionClosed
             case .activityQuiesced: return .activityQuiesced
             }
-        } catch { return .recoveryRequired }
+        } catch { return .readFailure(error) }
     }
 
     func begin(_ request: UninstallDrainRequest, offer: Offer, authorization: Data,
                invocation: XPCInvocationGuard) throws -> Session {
         guard journal.owner == 0, offer.caller.incarnation == invocation.incarnation,
-              offer.caller.peer == (try invocation.verifyInvocation()) else { throw UninstallDrainError.wrongPeer }
+              offer.caller.peer == (try invocation.withRetainedConnection { _, _, peer in peer }) else { throw UninstallDrainError.wrongPeer }
         return try begin(request, offer: offer, authorize: {
             try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
         })
@@ -276,7 +289,7 @@ final class UninstallDrainCoordinator {
 
         private let coordinator: UninstallDrainCoordinator
         private let initial: UninstallDrainRecord
-        private let initiatingCaller: Caller?
+        private var initiatingCaller: Caller?
         private let lock = NSLock()
         private var state: State
 
@@ -286,29 +299,28 @@ final class UninstallDrainCoordinator {
             state = cancelOnly ? .cancelling(drain) : .draining(drain)
         }
 
-        func cancel(_ request: UninstallCancelRequest, invocation: XPCInvocationGuard, authorization: Data?) throws {
+        func cancel(invocation: XPCInvocationGuard, authorization: Data?) throws {
             guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
             let console = try SetupRunConsole(changed: {})
-            try cancel(request, observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
+            try cancel(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
                 authorizeRecovery: {
                     guard let authorization else { throw UninstallDrainError.invalidOffer }
                     try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                 })
         }
 
-        func cancelOwned(_ request: UninstallCancelRequest, observe: () throws -> Caller,
+        func cancelOwned(observe: () throws -> Caller,
                          authorizeRecovery: () throws -> Void = { throw UninstallDrainError.invalidOffer },
                          afterQuiescedRemoval: () throws -> Void = {}) throws {
             try RuntimeMaintenanceOwnedControl.require()
             guard coordinator.journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-            try cancel(request, observe: observe, authorizeRecovery: authorizeRecovery,
+            try cancel(observe: observe, authorizeRecovery: authorizeRecovery,
                 afterQuiescedRemoval: afterQuiescedRemoval)
         }
 
-        private func cancel(_ request: UninstallCancelRequest, observe: () throws -> Caller,
+        private func cancel(observe: () throws -> Caller,
                             authorizeRecovery: () throws -> Void, afterQuiescedRemoval: () throws -> Void = {}) throws {
             try lock.withLock {
-                guard request.previewDigest == initial.previewDigest else { throw UninstallDrainError.stalePreview }
                 let peer = try observe()
                 try peer.requireConsoleUser()
                 guard peer.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == peer else {
@@ -334,10 +346,29 @@ final class UninstallDrainCoordinator {
 
                 try verify()
                 if initiatingCaller == nil { try authorizeRecovery() }
-                try coordinator.journal.cancel(initial, verifying: verify, afterQuiescedRemoval: afterQuiescedRemoval)
+                try coordinator.journal.withExclusiveFence(verifying: verify) {
+                    try coordinator.journal.cancel(initial, verifying: verify, afterQuiescedRemoval: afterQuiescedRemoval)
+                }
                 // No admission can pass before both deletions and the directory flush complete.
-                state = .cancelled
+                closeLocked()
             }
+        }
+
+        func detachCaller(_ incarnation: UUID) {
+            lock.withLock {
+                if initiatingCaller?.incarnation == incarnation { initiatingCaller = nil }
+            }
+        }
+
+        func close() { lock.withLock { closeLocked() } }
+
+        private func closeLocked() {
+            switch state {
+            case .draining(let drain), .cancelling(let drain): drain.close()
+            case .holding(let lease): lease.close()
+            case .cancelled: return
+            }
+            state = .cancelled
         }
 
         /// Quiescence covers the machine activity lease. Native job and process checks belong to the next phase.

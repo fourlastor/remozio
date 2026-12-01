@@ -172,6 +172,7 @@ public final class ApprovalRequestCoordinator {
             let activity: ReleaseActivityToken?
             do { activity = try releaseActivity?.acquireShared() }
             catch ReleaseActivityError.busy { return nil }
+            catch UpdateAdmissionBarrierError.busy { return nil }
             defer { activity?.close() }
             let result = try checkpointed.pruneAuditHistory(policy: policy, continuing: auditRetentionContinuing)
             auditRetentionContinuing = result.remainingEligibleExcess > 0
@@ -1327,6 +1328,13 @@ public final class ApprovalRequestCoordinator {
               outcome.receipt.decision.requestDigest == entry.state.requestDigest,
               outcome.receipt.decision.challenge == entry.state.challenge else { throw ApprovalCoordinatorError.notPending }
         return CommandExecutionApproval(retained: retained, receipt: outcome.receipt, enrollment: enrollment)
+    }
+
+    // An approved, already-admitted command can finish while the gate is closed.
+    func retainCommandActivity(requestID: Data) throws -> ReleaseActivityToken? {
+        guard releaseActivity != nil else { return nil }
+        guard let activity = entries[requestID]?.activity else { throw ApprovalCoordinatorError.notPending }
+        return try activity.retainShared()
     }
 
     /// Internal transfer to the same serialized Root execution owner. The result is non-Sendable and grants no release permission.

@@ -41,6 +41,10 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     }
 
     func acquireShared() throws -> ReleaseActivityToken { try acquire(.shared) }
+    // Only the verified Setup service uses this short read-only hold before it opens the recovery lane.
+    func acquireSetupStartupInspection() throws -> ReleaseActivityToken { try acquire(.shared, uninstall: true) }
+    // Only an uninstall-specific drain can take this exclusion with a retained uninstall record.
+    func acquireUninstallExclusive() throws -> ReleaseActivityToken { try acquire(.exclusive, uninstall: true) }
     // A future installer must retain this token through its entire validated activation transaction.
     // Obtaining it alone does not establish that every release role participates in this barrier.
     func acquireExclusive() throws -> ReleaseActivityToken { try acquire(.exclusive) }
@@ -50,7 +54,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock { try validateLocked() }
     }
 
-    private func acquire(_ requested: Mode) throws -> ReleaseActivityToken {
+    private func acquire(_ requested: Mode, uninstall: Bool = false) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -70,12 +74,31 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
                         throw JournalLeaseError.system(errno)
                     }
                     try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
+                    if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner) }
                     return fd
                 } } catch { if opened >= 0 { _ = Darwin.close(opened) }; throw error }
                 active = fd; mode = requested
+            } else if !uninstall {
+                // An existing holder is not a new caller's permission to enter.
+                try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
             }
             let id = UUID(); holders.insert(id)
             return ReleaseActivityToken(barrier: self, id: id)
+        }
+    }
+
+    private static func requireNewWorkOpen(_ parent: Int32, owner: uid_t) throws {
+        do { try UninstallDrainJournal.requireOrdinaryAdmission(parent: parent, owner: owner) }
+        catch UpdateAdmissionBarrierError.busy { throw ReleaseActivityError.busy }
+    }
+
+    fileprivate func retainShared(_ id: UUID) throws -> ReleaseActivityToken {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            guard holders.contains(id), mode == .shared else { throw JournalLeaseError.invalidated }
+            try validateLocked()
+            let next = UUID(); holders.insert(next)
+            return ReleaseActivityToken(barrier: self, id: next)
         }
     }
 
@@ -224,6 +247,8 @@ final class ReleaseActivityToken: Sendable {
     func withIndependentSharedDescriptor<Value>(_ body: (Int32) throws -> Value) throws -> Value {
         try barrier.withIndependentSharedDescriptor(id, body)
     }
+    // Continue only work that already owns a live shared reference.
+    func retainShared() throws -> ReleaseActivityToken { try barrier.retainShared(id) }
     func validateExclusive() throws { try barrier.validateExclusive(id) }
     func validateExclusive(in directory: ReleaseDestinationLease) throws { try barrier.validateExclusive(id, in: directory) }
     func validateShared(in directory: ReleaseDestinationLease) throws { try barrier.validateShared(id, in: directory) }

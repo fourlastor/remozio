@@ -22,6 +22,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
     private let routing: AdministrativeSetupLifecycle.Routing
     private let validateStartup: @Sendable () throws -> Void
     private let nativeRecoveryContext: AdministrativeSetupService.NativeRecoveryContext?
+    private let uninstallOwner: SetupUninstallServiceOwner?
     private let teamID: String
     private let appIdentifier: String
     private let appHashes: Set<Data>
@@ -39,7 +40,8 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
     init(serviceName: String, teamID: String, appIdentifier: String, appHashes: Set<Data>,
         routing: AdministrativeSetupLifecycle.Routing, validateStartup: @escaping @Sendable () throws -> Void,
         maximumConnections: Int = 8, handshakeTimeoutMilliseconds: UInt64 = 5000,
-        nativeRecoveryContext: AdministrativeSetupService.NativeRecoveryContext? = nil) throws {
+        nativeRecoveryContext: AdministrativeSetupService.NativeRecoveryContext? = nil,
+        uninstallOwner: SetupUninstallServiceOwner? = nil) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard MacServiceNamespace.accepts(serviceName), (1...255).contains(serviceName.utf8.count),
               serviceName.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46 || $0 == 45 }) else {
@@ -50,6 +52,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
         registry = try SetupConnectionSlots(maximumConnections: maximumConnections, timeoutMilliseconds: handshakeTimeoutMilliseconds)
         listener = NSXPCListener(machServiceName: serviceName)
         self.routing = routing; self.validateStartup = validateStartup; self.nativeRecoveryContext = nativeRecoveryContext
+        self.uninstallOwner = uninstallOwner
         self.teamID = teamID; self.appIdentifier = appIdentifier; self.appHashes = appHashes
         super.init()
         template.configure(listener)
@@ -78,7 +81,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
                 guard uid > 0, uid < UInt32.max else { throw AdministrativeSetupError.wrongAccount }
                 let policy = try XPCPeerPolicy(teamID: teamID, componentIdentifier: appIdentifier,
                     approvedCodeDirectoryHashes: appHashes, expectedUserID: uid)
-                let facade = try Self.facade(connection: connection, policy: policy, routing: routing, registry: registry, id: id, nativeRecoveryContext: nativeRecoveryContext)
+                let facade = try Self.facade(connection: connection, policy: policy, routing: routing, registry: registry, id: id, nativeRecoveryContext: nativeRecoveryContext, uninstallOwner: uninstallOwner)
                 let retained = NativeAdministrativeSetupConnection(connection: connection, facade: facade)
                 return registry.install(retained, id: id)
             } catch { registry.remove(id); connection.invalidate(); return false }
@@ -93,7 +96,8 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
     /// Accept-time work: real credentials, the lifetime observer and the facade only. No owner access, no store, no admission.
     private static func facade(connection: NSXPCConnection, policy: XPCPeerPolicy, routing: AdministrativeSetupLifecycle.Routing,
                                registry: SetupConnectionSlots, id: UUID,
-                               nativeRecoveryContext: AdministrativeSetupService.NativeRecoveryContext?) throws -> AdministrativeSetupConnectionFacade {
+                               nativeRecoveryContext: AdministrativeSetupService.NativeRecoveryContext?,
+                               uninstallOwner: SetupUninstallServiceOwner?) throws -> AdministrativeSetupConnectionFacade {
         _ = try policy.verifyCredentials(connection)
         let invocation = XPCInvocationGuard(connection: connection, policy: policy)
         let facade = AdministrativeSetupConnectionFacade(
@@ -119,6 +123,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
             },
             recoveryAllowed: { nativeRecoveryContext?.permitsSession() ?? false },
             onRecoveryHandshake: { [weak registry] in registry?.recoveryHandshake(id) },
+            uninstall: uninstallOwner.map { SetupUninstallConnection(owner: $0, invocation: invocation) },
             invalidate: { [weak connection, weak registry] in invocation.retireConnection(); connection?.invalidate(); registry?.remove(id) })
         policy.configure(connection)
         connection.exportedInterface = NSXPCInterface(with: AdministrativeSetupServiceXPCProtocol.self)

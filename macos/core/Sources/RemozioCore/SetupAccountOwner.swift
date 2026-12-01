@@ -218,14 +218,14 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
     // On success, invalidate while the owner lock still prevents work from using the new token.
     private func admitSetupMutation() throws -> SetupOwnerAsyncWork.Token {
-        let token = try asynchronousWork.admit()
+        let token = try asynchronousWork.admit(activity: releaseActivity?.acquireShared())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
     }
 
     private func admitSetupReply() throws -> SetupOwnerAsyncWork.Token {
-        let token = try setupReplyWork.admit()
+        let token = try setupReplyWork.admit(activity: releaseActivity?.acquireShared())
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
@@ -286,7 +286,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 let admission = try admitSetupMutation()
                 do {
                     let held = ExecutorAdmission.durable(admission: admission, reply: reply,
-                        activity: try releaseActivity?.acquireShared(), endObserver: ownedHoldEndObserver)
+                        activity: try admission.retainActivity(), endObserver: ownedHoldEndObserver)
                     admissionHolder = held
                     return .init(owner: self, held: held)
                 } catch { admission.close(); throw error }
@@ -680,13 +680,17 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try lock.withLock {
             guard !closed, !closing, asynchronousWork.permits(admission) else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try activityForWork(admission)
             defer { activity?.close() }
             ownedStatusAccessCounts?.storeReads += 1
             let result = try machines.use(body)
             try activity?.validate()
             return result
         }
+    }
+    private func activityForWork(_ admission: SetupOwnerAsyncWork.Token?) throws -> ReleaseActivityToken? {
+        if let admission { return try admission.retainActivity() }
+        return try releaseActivity?.acquireShared()
     }
     /// Returns metadata only. A reserved record with no invocation is still constructing.
     /// The caller supplies an authenticated peer and its current directory identity; the status lane uses the one-argument entry below.
@@ -968,7 +972,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let admission: SetupOwnerAsyncWork.Token
             do { admission = try admitSetupMutation() } catch { reply.close(); throw error }
             do {
-                let activity = try releaseActivity?.acquireShared()
+                let activity = try admission.retainActivity()
                 let record = try SetupRetainedInvocationReservation(authenticatedPeer: authenticatedPeer, incarnation: incarnation, admission: admission, reply: reply,
                     activity: activity, authenticatedOwner: authenticatedOwner, recoveryExecutor: auditUpgradeExecutor,
                     hold: .durable(admission: admission, reply: reply, activity: activity, endObserver: ownedHoldEndObserver),
@@ -1142,7 +1146,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     owner: authorization.currentOwner, windowID: nil) != true else { throw AdministrativeSetupError.unavailable }
                 guard retainedStatus.canPublishRestart(owner: authorization.currentOwner) else { throw AdministrativeSetupError.unavailable }
                 // On failure the worker hold still closes both tokens after this body returns.
-                let activity = try releaseActivity?.acquireShared()
+                let activity = try held.admission.retainActivity()
                 let permit = RestartPermit(owner: self, accountID: accountID, accountOwner: authorization.currentOwner, native: native,
                     hold: held, activity: activity, executor: auditUpgradeExecutor)
                 let created = try SetupRestartRecovery.reserve(permit: permit, authorization: authorization, processLease: processLease)
@@ -1403,7 +1407,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let token = try admitSetupMutation()
             var admitted = false
             defer { if !admitted { token.close() } }
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try token.retainActivity()
             defer { if !admitted { activity?.close() } }
             let incarnation = binding.incarnation
             let consoleUser = try observeConsole { [weak self] in
@@ -1903,7 +1907,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw AdministrativeSetupError.unavailable
             }
             let admission = try admitSetupMutation()
-            do { return (admission, try releaseActivity?.acquireShared(), operation) }
+            do { return (admission, try admission.retainActivity(), operation) }
             catch { admission.close(); throw error }
         }
         defer { context.1?.close(); context.0.close() }
@@ -1962,7 +1966,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw AdministrativeSetupError.unavailable
             }
             let admission = try admitSetupMutation()
-            do { return (admission, try releaseActivity?.acquireShared(), operation) }
+            do { return (admission, try admission.retainActivity(), operation) }
             catch { admission.close(); throw error }
         }
         defer { context.1?.close(); context.0.close() }
@@ -2082,7 +2086,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw AdministrativeSetupError.unavailable
             }
             let admission = try admitSetupMutation()
-            do { return (admission, try releaseActivity?.acquireShared(), operation) }
+            do { return (admission, try admission.retainActivity(), operation) }
             catch { admission.close(); throw error }
         }
         defer { context.1?.close(); context.0.close() }
@@ -2921,7 +2925,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let context = try lock.withLock {
             guard !closed, !closing, getpid() == processID else { throw AdministrativeSetupError.unavailable }
             let admission = try admitSetupMutation()
-            do { return (admission, try releaseActivity?.acquireShared()) }
+            do { return (admission, try admission.retainActivity()) }
             catch { admission.close(); throw error }
         }
         defer { context.1?.close(); context.0.close() }
@@ -3273,7 +3277,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 throw AdministrativeSetupError.unavailable
             }
             let admission = try admitSetupMutation()
-            do { return (admission, try releaseActivity?.acquireShared(), operation) }
+            do { return (admission, try admission.retainActivity(), operation) }
             catch { admission.close(); throw error }
         }
         defer { context.1?.close(); context.0.close() }
@@ -3344,7 +3348,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard !closed, !closing, asynchronousWork.permits(run?.token) else { throw AdministrativeSetupError.unavailable }
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
             try run?.verify()
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try activityForWork(run?.token)
             defer { activity?.close() }
             let host = run?.host.verify ?? makeRuntimeHostCheck?()
             func verifyHost(_ kind: RuntimePublicationController.HostCheck.Kind) -> ((InstallationInventory) throws -> Void)? {

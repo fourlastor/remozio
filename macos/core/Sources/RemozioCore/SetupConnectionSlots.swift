@@ -6,7 +6,7 @@ import Foundation
 /// and moves to the status slot only when it selects status. When every normal slot is taken but the status slot is
 /// free, a new connection is admitted provisionally on the status slot; it can then only select status.
 final class SetupConnectionSlots: @unchecked Sendable {
-    enum Mode: Equatable, Sendable { case undecided, statusOnly, normal, recoveryOnly }
+    enum Mode: Equatable, Sendable { case undecided, statusOnly, normal, recoveryOnly, uninstallOnly }
     /// Arms a one-shot deadline and returns its cancellation. Tests inject a manual timer instead of real sleeps.
     typealias Timer = @Sendable (_ milliseconds: UInt64, _ fire: @escaping @Sendable () -> Void) -> @Sendable () -> Void
     static let realTimer: Timer = { milliseconds, fire in
@@ -54,7 +54,8 @@ final class SetupConnectionSlots: @unchecked Sendable {
         guard var entry = entries[id] else { return }
         entry.cancelDeadline?(); entry.generation += 1
         let generation = entry.generation
-        entry.cancelDeadline = timer(timeoutMilliseconds) { [weak self] in self?.expire(id, generation: generation) }
+        let deadline = entry.mode == .uninstallOnly ? max(timeoutMilliseconds, 125_000) : timeoutMilliseconds
+        entry.cancelDeadline = timer(deadline) { [weak self] in self?.expire(id, generation: generation) }
         entries[id] = entry
     }
     /// A new connection is undecided with the unchanged handshake deadline, on a normal slot when one is free.
@@ -93,6 +94,9 @@ final class SetupConnectionSlots: @unchecked Sendable {
             case .normal, .recoveryOnly:
                 guard !entry.onStatusSlot else { return false }
                 entry.mode = mode; entries[id] = entry
+            case .uninstallOnly:
+                // The provisional slot is enough; retain its bounded idle deadline.
+                entry.mode = mode; entries[id] = entry; arm(id)
             case .statusOnly:
                 guard entry.onStatusSlot || statusCount < maximumStatus else { return false }
                 // A status-only connection never completes a handshake. Its deadline becomes an idle limit.
@@ -104,7 +108,7 @@ final class SetupConnectionSlots: @unchecked Sendable {
     }
     /// Each status call restarts the idle limit, so one idle reader cannot hold the single status slot.
     func touch(_ id: UUID) {
-        lock.withLock { if entries[id]?.mode == .statusOnly { arm(id) } }
+        lock.withLock { if entries[id]?.mode == .statusOnly || entries[id]?.mode == .uninstallOnly { arm(id) } }
     }
     /// A normal connection keeps its handshake deadline until the existing hello succeeds. A successful normal
     /// handshake on a provisional normal slot also selects normal; one on the status slot is ignored.

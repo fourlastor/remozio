@@ -45,10 +45,14 @@ struct UninstallDrainRecord: Equatable, Sendable {
         self.releaseDigest = releaseDigest; self.previewDigest = previewDigest; self.admission = admission
     }
 
-    static func digest(_ preview: UninstallPreview) throws -> Data {
+    static func previewBytes(_ preview: UninstallPreview) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return Data(SHA256.hash(data: try encoder.encode(preview)))
+        return try encoder.encode(preview)
+    }
+
+    static func digest(_ preview: UninstallPreview) throws -> Data {
+        Data(SHA256.hash(data: try previewBytes(preview)))
     }
 
     func recording(_ phase: Phase) -> Self {
@@ -105,6 +109,56 @@ struct UninstallDrainJournal {
                 throw UpdateAdmissionBarrierError.busy
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+        }
+    }
+
+    static let fenceLockName = "uninstall-fence.lock"
+    private static let fenceBytes = Data([1])
+
+    /// The kernel lock serializes even legacy activity readers with the final unlink and directory flush.
+    /// If this installation has no lock yet, an existing record still refuses admission.
+    static func requireOrdinaryAdmission(parent: Int32, owner: uid_t) throws {
+        try withFence(parent: parent, owner: owner, mode: LOCK_SH, allowAbsent: true) {
+            try requireAbsent(parent: parent)
+        }
+    }
+
+    private static func withFence(parent: Int32, owner: uid_t, mode: Int32, allowAbsent: Bool,
+                                  _ body: () throws -> Void) throws {
+        let fd = openat(parent, fenceLockName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0, allowAbsent, errno == ENOENT {
+            try body()
+            var named = stat()
+            guard fstatat(parent, fenceLockName, &named, AT_SYMLINK_NOFOLLOW) != 0 else {
+                throw UpdateAdmissionBarrierError.busy
+            }
+            guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+            return
+        }
+        guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+        defer { _ = Darwin.close(fd) }
+        func verify() throws {
+            var held = stat(), named = stat()
+            guard fstat(fd, &held) == 0, fstatat(parent, fenceLockName, &named, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw JournalLeaseError.system(errno)
+            }
+            guard held.st_dev == named.st_dev, held.st_ino == named.st_ino, held.st_size == fenceBytes.count,
+                  held.st_mode & 0o777 == 0o600 else { throw JournalLeaseError.identityChanged }
+            try ProtectedStorageMetadata.validate(fd, held, directory: false, privateObject: true, owner: owner, ancestorOwner: owner)
+        }
+        try verify()
+        guard flock(fd, mode | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw UpdateAdmissionBarrierError.busy }
+            throw JournalLeaseError.system(errno)
+        }
+        try verify(); try body(); try verify()
+    }
+
+    func withExclusiveFence(verifying verify: () throws -> Void, _ body: () throws -> Void) throws {
+        _ = try AdministrativeSetupPublication.publish(Self.fenceBytes, file: .uninstallFenceLock,
+            directory: directory, owner: owner, verify: verify)
+        try directory.withDirectory { parent in
+            try Self.withFence(parent: parent, owner: owner, mode: LOCK_EX, allowAbsent: false, body)
         }
     }
 
