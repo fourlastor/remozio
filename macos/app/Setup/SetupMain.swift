@@ -9,8 +9,8 @@ struct SetupMain {
     static func main() async {
         // Exit 64 reports invalid command usage.
         guard CommandLine.arguments.count == 3,
-              ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
-            fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
+              ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
+            fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry|--preview-uninstall PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
         }
         let packageOperation = PackageBootstrap.Operation(rawValue: CommandLine.arguments[1])
         // Exit 77 refuses a caller outside the Root account.
@@ -42,8 +42,15 @@ struct SetupMain {
                 case .ensureEntry:
                     try PackageBootstrap.ensureApplicationEntry(profile, onTreeFailure: reportTree,
                         onTreeRetry: reportTreeRetry, onFailure: report)
+                case .previewUninstall:
+                    let snapshot = try PackageBootstrap.previewUninstall(profile, onTreeFailure: reportTree, onFailure: report)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                    FileHandle.standardOutput.write(try encoder.encode(snapshot) + Data([10]))
                 }
                 return
+            } catch UninstallPreviewError.unstable {
+                fail("The uninstall preview became unstable.", code: EX_TEMPFAIL)
             } catch { failPackage() }
         }
         if CommandLine.arguments[1] == "--disable-pairing-v2" {

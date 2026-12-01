@@ -46,6 +46,7 @@ public enum PackageBootstrap {
         case prepare = "--prepare-package"
         case inspect = "--inspect-package"
         case ensureEntry = "--ensure-app-entry"
+        case previewUninstall = "--preview-uninstall"
 
         public func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil) -> String {
             let label: String
@@ -53,6 +54,7 @@ public enum PackageBootstrap {
             case .prepare: label = "package_prepare_failed"
             case .inspect: label = "package_inspect_failed"
             case .ensureEntry: label = "package_ensure_entry_failed"
+            case .previewUninstall: label = "uninstall_preview_failed"
             }
             let message = "\(label) stage=\(stage.rawValue)"
             guard let treeFailure, stage == .installedTree || stage == .installedTreeRecheck else { return message }
@@ -77,6 +79,7 @@ public enum PackageBootstrap {
         case signedRelease = "signed_release"
         case profilePins = "profile_pins"
         case installedState = "installed_state"
+        case uninstallPreview = "uninstall_preview"
         case sharedDirectoryRecheck = "shared_directory_recheck"
         case destinationLeaseRecheck = "destination_lease_recheck"
         case installedTreeRecheck = "installed_tree_recheck"
@@ -149,6 +152,37 @@ public enum PackageBootstrap {
             }
         }
     }
+    public static func previewUninstall(_ profile: PackageBootstrapProfile,
+        onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)? = nil,
+        onFailure: (FailureStage) -> Void = { _ in }) throws -> UninstallPreview {
+        try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: nil, onFailure: onFailure) { shared, release, placement in
+            try atStage(.uninstallPreview, onFailure: onFailure) {
+                guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
+                    machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else {
+                    throw UninstallPreviewError.unsupportedScope
+                }
+                let startup = try ProtectedServiceConfiguration.readIdentity(path: AdministrativeSetupConfiguration.startupPath)
+                let configuration = try AdministrativeSetupConfiguration.decode(startup.bytes)
+                let path = MachineBootstrap.machineDirectory
+                guard configuration.machineDirectory == path else { throw UninstallPreviewError.unsupportedScope }
+                let reader = try ServiceAccountDirectoryReader()
+                let bundleName = URL(fileURLWithPath: MachineBootstrap.bundlePath).lastPathComponent
+                let lease = try InstallationStorageLease.acquire(directoryPath: path, fileAccess: .readOnlySnapshot)
+                return try UninstallPreview.readStableMachine(lease: lease, macID: configuration.macID) { scope in
+                    try configuration.validate(inventory: scope.inventory, release: release)
+                    guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
+                        machinePath: path, release: release) == .retained else { throw UninstallPreviewError.unstable }
+                    try startup.requireSame(as: ProtectedServiceConfiguration.readIdentity(path: AdministrativeSetupConfiguration.startupPath))
+                    return try UninstallPreview.capture(scope: scope, release: release,
+                        bundle: placement.preparationCopyIdentity(name: bundleName),
+                        shortcut: inspectEntryIdentity(parent: "/Applications", owner: 0, requireOwnedEntry: true),
+                        directoryState: reader.state(claim:kind:), readPlist: ProtectedServiceConfiguration.readOptionalInstalledJob)
+                }
+            }
+        }
+    }
+
     private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
         onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)?,
         onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, onFailure: (FailureStage) -> Void,
@@ -260,14 +294,18 @@ public enum PackageBootstrap {
         try publishEntry(parent: parent, owner: owner, staging: staging)
     }
     static func publishEntry(parent: String, owner: uid_t, staging: ReleaseDestinationLease) throws {
-        try applicationEntry(parent: parent, owner: owner, createIfMissing: true, staging: staging)
+        _ = try applicationEntry(parent: parent, owner: owner, createIfMissing: true, staging: staging)
     }
     static func inspectEntry(parent: String, owner: uid_t) throws {
-        try applicationEntry(parent: parent, owner: owner, createIfMissing: false)
+        _ = try inspectEntryIdentity(parent: parent, owner: owner)
+    }
+    private static func inspectEntryIdentity(parent: String, owner: uid_t,
+                                             requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
+        try applicationEntry(parent: parent, owner: owner, createIfMissing: false, requireOwnedEntry: requireOwnedEntry)
     }
     // The UI entry conveys no authority. Its destination can permit administrator-group writes.
     private static func applicationEntry(parent: String, owner: uid_t, createIfMissing: Bool,
-                                         staging: ReleaseDestinationLease? = nil) throws {
+                                         staging: ReleaseDestinationLease? = nil, requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
         let fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
@@ -279,10 +317,10 @@ public enum PackageBootstrap {
                   held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw JournalLeaseError.unsafeMetadata }
             try ProtectedStorageMetadata.validateMount(mount)
         }
-        func matches() throws {
+        func matches() throws -> PreparationFileIdentity? {
             var info = stat()
             guard fstatat(fd, "Remozio.app", &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if !createIfMissing, errno == ENOENT { return }
+                if !createIfMissing, errno == ENOENT { return nil }
                 throw JournalLeaseError.system(errno)
             }
             guard info.st_mode & S_IFMT == S_IFLNK else { throw PackageBootstrapError.shortcutConflict }
@@ -290,12 +328,19 @@ public enum PackageBootstrap {
             let count = readlinkat(fd, "Remozio.app", &bytes, bytes.count)
             guard count >= 0 else { throw JournalLeaseError.system(errno) }
             guard Data(bytes.prefix(Int(count))) == Data(MachineBootstrap.bundlePath.utf8) else { throw PackageBootstrapError.shortcutConflict }
+            guard !requireOwnedEntry || (info.st_uid == owner && info.st_nlink == 1) else {
+                throw PackageBootstrapError.shortcutConflict
+            }
+            var named = stat()
+            guard fstatat(fd, "Remozio.app", &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  named.st_dev == info.st_dev, named.st_ino == info.st_ino else { throw JournalLeaseError.identityChanged }
+            return .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
         }
         try validate()
         if createIfMissing {
             var existing = stat()
             if fstatat(fd, "Remozio.app", &existing, AT_SYMLINK_NOFOLLOW) == 0 {
-                try matches(); try validate(); try matches(); return
+                _ = try matches(); try validate(); return try matches()
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
             guard let staging else { throw PackageBootstrapError.invalidState }
@@ -332,10 +377,12 @@ public enum PackageBootstrap {
                 }
             }
         }
-        try matches()
+        let identity = try matches()
         if createIfMissing {
             guard fsync(fd) == 0 else { throw JournalLeaseError.system(errno) }
         }
-        try validate(); try matches()
+        try validate()
+        guard try matches() == identity else { throw JournalLeaseError.identityChanged }
+        return identity
     }
 }
