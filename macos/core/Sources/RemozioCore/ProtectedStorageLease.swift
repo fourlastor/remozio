@@ -37,8 +37,19 @@ final class ProtectedStorageLease {
     private var invalidated = false
     private var isClosed = false
 
+    enum FileAccess { case readWrite, readOnlySnapshot }
+
+    struct FileStamp: Equatable {
+        let identity: DirectoryIdentity
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
     init(anchor: String, relativeDirectory: String, owner: uid_t, ancestorOwner: uid_t, databaseName: String,
-         excludingDirectory: DirectoryIdentity? = nil) throws {
+         excludingDirectory: DirectoryIdentity? = nil, fileAccess: FileAccess = .readWrite) throws {
         let components = relativeDirectory.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !components.isEmpty, !anchor.utf8.contains(0),
               ["journal.sqlite", "gateway.sqlite", "continuity.sqlite", "installation.sqlite", "setup-import.sqlite"].contains(databaseName),
@@ -64,11 +75,12 @@ final class ProtectedStorageLease {
                excludingDirectory == DirectoryIdentity(device: directory.device, inode: directory.inode) {
                 throw JournalLeaseError.invalidPath
             }
-            let lock = try openFile("writer.lock", parent: parent)
-            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            let lock = try openFile("writer.lock", parent: parent, access: fileAccess)
+            // The uninstall snapshot checks these existing files without blocking the Setup writer lock.
+            if fileAccess == .readWrite, flock(lock, LOCK_EX | LOCK_NB) != 0 {
                 throw errno == EWOULDBLOCK ? JournalLeaseError.busy : JournalLeaseError.system(errno)
             }
-            _ = try openFile(databaseName, parent: parent)
+            _ = try openFile(databaseName, parent: parent, access: fileAccess)
             try validate()
         } catch {
             close()
@@ -108,9 +120,22 @@ final class ProtectedStorageLease {
         nodes.removeAll()
     }
 
-    private func openFile(_ name: String, parent: Int32) throws -> Int32 {
+    func readOnlyFileStamps() throws -> [FileStamp] {
+        try validate()
+        return try nodes.filter { !$0.directory }.map { node in
+            let flags = fcntl(node.fd, F_GETFL)
+            var info = stat()
+            guard flags >= 0, fstat(node.fd, &info) == 0 else { throw JournalLeaseError.system(errno) }
+            guard flags & O_ACCMODE == O_RDONLY else { throw JournalLeaseError.unsafeMetadata }
+            return FileStamp(identity: .init(device: info.st_dev, inode: info.st_ino), size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec)
+        }
+    }
+
+    private func openFile(_ name: String, parent: Int32, access: FileAccess) throws -> Int32 {
         // Nonblocking prevents a substituted FIFO from hanging acquisition before its type is checked.
-        let fd = openat(parent, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let fd = openat(parent, name, (access == .readOnlySnapshot ? O_RDONLY : O_RDWR) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         try add(fd, parent: parent, name: name, directory: false, privateObject: true)
         return fd

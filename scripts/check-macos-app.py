@@ -66,7 +66,7 @@ def inspect_built_app(configuration):
                               *([(['--configuration', '/private/test-path'], 77),
                                  (['--bootstrap-installation', 'ABCDEFGHIJ'], 77),
                                  *[([mode, 'ABCDEFGHIJ:' + '00' * 20 + ':' + '00' * 32], 77)
-                                   for mode in ('--prepare-package', '--inspect-package', '--ensure-app-entry')]] if os.geteuid() != 0 else [])):
+                                   for mode in ('--prepare-package', '--inspect-package', '--ensure-app-entry', '--preview-uninstall')]] if os.geteuid() != 0 else [])):
         read_descriptor, write_descriptor = os.pipe()
         try:
             original_input = b'unread setup input\x00\xff'

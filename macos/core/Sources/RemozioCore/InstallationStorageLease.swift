@@ -7,6 +7,7 @@ final class InstallationStorageLease {
     private let owner: uid_t
     private let anchor: String
     private let relativeDirectory: String
+    let isReadOnlySnapshot: Bool
     var databasePath: String { storage.databasePath }
 
     struct RetainedPolicyVerificationIdentity: Equatable {
@@ -26,17 +27,19 @@ final class InstallationStorageLease {
         } catch { reopened.close(); throw error }
     }
 
-    static func acquire(directoryPath: String) throws -> InstallationStorageLease {
+    static func acquire(directoryPath: String, fileAccess: ProtectedStorageLease.FileAccess = .readWrite) throws -> InstallationStorageLease {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard directoryPath.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
-        return try .init(anchor: "/", relativeDirectory: String(directoryPath.dropFirst()), owner: 0)
+        return try .init(anchor: "/", relativeDirectory: String(directoryPath.dropFirst()), owner: 0, fileAccess: fileAccess)
     }
 
     // Internal ordinary-owner seam. Production requires both Root identities and fixed file names.
-    init(anchor: String, relativeDirectory: String, owner: uid_t) throws {
+    init(anchor: String, relativeDirectory: String, owner: uid_t,
+         fileAccess: ProtectedStorageLease.FileAccess = .readWrite) throws {
         self.owner = owner; self.anchor = anchor; self.relativeDirectory = relativeDirectory
+        isReadOnlySnapshot = fileAccess == .readOnlySnapshot
         storage = try ProtectedStorageLease(anchor: anchor, relativeDirectory: relativeDirectory,
-            owner: owner, ancestorOwner: owner, databaseName: "installation.sqlite")
+            owner: owner, ancestorOwner: owner, databaseName: "installation.sqlite", fileAccess: fileAccess)
     }
 
     func validate() throws {
@@ -88,6 +91,11 @@ final class InstallationStorageLease {
             anchor: anchor, relativeMachineDirectory: relativeDirectory,
             owner: owner, macID: macID, installationID: installationID)
         try validate(); return snapshot
+    }
+
+    func uninstallSnapshotStamp() throws -> [ProtectedStorageLease.FileStamp] {
+        guard isReadOnlySnapshot else { throw JournalLeaseError.unsafeMetadata }
+        return try storage.readOnlyFileStamps()
     }
 
     func close() { storage.close() }
