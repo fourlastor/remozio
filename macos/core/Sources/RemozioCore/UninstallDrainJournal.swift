@@ -1,0 +1,173 @@
+import CryptoKit
+import Darwin
+import Foundation
+import RemozioProtocol
+
+enum UninstallDrainError: Error, Equatable {
+    case invalidRecord, stalePreview, invalidOffer, wrongPeer, wrongInstallation, alreadyStarted
+}
+
+/// A protected commitment to the reviewed scope. This record never stores the caller's authorization.
+struct UninstallDrainRecord: Equatable, Sendable {
+    enum Phase: UInt64, Sendable {
+        case admissionClosed = 0, activityQuiesced = 1
+
+        var fileName: String {
+            switch self {
+            case .admissionClosed: "uninstall-admission-closed.cbor"
+            case .activityQuiesced: "uninstall-activity-quiesced.cbor"
+            }
+        }
+    }
+
+    struct Owner: Equatable, Sendable {
+        let uid: uid_t
+        let directoryID: UUID
+    }
+
+    let phase: Phase
+    let initiatingOwner: Owner
+    let macID: Data
+    let installationID: Data
+    let releaseDigest: Data
+    let previewDigest: Data
+    let admission: PreparationFileIdentity
+
+    init(phase: Phase, preview: UninstallPreview, admission: PreparationFileIdentity, initiatingOwner: Owner) throws {
+        self.init(phase: phase, initiatingOwner: initiatingOwner, macID: preview.macID, installationID: preview.installationID,
+            releaseDigest: preview.releaseDigest, previewDigest: try Self.digest(preview), admission: admission)
+        try validate()
+    }
+
+    private init(phase: Phase, initiatingOwner: Owner, macID: Data, installationID: Data, releaseDigest: Data, previewDigest: Data,
+                 admission: PreparationFileIdentity) {
+        self.phase = phase; self.initiatingOwner = initiatingOwner; self.macID = macID; self.installationID = installationID
+        self.releaseDigest = releaseDigest; self.previewDigest = previewDigest; self.admission = admission
+    }
+
+    static func digest(_ preview: UninstallPreview) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data(SHA256.hash(data: try encoder.encode(preview)))
+    }
+
+    func recording(_ phase: Phase) -> Self {
+        .init(phase: phase, initiatingOwner: initiatingOwner, macID: macID, installationID: installationID,
+            releaseDigest: releaseDigest, previewDigest: previewDigest, admission: admission)
+    }
+
+    private func validate() throws {
+        guard macID.count == 16, installationID.count == 16, releaseDigest.count == 32,
+              previewDigest.count == 32, admission.inode > 0,
+              initiatingOwner.uid > 0, initiatingOwner.uid < UInt32.max else { throw UninstallDrainError.invalidRecord }
+    }
+
+    private static let limits = try! CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 21)
+
+    var bytes: Data { get throws {
+        try validate()
+        return try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .unsigned(phase.rawValue),
+            2: .bytes(macID), 3: .bytes(installationID), 4: .bytes(releaseDigest), 5: .bytes(previewDigest),
+            6: .unsigned(UInt64(admission.device)), 7: .unsigned(admission.inode),
+            8: .unsigned(UInt64(initiatingOwner.uid)),
+            9: .bytes(ServiceAccountPlan.bytes(initiatingOwner.directoryID))]), limits: Self.limits)
+    } }
+
+    static func decode(_ bytes: Data) throws -> Self {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
+              Set(fields.keys) == Set(UInt64(0)...9), fields[0] == .unsigned(1),
+              case .unsigned(let raw) = fields[1], let phase = Phase(rawValue: raw),
+              case .bytes(let mac) = fields[2], case .bytes(let installation) = fields[3],
+              case .bytes(let release) = fields[4], case .bytes(let preview) = fields[5],
+              case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice),
+              case .unsigned(let inode) = fields[7], case .unsigned(let rawUID) = fields[8],
+              let uid = UInt32(exactly: rawUID), case .bytes(let ownerID) = fields[9], ownerID.count == 16 else {
+            throw UninstallDrainError.invalidRecord
+        }
+        let directoryID = ownerID.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        let record = Self(phase: phase, initiatingOwner: .init(uid: uid, directoryID: directoryID), macID: mac, installationID: installation, releaseDigest: release,
+            previewDigest: preview, admission: .init(device: device, inode: inode))
+        guard try record.bytes == bytes else { throw UninstallDrainError.invalidRecord }
+        return record
+    }
+}
+
+/// The live machine drain owns every change to these two records.
+struct UninstallDrainJournal {
+    let directory: ProtectedSetupDirectory
+    let owner: uid_t
+
+    static func requireAbsent(parent: Int32) throws {
+        // An unreadable, malformed or orphaned record closes the gate too.
+        for phase in [UninstallDrainRecord.Phase.admissionClosed, .activityQuiesced] {
+            var info = stat()
+            guard fstatat(parent, phase.fileName, &info, AT_SYMLINK_NOFOLLOW) != 0 else {
+                throw UpdateAdmissionBarrierError.busy
+            }
+            guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+        }
+    }
+
+    func read() throws -> UninstallDrainRecord? {
+        let initial = try read(.admissionClosed)
+        let finished = try read(.activityQuiesced)
+        guard finished == nil || finished == initial?.recording(.activityQuiesced) else {
+            throw UninstallDrainError.invalidRecord
+        }
+        return finished ?? initial
+    }
+
+    private func read(_ phase: UninstallDrainRecord.Phase) throws -> UninstallDrainRecord? {
+        try directory.validate()
+        let bytes = try ProtectedServiceConfiguration.readOptionalPrivate(anchor: directory.path,
+            relativePath: phase.fileName, owner: owner)
+        try directory.validate()
+        guard let bytes else { return nil }
+        let record = try UninstallDrainRecord.decode(bytes)
+        guard record.phase == phase else { throw UninstallDrainError.invalidRecord }
+        return record
+    }
+
+    func cancel(_ initial: UninstallDrainRecord, verifying verify: () throws -> Void,
+                afterQuiescedRemoval: () throws -> Void = {}) throws {
+        precondition(initial.phase == .admissionClosed)
+        try verify()
+        if let retained = try read() {
+            guard retained.recording(.admissionClosed) == initial else { throw UninstallDrainError.invalidRecord }
+            if retained.phase == .activityQuiesced {
+                try AdministrativeSetupPublication.removeUninstallDrain(retained, directory: directory,
+                    owner: owner, verify: verify)
+                try afterQuiescedRemoval()
+                guard try read() == initial else { throw UninstallDrainError.invalidRecord }
+            }
+            try AdministrativeSetupPublication.removeUninstallDrain(initial, directory: directory, owner: owner, verify: verify)
+        }
+        // A retry can reach here after the second unlink succeeded but its durability check failed.
+        try directory.withDirectory { parent in
+            try verify()
+            try Self.requireAbsent(parent: parent)
+            guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
+            try Self.requireAbsent(parent: parent)
+        }
+        try verify()
+    }
+
+    func append(_ record: UninstallDrainRecord, verifying verify: () throws -> Void,
+                beforePublication: () throws -> Void = {}) throws {
+        try verify()
+        switch record.phase {
+        case .admissionClosed:
+            guard try read() == nil else { throw UninstallDrainError.alreadyStarted }
+        case .activityQuiesced:
+            guard try read(.admissionClosed) == record.recording(.admissionClosed) else {
+                throw UninstallDrainError.invalidRecord
+            }
+        }
+        _ = try AdministrativeSetupPublication.publish(record.bytes, file: .uninstallDrain(record.phase),
+            directory: directory, owner: owner, verify: verify, didStage: { stage in
+                if case .staged = stage { try beforePublication() }
+            })
+        guard try read() == record else { throw UninstallDrainError.invalidRecord }
+        try verify()
+    }
+}

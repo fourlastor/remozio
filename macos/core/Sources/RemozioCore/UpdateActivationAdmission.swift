@@ -54,6 +54,11 @@ final class UpdateActivationAdmission: Sendable {
         try activity.validate()
         return try UpdateAdmissionDrain(activity: activity, admission: admission.beginDrain())
     }
+
+    func beginUninstallDrain() throws -> UpdateAdmissionDrain {
+        try activity.validate()
+        return try UpdateAdmissionDrain(activity: activity, admission: admission.beginUninstallDrain())
+    }
 }
 
 /// Owns admission while existing work finishes. Transfer to a quiescence lease does not start irreversible activation.

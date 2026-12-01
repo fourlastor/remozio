@@ -72,7 +72,13 @@ final class UpdateAdmissionBarrier: @unchecked Sendable {
     /// The trusted coordinator commits scheduling before acknowledging a drain and retains this token until cancel or activation handoff.
     func beginDrain() throws -> UpdateDrainToken { try .init(barrier: self, id: acquire(.drain)) }
 
-    private func acquire(_ requested: Mode) throws -> UUID {
+    /// Only the typed uninstall coordinator may retake the machine lock with a retained uninstall journal.
+    func beginUninstallDrain() throws -> UpdateDrainToken {
+        guard scope == .machine else { throw MachineUpdateActivationError.wrongBoundary }
+        return try .init(barrier: self, id: acquire(.drain, uninstall: true))
+    }
+
+    private func acquire(_ requested: Mode, uninstall: Bool = false) throws -> UUID {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -92,6 +98,7 @@ final class UpdateAdmissionBarrier: @unchecked Sendable {
                             throw JournalLeaseError.system(errno)
                         }
                         try Self.inspect(fd, parent: parent, name: scopedFileName, owner: owner, expected: expected)
+                        if scope == .machine, !uninstall { try UninstallDrainJournal.requireAbsent(parent: parent) }
                         return fd
                     }
                     active = fd; mode = requested
