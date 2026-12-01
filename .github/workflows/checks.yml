@@ -332,10 +332,9 @@ jobs:
       - name: Save Sparkle binary artifacts
         timeout-minutes: 5
         continue-on-error: true
-        # Only main writes, as for the other Mac caches.
-        if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-          steps.sparkle-artifacts.outputs.cache-hit != 'true'
+        # Only main writes, as for the other Mac caches. Save even when a later stage
+        # failed: the download already happened, and a cold cache is what we avoid.
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sparkle-artifacts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/Library/Caches/org.swift.swiftpm/artifacts
