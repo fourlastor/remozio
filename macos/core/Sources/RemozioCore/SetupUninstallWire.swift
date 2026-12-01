@@ -3,10 +3,41 @@ import RemozioProtocol
 
 /// The local app selects this lane through a peer-checked Setup connection.
 @objc public protocol SetupUninstallXPCProtocol {
-    func uninstallOffer(reply: @escaping @Sendable (Data?) -> Void)
-    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
-    func uninstallStatus(reply: @escaping @Sendable (Data?) -> Void)
-    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data?) -> Void)
+    func uninstallOffer(reply: @escaping @Sendable (Data) -> Void)
+    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
+    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void)
+}
+
+public enum SetupUninstallReplyError: UInt64, Error {
+    case offerExpired = 0
+    case previewChanged = 1
+    case wrongPeer = 2
+    case authorizationDenied = 3
+    case invalidOffer = 4
+    case invalidRequest = 5
+    case alreadyStarted = 6
+    case unavailable = 7
+
+    /// Decode the bounded failure payload from an authenticated Setup reply.
+    public static func decode(_ bytes: Data) throws -> Self {
+        try SetupUninstallWire.decodeFailure(bytes)
+    }
+
+    init(_ error: any Error) {
+        switch error {
+        case UninstallDrainError.offerExpired: self = .offerExpired
+        case UninstallDrainError.stalePreview: self = .previewChanged
+        case UninstallDrainError.wrongPeer, XPCPeerPolicyError.wrongPeer, XPCPeerPolicyError.wrongConnection:
+            self = .wrongPeer
+        case UninstallDrainError.authorizationRequired, is SetupAdministratorAuthorizationError:
+            self = .authorizationDenied
+        case UninstallDrainError.invalidOffer: self = .invalidOffer
+        case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
+        case UninstallDrainError.alreadyStarted: self = .alreadyStarted
+        default: self = .unavailable
+        }
+    }
 }
 
 enum SetupUninstallWire {
@@ -14,6 +45,22 @@ enum SetupUninstallWire {
     static let maximumPreviewBytes = 256 * 1024
     private static let small = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
     private static let offerLimits = try! CBORLimits(maxBytes: maximumPreviewBytes + 256, maxDepth: 1, maxItems: 11)
+
+    static func failure(_ error: SetupUninstallReplyError) -> Data {
+        // The fixed tag and raw code always fit the bounded encoder.
+        try! DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.error"),
+            2: .unsigned(error.rawValue)]), limits: small)
+    }
+
+    static func decodeFailure(_ bytes: Data) throws -> SetupUninstallReplyError {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: small),
+              Set(fields.keys) == [0, 1, 2], fields[0] == .unsigned(version),
+              fields[1] == .text("setup.uninstall.error"), case .unsigned(let code) = fields[2],
+              let error = SetupUninstallReplyError(rawValue: code) else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        return error
+    }
 
     static func begin(_ bytes: Data) throws -> UninstallDrainRequest {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: small),

@@ -13,6 +13,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private var coordinator: UninstallDrainCoordinator?
     private var session: UninstallDrainCoordinator.Session?
     private var worker: Task<Void, Never>?
+    private var retriedIO = false
     private var quiescenceHeld = false
     private var closed = false
 
@@ -80,8 +81,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     func status(invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
         try lock.withLock {
             do {
-                let status = try checkedCoordinator().status(invocation: invocation)
-                return status == .activityQuiesced && !quiescenceHeld ? .admissionClosed : status
+                return statusLocked(try checkedCoordinator().status(invocation: invocation))
             } catch let error where error is XPCPeerPolicyError || (error as? UninstallDrainError) == .wrongPeer {
                 throw error
             } catch {
@@ -97,6 +97,23 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 catch { return .readFailure(error) }
             }
         }
+    }
+
+    private func statusLocked(_ status: UninstallDrainStatus) -> UninstallDrainStatus {
+        guard !quiescenceHeld else { return status }
+        switch status {
+        case .admissionClosed, .activityQuiesced:
+            // A verified read can resume a parked worker. The durable fence remains closed.
+            scheduleDrainLocked()
+            return .admissionClosed
+        case .inactive, .retry, .recoveryRequired:
+            return status
+        }
+    }
+
+    func statusOwned() throws -> UninstallDrainStatus {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try lock.withLock { statusLocked(try checkedCoordinator().statusOwned()) }
     }
 
     func cancel(invocation: XPCInvocationGuard, authorization: Data?) throws -> UninstallDrainStatus {
@@ -150,6 +167,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
 
     private func scheduleDrainLocked() {
         guard worker == nil else { return }
+        retriedIO = false
         worker = Task { [weak self] in
             while !Task.isCancelled {
                 guard self?.drainOnce() == true else { return }
@@ -167,7 +185,9 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 if session == nil { session = try checkedCoordinator().resume() }
                 guard let session else { worker = nil; return false }
                 try verifyHost()
-                if try session.poll() == .waitingForActivity { return true }
+                let progress = try session.poll()
+                retriedIO = false
+                if progress == .waitingForActivity { return true }
                 quiescenceHeld = true
             } catch JournalLeaseError.busy {
                 return true
@@ -176,6 +196,11 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             } catch {
                 if UninstallDrainStatus.readFailure(error) == .retry { return true }
                 quiescenceHeld = false
+                // Give an isolated EIO one more tick. Status reads the record independently.
+                if (error as? JournalLeaseError) == .system(EIO), !retriedIO {
+                    retriedIO = true
+                    return true
+                }
                 // The fence remains authoritative. The authenticated status/cancel lane can still recover.
             }
             worker = nil

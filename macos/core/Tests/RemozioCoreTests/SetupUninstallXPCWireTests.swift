@@ -1,14 +1,25 @@
 import Darwin
 import Foundation
 import RemozioProtocol
+import Security
 import XCTest
 @testable import RemozioCore
 
 final class SetupUninstallXPCWireTests: XCTestCase {
     private final class Lane: SetupUninstallLane {
         private(set) var operations: [String] = []
-        func makeOffer() throws -> Data { operations.append("offer"); return Data([1]) }
-        func begin(_ request: Data, authorization: Data) throws -> Data { operations.append("begin"); return Data([2]) }
+        var beginError: (any Error)?
+        var onOffer: (() -> Void)?
+        func makeOffer() throws -> Data {
+            operations.append("offer")
+            onOffer?()
+            return Data([1])
+        }
+        func begin(_ request: Data, authorization: Data) throws -> Data {
+            operations.append("begin")
+            if let beginError { throw beginError }
+            return Data([2])
+        }
         func status() throws -> Data { operations.append("status"); return Data([3]) }
         func cancel(authorization: Data?) throws -> Data { operations.append("cancel"); return Data([4]) }
         func close() { operations.append("close") }
@@ -58,8 +69,10 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
     func testBeginAndCancelCannotSelectTheUninstallLane() {
         let h = Harness(), facade = h.facade
-        facade.uninstallBegin(Data(), authorization: Data()) { XCTAssertNil($0) }
-        facade.uninstallCancel(nil) { XCTAssertNil($0) }
+        facade.uninstallBegin(Data(), authorization: Data()) {
+            XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable)
+        }
+        facade.uninstallCancel(nil) { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable) }
         XCTAssertTrue(h.endpoint.operations.isEmpty)
         XCTAssertTrue(h.modes.isEmpty)
         XCTAssertEqual(facade.state, .undecided)
@@ -68,13 +81,51 @@ final class SetupUninstallXPCWireTests: XCTestCase {
     func testUnverifiedAndRefusedConnectionsCannotReadStatusOrCreateAnOffer() {
         let blocked = Harness()
         blocked.verified = false
-        blocked.facade.uninstallStatus { XCTAssertNil($0) }
+        blocked.facade.uninstallStatus { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .wrongPeer) }
         XCTAssertEqual(blocked.endpoint.operations, ["close"])
         XCTAssertTrue(blocked.modes.isEmpty)
         let full = Harness()
         full.admitLane = false
-        full.facade.uninstallOffer { XCTAssertNil($0) }
+        full.facade.uninstallOffer { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable) }
         XCTAssertTrue(full.endpoint.operations.isEmpty)
+    }
+
+    func testBeginReturnsDistinctTypedFailures() {
+        let h = Harness()
+        h.facade.uninstallStatus { XCTAssertEqual($0, Data([3])) }
+        let failures: [(any Error, SetupUninstallReplyError)] = [
+            (UninstallDrainError.offerExpired, .offerExpired),
+            (UninstallDrainError.stalePreview, .previewChanged),
+            (UninstallDrainError.wrongPeer, .wrongPeer),
+            (SetupAdministratorAuthorizationError.denied(errAuthorizationDenied), .authorizationDenied),
+            (UninstallDrainError.authorizationRequired, .authorizationDenied),
+            (UninstallDrainError.invalidOffer, .invalidOffer),
+            (CBORError.trailingBytes, .invalidRequest),
+            (UninstallDrainError.alreadyStarted, .alreadyStarted),
+        ]
+        for (error, expected) in failures {
+            h.endpoint.beginError = error
+            h.facade.uninstallBegin(Data(), authorization: Data()) {
+                XCTAssertEqual(try? SetupUninstallReplyError.decode($0), expected)
+            }
+        }
+    }
+
+    func testPeerChangeSuppressesTheReplyPayloadAndClosesTheConnection() {
+        let h = Harness()
+        h.endpoint.onOffer = { [unowned h] in h.verified = false }
+        h.facade.uninstallOffer { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .wrongPeer) }
+        XCTAssertEqual(h.endpoint.operations, ["offer", "close"])
+        XCTAssertEqual(h.facade.state, .closed)
+    }
+
+    func testFailureDecoderRequiresTheExactKnownVersionTagAndCode() throws {
+        XCTAssertThrowsError(try SetupUninstallReplyError.decode(SetupUninstallWire.status(.inactive)))
+        for (version, code) in [(2 as UInt64, 0 as UInt64), (1, 255)] {
+            let bytes = try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.error"),
+                2: .unsigned(code)]), limits: CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9))
+            XCTAssertThrowsError(try SetupUninstallReplyError.decode(bytes))
+        }
     }
 
     func testLegacyActivityCannotSeeReopenWhileCancellationStillOwnsTheFence() throws {
