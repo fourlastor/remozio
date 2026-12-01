@@ -49,6 +49,7 @@ public enum AdministrativeSetupPublication {
         case phoneRepairNotice(phone: Data, epoch: Data)
         case startup, bootstrapIntent, bootstrapCompletion
         case maintenanceCloseMarker, pairingColdDisableIntent
+        case uninstallDrain(UninstallDrainRecord.Phase)
         case auditUpgradeStartupFence
         case auditUpgradeMaterial(intentID: Data)
         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
@@ -78,6 +79,7 @@ public enum AdministrativeSetupPublication {
             case .bootstrapCompletion: "bootstrap-complete.cbor"
             case .runtimeRecord: "runtime-material.cbor"
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
+            case .uninstallDrain(let phase): phase.fileName
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
             case .phoneRepairNotice(let phone, let epoch):
                 "phone-repair-" + LowercaseHexadecimal.encode(phone) + "-" + LowercaseHexadecimal.encode(epoch) + ".cbor"
@@ -608,6 +610,27 @@ public enum AdministrativeSetupPublication {
         }
         if file.requiresSharedDirectory { return try directory.withSharedDirectory(read) }
         return try directory.withDirectory(read)
+    }
+
+    /// Remove only one exact uninstall record while the caller retains machine exclusion.
+    static func removeUninstallDrain(_ record: UninstallDrainRecord, directory: ProtectedSetupDirectory,
+                                    owner: uid_t, verify: () throws -> Void) throws {
+        guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
+        let file = File.uninstallDrain(record.phase)
+        let bytes = try record.bytes
+        try directory.withDirectory { parent in
+            try verify()
+            let fd = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw JournalLeaseError.system(errno) }
+            defer { _ = Darwin.close(fd) }
+            try validateNamedFile(fd: fd, parent: parent, name: file.name, bytes: bytes, owner: owner,
+                mode: file.mode, group: nil)
+            guard unlinkat(parent, file.name, 0) == 0, fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
+            var info = stat()
+            guard fstatat(parent, file.name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                throw JournalLeaseError.identityChanged
+            }
+        }
     }
 
     private static func synchronizeRetained(parent: Int32, name: String, bytes: Data, owner: uid_t,
