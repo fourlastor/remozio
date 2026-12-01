@@ -55,6 +55,10 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
     private(set) var queryCount = 0
     private(set) var continuations = 0
     private(set) var runningQueries = 0
+    private(set) var staleFollowUpQueries = 0
+    private let forceUnknownOrder: Bool
+    private var deliveredContinuation = false
+    private var heldUnknownReply: CommandExecutionStreamEvent?
     private var historicalStop: CommandExecutionStreamEvent?
     private var buffered: [CommandExecutionStreamEvent] = []
     private(set) var nestedPhase = 0
@@ -64,6 +68,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
          nestedTarget: String, marker: String) {
         self.session = session; self.report = report; self.mode = mode; self.keyboard = keyboard
         self.nestedTarget = nestedTarget; self.marker = marker
+        forceUnknownOrder = mode == "stale" && getenv("REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER") != nil
     }
     private func typeBytes(_ bytes: Data) throws {
         try require(bytes.withUnsafeBytes { Darwin.write(keyboard, $0.baseAddress, $0.count) } == bytes.count,
@@ -79,6 +84,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
         let sent = try session.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds)
         if sent {
             queryCount += 1
+            if forceUnknownOrder && queryCount == 1 { session.invalidateCurrentJobQuery() }
             traceStale(mode, "frontend current-job sent count=\(queryCount)")
         }
         return sent
@@ -94,7 +100,11 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
                 FileHandle.standardError.write(Data("Owned nested fixture reached phase \(nestedPhase).\n".utf8))
             }
         }
-        if historicalStop == nil && !buffered.isEmpty { return buffered.removeFirst() }
+        if deliveredContinuation, let held = heldUnknownReply {
+            heldUnknownReply = nil
+            return try deliver(held)
+        }
+        if historicalStop == nil && !buffered.isEmpty { return try deliver(buffered.removeFirst()) }
         let event = try session.pollStreamEvent(timeoutMilliseconds: timeoutMilliseconds, nonblocking: nonblocking)
         if mode == "stale" {
             switch event {
@@ -123,11 +133,6 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
             return nil
         }
         if case .currentJob(let observation)? = event, case .stopped = observation.state { stoppedQueries += 1 }
-        if mode == "stale", case .currentJob(let observation)? = event, case .running = observation.state {
-            runningQueries += 1
-            try require(session.forwardInput(Data("FINISH\n".utf8)) == 7, "finish actual stale target")
-            traceStale(mode, "frontend FINISH sent")
-        }
         if mode == "nested", case .currentJob(let observation)? = event {
             if nestedPhase == 2, case .unknown = observation.state {
                 nestedUnknownQueries += 1; nestedPhase = 3
@@ -170,8 +175,44 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
             }
             return nil
         }
+        return try deliver(event)
+    }
+
+    private func deliver(_ event: CommandExecutionStreamEvent?) throws -> CommandExecutionStreamEvent? {
+        guard mode == "stale" else { return event }
+        if forceUnknownOrder {
+            if queryCount > 0, case .jobState(let value)? = event, value.state == .continued {
+                deliveredContinuation = true
+                traceStale(mode, "fixture regression delivers continued")
+            }
+            if case .currentJob(let value)? = event, case .unknown = value.state {
+                if !deliveredContinuation {
+                    try require(heldUnknownReply == nil, "only one held stale query reply")
+                    heldUnknownReply = event
+                    return nil
+                }
+                traceStale(mode, "fixture regression delivers unknown")
+            }
+        }
+        if case .currentJob(let value)? = event {
+            switch value.state {
+            case .unknown:
+                // The fixture owns FINISH. A continued job needs no further stop confirmation in the product loop.
+                try require(staleFollowUpQueries < 3, "stale running confirmation exhausted")
+                try require(requestCurrentJob(timeoutMilliseconds: 5000), "queue stale running confirmation")
+                staleFollowUpQueries += 1
+            case .running:
+                try require(runningQueries == 0, "one stale running confirmation")
+                runningQueries += 1
+                try require(session.forwardInput(Data("FINISH\n".utf8)) == 7, "finish actual stale target")
+                traceStale(mode, "frontend FINISH sent")
+            case .stopped:
+                throw Failure.assertion("overtaken stop reported a stopped target")
+            }
+        }
         return event
     }
+
     func forwardInput(_ bytes: Data) throws -> Int { try session.forwardInput(bytes) }
     func finishInput() throws -> Bool { try session.finishInput() }
     func acknowledgeOutput() throws -> Bool { try session.acknowledgeOutput() }
@@ -271,7 +312,7 @@ private struct Probe {
         try require(!failedCleanup && checked,
             "fresh stop confirmation or original continuation missing")
         let evidence: [String: Any] = ["freshStoppedQueries": observed.stoppedQueries, "queryCount": observed.queryCount,
-            "freshRunningQueries": observed.runningQueries,
+            "freshRunningQueries": observed.runningQueries, "staleFollowUpQueries": observed.staleFollowUpQueries,
             "nestedPhase": observed.nestedPhase, "nestedUnknownQueries": observed.nestedUnknownQueries,
             "originalStopEvents": observed.originalStopEvents,
             "originalContinuations": observed.continuations, "targetResumeOutputObserved": observed.reportedResume,

@@ -38,7 +38,10 @@ sequenceDiagram
     Authority->>Frontend: Durable verified result
 ```
 
-The runner repeats each case three times and requires matching observations.
+The runner repeats each case three times and requires matching outcomes.
+It records the overtaken-stop query counts for each trial, because the number of replies can change with scheduling.
+One extra trial forces the authenticated continuation to reach the frontend before an invalidated query reply.
+It requires a fresh running reply before the fixture sends FINISH.
 
 | Case | Actual behavior | Required observation |
 | --- | --- | --- |
@@ -71,7 +74,9 @@ The [Apple signal wrapper](https://github.com/apple-oss-distributions/xnu/blob/m
 and [kernel implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c) define the audit-token path.
 
 The overtaken-stop case delays an already authenticated frontend observation.
-It does not replace the authority's current-job callback.
+It uses the authority's real current-job callback.
+An unknown reply leaves the stale target waiting for FINISH, so the fixture can send up to three new probes.
+A running reply is required to send FINISH.
 Nested input enters through the private caller terminal and passes through the real frontend relay.
 The nested queries are explicit fixture probes on the original execution session.
 These probes do not add application behavior.

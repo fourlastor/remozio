@@ -55,12 +55,16 @@ def build():
     return binary, helpers
 
 
-def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced_cleanup=None):
+def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced_cleanup=None, force_unknown_order=False):
+    if force_unknown_order and mode != "stale":
+        raise ValueError("The continuation-order regression requires stale mode")
     if timeouts is None:
         timeouts = (180, 20) if mode in {"stale", "nested"} else (60, 20)
     target = "/bin/bash" if mode == "nested" else str(helpers["target"])
     environment = {"PATH": "/usr/bin:/bin"}
-    trace_stale = mode == "stale" and os.environ.get("GITHUB_ACTIONS") == "true"
+    if force_unknown_order:
+        environment["REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER"] = "1"
+    trace_stale = mode == "stale" and (force_unknown_order or os.environ.get("GITHUB_ACTIONS") == "true")
     if trace_stale:
         environment["REMOZIO_CI_STALE_TRACE"] = "1"
 
@@ -115,13 +119,13 @@ def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced
     if process.returncode:
         raise RuntimeError(f"Live frontend {mode} returned {process.returncode}: {errors.decode(errors='replace')}")
     try:
-        return validate_observations(output, mode)
+        return validate_observations(output, mode, force_unknown_order=force_unknown_order)
     except (ValueError, TypeError, AttributeError, KeyError, RuntimeError):
         report_stale_trace(errors)
         raise
 
 
-def validate_observations(output, mode):
+def validate_observations(output, mode, *, force_unknown_order=False):
     observations = json.loads(output)
     if observations.get("nativeSupervisorStatus") != 13 << 8 or observations.get("oneOriginalAdmission") is not True:
         raise RuntimeError(f"Incomplete native result: {observations!r}")
@@ -134,9 +138,12 @@ def validate_observations(output, mode):
     if mode == "nested":
         confirmed = (frontend["nestedPhase"] == 7 and frontend["nestedUnknownQueries"] == 1 and
                      frontend["freshRunningQueries"] == 1 and frontend["originalStopEvents"] == 0)
+    elif mode == "stale":
+        follow_ups = frontend["staleFollowUpQueries"]
+        confirmed = (frontend["freshStoppedQueries"] == 0 and frontend["freshRunningQueries"] == 1 and
+                     (1 if force_unknown_order else 0) <= follow_ups <= 3 and frontend["queryCount"] >= follow_ups + 1)
     else:
-        confirmed = frontend["freshStoppedQueries"] >= 1 if mode == "job" else (
-            frontend["freshStoppedQueries"] == 0 and frontend["freshRunningQueries"] >= 1)
+        confirmed = frontend["freshStoppedQueries"] >= 1
     if not confirmed or frontend["originalContinuations"] != (0 if mode == "nested" else 1):
         raise RuntimeError(f"Incomplete stop/continue evidence: {frontend!r}")
     return observations
@@ -193,9 +200,18 @@ def main():
     cases = {}
     for mode in ["job", "stale", "nested"]:
         observations = [invoke(binary, helpers, mode) for _ in range(TRIALS)]
+        query_counts = []
+        if mode == "stale":
+            # The sequence race may require different probe counts. Retain the counts and compare semantic proof.
+            for observation in observations:
+                frontend = observation["frontend"]
+                query_counts.append({key: frontend.pop(key) for key in ("queryCount", "staleFollowUpQueries")})
         if any(value != observations[0] for value in observations[1:]):
             raise RuntimeError(f"Live frontend observations changed between {mode} trials: {observations!r}")
         cases[mode] = {"trials": TRIALS, "allTrialsMatch": True, "observations": observations[0]}
+        if query_counts:
+            cases[mode]["queryCountsPerTrial"] = query_counts
+    stale_unknown_recovery = invoke(binary, helpers, "stale", force_unknown_order=True)
     forced_cleanup = measure_forced_cleanup(binary, helpers)
     if files != source_files():
         raise RuntimeError("The live frontend source set changed during measurement")
@@ -207,6 +223,7 @@ def main():
                 "privilegedExecution": False, "biometricsTested": False, "bootstrapDiscoveryTested": False,
                 "credentialOperations": "same-user fixture seams",
                 "cases": cases, "sourceHashes": hashes}
+    evidence["staleUnknownRecovery"] = stale_unknown_recovery
     evidence["forcedCleanup"] = forced_cleanup
     evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
     print(f"Live frontend, authority and target passed. Evidence: {evidence_path}")
