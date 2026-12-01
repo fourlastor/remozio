@@ -19,6 +19,9 @@ public enum SetupUninstallReplyError: UInt64, Error {
     case invalidRequest = 5
     case alreadyStarted = 6
     case unavailable = 7
+    case fullDiskAccessDenied = 8
+    case fullDiskAccessIndeterminate = 9
+    case fullDiskAccessProbeUnavailable = 10
 
     /// Decode the bounded failure payload from an authenticated Setup reply.
     public static func decode(_ bytes: Data) throws -> Self {
@@ -38,6 +41,9 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallDrainError.invalidOffer: self = .invalidOffer
         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
+        case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
+        case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
+        case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
         default: self = .unavailable
         }
     }

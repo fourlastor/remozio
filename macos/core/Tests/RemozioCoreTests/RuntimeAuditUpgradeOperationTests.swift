@@ -23,9 +23,11 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
         var loseRestartReply = false
         var quiescenceValidationFails = false, quiescenceCloseFails = false
         var afterRestart: (() -> Void)?
-        init(gateway: Bool = false, pending: Bool = false) throws {
+        var duringPreparation: ((PreparationIntentStore) throws -> Void)?
+        init(gateway: Bool = false, pending: Bool = false, activity: ReleaseActivityFixture? = nil) throws {
             base = try .init(gateway: gateway, activeAndPending: pending)
-            activity = try .init(); installer = try activity.open(); try base.runtime.machine.close()
+            self.activity = try activity ?? ReleaseActivityFixture()
+            installer = try self.activity.open(); try base.runtime.machine.close()
         }
         func owner(auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws -> SetupAccountOwner {
             try .init(openMachine: { try self.base.runtime.f.open() }, expectedReleaseDigest: base.runtime.f.release,
@@ -48,8 +50,9 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
         }
         func operation(scope: SetupAuditUpgradeScope) throws -> RuntimeAuditUpgradeOperation {
             try .openOwned(scope: scope, installedRelease: base.release, activity: activity.open(),
-                openMachine: { try self.base.runtime.f.open() }, adapters: .init(fencePresent: fencePresent, prepare: { _, token, verify in
+                openMachine: { try self.base.runtime.f.open() }, adapters: .init(fencePresent: fencePresent, prepare: { machine, token, verify in
                     try token.validateExclusive(); try verify(); self.preparations += 1
+                    try self.duringPreparation?(machine)
                     return .init(graph: self.base.graph, record: self.base.stored)
                 }, restore: { machine, record, verify in
                     self.restores += 1
@@ -146,6 +149,48 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
         XCTAssertFalse(try h.fencePresent())
         try h.machine { _ in () }
     }
+    func testUninstallDrainCannotPublishQuiescenceDuringAnAuditStoreWrite() throws {
+        let f = try UpdateAdmissionTestFixture()
+        let h = try Harness(activity: f.activity), owner = try h.owner()
+        defer { try? owner.close() }
+        let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
+            inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
+            bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
+            protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil, accounts: [],
+            dedicatedAccounts: [], recordedJobs: [])
+        let drain = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, capture: { preview })
+        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
+            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
+        let offer = try drain.offerOwned(observe: { peer })
+        var session: UninstallDrainCoordinator.Session?
+        defer { session?.close() }
+        let op = try h.operation(owner)
+        defer { try? op.close() }
+        h.duringPreparation = { [unowned h] machine in
+            let selected = try machine.selectRuntimeAuditCutover(h.base.graph, record: h.base.stored,
+                installedRelease: h.base.release, currentPolicy: h.base.policy)
+            var checks = 0
+            let written = try machine.advanceRuntimeAuditCutover(selected, graph: h.base.graph, to: .filesChanging,
+                installedRelease: h.base.release, currentPolicy: h.base.policy, verifyBarrierAndArtifacts: {
+                    checks += 1
+                    // The third validation runs after the row write and before SQLite commits.
+                    guard checks == 3 else { return }
+                    let started = try drain.beginOwned(offer.request, offer: offer) {}
+                    session = started
+                    XCTAssertEqual(try started.poll(), .waitingForActivity)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: f.activity.directory
+                        .appendingPathComponent(UninstallDrainRecord.Phase.activityQuiesced.fileName).path))
+                })
+            XCTAssertEqual(checks, 3)
+            XCTAssertEqual(written.phase, .filesChanging)
+        }
+        XCTAssertEqual(try op.advance(), .graphPrepared)
+        try op.close()
+        let started = try XCTUnwrap(session)
+        XCTAssertEqual(try started.poll(), .activityQuiesced)
+    }
+
     func testInterruptedFilePhaseRestoresTheSelectedGraphWithoutRecapturingSource() throws {
         let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
         let first = try h.operation(owner)
