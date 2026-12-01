@@ -106,7 +106,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             // A verified read can resume a parked worker. The durable fence remains closed.
             scheduleDrainLocked()
             return .admissionClosed
-        case .inactive, .retry, .recoveryRequired:
+        case .inactive, .retry, .recoveryRequired, .cancelOnly:
             return status
         }
     }
@@ -196,8 +196,8 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             } catch {
                 if UninstallDrainStatus.readFailure(error) == .retry { return true }
                 quiescenceHeld = false
-                // Give an isolated EIO one more tick. Status reads the record independently.
-                if (error as? JournalLeaseError) == .system(EIO), !retriedIO {
+                // Give an isolated I/O failure one more tick. Status reads the record independently.
+                if UninstallDrainStatus.isIOFailure(error), !retriedIO {
                     retriedIO = true
                     return true
                 }

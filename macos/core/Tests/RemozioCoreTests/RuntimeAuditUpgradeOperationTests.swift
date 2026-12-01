@@ -133,6 +133,19 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
         XCTAssertEqual(h.preparations, 0); try h.machine { _ in () }
         blocker.close(); XCTAssertEqual(try op.advance(), .graphPrepared)
     }
+
+    func testUninstallFenceAfterReservationStopsAuditBeforeCutover() throws {
+        let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
+        let op = try h.operation(owner); defer { try? op.close() }
+        let directory = try ProtectedSetupDirectory(anchor: h.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        _ = try AdministrativeSetupPublication.publish(Data([0]), file: .uninstallDrain(.admissionClosed),
+            directory: directory, owner: getuid(), verify: {})
+        XCTAssertEqual(try op.advance(), .waitingForActivity)
+        XCTAssertEqual(h.preparations, 0)
+        XCTAssertFalse(try h.fencePresent())
+        try h.machine { _ in () }
+    }
     func testInterruptedFilePhaseRestoresTheSelectedGraphWithoutRecapturingSource() throws {
         let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
         let first = try h.operation(owner)

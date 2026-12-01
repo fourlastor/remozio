@@ -2,13 +2,20 @@ import Darwin
 import Foundation
 import Security
 
-enum MacSetupRecoveryLane: Equatable, Sendable { case status, recovery }
+enum MacSetupRecoveryLane: Equatable, Sendable { case status, recovery, uninstall }
+
+enum MacSetupUninstallCall: Sendable {
+    case offer, status
+    case begin(Data, authorization: Data)
+    case cancel(authorization: Data?)
+}
 
 enum MacSetupRecoveryCall: Sendable {
     case status(Data)
     case hello
     case start(Data, authorization: Data)
     case progress(Data)
+    case uninstall(MacSetupUninstallCall)
 }
 
 protocol MacSetupRecoveryChannelDriver: Sendable {
@@ -28,6 +35,7 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
         switch lane {
         case .status: connection.remoteObjectInterface = NSXPCInterface(with: RetainedSetupStatusXPCProtocol.self)
         case .recovery: connection.remoteObjectInterface = NSXPCInterface(with: RetainedSetupRecoveryXPCProtocol.self)
+        case .uninstall: connection.remoteObjectInterface = NSXPCInterface(with: SetupUninstallXPCProtocol.self)
         }
         policy.configure(connection)
     }
@@ -47,9 +55,20 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
             status.retainedInvocationStatus(request) { reply(.progress($0)) }
             return
         }
+        if case .uninstall(let operation) = call {
+            guard let uninstall = proxy as? any SetupUninstallXPCProtocol else { reply(.failed); return }
+            switch operation {
+            case .offer: uninstall.uninstallOffer { reply(.progress($0)) }
+            case .status: uninstall.uninstallStatus { reply(.progress($0)) }
+            case .begin(let request, let authorization):
+                uninstall.uninstallBegin(request, authorization: authorization) { reply(.progress($0)) }
+            case .cancel(let authorization): uninstall.uninstallCancel(authorization) { reply(.progress($0)) }
+            }
+            return
+        }
         guard let recovery = proxy as? any RetainedSetupRecoveryXPCProtocol else { reply(.failed); return }
         switch call {
-        case .status: preconditionFailure("Status uses its own connection")
+        case .status, .uninstall: preconditionFailure("Each Setup lane uses its own connection")
         case .hello: recovery.recoveryHello { reply(.version($0)) }
         case .start(let request, let authorization):
             recovery.startRecovery(request, authorization: authorization) { reply(.progress($0)) }
@@ -60,7 +79,7 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
     func close() { connection.invalidate() }
 }
 
-/// A status connection has one read. A recovery connection owns at most one submitted request.
+/// A checked Setup connection selects one lane for its lifetime.
 actor MacSetupRecoveryChannel {
     typealias Wire = SetupOrphanRecoveryWire
     typealias ScheduleTimeout = @Sendable (@escaping @Sendable () async -> Void) -> Task<Void, Never>?
@@ -148,6 +167,52 @@ actor MacSetupRecoveryChannel {
             throw AdministrativeSetupChannelError.invalidMessage
         }
         return try SetupPhaseStatusWire.decodeReply(data, matching: request)
+    }
+
+    func uninstallOffer() async throws -> SetupUninstallWire.Offer {
+        try SetupUninstallWire.decodeOffer(await uninstallRequest(.offer, canOpen: true))
+    }
+
+    func uninstallStatus() async throws -> UninstallDrainStatus {
+        try SetupUninstallWire.decodeStatus(await uninstallRequest(.status, canOpen: true))
+    }
+
+    func uninstallBegin(_ request: UninstallDrainRequest,
+                        readAuthorization: @Sendable () throws -> Data) async throws -> UninstallDrainStatus {
+        let bytes = try SetupUninstallWire.begin(request)
+        let form = try uninstallAuthorization(readAuthorization)
+        let status = try SetupUninstallWire.decodeStatus(await uninstallRequest(.begin(bytes, authorization: form)))
+        guard status == .admissionClosed else { throw AdministrativeSetupChannelError.invalidMessage }
+        return status
+    }
+
+    func uninstallCancel(readAuthorization: (@Sendable () throws -> Data)?) async throws -> UninstallDrainStatus {
+        let form = try readAuthorization.map { try uninstallAuthorization($0) }
+        let status = try SetupUninstallWire.decodeStatus(await uninstallRequest(.cancel(authorization: form)))
+        guard status == .inactive else { throw AdministrativeSetupChannelError.invalidMessage }
+        return status
+    }
+
+    private func uninstallAuthorization(_ read: @Sendable () throws -> Data) throws -> Data {
+        guard lane == .uninstall, state == .open, pending == nil, lifetime.ifOpen({}) else {
+            throw AdministrativeSetupChannelError.closed
+        }
+        try requirePeer()
+        return try read()
+    }
+
+    private func uninstallRequest(_ call: MacSetupUninstallCall, canOpen: Bool = false) async throws -> Data {
+        let opening = state == .new && canOpen
+        guard lane == .uninstall, opening || state == .open else { throw AdministrativeSetupChannelError.closed }
+        if opening { state = .opening }
+        do {
+            guard case .progress(let bytes?) = try await invoke(.uninstall(call), opening: opening) else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            if opening { state = .open }
+            if let error = try? SetupUninstallReplyError.decode(bytes) { throw error }
+            return bytes
+        } catch { close(); throw error }
     }
 
     func open(onClose: (@Sendable () -> Void)? = nil) async throws {

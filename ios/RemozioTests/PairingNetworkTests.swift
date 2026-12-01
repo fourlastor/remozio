@@ -77,10 +77,10 @@ final class PairingNetworkTests: XCTestCase {
         let transport = try server.transport(pin: Self.prefix + P256.Signing.PrivateKey().publicKey.x963Representation,
                                              key: P256.Signing.PrivateKey())
         transport.start(events: events)
-        wait(for: [events.closedExpectation], timeout: 10)
+        wait(for: [events.closedExpectation], timeout: Self.refusalDelivery)
         wait(for: [events.openedExpectation], timeout: 0.5)
         XCTAssertEqual(events.closedCount, 1)
-        XCTAssertNotNil(events.closedError)
+        XCTAssertTrue(Self.isTLSRefusal(events.closedError), events.closedError ?? "no error")
     }
 
     func testWrongProtocolNeverOpens() throws {
@@ -89,9 +89,17 @@ final class PairingNetworkTests: XCTestCase {
         let transport = try server.transport(pin: Self.prefix + server.key.publicKey.x963Representation,
                                              key: P256.Signing.PrivateKey())
         transport.start(events: events)
-        wait(for: [events.closedExpectation], timeout: 10)
+        wait(for: [events.closedExpectation], timeout: Self.refusalDelivery)
         wait(for: [events.openedExpectation], timeout: 0.5)
         XCTAssertEqual(events.closedCount, 1)
+    }
+
+    // The verify block refuses at once, but Network.framework has twice delivered the handshake failure 16 s and
+    // 36 s later on a loaded simulator (#1149). These tests assert the refusal, not how fast it is delivered.
+    private static let refusalDelivery: TimeInterval = 120
+    private static func isTLSRefusal(_ error: String?) -> Bool {
+        guard let error else { return false }
+        return error.hasPrefix("connection refused: ") || error.hasPrefix("connection failed: ")
     }
 
     func testATypedAddressWinsOverTheDebugOverride() {
