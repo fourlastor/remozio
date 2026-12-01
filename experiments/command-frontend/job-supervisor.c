@@ -17,13 +17,51 @@
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static volatile sig_atomic_t cancelled;
 static void cancel(int number) { (void)number; cancelled = 1; }
+static void child_changed(int number) { (void)number; }
+
+static int wait_for_passive_frontend(pid_t child, int *status, bool *reaped) {
+    sigset_t watched, prior;
+    sigemptyset(&watched);
+    sigaddset(&watched, SIGCHLD);
+    sigaddset(&watched, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &watched, &prior)) return 85;
+
+    struct sigaction action = {.sa_handler = child_changed};
+    sigemptyset(&action.sa_mask);
+    int error = sigaction(SIGCHLD, &action, NULL) ? 85 : 0;
+    sigset_t sleeping = prior;
+    sigdelset(&sleeping, SIGCHLD);
+    sigdelset(&sleeping, SIGTERM);
+    while (!error && !cancelled) {
+        pid_t found = waitpid(child, status, WNOHANG | WUNTRACED);
+        if (found == child) {
+            *reaped = WIFEXITED(*status) || WIFSIGNALED(*status);
+            if (!*reaped || !WIFEXITED(*status) || WEXITSTATUS(*status) != 13) {
+                error = 84;
+                fprintf(stderr, "Passive frontend: exited=%d status=%d signalled=%d signal=%d stopped=%d stop=%d\n",
+                    WIFEXITED(*status), WIFEXITED(*status) ? WEXITSTATUS(*status) : -1,
+                    WIFSIGNALED(*status), WIFSIGNALED(*status) ? WTERMSIG(*status) : -1,
+                    WIFSTOPPED(*status), WIFSTOPPED(*status) ? WSTOPSIG(*status) : -1);
+            }
+            break;
+        }
+        if (found < 0) {
+            if (errno != EINTR) error = 85;
+        } else {
+            // Unblock and sleep atomically so a child event or cancellation cannot be lost.
+            if (sigsuspend(&sleeping) < 0 && errno != EINTR) error = 85;
+        }
+    }
+    if (sigprocmask(SIG_SETMASK, &prior, NULL) && !error) error = 85;
+    return error;
+}
 static bool same(const struct termios *a, const struct termios *b) {
     return a->c_iflag == b->c_iflag && a->c_oflag == b->c_oflag && a->c_cflag == b->c_cflag &&
         (a->c_lflag & ~PENDIN) == (b->c_lflag & ~PENDIN) && a->c_ispeed == b->c_ispeed && a->c_ospeed == b->c_ospeed &&
         !memcmp(a->c_cc, b->c_cc, sizeof(a->c_cc));
 }
 static bool passive_frontend_complete(bool reaped, int status, int slave, const struct termios *original,
-                                      uint64_t started, uint64_t deadline) {
+                                      uint64_t started) {
     struct termios seen; int terminal_error = 0; bool checked = false, inspected = false, restored = false;
     if (reaped) {
         checked = true;
@@ -33,8 +71,8 @@ static bool passive_frontend_complete(bool reaped, int status, int slave, const 
     if (reaped && !terminal_error && restored) return true;
     uint64_t stopped = now();
     fprintf(stderr, "Passive frontend result: reaped=%d cancelled=%d waitStatus=%d elapsedMilliseconds=%llu "
-        "deadlineReached=%d terminalChecked=%d terminalRead=%d terminalErrno=%d\n", reaped, cancelled != 0, status,
-        (unsigned long long)(stopped - started), stopped >= deadline, checked, inspected, terminal_error);
+        "terminalChecked=%d terminalRead=%d terminalErrno=%d\n", reaped, cancelled != 0, status,
+        (unsigned long long)(stopped - started), checked, inspected, terminal_error);
     if (inspected) {
         fprintf(stderr, "Passive terminal mismatch: iflagChanged=%d oflagChanged=%d cflagChanged=%d lflagChanged=%d "
             "ispeedChanged=%d ospeedChanged=%d controlCharactersChanged=%d\n",
@@ -82,31 +120,19 @@ int main(int argc, char **argv) {
     int error = 0, status = 0; bool reaped = false, stopped = false;
     if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || write(start[1], "F", 1) != 1) error = 71;
     close(start[1]);
-    uint64_t started = now(), deadline = started + (passive ? 45000 : 15000);
     if (passive) {
-        while (!error && !cancelled && !reaped && now() < deadline) {
-            pid_t found = waitpid(child, &status, WNOHANG | WUNTRACED);
-            if (found == child) {
-                reaped = WIFEXITED(status) || WIFSIGNALED(status);
-                if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 13) {
-                    error = 84;
-                    fprintf(stderr, "Passive frontend: exited=%d status=%d signalled=%d signal=%d stopped=%d stop=%d\n",
-                        WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-                        WIFSIGNALED(status), WIFSIGNALED(status) ? WTERMSIG(status) : -1,
-                        WIFSTOPPED(status), WIFSTOPPED(status) ? WSTOPSIG(status) : -1);
-                }
-            } else if (found < 0 && errno != EINTR) error = 85;
-            usleep(1000);
-        }
-        if (!error && !passive_frontend_complete(reaped, status, slave, &original, started, deadline)) {
+        uint64_t started = now();
+        if (!error) error = wait_for_passive_frontend(child, &status, &reaped);
+        if (!error && !passive_frontend_complete(reaped, status, slave, &original, started)) {
             error = 86;
             if (!strcmp(argv[3], "stale") && getenv("REMOZIO_CI_STALE_TRACE")) {
-                fprintf(stderr, "STALE_TRACE supervisor deadline targetResumed=%d frontendForeground=%d\n",
+                fprintf(stderr, "STALE_TRACE supervisor incomplete targetResumed=%d frontendForeground=%d\n",
                     target_resumed(getenv("REMOZIO_FIXTURE_RESUME_MARKER")), tcgetpgrp(slave) == child);
             }
         }
         goto cleanup;
     }
+    uint64_t deadline = now() + 15000;
     while (!error && !cancelled && !stopped && now() < deadline) {
         pid_t found = waitpid(child, &status, WNOHANG | WUNTRACED);
         if (found == child) {
