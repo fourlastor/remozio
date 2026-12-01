@@ -183,6 +183,7 @@ private struct SetupOverview: View {
     let recovery: MacSetupRecoveryControls
     @State private var showingAuditUpgrade = false
     @State private var showingSetupRecovery = false
+    @State private var showingUninstall = false
     @State private var showingAccountSetup = {
         #if DEBUG
         CommandLine.arguments.contains("--preview-account-setup")
@@ -216,6 +217,7 @@ private struct SetupOverview: View {
                             Button("Set up command approvals…") { showingAccountSetup = true }
                             Button("Audit history setup…") { showingAuditUpgrade = true }
                             Button("Setup recovery…") { showingSetupRecovery = true }
+                            Button("Prepare to uninstall…") { showingUninstall = true }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -264,6 +266,7 @@ private struct SetupOverview: View {
         .sheet(isPresented: $showingAccountSetup) { OrdinarySetupSheet { AccountSetupSheet() } }
         .sheet(isPresented: $showingAuditUpgrade) { AuditUpgradeSheet() }
         .sheet(isPresented: $showingSetupRecovery) { SetupRecoverySheet(controls: recovery) }
+        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
     }
 
     private var gatewayStatusBinding: AuthorityPresenceBinding? {

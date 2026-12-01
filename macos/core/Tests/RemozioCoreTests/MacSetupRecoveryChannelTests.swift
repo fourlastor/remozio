@@ -40,6 +40,8 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
             let result: SetupClientReply? = state.withLock { state in
                 do {
                     switch call {
+                    case .uninstall:
+                        return .failed
                     case .status(let bytes):
                         state.calls.append("status")
                         if let request = try? SetupPhaseStatusWire.Request.decode(bytes) {

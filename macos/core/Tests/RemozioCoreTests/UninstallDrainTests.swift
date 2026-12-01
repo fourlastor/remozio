@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 import Synchronization
 import XCTest
 @testable import RemozioCore
@@ -44,6 +45,17 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(digest, try UninstallDrainRecord.digest(preview()))
         XCTAssertNotEqual(digest, try UninstallDrainRecord.digest(preview(revision: 10)))
         XCTAssertNotEqual(digest, try UninstallDrainRecord.digest(preview(inode: 99)))
+    }
+
+    func testOfferReplyShowsTheServerPreviewBoundToTheEchoedRequest() throws {
+        let scope = preview()
+        let request = UninstallDrainRequest(offerID: UUID(), previewDigest: try UninstallDrainRecord.digest(scope))
+        let offer = try SetupUninstallWire.decodeOffer(SetupUninstallWire.offer(request: request, preview: scope))
+        XCTAssertEqual(offer.request, request)
+        XCTAssertEqual(offer.preview.bundlePath, scope.bundlePath)
+        XCTAssertEqual(offer.preview.protectedRootPath, scope.protectedRootPath)
+        XCTAssertEqual(offer.preview.receiptIdentifiers, scope.receiptIdentifiers)
+        XCTAssertNil(offer.preview.installedShortcutPath)
     }
 
     func testStalePreviewRefusesBeforeAdministratorImport() throws {
@@ -227,6 +239,38 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertThrowsError(try f.open().acquireAdmission())
     }
 
+    func testExtendedSQLiteIOErrorUsesBoundedWorkerRetry() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var readFails = false
+        let host = try coordinator(f) {
+            if readFails { throw PreparationStoreError.storage(SQLITE_IOERR | (1 << 8)) }
+            return self.preview()
+        }
+        let offer = try host.offerOwned(observe: { peer })
+        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+
+        readFails = true
+        XCTAssertEqual(try service.statusOwned(), .recoveryRequired)
+        XCTAssertTrue(try service.drainOnceOwned())
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+    }
+
+    func testInitiatingPeerMustPassFreshAuthorizationWhenRequested() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let host = try coordinator(f) { self.preview() }
+        let offer = try host.offerOwned(observe: { peer })
+        let session = try host.beginOwned(offer.request, offer: offer) {}
+        XCTAssertThrowsError(try session.cancelOwned(observe: { peer }, requireFreshAuthorization: true)) {
+            XCTAssertEqual($0 as? UninstallDrainError, .authorizationRequired)
+        }
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+        try session.cancelOwned(observe: { peer }, requireFreshAuthorization: true, authorizeRecovery: {})
+        try requireAdmissionOpen(f)
+    }
+
     func testDeniedCancelBeforeRecoveryTickDoesNotStrandTheDrain() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let offer = try host.offerOwned(observe: { peer })
@@ -367,7 +411,7 @@ final class UninstallDrainTests: XCTestCase {
             _ = try host.beginOwned(offer.request, offer: offer) {}
         }
         let changed = try coordinator(f) { self.preview(revision: 10) }
-        XCTAssertEqual(try changed.statusOwned(), .recoveryRequired)
+        XCTAssertEqual(try changed.statusOwned(), .cancelOnly)
         let recovery = try XCTUnwrap(changed.resumeForCancellation())
         XCTAssertThrowsError(try recovery.poll())
         try recovery.cancelOwned(observe: { peer },

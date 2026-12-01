@@ -6,11 +6,7 @@ import Observation
 public final class MacSetupRecoveryControls {
     typealias Status = SetupRetainedStatusWire.Observation
     typealias Wire = SetupOrphanRecoveryWire
-    struct Authorization {
-        let prepare: @MainActor () async throws -> Void
-        let readForm: @Sendable () throws -> Data
-        let close: @Sendable () -> Void
-    }
+    typealias Authorization = SetupOperatorAuthorization
 
     public struct Selection: Equatable, Sendable, CustomReflectable {
         public var customMirror: Mirror { Mirror(self, children: EmptyCollection<Mirror.Child>()) }
@@ -58,12 +54,7 @@ public final class MacSetupRecoveryControls {
             return try await channel.readStatus()
         }, openRecovery: {
             try await MacAccountSetupConnection.openRecoveryClient(lane: .recovery)
-        }, makeAuthorization: {
-            let session = try SetupAdministratorSession()
-            return Authorization(prepare: {
-                try await Task.detached { try session.authorize() }.value
-            }, readForm: { try session.externalForm() }, close: { session.close() })
-        })
+        }, makeAuthorization: SetupOperatorAuthorization.native)
     }
 
     init(read: @escaping @MainActor () async throws -> Status,

@@ -8,8 +8,8 @@ struct UninstallDrainRequest: Equatable, Sendable {
     let previewDigest: Data
 }
 
-enum UninstallDrainStatus: Equatable, Sendable {
-    case inactive, admissionClosed, activityQuiesced, retry, recoveryRequired
+public enum UninstallDrainStatus: UInt64, Sendable {
+    case inactive = 0, admissionClosed = 1, activityQuiesced = 2, recoveryRequired = 3, retry = 4, cancelOnly = 5
 
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {
@@ -17,9 +17,17 @@ enum UninstallDrainStatus: Equatable, Sendable {
             if case .system(let code) = lease, [EAGAIN, EINTR, ETIMEDOUT].contains(code) { return .retry }
         }
         if let storage = error as? PreparationStoreError, case .storage(let code) = storage,
-           [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
+           [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
         if (error as? UninstallPreviewError) == .unstable { return .retry }
         return .recoveryRequired
+    }
+
+    static func isIOFailure(_ error: any Error) -> Bool {
+        if (error as? JournalLeaseError) == .system(EIO) { return true }
+        if let storage = error as? PreparationStoreError, case .storage(let code) = storage {
+            return (code & 0xff) == SQLITE_IOERR
+        }
+        return false
     }
 }
 
@@ -170,7 +178,11 @@ final class UninstallDrainCoordinator {
     private func readStatus() -> UninstallDrainStatus {
         do {
             guard let record = try journal.read() else { return .inactive }
-            try requireCurrent(record)
+            do { try requireCurrent(record) }
+            catch UninstallDrainError.stalePreview {
+                try requireInstallation(record)
+                return .cancelOnly
+            }
             switch record.phase {
             case .admissionClosed: return .admissionClosed
             case .activityQuiesced: return .activityQuiesced
@@ -303,6 +315,7 @@ final class UninstallDrainCoordinator {
             guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
             let console = try SetupRunConsole(changed: {})
             try cancel(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
+                requireFreshAuthorization: authorization != nil,
                 authorizeRecovery: {
                     guard let authorization else { throw UninstallDrainError.authorizationRequired }
                     try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
@@ -310,15 +323,16 @@ final class UninstallDrainCoordinator {
         }
 
         func cancelOwned(observe: () throws -> Caller,
+                         requireFreshAuthorization: Bool = false,
                          authorizeRecovery: () throws -> Void = { throw UninstallDrainError.authorizationRequired },
                          afterQuiescedRemoval: () throws -> Void = {}) throws {
             try RuntimeMaintenanceOwnedControl.require()
             guard coordinator.journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-            try cancel(observe: observe, authorizeRecovery: authorizeRecovery,
+            try cancel(observe: observe, requireFreshAuthorization: requireFreshAuthorization, authorizeRecovery: authorizeRecovery,
                 afterQuiescedRemoval: afterQuiescedRemoval)
         }
 
-        private func cancel(observe: () throws -> Caller,
+        private func cancel(observe: () throws -> Caller, requireFreshAuthorization: Bool,
                             authorizeRecovery: () throws -> Void, afterQuiescedRemoval: () throws -> Void = {}) throws {
             try lock.withLock {
                 let peer = try observe()
@@ -345,7 +359,7 @@ final class UninstallDrainCoordinator {
                 }
 
                 try verify()
-                if initiatingCaller == nil { try authorizeRecovery() }
+                if requireFreshAuthorization || initiatingCaller == nil { try authorizeRecovery() }
                 try coordinator.journal.withExclusiveFence(verifying: verify) {
                     try coordinator.journal.cancel(initial, verifying: verify, afterQuiescedRemoval: afterQuiescedRemoval)
                 }
