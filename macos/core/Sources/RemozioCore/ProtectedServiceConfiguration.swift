@@ -90,6 +90,16 @@ public enum ProtectedServiceConfiguration {
         return try readRecord(anchor: anchor, relativePath: relativeDirectory + "/" + RuntimeAuditUpgradeStartupFence.fileName,
             owner: owner, privateFile: false, ancestorOwner: owner, allowMissingLeaf: true, allowMissingAncestors: true)
     }
+    static func readOptionalInstalledJob(path: String) throws -> IdentityRead? {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard path.hasPrefix(InstalledAccountJobManifest.directory + "/") else { throw JournalLeaseError.invalidPath }
+        var identity: PreparationFileIdentity?
+        guard let bytes = try readRecord(anchor: "/", relativePath: String(path.dropFirst()), owner: 0,
+            privateFile: false, ancestorOwner: 0, allowMissingLeaf: true, reportIdentity: { identity = $0 }) else { return nil }
+        guard let identity else { throw JournalLeaseError.identityChanged }
+        return IdentityRead(bytes: bytes, identity: identity)
+    }
+
     struct IdentityRead {
         let bytes: Data
         let identity: PreparationFileIdentity

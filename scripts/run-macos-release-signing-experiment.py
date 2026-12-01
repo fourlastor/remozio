@@ -259,7 +259,8 @@ def main():
     package = ROOT / 'experiments/release-signing'
     build_arguments = ['swift', 'build', '--package-path', package, '--scratch-path',
         ROOT / '.build/release-signing', '--triple', 'arm64-apple-macosx26.0', '--disable-keychain', '--disable-netrc']
-    run(build_arguments, timeout=300)
+    # A new Mac cache generation (any scripts/ or workflow change) builds this package cold.
+    run(build_arguments, timeout=600)
     binary_path = Path(run([*build_arguments, '--show-bin-path']).stdout.strip())
     probe = binary_path / 'ReleaseSigningProbe'
     evidence = measure(probe, identity=identity, team=team, export_app=arguments.export_app, secure_timestamp=arguments.secure_timestamp)

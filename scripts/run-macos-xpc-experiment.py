@@ -79,7 +79,7 @@ def experiment(report, swift_build_options=()):
     domain = f"gui/{os.getuid()}"
     command(["/bin/launchctl", "print", domain])
     command(["/usr/bin/xcrun", "swift", "build", "--package-path", str(PACKAGE),
-             "--triple", "arm64-apple-macosx26.0", *swift_build_options], timeout=300)
+             "--triple", "arm64-apple-macosx26.0", *swift_build_options], timeout=600)  # cold cache generations
     binary_path = command([
         "/usr/bin/xcrun", "swift", "build", "--package-path", str(PACKAGE),
         "--triple", "arm64-apple-macosx26.0", *swift_build_options, "--show-bin-path",

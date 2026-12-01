@@ -316,10 +316,29 @@ jobs:
         env:
           REMOZIO_CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
         run: python3 scripts/ci-build-cache.py restore --scope experiments
+      # SwiftPM keeps downloaded binary targets in its shared cache. Sparkle ships as one,
+      # and GitHub release downloads from the runner sometimes fail with status 618.
+      - name: Restore Sparkle binary artifacts
+        id: sparkle-artifacts
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/artifacts
+          key: sparkle-artifacts-${{ hashFiles('experiments/sparkle-probe/Package.resolved', 'experiments/sparkle-boundary/Package.resolved') }}
       - name: Run the Mac stages that need neither the app nor macos/core
         env:
           REMOZIO_CHECK_MAC_PART: experiments
         run: ./scripts/check.sh
+      - name: Save Sparkle binary artifacts
+        timeout-minutes: 5
+        continue-on-error: true
+        # Only main writes, as for the other Mac caches. Save even when a later stage
+        # failed: the download already happened, and a cold cache is what we avoid.
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sparkle-artifacts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/artifacts
+          key: sparkle-artifacts-${{ hashFiles('experiments/sparkle-probe/Package.resolved', 'experiments/sparkle-boundary/Package.resolved') }}
       - name: Record validated Mac experiments cache inputs
         id: build-cache-manifest
         run: python3 scripts/ci-build-cache.py save --scope experiments --github-output "$GITHUB_OUTPUT"
