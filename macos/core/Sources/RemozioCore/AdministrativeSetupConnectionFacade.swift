@@ -15,7 +15,7 @@ extension SetupOrphanRecoveryEndpoint: SetupRecoveryEndpoint {}
 /// Exported object for one accepted Setup connection. It holds no mutation capability until a normal hello builds the
 /// unchanged endpoint. The first hello selects one lane for the connection lifetime.
 final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupServiceXPCProtocol, @unchecked Sendable {
-    enum State: Equatable { case undecided, statusOnly, openingNormal, normal, openingRecovery, recoveryOnly, closed }
+    enum State: Equatable { case undecided, statusOnly, openingNormal, normal, openingRecovery, recoveryOnly, uninstallOnly, closed }
     private let lock = NSLock()
     private let verify: () throws -> XPCPeerCredentials
     private let select: (SetupConnectionSlots.Mode) -> Bool
@@ -25,6 +25,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private let checkRecoveryOpening: () throws -> Void
     private let recoveryAllowed: () -> Bool
     private let onRecoveryHandshake: () -> Void
+    private let uninstall: (any SetupUninstallLane)?
     private var recoveryEndpoint: (any SetupRecoveryEndpoint)?
     private let status: (XPCPeerCredentials) -> SetupRetainedInvocationStatus
     private let statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)?
@@ -51,11 +52,13 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          openRecovery: ((_ close: @escaping @Sendable () -> Void) throws -> any SetupRecoveryEndpoint)? = nil,
          checkRecoveryOpening: @escaping () throws -> Void = {}, recoveryAllowed: @escaping () -> Bool = { false },
          onRecoveryHandshake: @escaping () -> Void = {},
+         uninstall: (any SetupUninstallLane)? = nil,
          invalidate: @escaping () -> Void) {
         self.verify = verify; self.select = select; self.openNormal = openNormal; self.status = status; self.statusV3 = statusV3
         self.phaseStatus = phaseStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
         self.recoveryAllowed = recoveryAllowed; self.onRecoveryHandshake = onRecoveryHandshake
+        self.uninstall = uninstall
         self.check = check; self.touch = touch; self.now = now; self.normalAllowed = normalAllowed; self.invalidate = invalidate
     }
     /// Runs the owner check when none ran on this connection or the last one is older than `checkInterval`.
@@ -80,7 +83,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
             return (true, endpoint, recoveryEndpoint)
         }
         guard closing.0 else { return }
-        closing.1?.close(); closing.2?.close()
+        closing.1?.close(); closing.2?.close(); uninstall?.close()
         invalidate()
     }
 
@@ -92,7 +95,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         // The exported call stack proves the peer before any owner access.
         guard let peer = try? verify() else { close(); reply(nil); return }
         let state = lock.withLock { current }
-        if state == .normal || state == .openingNormal || state == .recoveryOnly || state == .openingRecovery { reply(nil); return }
+        if state == .normal || state == .openingNormal || state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { reply(nil); return }
         guard state == .undecided || state == .statusOnly, request.count <= SetupRetainedStatusWire.maximumRequestBytes else {
             close(); reply(nil); return
         }
@@ -109,7 +112,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
                 guard select(.statusOnly) else { return false }
                 current = .statusOnly
             case .statusOnly: break
-            case .openingNormal, .normal, .openingRecovery, .recoveryOnly, .closed: return false
+            case .openingNormal, .normal, .openingRecovery, .recoveryOnly, .uninstallOnly, .closed: return false
             }
             statusInFlight = true
             return true
@@ -139,7 +142,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         guard let peer = try? verify() else { close(); reply(0); return }
         let selected = lock.withLock { (current, recoveryEndpoint) }, state = selected.0
         if state == .recoveryOnly, selected.1 != nil { reply(AdministrativeSetupInterface.orphanRecoveryVersion); return }
-        if state == .normal || state == .openingNormal || state == .openingRecovery { reply(0); return }
+        if state == .normal || state == .openingNormal || state == .openingRecovery || state == .uninstallOnly { reply(0); return }
         guard recoveryAllowed(), let openRecovery else { close(); reply(0); return }
         let decision = lock.withLock { () -> (Bool, (any SetupRecoveryEndpoint)?) in
             switch current {
@@ -147,7 +150,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
                 guard select(.recoveryOnly) else { return (false, nil) }
                 current = .openingRecovery; return (true, nil)
             case .recoveryOnly: return (false, recoveryEndpoint)
-            case .openingNormal, .normal, .openingRecovery, .statusOnly, .closed: return (false, nil)
+            case .openingNormal, .normal, .openingRecovery, .statusOnly, .uninstallOnly, .closed: return (false, nil)
             }
         }
         if decision.1 != nil { reply(AdministrativeSetupInterface.orphanRecoveryVersion); return }
@@ -170,7 +173,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private func recovery(_ forward: (any SetupRecoveryEndpoint) -> Void, refuse: () -> Void) {
         guard (try? verify()) != nil else { close(); refuse(); return }
         let selected = lock.withLock { (current, recoveryEndpoint) }
-        if selected.0 == .normal || selected.0 == .openingNormal || selected.0 == .openingRecovery {
+        if selected.0 == .normal || selected.0 == .openingNormal || selected.0 == .openingRecovery || selected.0 == .uninstallOnly {
             refuse(); return
         }
         guard selected.0 == .recoveryOnly, let endpoint = selected.1 else { close(); refuse(); return }
@@ -183,6 +186,39 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         recovery({ reply($0.progress(request)) }, refuse: { reply(nil) })
     }
 
+    private func withUninstall(_ action: (any SetupUninstallLane) throws -> Data, selectLane: Bool,
+                               reply: (Data?) -> Void) {
+        guard let peer = try? verify() else { close(); reply(nil); return }
+        guard let uninstall else { reply(nil); return }
+        let admitted = lock.withLock {
+            if current == .uninstallOnly { return true }
+            guard current == .undecided, selectLane, select(.uninstallOnly) else { return false }
+            current = .uninstallOnly
+            return true
+        }
+        guard admitted else { reply(nil); return }
+        touch()
+        defer { touch() }
+        let result = try? action(uninstall)
+        guard (try? verify()) == peer, lock.withLock({ current == .uninstallOnly }) else {
+            close(); reply(nil); return
+        }
+        reply(result)
+    }
+
+    func uninstallOffer(reply: @escaping @Sendable (Data?) -> Void) {
+        withUninstall({ try $0.makeOffer() }, selectLane: true, reply: reply)
+    }
+    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        withUninstall({ try $0.begin(request, authorization: authorization) }, selectLane: false, reply: reply)
+    }
+    func uninstallStatus(reply: @escaping @Sendable (Data?) -> Void) {
+        withUninstall({ try $0.status() }, selectLane: true, reply: reply)
+    }
+    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data?) -> Void) {
+        withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
+    }
+
     // MARK: Normal routing
 
     /// A supported hello on an undecided connection is the only path that builds the mutation endpoint.
@@ -190,7 +226,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         // Prove the peer on the exported call stack before the owner is touched. The endpoint checks again per call.
         guard (try? verify()) != nil else { close(); refuse(); return }
         let state = lock.withLock { current }
-        if state == .recoveryOnly || state == .openingRecovery { refuse(); return }
+        if state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { refuse(); return }
         guard normalAllowed() else { close(); refuse(); return }
         let decision = lock.withLock { () -> (open: Bool, existing: (any SetupNormalEndpoint)?) in
             switch current {
@@ -199,7 +235,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
                 current = .openingNormal
                 return (true, nil)
             case .normal: return (false, endpoint)
-            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .closed: return (false, nil)
+            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .uninstallOnly, .closed: return (false, nil)
             }
         }
         if let existing = decision.existing { forward(existing); return }
@@ -218,7 +254,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private func normal(_ forward: (any SetupNormalEndpoint) -> Void, refuse: () -> Void) {
         guard (try? verify()) != nil else { close(); refuse(); return }
         let state = lock.withLock { current }
-        if state == .recoveryOnly || state == .openingRecovery { refuse(); return }
+        if state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { refuse(); return }
         guard normalAllowed() else { close(); refuse(); return }
         let value = lock.withLock { current == .normal ? endpoint : nil }
         guard let value else { close(); refuse(); return }

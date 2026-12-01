@@ -29,10 +29,10 @@ final class SetupOwnerAsyncWork: @unchecked Sendable {
     }
     private func removeAvailability(_ id: UUID) { _ = lock.withLock { availabilityWaiters.removeValue(forKey: id) } }
 
-    func admit() throws -> Token {
+    func admit(activity: ReleaseActivityToken? = nil) throws -> Token {
         try lock.withLock {
             guard accepting, active == nil else { throw AdministrativeSetupError.unavailable }
-            let id = UUID(); active = id; return Token(owner: self, id: id)
+            let id = UUID(); active = id; return Token(owner: self, id: id, activity: activity)
         }
     }
     /// Ordinary machine operations cannot enter while an asynchronous operation owns the reservation.
@@ -71,7 +71,16 @@ final class SetupOwnerAsyncWork: @unchecked Sendable {
         private let lock = NSLock()
         private var owner: SetupOwnerAsyncWork?
         private let id: UUID
-        fileprivate init(owner: SetupOwnerAsyncWork, id: UUID) { self.owner = owner; self.id = id }
+        private let activity: ReleaseActivityToken?
+        fileprivate init(owner: SetupOwnerAsyncWork, id: UUID, activity: ReleaseActivityToken?) {
+            self.owner = owner; self.id = id; self.activity = activity
+        }
+        func retainActivity() throws -> ReleaseActivityToken? {
+            try lock.withLock {
+                guard owner != nil else { throw JournalLeaseError.invalidated }
+                return try activity?.retainShared()
+            }
+        }
         fileprivate func belongs(to expected: SetupOwnerAsyncWork, id: UUID) -> Bool {
             lock.withLock { owner === expected && self.id == id }
         }
@@ -87,7 +96,7 @@ final class SetupOwnerAsyncWork: @unchecked Sendable {
         func close() {
             guard let previous = lock.withLock({ owner }) else { return }
             previous.finish(id)
-            lock.withLock { owner = nil }
+            lock.withLock { owner = nil; activity?.close() }
         }
         deinit { close() }
     }

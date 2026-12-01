@@ -7,7 +7,7 @@ import RemozioProtocol
 }
 
 /// The daemon exports one fixed interface: every existing normal selector plus the status lane.
-@objc public protocol AdministrativeSetupServiceXPCProtocol: AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, RetainedSetupStatusXPCProtocol, RetainedSetupRecoveryXPCProtocol, SetupRunExecutionXPCProtocol {}
+@objc public protocol AdministrativeSetupServiceXPCProtocol: AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, RetainedSetupStatusXPCProtocol, RetainedSetupRecoveryXPCProtocol, SetupRunExecutionXPCProtocol, SetupUninstallXPCProtocol {}
 
 /// Bounded status codec. It carries captured facts only. Rights, code requirements, paths, account bindings and error text never cross it.
 enum SetupRetainedStatusWire {

@@ -299,13 +299,14 @@ public final class AdministrativeSetupService: @unchecked Sendable {
     private let host: Host
     private let listener: AdministrativeSetupXPCListener
     private let routing: AdministrativeSetupLifecycle.Routing
-    private let signal = Signal()
+    private let signal: Signal
+    private let uninstallOwner: SetupUninstallServiceOwner
     private var lifecycle: AdministrativeSetupLifecycle?
 
     /// The startup hold ends before a pending lifecycle can block an existing exclusive cutover.
     private static func startupSequence<Verified, Value>(_ activity: ReleaseActivityBarrier,
         verify: () throws -> Verified, makePending: (Verified) throws -> Value) throws -> Value {
-        let startup = try activity.acquireShared()
+        let startup = try activity.acquireSetupStartupInspection()
         defer { startup.close() }
         let verified = try verify()
         return try makePending(verified)
@@ -346,30 +347,36 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 return host
             }, makePending: { host in
                 let routing = AdministrativeSetupLifecycle.Routing(validateStartup: { try host.shutdown.validateRecoveryCustody() })
+                let signal = Signal()
+                let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { try host.validateStartup() },
+                    admissionReopened: { signal.notify() })
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,
                     handshakeTimeoutMilliseconds: configuration.handshakeTimeoutMilliseconds,
-                    nativeRecoveryContext: NativeRecoveryContext(host: host, routing: routing))
-                return AdministrativeSetupService(host: host, listener: listener, routing: routing)
+                    nativeRecoveryContext: NativeRecoveryContext(host: host, routing: routing), uninstallOwner: uninstall)
+                return AdministrativeSetupService(host: host, listener: listener, routing: routing, signal: signal, uninstallOwner: uninstall)
             })
         } catch { placement.close(); processLease?.close(); throw error }
     }
-    private init(host: Host, listener: AdministrativeSetupXPCListener, routing: AdministrativeSetupLifecycle.Routing) {
+    private init(host: Host, listener: AdministrativeSetupXPCListener, routing: AdministrativeSetupLifecycle.Routing,
+                 signal: Signal, uninstallOwner: SetupUninstallServiceOwner) {
         self.host = host; self.listener = listener; self.routing = routing
+        self.signal = signal; self.uninstallOwner = uninstallOwner
     }
     public func start(terminate: @escaping @Sendable (Int32) -> Void = { exit($0) }) throws {
         try lock.withLock {
             guard lifecycle == nil else { throw AdministrativeSetupError.unavailable }
-            let host = self.host, listener = self.listener, signal = self.signal
+            let host = self.host, listener = self.listener, signal = self.signal, uninstall = uninstallOwner
             let lifecycle = try AdministrativeSetupLifecycle.native(routing: routing,
                 validateStartup: { try host.shutdown.validateRecoveryCustody() },
                 validateHost: { try await host.executor.run { _ in try host.checkHost() } },
                 prepare: { try await host.prepare(checkedHost: $0, signal: { signal.notify() }) },
                 closeWithoutRuntime: { try await host.shutdown.close() },
-                stopListener: { listener.close() }, terminate: terminate)
+                stopListener: { listener.close(); uninstall.close() }, terminate: terminate)
             self.lifecycle = lifecycle; signal.bind(lifecycle)
             try listener.start()
+            uninstall.start()
             Task { await lifecycle.start() }
         }
     }
@@ -381,12 +388,12 @@ public final class AdministrativeSetupService: @unchecked Sendable {
     }
     public func close() async throws {
         if let lifecycle = lock.withLock({ lifecycle }) { await lifecycle.close() }
-        else { listener.close(); try await host.shutdown.close() }
+        else { listener.close(); uninstallOwner.close(); try await host.shutdown.close() }
     }
     deinit {
         if let lifecycle { Task { await lifecycle.requestRetirement() } }
         else {
-            listener.close()
+            listener.close(); uninstallOwner.close()
             let shutdown = host.shutdown
             Task { try? await shutdown.close() }
         }

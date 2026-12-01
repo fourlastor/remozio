@@ -49,7 +49,7 @@ public enum AdministrativeSetupPublication {
         case phoneRepairNotice(phone: Data, epoch: Data)
         case startup, bootstrapIntent, bootstrapCompletion
         case maintenanceCloseMarker, pairingColdDisableIntent
-        case uninstallDrain(UninstallDrainRecord.Phase)
+        case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
         case auditUpgradeStartupFence
         case auditUpgradeMaterial(intentID: Data)
         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
@@ -80,6 +80,7 @@ public enum AdministrativeSetupPublication {
             case .runtimeRecord: "runtime-material.cbor"
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
             case .uninstallDrain(let phase): phase.fileName
+            case .uninstallFenceLock: UninstallDrainJournal.fenceLockName
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
             case .phoneRepairNotice(let phone, let epoch):
                 "phone-repair-" + LowercaseHexadecimal.encode(phone) + "-" + LowercaseHexadecimal.encode(epoch) + ".cbor"

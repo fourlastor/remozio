@@ -57,7 +57,7 @@ final class UpdateActivationAdmission: Sendable {
 
     func beginUninstallDrain() throws -> UpdateAdmissionDrain {
         try activity.validate()
-        return try UpdateAdmissionDrain(activity: activity, admission: admission.beginUninstallDrain())
+        return try UpdateAdmissionDrain(activity: activity, admission: admission.beginUninstallDrain(), uninstall: true)
     }
 }
 
@@ -70,8 +70,10 @@ final class UpdateAdmissionDrain: @unchecked Sendable {
     private var closed = false
     private var operationActive = false
 
-    fileprivate init(activity: ReleaseActivityBarrier, admission: UpdateDrainToken) {
-        self.activity = activity; self.admission = admission
+    private let uninstall: Bool
+
+    fileprivate init(activity: ReleaseActivityBarrier, admission: UpdateDrainToken, uninstall: Bool = false) {
+        self.activity = activity; self.admission = admission; self.uninstall = uninstall
     }
 
     /// Returns nil while any participating activity remains. No timeout or cancellation is applied to that work.
@@ -82,7 +84,7 @@ final class UpdateAdmissionDrain: @unchecked Sendable {
             guard !operationActive else { throw UpdateAdmissionBarrierError.busy }
             try admission.validate()
             let exclusive: ReleaseActivityToken
-            do { exclusive = try activity.acquireExclusive() }
+            do { exclusive = try uninstall ? activity.acquireUninstallExclusive() : activity.acquireExclusive() }
             catch ReleaseActivityError.busy { return nil }
             do {
                 try admission.validate(); try exclusive.validateExclusive()

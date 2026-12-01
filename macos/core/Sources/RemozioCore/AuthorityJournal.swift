@@ -1423,7 +1423,7 @@ extension AuthorityJournal {
             requestOperationActive = true
             defer { requestOperationActive = false }
             let approval = try requests.authorizedCommandApproval(requestID: requestID, now: clock())
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try requests.retainCommandActivity(requestID: requestID)
             var transferredActivity = false
             defer { if !transferredActivity { activity?.close() } }
             let resources = try requests.takeAuthorizedCommandExecution(requestID: requestID, now: clock())

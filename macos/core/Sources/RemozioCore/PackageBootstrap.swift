@@ -280,7 +280,10 @@ public enum PackageBootstrap {
                 }
             }
             try atStage(.applicationEntry, onFailure: onFailure) {
+                let activity = try ReleaseActivityBarrier.open(machineDirectory: MachineBootstrap.machineDirectory).acquireShared()
+                defer { activity.close() }
                 try publishEntry(parent: "/Applications", owner: 0, staging: placement)
+                try activity.validate()
             }
         }
     }

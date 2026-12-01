@@ -370,6 +370,10 @@ actor AdministrativeSetupLifecycle {
                     }
                     requestRetirement(); return
                 }
+                if (error as? UpdateAdmissionBarrierError) == .busy {
+                    do { try await timing.sleep(timing.now().advanced(by: .seconds(60))) } catch { return }
+                    continue
+                }
                 if error is SetupAccountOwner.MaintenanceRecoveryAdmissionError || error is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
                     if let runtime { await waitForDiscoveryAvailability(runtime) }
                     else { do { try await timing.sleep(timing.now().advanced(by: .seconds(60))) } catch { return } }
