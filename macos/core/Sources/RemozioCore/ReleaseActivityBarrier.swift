@@ -54,6 +54,15 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock { try validateLocked() }
     }
 
+    /// Checks the uninstall fence for a reservation whose operation acquires its own activity.
+    func requireOrdinaryAdmission() throws {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        try lock.withLock {
+            try validateLocked()
+            try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
+        }
+    }
+
     private func acquire(_ requested: Mode, uninstall: Bool = false) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {

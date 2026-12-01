@@ -217,15 +217,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     // On success, invalidate while the owner lock still prevents work from using the new token.
-    private func admitSetupMutation() throws -> SetupOwnerAsyncWork.Token {
-        let token = try asynchronousWork.admit(activity: releaseActivity?.acquireShared())
+    private func admitSetupMutation(holdSharedActivity: Bool = true) throws -> SetupOwnerAsyncWork.Token {
+        let token = try asynchronousWork.admit(activity: holdSharedActivity ? releaseActivity?.acquireShared() : nil)
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
     }
 
-    private func admitSetupReply() throws -> SetupOwnerAsyncWork.Token {
-        let token = try setupReplyWork.admit(activity: releaseActivity?.acquireShared())
+    private func admitSetupReply(holdSharedActivity: Bool = true) throws -> SetupOwnerAsyncWork.Token {
+        let token = try setupReplyWork.admit(activity: holdSharedActivity ? releaseActivity?.acquireShared() : nil)
         retainedStatus.invalidateApplicability()
         ownedStatusAccessCounts?.admittedTokens += 1
         return token
@@ -531,12 +531,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     /// Takes both admissions together with one worker hold. Callers hand `endWorker` to the executor at once.
-    private func admitExecutorWork() throws -> (held: ExecutorAdmission, endWorker: @Sendable () -> Void) {
+    private func admitExecutorWork(holdSharedActivity: Bool = true) throws -> (held: ExecutorAdmission, endWorker: @Sendable () -> Void) {
         try lock.withLock {
             guard !closed, !closing, getpid() == processID else { throw AdministrativeSetupError.unavailable }
-            let reply = try admitSetupReply()
+            // Audit needs exclusive Root activity. Keep its Setup reservation and check the uninstall fence here.
+            if !holdSharedActivity { try releaseActivity?.requireOrdinaryAdmission() }
+            let reply = try admitSetupReply(holdSharedActivity: holdSharedActivity)
             let admission: SetupOwnerAsyncWork.Token
-            do { admission = try admitSetupMutation() } catch { reply.close(); throw error }
+            do { admission = try admitSetupMutation(holdSharedActivity: holdSharedActivity) }
+            catch { reply.close(); throw error }
             let held = ExecutorAdmission.forExecutorRun(admission: admission, reply: reply, endObserver: ownedHoldEndObserver)
             let endWorker = try held.beginWorker()
             admissionHolder = held
@@ -556,7 +559,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         _ body: @escaping @Sendable (SetupAuditUpgradeCancellation, ExecutorAdmission) throws -> Value) async throws -> Value {
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         try Task.checkCancellation(); try authorization.cancellationToken.check()
-        let (held, endWorker) = try admitExecutorWork()
+        let (held, endWorker) = try admitExecutorWork(holdSharedActivity: false)
         return try await auditUpgradeExecutor.run(cancellation: authorization.cancellationToken,
             afterReturn: endWorker) { try body($0, held) }
     }
@@ -670,7 +673,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     /// Owned-only fixture for scope tests that use no executor. The scope is the only hold. Root refuses it.
     func acquireAuditUpgradeScope(authorization: SetupAuditUpgradeAuthorization) throws -> SetupAuditUpgradeScope {
         try RuntimeMaintenanceOwnedControl.require()
-        let (held, endWorker) = try admitExecutorWork()
+        let (held, endWorker) = try admitExecutorWork(holdSharedActivity: false)
         defer { endWorker() }
         return try acquireAuditUpgradeScope(authorization: authorization, admission: held)
     }
