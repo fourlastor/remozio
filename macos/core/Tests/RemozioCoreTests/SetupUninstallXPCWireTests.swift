@@ -102,6 +102,9 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             (UninstallDrainError.invalidOffer, .invalidOffer),
             (CBORError.trailingBytes, .invalidRequest),
             (UninstallDrainError.alreadyStarted, .alreadyStarted),
+            (UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessDenied),
+            (UninstallRemovalPermission.fullDiskAccessIndeterminate, .fullDiskAccessIndeterminate),
+            (UninstallRemovalPermission.fullDiskAccessProbeUnavailable, .fullDiskAccessProbeUnavailable),
         ]
         for (error, expected) in failures {
             h.endpoint.beginError = error

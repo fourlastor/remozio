@@ -9,7 +9,7 @@ public enum UninstallPreviewError: Error, Equatable {
 
 /// A snapshot of exact identities for review by Root. Each effect needs fresh authorization and verification.
 public struct UninstallPreview: Encodable, Equatable, Sendable {
-    struct FileIdentity: Encodable, Equatable, Sendable {
+    struct FileIdentity: Codable, Equatable, Sendable {
         let device: UInt32
         let inode: UInt64
 
@@ -19,14 +19,14 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
         }
     }
 
-    struct Account: Encodable, Equatable, Sendable {
+    struct Account: Codable, Equatable, Sendable {
         let accountID: Data
         let ownerUID: UInt32
         let ownerDirectoryID: UUID
         let enrolled: Bool
     }
 
-    struct DedicatedAccount: Encodable, Equatable, Sendable {
+    struct DedicatedAccount: Codable, Equatable, Sendable {
         let accountID: Data
         let role: UInt64
         let name: String
@@ -37,7 +37,7 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
         let groupPresent: Bool
     }
 
-    struct Job: Encodable, Equatable, Sendable {
+    struct Job: Codable, Equatable, Sendable {
         let role: UInt64
         let accountID: Data?
         let domainUID: UInt32?
@@ -192,5 +192,30 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
             releaseDigest: inventory.releaseDigest, bundlePath: inventory.bundlePath, bundleIdentity: .init(bundle),
             protectedRootPath: URL(fileURLWithPath: MachineBootstrap.machineDirectory).deletingLastPathComponent().path,
             applicationEntryIdentity: shortcut.map(FileIdentity.init), accounts: accounts, dedicatedAccounts: dedicated, recordedJobs: jobs)
+    }
+}
+
+extension UninstallPreview: Decodable {
+    public init(from decoder: any Decoder) throws {
+        enum Key: String, CodingKey {
+            case macID, installationID, inventoryRevision, releaseDigest, bundlePath, bundleIdentity, protectedRootPath
+            case applicationEntryPath, applicationEntryIdentity, accounts, dedicatedAccounts, recordedJobs, receiptIdentifiers
+        }
+        let fields = try decoder.container(keyedBy: Key.self)
+        try self.init(macID: fields.decode(Data.self, forKey: .macID),
+            installationID: fields.decode(Data.self, forKey: .installationID),
+            inventoryRevision: fields.decode(Data.self, forKey: .inventoryRevision),
+            releaseDigest: fields.decode(Data.self, forKey: .releaseDigest),
+            bundlePath: fields.decode(String.self, forKey: .bundlePath),
+            bundleIdentity: fields.decode(FileIdentity.self, forKey: .bundleIdentity),
+            protectedRootPath: fields.decode(String.self, forKey: .protectedRootPath),
+            applicationEntryIdentity: fields.decodeIfPresent(FileIdentity.self, forKey: .applicationEntryIdentity),
+            accounts: fields.decode([Account].self, forKey: .accounts),
+            dedicatedAccounts: fields.decode([DedicatedAccount].self, forKey: .dedicatedAccounts),
+            recordedJobs: fields.decode([Job].self, forKey: .recordedJobs))
+        guard try fields.decode(String.self, forKey: .applicationEntryPath) == applicationEntryPath,
+              try fields.decode([String].self, forKey: .receiptIdentifiers) == receiptIdentifiers else {
+            throw UninstallPreviewError.unsupportedScope
+        }
     }
 }

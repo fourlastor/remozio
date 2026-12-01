@@ -5,7 +5,7 @@ import RemozioProtocol
 
 enum UninstallDrainError: Error, Equatable {
     case invalidRecord, stalePreview, invalidOffer, offerExpired, wrongPeer, wrongInstallation, alreadyStarted
-    case authorizationRequired
+    case authorizationRequired, removalCommitted
 }
 
 /// A protected commitment to the reviewed scope. This record never stores the caller's authorization.
@@ -104,9 +104,11 @@ struct UninstallDrainJournal {
 
     static func requireAbsent(parent: Int32) throws {
         // An unreadable, malformed or orphaned record closes the gate too.
-        for phase in [UninstallDrainRecord.Phase.admissionClosed, .activityQuiesced] {
+        let names = [UninstallDrainRecord.Phase.admissionClosed.fileName,
+                     UninstallDrainRecord.Phase.activityQuiesced.fileName, UninstallRemovalJournal.planName]
+        for name in names {
             var info = stat()
-            guard fstatat(parent, phase.fileName, &info, AT_SYMLINK_NOFOLLOW) != 0 else {
+            guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0 else {
                 throw UpdateAdmissionBarrierError.busy
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
@@ -187,6 +189,9 @@ struct UninstallDrainJournal {
                 afterQuiescedRemoval: () throws -> Void = {}) throws {
         precondition(initial.phase == .admissionClosed)
         try verify()
+        guard try UninstallRemovalJournal(directory: directory, owner: owner).plan() == nil else {
+            throw UninstallDrainError.removalCommitted
+        }
         if let retained = try read() {
             guard retained.recording(.admissionClosed) == initial else { throw UninstallDrainError.invalidRecord }
             if retained.phase == .activityQuiesced {

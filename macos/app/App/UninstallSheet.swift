@@ -86,6 +86,9 @@ struct UninstallSheet: View {
         case .invalidOffer, .invalidRequest: "Setup refused the request. Review the installation again."
         case .alreadyStarted: "Uninstall preparation is already active."
         case .unavailable: "Remozio could not confirm the result. Check the current status."
+        case .fullDiskAccessDenied: "Allow Full Disk Access for Remozio in System Settings, then try again."
+        case .fullDiskAccessIndeterminate: "Remozio could not check Full Disk Access. Try again."
+        case .fullDiskAccessProbeUnavailable: "The system file used to check Full Disk Access is missing. Uninstall cannot continue."
         }
     }
 }

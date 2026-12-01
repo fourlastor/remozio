@@ -46,6 +46,11 @@ public enum ProtectedServiceConfiguration {
         try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
             privateFile: true, ancestorOwner: ancestorOwner, allowMissingLeaf: true)
     }
+    static func readOptionalUninstallPlan(anchor: String, owner: uid_t) throws -> Data? {
+        try readRecord(anchor: anchor, relativePath: UninstallRemovalJournal.planName, owner: owner,
+            privateFile: true, ancestorOwner: nil, allowMissingLeaf: true, byteLimit: UninstallRemovalPlan.maximumBytes)
+    }
+
     /// Reads a service-owned private file under Root-owned ancestors. The interactive account cannot select an anchor.
     static func readServicePrivate(path: String, serviceUID: uid_t) throws -> Data {
         guard serviceUID > 0, serviceUID < UInt32.max, getuid() == serviceUID, geteuid() == serviceUID else {

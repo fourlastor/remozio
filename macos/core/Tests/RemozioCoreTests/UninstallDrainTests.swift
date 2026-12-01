@@ -39,6 +39,65 @@ final class UninstallDrainTests: XCTestCase {
         token.close()
     }
 
+    func testMissingFullDiskAccessRefusesOfferWithoutCapturingPreview() throws {
+        for failure in [UninstallRemovalPermission.fullDiskAccessDenied, .fullDiskAccessIndeterminate, .fullDiskAccessProbeUnavailable] {
+            let f = try UpdateAdmissionTestFixture(), peer = caller()
+            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+                expected: f.identity, requireRemovalPermission: { throw failure }, capture: {
+                    XCTFail("Captured an uninstall preview for a removal offer without Full Disk Access")
+                    return self.preview()
+                })
+            XCTAssertThrowsError(try host.offerOwned(observe: { peer })) {
+                XCTAssertEqual($0 as? UninstallRemovalPermission, failure)
+            }
+            try requireAdmissionOpen(f)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+        }
+    }
+
+    func testFullDiskAccessRevocationBeforeBeginLeavesAdmissionOpen() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var granted = true
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, requireRemovalPermission: {
+                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
+            }, capture: { self.preview() })
+        let offer = try host.offerOwned(observe: { peer })
+        granted = false
+        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported authorization after revocation") }) {
+            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
+        }
+        try requireAdmissionOpen(f)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+    }
+
+    func testFullDiskAccessRevocationDuringAuthorizationLeavesNoRetainedDrain() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var granted = true
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, requireRemovalPermission: {
+                if !granted { throw UninstallRemovalPermission.fullDiskAccessDenied }
+            }, capture: { self.preview() })
+        let offer = try host.offerOwned(observe: { peer })
+        XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { granted = false }) {
+            XCTAssertEqual($0 as? UninstallRemovalPermission, .fullDiskAccessDenied)
+        }
+        try requireAdmissionOpen(f)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
+    }
+
+    func testFullDiskAccessFailuresHaveDistinctWireResults() throws {
+        let denied = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessDenied)
+        let indeterminate = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessIndeterminate)
+        let unavailable = SetupUninstallReplyError(UninstallRemovalPermission.fullDiskAccessProbeUnavailable)
+        XCTAssertEqual(unavailable, .fullDiskAccessProbeUnavailable)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(unavailable)), unavailable)
+        XCTAssertEqual(denied, .fullDiskAccessDenied)
+        XCTAssertEqual(indeterminate, .fullDiskAccessIndeterminate)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(denied)), denied)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(indeterminate)), indeterminate)
+    }
+
     func testPreviewCommitmentPinsRevisionAndBundleIdentity() throws {
         let confirmed = preview()
         let digest = try UninstallDrainRecord.digest(confirmed)

@@ -104,7 +104,65 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         try DedicatedServiceAccount.rejectAdministrators(uid: claim.number)
         guard try reader.state(claim: claim, kind: .user) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
     }
+    func removalState(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind,
+                      wasPresent: Bool) throws -> UninstallRemovalExecution.TargetState {
+        try requireClaim(claim)
+        if try reader.state(claim: claim, kind: kind) == .absent {
+            switch kind {
+            case .user:
+                guard try user(.name(claim.name)) == nil, try user(.number(claim.number)) == nil else {
+                    throw ServiceAccountProvisioningError.conflictingRecord
+                }
+            case .group:
+                guard try group(.name(claim.name)) == nil, try group(.number(claim.number)) == nil else {
+                    throw ServiceAccountProvisioningError.conflictingRecord
+                }
+            }
+            return .absent
+        }
+        guard wasPresent else { throw ServiceAccountProvisioningError.conflictingRecord }
+        switch kind {
+        case .user:
+            try validateUser(claim, ownerUID: ownerUID)
+        case .group:
+            try validateGroup(claim)
+            try requireNoPrimaryGroupUsers(claim)
+        }
+        return .exact
+    }
+
+    /// The caller rechecks its live scope, permission and process absence at the deletion boundary.
+    func removeForUninstall(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, wasPresent: Bool,
+                            verifyForDeletion: () throws -> Void) throws {
+        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
+        let numeric = kind == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID
+        try verifyForDeletion()
+        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
+        let record = try checkedRecord(claim, kind: kind,
+            attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName]).record
+        // Keep the native error so the removal worker can distinguish a denied delete from a lost reply.
+        try record.delete()
+        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .absent else {
+            throw ServiceAccountProvisioningError.conflictingRecord
+        }
+    }
+
+    private func requireNoPrimaryGroupUsers(_ claim: ServiceAccountClaim) throws {
+        let search = try ODNode(session: ODSession.default(), name: "/Search")
+        let query = try ODQuery(node: search, forRecordTypes: kODRecordTypeUsers,
+            attribute: kODAttributeTypePrimaryGroupID, matchType: ODMatchType(kODMatchEqualTo),
+            queryValues: String(claim.number), returnAttributes: [], maximumResults: 1)
+        guard let users = try query.resultsAllowingPartial(false) as? [ODRecord], users.isEmpty else {
+            throw ServiceAccountProvisioningError.conflictingRecord
+        }
+    }
+
     private func details(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws -> [String: [String]] {
+        try checkedRecord(claim, kind: kind, attributes: attributes).values
+    }
+
+    private func checkedRecord(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws
+        -> (record: ODRecord, values: [String: [String]]) {
         // Read authentication policy only after all public indexes match this retained record claim.
         guard try reader.state(claim: claim, kind: kind) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
         let record: ODRecord
@@ -122,7 +180,7 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         let observed = try ServiceDirectoryRecord.decode(numbers: values[numeric] ?? [], ids: values[kODAttributeTypeGUID] ?? [],
             names: values[kODAttributeTypeRecordName] ?? [])
         guard observed.matches(claim, kind: kind) else { throw ServiceAccountProvisioningError.conflictingRecord }
-        return values
+        return (record, values)
     }
     private enum Index { case name(String), number(UInt32) }
     private struct User: Equatable { let number: UInt32; let group: UInt32; let name: String; let shell: String }

@@ -50,6 +50,7 @@ public enum AdministrativeSetupPublication {
         case startup, bootstrapIntent, bootstrapCompletion
         case maintenanceCloseMarker, pairingColdDisableIntent
         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
+        case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
         case auditUpgradeStartupFence
         case auditUpgradeMaterial(intentID: Data)
         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
@@ -81,6 +82,9 @@ public enum AdministrativeSetupPublication {
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
             case .uninstallDrain(let phase): phase.fileName
             case .uninstallFenceLock: UninstallDrainJournal.fenceLockName
+            case .uninstallRemovalPlan: UninstallRemovalJournal.planName
+            case .uninstallRemovalStep(let index, let completed):
+                UninstallRemovalJournal.stepName(index: index, completed: completed)
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
             case .phoneRepairNotice(let phone, let epoch):
                 "phone-repair-" + LowercaseHexadecimal.encode(phone) + "-" + LowercaseHexadecimal.encode(epoch) + ".cbor"
@@ -117,6 +121,7 @@ public enum AdministrativeSetupPublication {
         var maximumBytes: Int {
             if case .auditUpgradeGraph = self { return RuntimeAuditUpgradeGraph.maximumBytes }
             if case .phoneRepairNotice = self { return PhoneRepairNoticeFrame.maximumBytes }
+            if case .uninstallRemovalPlan = self { return UninstallRemovalPlan.maximumBytes }
             return ProtectedServiceConfiguration.maximumBytes
         }
         var mode: mode_t {
@@ -146,6 +151,11 @@ public enum AdministrativeSetupPublication {
         func validate() throws {
             let uid: uid_t
             switch self {
+            case .uninstallRemovalStep(let index, _):
+                guard (0..<UninstallRemovalPlan.maximumEffects).contains(index) else {
+                    throw AdministrativeSetupPublicationError.invalidArtifact
+                }
+                return
             case .phoneRepairNotice(let phone, let epoch):
                 guard phone.count == 16, epoch.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }
                 return
@@ -611,6 +621,33 @@ public enum AdministrativeSetupPublication {
         }
         if file.requiresSharedDirectory { return try directory.withSharedDirectory(read) }
         return try directory.withDirectory(read)
+    }
+
+    static func removeUninstallJobPlist(_ retained: ProtectedServiceConfiguration.IdentityRead, accountID: Data,
+                                       role: AuthorityCodeRole, directory: ProtectedSetupDirectory,
+                                       verify: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0, directory.path == InstalledAccountJobManifest.directory else {
+            throw JournalLeaseError.unsafeMetadata
+        }
+        let file = File.accountJob(accountID: accountID, role: role)
+        try file.validate()
+        try directory.withSharedDirectory { parent in
+            try verify()
+            let descriptor = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { throw JournalLeaseError.system(errno) }
+            defer { _ = close(descriptor) }
+            try validateNamedFile(fd: descriptor, parent: parent, name: file.name, bytes: retained.bytes,
+                owner: 0, mode: file.mode, group: nil)
+            var held = stat()
+            guard fstat(descriptor, &held) == 0 else { throw JournalLeaseError.system(errno) }
+            guard PreparationFileIdentity(device: UInt32(bitPattern: held.st_dev), inode: held.st_ino)
+                    == retained.identity else { throw JournalLeaseError.identityChanged }
+            try verify()
+            try validateNamedFile(fd: descriptor, parent: parent, name: file.name, bytes: retained.bytes,
+                owner: 0, mode: file.mode, group: nil)
+            guard unlinkat(parent, file.name, 0) == 0, fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
+            try verify()
+        }
     }
 
     /// Remove only one exact uninstall record while the caller retains machine exclusion.
