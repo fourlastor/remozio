@@ -15,7 +15,7 @@ macos/core tests. The Mac core tests job runs in one of two modes.
   changes a path that runs every job, a Package.swift or Package.resolved file, a file under macos/core/Tests that is
   not Swift (fixtures), Swift code under macos/core/Tests outside an XCTestCase class that other files share (shared
   test support), a test class that such shared support names, or a file that a core test reads from outside
-  macos/core (CORE_TEST_INPUTS).
+  macos/core (CORE_TEST_INPUTS), or a shared admission barrier source (ADMISSION_BARRIERS).
 - selected: only the XCTestCase classes whose code the pull request adds or changes under macos/core/Tests. For a
   heavy class (METHOD_LEVEL_SECONDS or more in the weights file, or split there under "methods"), only the test
   methods whose bodies change, unless a change falls outside every test method of the class. A change outside the
@@ -110,6 +110,11 @@ GRADLE_BUILD = ('gradle/', 'gradlew', 'gradlew.bat', 'gradle.properties', 'build
 # suite does. One runner would take about a third of it after the build; two take about a sixth.
 TWO_RUNNER_SECONDS = 600.0
 CORE_SOURCES = ('macos/core/', 'protocol/swift/', 'host/')
+# Shared admission barriers. Tests far from these files depend on them (#1151 broke audit upgrade tests through
+# them), so a change to one runs the full suite.
+ADMISSION_BARRIERS = tuple('macos/core/Sources/RemozioCore/' + name + '.swift' for name in (
+    'ReleaseActivityBarrier', 'UpdateAdmissionBarrier', 'UpdateActivationAdmission', 'SetupRunAdmission',
+    'UninstallDrainJournal'))
 WEIGHTS = '.github/macos-core-test-weights.json'
 SLOW_TESTS = '.github/macos-core-slow-tests.json'
 METHOD_LEVEL_SECONDS = 60.0
@@ -496,6 +501,8 @@ def core_test_plan(paths, base, merge_commit):
             return full(path, 'is a Swift package manifest or lockfile')
         if path.startswith(CORE_TEST_INPUTS):
             return full(path, 'is compiled by macos/core tests')
+        if path in ADMISSION_BARRIERS:
+            return full(path, 'is a shared admission barrier')
         if path.startswith(CORE_TESTS):
             if not path.endswith('.swift'):
                 return full(path, 'is a test fixture')
