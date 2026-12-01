@@ -7,6 +7,19 @@ public enum SetupAdministratorAuthorizationError: Error, Equatable {
     case denied(OSStatus)
 }
 
+struct SetupOperatorAuthorization {
+    let prepare: @MainActor () async throws -> Void
+    let readForm: @Sendable () throws -> Data
+    let close: @Sendable () -> Void
+
+    static func native() throws -> Self {
+        let session = try SetupAdministratorSession()
+        return Self(prepare: {
+            try await Task.detached { try session.authorize() }.value
+        }, readForm: { try session.externalForm() }, close: { session.close() })
+    }
+}
+
 /// One local setup session. Use it off the UI executor and close it when the operation ends.
 /// External forms are bearer credentials. Send them only after authenticating the Root setup endpoint.
 // The lock serializes reference access across executors. Process and user IDs are immutable.

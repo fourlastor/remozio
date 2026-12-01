@@ -119,6 +119,30 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         XCTAssertEqual(h.facade.state, .closed)
     }
 
+    func testMalformedAuthorizationReplyIsInvalidRequest() {
+        let h = Harness()
+        h.facade.uninstallStatus { XCTAssertEqual($0, Data([3])) }
+        h.endpoint.beginError = SetupAdministratorAuthorizationError.invalidExternalForm
+        h.facade.uninstallBegin(Data(), authorization: Data()) {
+            XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .invalidRequest)
+        }
+    }
+
+    func testCancelOnlyReplyUsesDedicatedStatusCode() throws {
+        try checkStatusReply(.cancelOnly, code: 5)
+    }
+
+    func testAssistedRecoveryReplyKeepsItsStatusCode() throws {
+        try checkStatusReply(.recoveryRequired, code: 3)
+    }
+
+    private func checkStatusReply(_ status: UninstallDrainStatus, code: UInt64) throws {
+        let bytes = try SetupUninstallWire.status(status)
+        let value = try DeterministicCBOR.decode(bytes, limits: CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9))
+        XCTAssertEqual(value, .map([0: .unsigned(1), 1: .text("setup.uninstall.status"), 2: .unsigned(code)]))
+        XCTAssertEqual(try SetupUninstallWire.decodeStatus(bytes), status)
+    }
+
     func testFailureDecoderRequiresTheExactKnownVersionTagAndCode() throws {
         XCTAssertThrowsError(try SetupUninstallReplyError.decode(SetupUninstallWire.status(.inactive)))
         for (version, code) in [(2 as UInt64, 0 as UInt64), (1, 255)] {

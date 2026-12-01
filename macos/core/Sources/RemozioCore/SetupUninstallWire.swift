@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import RemozioProtocol
 
@@ -30,6 +31,8 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallDrainError.stalePreview: self = .previewChanged
         case UninstallDrainError.wrongPeer, XPCPeerPolicyError.wrongPeer, XPCPeerPolicyError.wrongConnection:
             self = .wrongPeer
+        case SetupAdministratorAuthorizationError.invalidExternalForm:
+            self = .invalidRequest
         case UninstallDrainError.authorizationRequired, is SetupAdministratorAuthorizationError:
             self = .authorizationDenied
         case UninstallDrainError.invalidOffer: self = .invalidOffer
@@ -41,6 +44,10 @@ public enum SetupUninstallReplyError: UInt64, Error {
 }
 
 enum SetupUninstallWire {
+    struct Offer: Equatable, Sendable {
+        let request: UninstallDrainRequest
+        let preview: MacUninstallPreview
+    }
     static let version: UInt64 = 1
     static let maximumPreviewBytes = 256 * 1024
     private static let small = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
@@ -89,16 +96,68 @@ enum SetupUninstallWire {
             4: .bytes(bytes)]), limits: offerLimits)
     }
 
-    static func status(_ status: UninstallDrainStatus) throws -> Data {
-        let value: UInt64
-        switch status {
-        case .inactive: value = 0
-        case .admissionClosed: value = 1
-        case .activityQuiesced: value = 2
-        case .recoveryRequired: value = 3
-        case .retry: value = 4
+    static func decodeOffer(_ bytes: Data) throws -> Offer {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: offerLimits),
+              Set(fields.keys) == [0, 1, 2, 3, 4], fields[0] == .unsigned(version),
+              fields[1] == .text("setup.uninstall.offer"),
+              case .bytes(let offerID) = fields[2], offerID.count == 16,
+              case .bytes(let digest) = fields[3], digest.count == 32,
+              case .bytes(let preview) = fields[4], preview.count <= maximumPreviewBytes,
+              Data(SHA256.hash(data: preview)) == digest else {
+            throw AdministrativeSetupChannelError.invalidMessage
         }
-        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.status"),
-            2: .unsigned(value)]), limits: small)
+        let id = offerID.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        return Offer(request: .init(offerID: id, previewDigest: digest),
+                     preview: try JSONDecoder().decode(MacUninstallPreview.self, from: preview))
     }
+
+    static func status(_ status: UninstallDrainStatus) throws -> Data {
+        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.status"),
+            2: .unsigned(status.rawValue)]), limits: small)
+    }
+
+    static func decodeStatus(_ bytes: Data) throws -> UninstallDrainStatus {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: small),
+              Set(fields.keys) == [0, 1, 2], fields[0] == .unsigned(version),
+              fields[1] == .text("setup.uninstall.status"), case .unsigned(let raw) = fields[2],
+              let status = UninstallDrainStatus(rawValue: raw) else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        return status
+    }
+}
+
+/// Display fields from the authenticated offer. The request keeps the digest of the original bytes.
+public struct MacUninstallPreview: Decodable, Equatable, Sendable {
+    struct FileIdentity: Decodable, Equatable, Sendable {
+        let device: UInt32
+        let inode: UInt64
+    }
+
+    public struct Account: Decodable, Equatable, Sendable {
+        public let ownerUID: UInt32
+        public let enrolled: Bool
+    }
+
+    public struct DedicatedAccount: Decodable, Equatable, Sendable {
+        public let name: String
+        public let number: UInt32
+        public let userPresent: Bool
+        public let groupPresent: Bool
+    }
+
+    public struct Job: Decodable, Equatable, Sendable {
+        public let label: String
+        public let plistPath: String?
+    }
+
+    public let bundlePath: String
+    public let protectedRootPath: String
+    private let applicationEntryPath: String
+    private let applicationEntryIdentity: FileIdentity?
+    public var installedShortcutPath: String? { applicationEntryIdentity == nil ? nil : applicationEntryPath }
+    public let accounts: [Account]
+    public let dedicatedAccounts: [DedicatedAccount]
+    public let recordedJobs: [Job]
+    public let receiptIdentifiers: [String]
 }
