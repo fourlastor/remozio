@@ -73,7 +73,7 @@ struct UninstallSheet: View {
         case .activityQuiesced: "Existing work has finished. Cancel preparation to resume requests."
         case .retry: "Remozio could not read the current status. Retry to check again."
         case .cancelOnly: "The installation changed during preparation. Cancel with administrator approval to resume requests."
-        case .recoveryRequired: "Uninstall preparation needs assisted recovery. Contact support before continuing."
+        case .recoveryRequired: "Uninstall preparation needs assisted recovery."
         }
     }
 

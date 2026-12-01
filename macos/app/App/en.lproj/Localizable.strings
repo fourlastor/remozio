@@ -368,7 +368,7 @@
 "Existing work has finished. Cancel preparation to resume requests." = "Existing work has finished. Cancel preparation to resume requests.";
 "Remozio could not read the current status. Retry to check again." = "Remozio could not read the current status. Retry to check again.";
 "The installation changed during preparation. Cancel with administrator approval to resume requests." = "The installation changed during preparation. Cancel with administrator approval to resume requests.";
-"Uninstall preparation needs assisted recovery. Contact support before continuing." = "Uninstall preparation needs assisted recovery. Contact support before continuing.";
+"Uninstall preparation needs assisted recovery." = "Uninstall preparation needs assisted recovery.";
 "The preview expired. Review the installation again." = "The preview expired. Review the installation again.";
 "The installation changed. Review the new scope before continuing." = "The installation changed. Review the new scope before continuing.";
 "Remozio could not verify the connection. Check the current status." = "Remozio could not verify the connection. Check the current status.";
