@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
@@ -78,10 +79,12 @@ final class UninstallDrainTests: XCTestCase {
         var now = ContinuousClock.now
         let offer = try host.offerOwned(observe: { peer }, now: { now })
         let wrong = UninstallDrainRequest(offerID: offer.request.offerID, previewDigest: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try host.beginOwned(wrong, offer: offer) { XCTFail("Imported the wrong preview") })
+        XCTAssertThrowsError(try host.beginOwned(wrong, offer: offer) { XCTFail("Imported the wrong preview") }) {
+            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
+        }
         now = now + .seconds(120)
         XCTAssertThrowsError(try host.beginOwned(offer.request, offer: offer) { XCTFail("Imported an expired offer") }) {
-            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
+            XCTAssertEqual($0 as? UninstallDrainError, .offerExpired)
         }
         try requireAdmissionOpen(f)
     }
@@ -142,7 +145,7 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertThrowsError(try f.open().acquireAdmission())
         XCTAssertThrowsError(try session.cancelOwned(observe: { peer })) {
-            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
+            XCTAssertEqual($0 as? UninstallDrainError, .authorizationRequired)
         }
         let reconnected = caller()
         var authorizations = 0
@@ -157,7 +160,7 @@ final class UninstallDrainTests: XCTestCase {
         let f = try UpdateAdmissionTestFixture(), peer = caller()
         var unstable = false
         let host = try coordinator(f) {
-            if unstable { throw JournalLeaseError.system(EIO) }
+            if unstable { throw JournalLeaseError.system(EAGAIN) }
             return self.preview()
         }
         let offer = try host.offerOwned(observe: { peer })
@@ -168,6 +171,60 @@ final class UninstallDrainTests: XCTestCase {
         unstable = false
         XCTAssertEqual(try host.statusOwned(), .admissionClosed)
         XCTAssertEqual(try session.poll(), .activityQuiesced)
+    }
+
+    func testIsolatedIOReportsRecoveryAndTheSameWorkerCanFinish() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var readFails = false
+        let host = try coordinator(f) {
+            if readFails { throw JournalLeaseError.system(EIO) }
+            return self.preview()
+        }
+        let offer = try host.offerOwned(observe: { peer })
+        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+
+        readFails = true
+        XCTAssertEqual(try host.statusOwned(), .recoveryRequired)
+        XCTAssertTrue(try service.drainOnceOwned())
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+        readFails = false
+        XCTAssertEqual(try host.statusOwned(), .admissionClosed)
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
+    }
+
+    func testPersistentIOParksTheWorkerUntilAHealthyServiceStatusRestartsIt() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let state = Mutex((readFails: false, recoveredReads: Int?.none))
+        let workerRead = expectation(description: "The service worker reads again after status")
+        let host = try coordinator(f) {
+            let workerResumed = try state.withLock { state in
+                if state.readFails { throw JournalLeaseError.system(EIO) }
+                guard let count = state.recoveredReads else { return false }
+                state.recoveredReads = count + 1
+                return count == 1
+            }
+            if workerResumed { workerRead.fulfill() }
+            return self.preview()
+        }
+        let offer = try host.offerOwned(observe: { peer })
+        do { _ = try host.beginOwned(offer.request, offer: offer) {} }
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+
+        state.withLock { $0.readFails = true }
+        XCTAssertTrue(try service.drainOnceOwned())
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try service.statusOwned(), .recoveryRequired)
+        XCTAssertThrowsError(try f.open().acquireAdmission())
+        state.withLock { $0 = (readFails: false, recoveredReads: 0) }
+        XCTAssertEqual(try service.statusOwned(), .admissionClosed)
+        wait(for: [workerRead], timeout: 5)
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try service.statusOwned(), .activityQuiesced)
+        XCTAssertThrowsError(try f.open().acquireAdmission())
     }
 
     func testDeniedCancelBeforeRecoveryTickDoesNotStrandTheDrain() throws {
@@ -294,7 +351,7 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(try reopened.statusOwned(), .admissionClosed)
         let pending = try XCTUnwrap(reopened.resumeForCancellation()), reconnected = caller()
         XCTAssertThrowsError(try pending.cancelOwned(observe: { reconnected })) {
-            XCTAssertEqual($0 as? UninstallDrainError, .invalidOffer)
+            XCTAssertEqual($0 as? UninstallDrainError, .authorizationRequired)
         }
         var prompts = 0
         try pending.cancelOwned(observe: { reconnected }, authorizeRecovery: { prompts += 1 })

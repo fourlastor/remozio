@@ -14,7 +14,7 @@ enum UninstallDrainStatus: Equatable, Sendable {
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {
             if lease == .busy { return .retry }
-            if case .system(let code) = lease, [EAGAIN, EINTR, EIO, ETIMEDOUT].contains(code) { return .retry }
+            if case .system(let code) = lease, [EAGAIN, EINTR, ETIMEDOUT].contains(code) { return .retry }
         }
         if let storage = error as? PreparationStoreError, case .storage(let code) = storage,
            [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_INTERRUPT].contains(code & 0xff) { return .retry }
@@ -59,7 +59,7 @@ final class UninstallDrainCoordinator {
         }
 
         fileprivate func requireCurrent() throws {
-            guard now() < expires else { throw UninstallDrainError.invalidOffer }
+            guard now() < expires else { throw UninstallDrainError.offerExpired }
             guard try observe() == caller else { throw UninstallDrainError.wrongPeer }
             try caller.requireConsoleUser()
         }
@@ -304,13 +304,13 @@ final class UninstallDrainCoordinator {
             let console = try SetupRunConsole(changed: {})
             try cancel(observe: { try UninstallDrainCoordinator.caller(invocation: invocation, console: console) },
                 authorizeRecovery: {
-                    guard let authorization else { throw UninstallDrainError.invalidOffer }
+                    guard let authorization else { throw UninstallDrainError.authorizationRequired }
                     try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                 })
         }
 
         func cancelOwned(observe: () throws -> Caller,
-                         authorizeRecovery: () throws -> Void = { throw UninstallDrainError.invalidOffer },
+                         authorizeRecovery: () throws -> Void = { throw UninstallDrainError.authorizationRequired },
                          afterQuiescedRemoval: () throws -> Void = {}) throws {
             try RuntimeMaintenanceOwnedControl.require()
             guard coordinator.journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }

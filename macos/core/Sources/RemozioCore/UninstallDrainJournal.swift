@@ -4,7 +4,8 @@ import Foundation
 import RemozioProtocol
 
 enum UninstallDrainError: Error, Equatable {
-    case invalidRecord, stalePreview, invalidOffer, wrongPeer, wrongInstallation, alreadyStarted
+    case invalidRecord, stalePreview, invalidOffer, offerExpired, wrongPeer, wrongInstallation, alreadyStarted
+    case authorizationRequired
 }
 
 /// A protected commitment to the reviewed scope. This record never stores the caller's authorization.

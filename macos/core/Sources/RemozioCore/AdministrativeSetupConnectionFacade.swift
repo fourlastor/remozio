@@ -187,35 +187,47 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     }
 
     private func withUninstall(_ action: (any SetupUninstallLane) throws -> Data, selectLane: Bool,
-                               reply: (Data?) -> Void) {
-        guard let peer = try? verify() else { close(); reply(nil); return }
-        guard let uninstall else { reply(nil); return }
+                               reply: (Data) -> Void) {
+        guard let peer = try? verify() else {
+            defer { close() }
+            reply(SetupUninstallWire.failure(.wrongPeer))
+            return
+        }
+        guard let uninstall else { reply(SetupUninstallWire.failure(.unavailable)); return }
         let admitted = lock.withLock {
             if current == .uninstallOnly { return true }
             guard current == .undecided, selectLane, select(.uninstallOnly) else { return false }
             current = .uninstallOnly
             return true
         }
-        guard admitted else { reply(nil); return }
+        guard admitted else { reply(SetupUninstallWire.failure(.unavailable)); return }
         touch()
         defer { touch() }
-        let result = try? action(uninstall)
-        guard (try? verify()) == peer, lock.withLock({ current == .uninstallOnly }) else {
-            close(); reply(nil); return
+        let result: Data
+        do { result = try action(uninstall) }
+        catch { result = SetupUninstallWire.failure(SetupUninstallReplyError(error)) }
+        guard (try? verify()) == peer else {
+            defer { close() }
+            reply(SetupUninstallWire.failure(.wrongPeer))
+            return
+        }
+        guard lock.withLock({ current == .uninstallOnly }) else {
+            reply(SetupUninstallWire.failure(.unavailable))
+            return
         }
         reply(result)
     }
 
-    func uninstallOffer(reply: @escaping @Sendable (Data?) -> Void) {
+    func uninstallOffer(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.makeOffer() }, selectLane: true, reply: reply)
     }
-    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
+    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.begin(request, authorization: authorization) }, selectLane: false, reply: reply)
     }
-    func uninstallStatus(reply: @escaping @Sendable (Data?) -> Void) {
+    func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.status() }, selectLane: true, reply: reply)
     }
-    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data?) -> Void) {
+    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
     }
 
