@@ -41,6 +41,30 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testJournalPlistRemovalRefusesIdenticalReplacement() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/remozio-uninstall-jobs-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertEqual(chmod(root.path, 0o755), 0)
+        let jobs = try ProtectedSetupDirectory(anchor: root.path, relativePath: "Jobs", owner: getuid(), visibility: .sharedMetadata)
+        defer { jobs.close() }
+        let job = try GatewayJournalSetupJobManifest(accountID: AccountPreparationIntent.randomID(),
+            intentID: AccountPreparationIntent.randomID(), bundlePath: MachineBootstrap.bundlePath)
+        let path = URL(fileURLWithPath: jobs.path).appendingPathComponent(job.label + ".plist")
+        try job.bytes.write(to: path)
+        var original = stat()
+        XCTAssertEqual(lstat(path.path, &original), 0)
+        let identity = PreparationFileIdentity(device: UInt32(bitPattern: original.st_dev), inode: original.st_ino)
+        try FileManager.default.moveItem(at: path, to: path.appendingPathExtension("original"))
+        try job.bytes.write(to: path)
+        XCTAssertEqual(chmod(path.path, 0o644), 0)
+        XCTAssertThrowsError(try GatewayJournalSetupJobArtifacts.removeJobFile(job: job, jobs: jobs, owner: getuid(),
+            expectedIdentity: identity, jobIsAbsent: { true }, verifyCurrent: {})) {
+            XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+        }
+        XCTAssertEqual(try Data(contentsOf: path), job.bytes)
+    }
+
     func testPlanRetainsTheOriginalScopeAndEffectOrder() throws {
         let (f, journal, plan) = try fixture()
         try withExtendedLifetime(f) {

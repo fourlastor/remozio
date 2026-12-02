@@ -26,6 +26,13 @@ final class UninstallNativeJobEffects {
         try verify()
         switch effect {
         case .stopJob(let expected):
+            if let job = try journalManifest(expected) {
+                switch try GatewayJournalSetupJobRegistration.inspect(job) {
+                case .absent: return .absent
+                case .matchingActive, .matchingStopped: return .exact
+                case .conflicting: throw RuntimeActivationError.conflictingPlan
+                }
+            }
             let (matches, loaded) = try observeJob(expected)
             guard loaded else {
                 if let stop = stops[expected.label] { try stop.requireRemoved() }
@@ -44,6 +51,11 @@ final class UninstallNativeJobEffects {
         try verify()
         switch effect {
         case .stopJob(let expected):
+            if let job = try journalManifest(expected) {
+                guard try GatewayJournalSetupJobRegistration.stopForUninstall(job, verifyCurrent: verifyMutation)
+                else { throw JournalLeaseError.busy }
+                return
+            }
             let (manifest, loaded) = try observeJob(expected)
             guard loaded else { return }
             guard let manifest else { throw RuntimeActivationError.conflictingPlan }
@@ -103,9 +115,23 @@ final class UninstallNativeJobEffects {
         try verify()
     }
 
+    private func verifyMutation() throws {
+        try verify()
+        try UninstallRemovalPermission.requireFullDiskAccess()
+    }
+
+    private func journalManifest(_ expected: UninstallPreview.Job) throws -> GatewayJournalSetupJobManifest? {
+        guard case .gatewayJournalSetup(let intentID) = expected.kind else { return nil }
+        guard plan.preview.recordedJobs.contains(expected), let id = expected.accountID else { throw UninstallDrainError.invalidRecord }
+        let job = try GatewayJournalSetupJobManifest(accountID: id, intentID: intentID, bundlePath: plan.preview.bundlePath)
+        guard job.label == expected.label, job.path == expected.plistPath,
+              Data(SHA256.hash(data: job.bytes)) == expected.plistDigest else { throw UninstallDrainError.invalidRecord }
+        return job
+    }
+
     private func manifests(_ expected: UninstallPreview.Job) throws -> [InstalledAccountJobManifest] {
         guard plan.preview.recordedJobs.contains(expected), let accountID = expected.accountID,
-              let role = AuthorityCodeRole(rawValue: expected.role), expected.domainUID == nil else {
+              case .service(let raw) = expected.kind, let role = AuthorityCodeRole(rawValue: raw), expected.domainUID == nil else {
             throw UninstallDrainError.invalidRecord
         }
         let name: String
@@ -151,9 +177,8 @@ final class UninstallNativeJobEffects {
     }
 
     private func inspectPlist(_ expected: UninstallPreview.Job) throws -> ProtectedServiceConfiguration.IdentityRead? {
-        let options = try manifests(expected)
-        guard let fixed = options.first else { throw UninstallDrainError.invalidRecord }
-        guard let retained = try ProtectedServiceConfiguration.readOptionalInstalledJob(path: fixed.path) else { return nil }
+        guard let path = try journalManifest(expected)?.path ?? manifests(expected).first?.path else { throw UninstallDrainError.invalidRecord }
+        guard let retained = try ProtectedServiceConfiguration.readOptionalInstalledJob(path: path) else { return nil }
         guard let identity = expected.plistIdentity, let digest = expected.plistDigest,
               retained.identity == PreparationFileIdentity(device: identity.device, inode: identity.inode),
               Data(SHA256.hash(data: retained.bytes)) == digest else { throw JournalLeaseError.identityChanged }
@@ -161,16 +186,19 @@ final class UninstallNativeJobEffects {
     }
 
     private func removePlist(_ expected: UninstallPreview.Job) throws {
-        guard let retained = try inspectPlist(expected),
-              let accountID = expected.accountID, let role = AuthorityCodeRole(rawValue: expected.role) else { return }
-        guard try !observeJob(expected).1 else { throw JournalLeaseError.busy }
+        guard let retained = try inspectPlist(expected) else { return }
         let parent = try ProtectedSetupDirectory(anchor: "/", relativePath: String(InstalledAccountJobManifest.directory.dropFirst()),
             owner: 0, visibility: .sharedMetadata, createIfMissing: false)
         defer { parent.close() }
-        try AdministrativeSetupPublication.removeUninstallJobPlist(retained, accountID: accountID, role: role,
-            directory: parent, verify: {
-                try self.verify()
-                try UninstallRemovalPermission.requireFullDiskAccess()
-            })
+        if let job = try journalManifest(expected) {
+            _ = try GatewayJournalSetupJobArtifacts.removeJobFile(job: job, jobs: parent, owner: 0, expectedIdentity: retained.identity,
+                jobIsAbsent: { try GatewayJournalSetupJobRegistration.isAbsent(job) }, verifyCurrent: verifyMutation)
+        } else {
+            guard case .service(let raw) = expected.kind, let role = AuthorityCodeRole(rawValue: raw),
+                  let accountID = expected.accountID else { throw UninstallDrainError.invalidRecord }
+            guard try !observeJob(expected).1 else { throw JournalLeaseError.busy }
+            try AdministrativeSetupPublication.removeUninstallJobPlist(retained, accountID: accountID, role: role,
+                directory: parent, verify: verifyMutation)
+        }
     }
 }

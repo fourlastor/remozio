@@ -4,7 +4,7 @@ import Foundation
 import SQLite3
 
 public enum UninstallPreviewError: Error, Equatable {
-    case unsupportedScope, unstable
+    case unsupportedScope, unstable, unrecognizedJob
 }
 
 /// A snapshot of exact identities for review by Root. Each effect needs fresh authorization and verification.
@@ -38,7 +38,11 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
     }
 
     struct Job: Codable, Equatable, Sendable {
-        let role: UInt64
+        enum Kind: Codable, Equatable, Sendable {
+            case service(role: UInt64)
+            case gatewayJournalSetup(intentID: Data)
+        }
+        let kind: Kind
         let accountID: Data?
         let domainUID: UInt32?
         let label: String
@@ -46,6 +50,18 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
         let plistPath: String?
         let plistIdentity: FileIdentity?
         let plistDigest: Data?
+
+        init(kind: Kind, accountID: Data?, domainUID: UInt32?, label: String, executionUID: UInt32,
+             path: String?, plist: ProtectedServiceConfiguration.IdentityRead?) {
+            self.kind = kind
+            self.accountID = accountID
+            self.domainUID = domainUID
+            self.label = label
+            self.executionUID = executionUID
+            plistPath = path
+            plistIdentity = plist.map { FileIdentity($0.identity) }
+            plistDigest = plist.map { Data(SHA256.hash(data: $0.bytes)) }
+        }
     }
 
     let macID: Data
@@ -68,6 +84,7 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
         let inventory: InstallationInventory
         let preparations: [AccountPreparationIntent]
         let servicePlans: [Data: ServiceAccountPlan]
+        let journalIntentIDs: [Data: Data]
     }
 
     /// SQLite holds its read lock only while reading each scope. Directory and file reads run outside it.
@@ -83,6 +100,7 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
             let preview = try capture(scope)
             let repeated: Value
             do { repeated = try capture(scope) }
+            catch UninstallPreviewError.unrecognizedJob { throw UninstallPreviewError.unrecognizedJob }
             catch { throw UninstallPreviewError.unstable }
             guard repeated == preview, try scope == machine.uninstallPreviewScope(),
                   try stamp == lease.uninstallSnapshotStamp() else { throw UninstallPreviewError.unstable }
@@ -98,6 +116,7 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
     static func capture(scope: MachineScope, release: SignedReleaseEvidence, bundle: PreparationFileIdentity,
                         shortcut: PreparationFileIdentity?,
                         directoryState: (ServiceAccountClaim, ServiceDirectoryKind) throws -> ServiceDirectoryState,
+                        listJobs: () throws -> [String],
                         readPlist: (String) throws -> ProtectedServiceConfiguration.IdentityRead?) throws -> Self {
         let inventory = scope.inventory
         try inventory.compareRelease(release)
@@ -132,66 +151,90 @@ public struct UninstallPreview: Encodable, Equatable, Sendable {
                 userID: claim.userID, groupID: claim.groupID, userPresent: directoryState(claim, .user) == .retained,
                 groupPresent: directoryState(claim, .group) == .retained)
         }
-        let jobs = try inventory.services.map { service -> Job in
-            let path: String?
+        let entries = accounts.isEmpty ? [] : try listJobs().sorted()
+        let listed = Set(entries)
+        func manifest(_ role: AuthorityCodeRole, accountID: Data) throws -> InstalledAccountJobManifest {
+            let claimRole: ServiceAccountRole = role == .notificationGateway ? .gateway : .transport
+            let claim = role == .authority ? nil : scope.servicePlans[accountID]?.claims.first { $0.role == claimRole }
+            guard role == .authority || claim != nil else { throw UninstallPreviewError.unsupportedScope }
+            return try InstalledAccountJobManifest(accountID: accountID, role: role,
+                executionUID: claim?.number ?? 0, userName: claim?.name ?? "root",
+                bundlePath: inventory.bundlePath)
+        }
+        func accountJob(_ job: InstalledAccountJobManifest) throws -> Job {
+            let service = job.declaration
+            guard let component = release.manifest.components.first(where: { $0.role == service.role }),
+                  job.executablePath == inventory.bundlePath + "/" + component.relativePath else {
+                throw UninstallPreviewError.unrecognizedJob
+            }
             let plist: ProtectedServiceConfiguration.IdentityRead?
+            do {
+                plist = try readPlist(job.path)
+                if let plist { try validateAccountPlist(plist.bytes, job: job) }
+            } catch { throw UninstallPreviewError.unrecognizedJob }
+            guard plist != nil || !listed.contains(service.label + ".plist") else { throw UninstallPreviewError.unrecognizedJob }
+            return Job(kind: .service(role: service.role.rawValue), accountID: service.accountID, domainUID: service.domainUID,
+                label: service.label, executionUID: service.executionUID, path: job.path, plist: plist)
+        }
+        var jobs = try inventory.services.map { service -> Job in
+            let path: String?
             switch service.role {
-            case .app:
-                path = nil
-                plist = nil
+            case .app: path = nil
             case .setupController:
                 guard service.plistName == AdministrativeSetupConfiguration.plistName else { throw UninstallPreviewError.unsupportedScope }
                 path = inventory.bundlePath + "/Contents/Library/LaunchDaemons/" + AdministrativeSetupConfiguration.plistName
-                // PackageBootstrap verifies the signed bundle, including the bundled plist.
-                plist = nil
             case .authority, .transport, .notificationGateway:
-                guard let accountID = service.accountID,
-                      let component = release.manifest.components.first(where: { $0.role == service.role }) else {
-                    throw UninstallPreviewError.unsupportedScope
-                }
-                let claimRole: ServiceAccountRole = service.role == .notificationGateway ? .gateway : .transport
-                let claim = scope.servicePlans[accountID]?.claims.first(where: { $0.role == claimRole })
-                let user: String
-                if service.role == .authority {
-                    user = "root"
-                } else {
-                    guard let claim, claim.number == service.executionUID else { throw UninstallPreviewError.unsupportedScope }
-                    user = claim.name
-                }
-                let job = try InstalledAccountJobManifest(accountID: accountID, role: service.role,
-                    executionUID: service.executionUID, userName: user, bundlePath: inventory.bundlePath)
-                guard job.declaration == service, job.executablePath == inventory.bundlePath + "/" + component.relativePath else {
-                    throw UninstallPreviewError.unsupportedScope
-                }
-                path = job.path
-                plist = try readPlist(job.path)
-                if let plist {
-                    let decoded = try PropertyListSerialization.propertyList(from: plist.bytes, options: [], format: nil)
-                    guard let values = decoded as? [String: Any], values["Label"] as? String == service.label,
-                          values["Program"] as? String == job.executablePath, values["UserName"] as? String == job.userName,
-                          values["GroupName"] as? String == job.groupName,
-                          let arguments = values["ProgramArguments"] as? [String] else {
-                        throw UninstallPreviewError.unsupportedScope
-                    }
-                    if arguments != job.arguments {
-                        guard service.role != .authority else { throw UninstallPreviewError.unsupportedScope }
-                        let settingsJob = try InstalledAccountJobManifest(accountID: accountID, role: service.role,
-                            executionUID: service.executionUID, userName: user, bundlePath: inventory.bundlePath,
-                            settingsConsumerHostEnabled: true)
-                        guard arguments == settingsJob.arguments else { throw UninstallPreviewError.unsupportedScope }
-                    }
-                }
+                guard let accountID = service.accountID else { throw UninstallPreviewError.unsupportedScope }
+                let job = try manifest(service.role, accountID: accountID)
+                guard job.declaration == service else { throw UninstallPreviewError.unsupportedScope }
+                return try accountJob(job)
             default:
                 throw UninstallPreviewError.unsupportedScope
             }
-            return Job(role: service.role.rawValue, accountID: service.accountID, domainUID: service.domainUID, label: service.label,
-                executionUID: service.executionUID, plistPath: path, plistIdentity: plist.map { FileIdentity($0.identity) },
-                plistDigest: plist.map { Data(SHA256.hash(data: $0.bytes)) })
+            return Job(kind: .service(role: service.role.rawValue), accountID: service.accountID, domainUID: service.domainUID,
+                label: service.label, executionUID: service.executionUID, path: path, plist: nil)
+        }
+        let inventoryNames = Set(inventory.services.filter { $0.accountID != nil }.compactMap(\.plistName))
+        for account in scope.preparations {
+            let id = account.accountID
+            let prefix = try RuntimePreparationPaths(accountID: id).namespace + "."
+            let extra = entries.filter { $0.utf8.starts(with: prefix.utf8) && !inventoryNames.contains($0) }
+            guard !extra.isEmpty else { continue }
+            guard let plan = scope.servicePlans[id] else { throw UninstallPreviewError.unrecognizedJob }
+            let roles: [AuthorityCodeRole] = [.authority, .transport, .notificationGateway]
+            let candidates = try roles.map { try manifest($0, accountID: id) }
+            for name in extra {
+                if let job = candidates.first(where: { $0.declaration.plistName == name }) {
+                    jobs.append(try accountJob(job))
+                } else {
+                    guard let intentID = scope.journalIntentIDs[id], let gateway = plan.claims.first(where: { $0.role == .gateway }),
+                          release.manifest.components.first(where: { $0.role == .notificationGateway })?.relativePath
+                            == GatewayJournalSetupServiceConfiguration.executableRelativePath else { throw UninstallPreviewError.unrecognizedJob }
+                    let job = try GatewayJournalSetupJobManifest(accountID: id, intentID: intentID, bundlePath: inventory.bundlePath)
+                    guard name == job.label + ".plist", let plist = try? readPlist(job.path),
+                          plist.bytes == job.bytes else { throw UninstallPreviewError.unrecognizedJob }
+                    jobs.append(Job(kind: .gatewayJournalSetup(intentID: intentID), accountID: id, domainUID: nil,
+                        label: job.label, executionUID: gateway.number, path: job.path, plist: plist))
+                }
+            }
         }
         return Self(macID: inventory.macID, installationID: inventory.installationID, inventoryRevision: inventory.revision,
             releaseDigest: inventory.releaseDigest, bundlePath: inventory.bundlePath, bundleIdentity: .init(bundle),
             protectedRootPath: URL(fileURLWithPath: MachineBootstrap.machineDirectory).deletingLastPathComponent().path,
             applicationEntryIdentity: shortcut.map(FileIdentity.init), accounts: accounts, dedicatedAccounts: dedicated, recordedJobs: jobs)
+    }
+
+    private static func validateAccountPlist(_ bytes: Data, job: InstalledAccountJobManifest) throws {
+        let decoded = try PropertyListSerialization.propertyList(from: bytes, options: [], format: nil)
+        guard let values = decoded as? [String: Any], values["Label"] as? String == job.declaration.label,
+              values["Program"] as? String == job.executablePath, values["UserName"] as? String == job.userName,
+              values["GroupName"] as? String == job.groupName, let arguments = values["ProgramArguments"] as? [String]
+        else { throw UninstallPreviewError.unrecognizedJob }
+        if arguments == job.arguments { return }
+        guard job.declaration.role != .authority, let id = job.declaration.accountID else { throw UninstallPreviewError.unrecognizedJob }
+        let settingsJob = try InstalledAccountJobManifest(accountID: id, role: job.declaration.role,
+            executionUID: job.declaration.executionUID, userName: job.userName, bundlePath: job.bundlePath, settingsConsumerHostEnabled: true)
+        guard arguments == settingsJob.arguments else { throw UninstallPreviewError.unrecognizedJob }
     }
 }
 

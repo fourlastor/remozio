@@ -177,7 +177,9 @@ public enum PackageBootstrap {
                     return try UninstallPreview.capture(scope: scope, release: release,
                         bundle: placement.preparationCopyIdentity(name: bundleName),
                         shortcut: inspectEntryIdentity(parent: "/Applications", owner: 0, requireOwnedEntry: true),
-                        directoryState: reader.state(claim:kind:), readPlist: ProtectedServiceConfiguration.readOptionalInstalledJob)
+                        directoryState: reader.state(claim:kind:),
+                        listJobs: { try FileManager.default.contentsOfDirectory(atPath: InstalledAccountJobManifest.directory) },
+                        readPlist: ProtectedServiceConfiguration.readOptionalInstalledJob)
                 }
             }
         }
