@@ -122,7 +122,7 @@ class MacPackageBuilderTests(unittest.TestCase):
                     BUILDER.verify_payload(payload, app)
 
     def test_scripts_refuse_missing_or_external_volume_before_invoking_any_helper(self):
-        for role in BUILDER.IDENTIFIERS:
+        for role in (*BUILDER.IDENTIFIERS, 'recovery'):
             with tempfile.TemporaryDirectory() as temporary:
                 script = Path(temporary) / 'script'; script.write_text(BUILDER.package_script(role, PINS))
                 for arguments in ([], ['package', 'location', '/Volumes/Other']):
@@ -146,6 +146,23 @@ class MacPackageBuilderTests(unittest.TestCase):
         self.assertEqual(root.find('volume-check/allowed-os-versions/os-version').get('min'), '26.0')
         self.assertEqual(root.find('domains').get('enable_currentUserHome'), 'false')
         self.assertEqual(root.find('options').get('hostArchitectures'), 'arm64')
+
+    def test_recovery_distribution_contains_only_the_explicit_recovery_component(self):
+        root = ET.fromstring(BUILDER.distribution('1', uninstall_recovery=True))
+        self.assertEqual(root.findtext('title'), 'Remozio Uninstall Recovery')
+        self.assertEqual([choice.get('id') for choice in root.findall('choice')], ['recovery'])
+        self.assertEqual([(ref.get('id'), ref.text) for ref in root.findall('pkg-ref')],
+                         [(BUILDER.RECOVERY_IDENTIFIER, 'recovery.pkg')])
+        self.assertNotIn('needsPayload', root.findtext('script'))
+        self.assertIn('--recover-uninstall-package', BUILDER.package_script('recovery', PINS))
+        for role in BUILDER.IDENTIFIERS:
+            self.assertNotIn('--recover-uninstall-package', BUILDER.package_script(role, PINS))
+
+    def test_recovery_requires_signing_before_the_builder_reads_the_app(self):
+        with patch.object(BUILDER, 'signing_reader', side_effect=AssertionError('The app must stay unread')):
+            with self.assertRaisesRegex(ValueError, 'requires a Developer ID Installer identity'):
+                BUILDER.build(Path('/absent'), Path('/absent.pkg'), 'ABCDEFGHIJ',
+                              unsigned_developer=True, uninstall_recovery=True)
 
     def test_output_and_trust_must_be_explicit_before_any_build_or_signing(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(BUILDER, 'run') as run:

@@ -67,6 +67,15 @@ enum UninstallFinalizerJobAbsence {
     }
 
     static func readDirectory(_ directory: Int32) throws -> [String] {
+        try directoryNames(directory, pageSize: nil)
+    }
+
+    static func readDirectoryPage(_ directory: Int32, size: Int) throws -> [String] {
+        guard (1...4096).contains(size) else { throw JournalLeaseError.invalidPath }
+        return try directoryNames(directory, pageSize: size)
+    }
+
+    private static func directoryNames(_ directory: Int32, pageSize: Int?) throws -> [String] {
         var before = stat(), after = stat()
         guard fstat(directory, &before) == 0 else { throw JournalLeaseError.system(errno) }
         // A fresh file description keeps successive scans independent.
@@ -90,7 +99,10 @@ enum UninstallFinalizerJobAbsence {
                 $0.withMemoryRebound(to: CChar.self, capacity: length + 1) { String(validatingCString: $0) }
             }
             guard let name, names.count < 4096 else { throw JournalLeaseError.unsafeMetadata }
-            if name != "." && name != ".." { names.append(name) }
+            if name != "." && name != ".." {
+                names.append(name)
+                if names.count == pageSize { break }
+            }
         }
         guard fstat(directory, &after) == 0 else { throw JournalLeaseError.system(errno) }
         guard before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,

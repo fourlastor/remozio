@@ -3,6 +3,7 @@ import Foundation
 
 public enum PackageBootstrapError: Error, Equatable {
     case invalidProfile, existingApplication, retainedState, wrongRelease, invalidState, shortcutConflict
+    case uninstallRecoveryRequired
 }
 
 /// Public package pins. The builder obtains these from the verified app, not an installed candidate.
@@ -47,6 +48,7 @@ public enum PackageBootstrap {
         case inspect = "--inspect-package"
         case ensureEntry = "--ensure-app-entry"
         case previewUninstall = "--preview-uninstall"
+        case recoverUninstall = "--recover-uninstall-package"
 
         public func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil, error: (any Error)? = nil) -> String {
             let label: String
@@ -55,6 +57,7 @@ public enum PackageBootstrap {
             case .inspect: label = "package_inspect_failed"
             case .ensureEntry: label = "package_ensure_entry_failed"
             case .previewUninstall: label = "uninstall_preview_failed"
+            case .recoverUninstall: label = "uninstall_recovery_failed"
             }
             let message = "\(label) stage=\(stage.rawValue)" + (error.map(BootstrapFailureDetails.message(for:)) ?? "")
             guard let treeFailure, stage == .installedTree || stage == .installedTreeRecheck else { return message }
@@ -73,6 +76,7 @@ public enum PackageBootstrap {
         case applicationEntry = "application_entry"
         case sharedDirectory = "shared_directory"
         case freshState = "fresh_state"
+        case uninstallRecovery = "uninstall_recovery"
         case payloadDirectory = "payload_directory"
         case payloadState = "payload_state"
         case destinationLease = "destination_lease"
@@ -109,6 +113,18 @@ public enum PackageBootstrap {
     public static func preparePayload(_ profile: PackageBootstrapProfile,
         onFailure: (FailureStage) -> Void = { _ in }) throws {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try UninstallPackageRecovery.withInstallAdmission {
+            try prepareFreshPayload(onFailure: onFailure)
+        }
+    }
+
+    public static func recoverUninstall(_ profile: PackageBootstrapProfile,
+        onFailure: (FailureStage) -> Void = { _ in }) throws -> Bool {
+        try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        return try atStage(.uninstallRecovery, onFailure: onFailure) { try UninstallPackageRecovery.run(profile: profile) }
+    }
+
+    private static func prepareFreshPayload(onFailure: (FailureStage) -> Void) throws {
         try atStage(.applicationEntry, onFailure: onFailure) { try inspectEntry(parent: "/Applications", owner: 0) }
         let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
             try ProtectedSetupDirectory.createOrOpen(path: sharedPath, visibility: .sharedMetadata)
@@ -146,6 +162,7 @@ public enum PackageBootstrap {
         onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)? = nil,
         onFailure: (FailureStage) -> Void = { _ in }) throws -> Plan {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try atStage(.uninstallRecovery, onFailure: onFailure) { try UninstallPackageRecovery.withInstallAdmission {} }
         try atStage(.applicationEntry, onFailure: onFailure) { try inspectEntry(parent: "/Applications", owner: 0) }
         return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: onTreeRetry, onFailure: onFailure) { shared, release, _ in
             try atStage(.installedState, onFailure: onFailure) {
@@ -276,6 +293,7 @@ public enum PackageBootstrap {
         onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)? = nil,
         onFailure: (FailureStage) -> Void = { _ in }) throws {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
+        try atStage(.uninstallRecovery, onFailure: onFailure) { try UninstallPackageRecovery.withInstallAdmission {} }
         try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: onTreeRetry, onFailure: onFailure) { shared, release, placement in
             try atStage(.installedState, onFailure: onFailure) {
                 guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,

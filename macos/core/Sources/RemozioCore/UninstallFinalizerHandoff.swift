@@ -52,6 +52,8 @@ struct UninstallFinalizerHandoff {
                 guard child.observeExit(until: deadline) != .unconfirmed else { throw JournalLeaseError.busy }
             })
         let binding = attempt.binding
+        try UninstallRecoveryJournal(directory: custody.directory, owner: 0).publish(
+            UninstallRecoveryAuthority.capture(plan), as: .authority, verify: verifyHandoff)
         try custody.shortcut.reconcile(plan, verify: {
             try verifyHandoff()
             try UninstallRemovalPermission.requireFullDiskAccess()

@@ -101,6 +101,15 @@ struct UninstallShortcutRetirement {
         }
     }
 
+    func verifyRecoveryEvidence(_ plan: UninstallRemovalPlan, verifying verify: () throws -> Void) throws {
+        try inspect(plan, verify: verify) { _, _, bytes, reverify in
+            try reverify()
+            guard try read(.intent) == bytes, try read(.complete) == bytes else {
+                throw UninstallDrainError.invalidRecord
+            }
+        }
+    }
+
     private func inspect(_ plan: UninstallRemovalPlan, verify: () throws -> Void,
                          _ use: (Int32, Int32, Data, () throws -> Void) throws -> Void) throws {
         try withoutActuallyEscaping(verify) { scopedVerify in
