@@ -119,6 +119,7 @@ struct UninstallFinalizerHandoff {
                 throw UninstallDrainError.invalidRecord
             }
             let profile = try UninstallFinalizerHandoff.validateChildSignature(plan)
+            try UninstallDrainCoordinator.verifyLegacyFinalizerPlan(plan)
             let authority = try UninstallRecoveryAuthority.capture(plan)
             try authority.verifyCarrier(profile)
             try custody.validate()
@@ -161,6 +162,7 @@ struct UninstallFinalizerHandoff {
             }, inspectRetirement: retirement.inspect, retire: {
                 try retirement.retire {
                     try custody.validate()
+                    try UninstallDrainCoordinator.verifyLegacyFinalizerPlan(plan)
                     try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
                     guard ContinuousClock.now < started + UninstallFinalizerExecution.maximumLifetime else {
                         throw UninstallFinalizerExecution.Failure.expired

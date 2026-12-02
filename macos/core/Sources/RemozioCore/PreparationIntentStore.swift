@@ -229,6 +229,33 @@ public final class PreparationIntentStore {
         }
     }
 
+    /// Reads the registered boundary or proves that this store predates update scheduling.
+    /// File absence and the installed release are verified by the uninstall coordinator.
+    func uninstallAdmissionRegistration(in directory: ReleaseDestinationLease, installationID: Data,
+                                         releaseDigest: Data) throws -> UpdateAdmissionRegistrationRecord? {
+        let stamp = try lease.uninstallSnapshotStamp()
+        guard opening == .retainedPolicyVerification else { throw PreparationStoreError.invalidConfiguration }
+        let registration: UpdateAdmissionRegistrationRecord? = try transaction(write: false) {
+            try requireInventorySchema()
+            try requireUpdateAdmissionDirectory(directory)
+            guard let inventory = try loadInventoryRecord(), inventory.installationID == installationID,
+                  inventory.releaseDigest == releaseDigest else { throw UninstallDrainError.wrongInstallation }
+            let schema = try scalar("PRAGMA user_version")
+            if schema >= 16, let registration = try loadUpdateAdmissionRegistration() {
+                if schema >= 17, try loadMachineUpdateActivation()?.phase.blocksMachineWrites == true {
+                    throw UninstallDrainError.wrongInstallation
+                }
+                return registration
+            }
+            guard (2...14).contains(schema), try loadAll().isEmpty else { throw UninstallDrainError.wrongInstallation }
+            return nil
+        }
+        if registration == nil {
+            guard try stamp == lease.uninstallSnapshotStamp() else { throw UninstallPreviewError.unstable }
+        }
+        return registration
+    }
+
     @discardableResult
     func writeInventory(_ value: InstallationInventory, expectedRevision: Data?) throws -> InstallationInventory {
         guard value.macID == macID, expectedRevision == nil || expectedRevision?.count == 16 else {

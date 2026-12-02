@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 import RemozioProtocol
 
 /// The local app selects this lane through a peer-checked Setup connection.
@@ -55,6 +56,81 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case PackageBootstrapError.uninstallRecoveryRequired: self = .uninstallRecoveryRequired
         default: self = .unavailable
         }
+    }
+}
+
+struct SetupUninstallDiagnostics {
+    enum Operation: String { case offer, status }
+
+    enum Stage: String {
+        case connection, console, preview, response, client
+        case routePeer = "route_peer"
+        case routeOwner = "route_owner"
+        case routeLane = "route_lane"
+        case routeDispatch = "route_dispatch"
+        case routeReply = "route_reply"
+        case verifyHost = "verify_host"
+        case openCoordinator = "open_coordinator"
+        case readDrain = "read_drain"
+        case operatorIdentity = "operator_identity"
+        case fullDiskAccess = "full_disk_access"
+        case operatorRecheck = "operator_recheck"
+        case fallbackHost = "fallback_host"
+        case fallbackOperator = "fallback_operator"
+        case fallbackFence = "fallback_fence"
+    }
+
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "uninstall-lane")
+    private let operation: Operation
+    private let started = DispatchTime.now()
+    private var stageStarted = DispatchTime.now()
+    private var stage: Stage
+
+    init(_ operation: Operation, stage: Stage) {
+        self.operation = operation
+        self.stage = stage
+    }
+
+    mutating func begin(_ next: Stage) {
+        finishedStage()
+        stage = next
+        stageStarted = .now()
+    }
+
+    func finishedStage() {
+        let duration = elapsed(since: stageStarted)
+        Self.logger.notice("uninstall_lane_phase operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(duration, privacy: .public)")
+    }
+
+    func failed(_ error: any Error, reply: SetupUninstallReplyError?, fallback: Bool = false) {
+        let event = fallback ? "uninstall_lane_fallback" : "uninstall_lane_failed"
+        let fields = Self.errorFields(error)
+        let code = reply.map { String($0.rawValue) } ?? "none"
+        let duration = elapsed(since: stageStarted)
+        let total = elapsed(since: started)
+        Self.logger.error("\(event, privacy: .public) operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) \(fields, privacy: .public) reply=\(code, privacy: .public) elapsed_ms=\(duration, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    func refused(_ reply: SetupUninstallReplyError) {
+        let total = elapsed(since: started)
+        Self.logger.error("uninstall_lane_refused operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) reply=\(reply.rawValue, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    static func errorFields(_ error: any Error) -> String {
+        let type = String(describing: Swift.type(of: error))
+        let safeType = !type.isEmpty && type.utf8.count <= 80 && type.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+        }
+        let fields = "error_type=\(safeType ? type : "unknown")"
+        if case UninstallDrainError.wrongInstallation = error { return fields + " error_case=wrong_installation" }
+        if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
+        if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
+        if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        return fields
+    }
+
+    private func elapsed(since time: DispatchTime) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - time.uptimeNanoseconds) / 1_000_000
     }
 }
 

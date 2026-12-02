@@ -42,10 +42,11 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             verifyHost: {}, admissionReopened: {})
     }
 
-    private func checkedCoordinator() throws -> UninstallDrainCoordinator {
+    private func checkedCoordinator(willOpen: () -> Void = {}) throws -> UninstallDrainCoordinator {
         guard !closed else { throw JournalLeaseError.closed }
         try verifyHost()
         if let coordinator { return coordinator }
+        willOpen()
         let opened = try openCoordinator()
         coordinator = opened
         return opened
@@ -65,8 +66,13 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         }
     }
 
-    func offer(invocation: XPCInvocationGuard) throws -> UninstallDrainCoordinator.Offer {
-        try lock.withLock { try checkedCoordinator().offer(invocation: invocation) }
+    func offer(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws
+        -> UninstallDrainCoordinator.Offer {
+        try lock.withLock {
+            willStage(.verifyHost)
+            let coordinator = try checkedCoordinator { willStage(.openCoordinator) }
+            return try coordinator.offer(invocation: invocation, willStage: willStage)
+        }
     }
 
     func begin(_ request: UninstallDrainRequest, offer: UninstallDrainCoordinator.Offer,
@@ -90,21 +96,27 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         }
     }
 
-    func status(invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
+    func status(invocation: XPCInvocationGuard, diagnostic: inout SetupUninstallDiagnostics) throws -> UninstallDrainStatus {
         try lock.withLock {
             do {
-                return statusLocked(try checkedCoordinator().status(invocation: invocation))
+                diagnostic.begin(.verifyHost)
+                let coordinator = try checkedCoordinator { diagnostic.begin(.openCoordinator) }
+                return statusLocked(try coordinator.status(invocation: invocation) { diagnostic.begin($0) })
             } catch let error where error is XPCPeerPolicyError || (error as? UninstallDrainError) == .wrongPeer {
                 throw error
             } catch {
+                diagnostic.failed(error, reply: nil, fallback: true)
                 let readFailure = UninstallDrainStatus.readFailure(error)
                 // Refuse an unreadable scope even when registration cannot be reconstructed at startup.
                 guard !closed else { throw JournalLeaseError.closed }
+                diagnostic.begin(.fallbackHost)
                 try verifyHost()
+                diagnostic.begin(.fallbackOperator)
                 try UninstallDrainCoordinator.requireOperator(invocation)
                 do {
+                    diagnostic.begin(.fallbackFence)
                     try requireFenceAbsent()
-                    return .inactive
+                    return readFailure
                 } catch UpdateAdmissionBarrierError.busy { return readFailure }
                 catch { return .readFailure(error) }
             }
@@ -252,13 +264,21 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func makeOffer() throws -> Data {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            offer = nil
-            let current = try owner.offer(invocation: invocation)
-            let reply = try SetupUninstallWire.offer(request: current.request, preview: current.preview)
-            offer = current
-            return reply
+        var diagnostic = SetupUninstallDiagnostics(.offer, stage: .connection)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                offer = nil
+                let current = try owner.offer(invocation: invocation) { diagnostic.begin($0) }
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.offer(request: current.request, preview: current.preview)
+                offer = current
+                diagnostic.finishedStage()
+                return reply
+            }
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 
@@ -285,9 +305,19 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func status() throws -> Data {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            return try SetupUninstallWire.status(owner.status(invocation: invocation))
+        var diagnostic = SetupUninstallDiagnostics(.status, stage: .connection)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                let status = try owner.status(invocation: invocation, diagnostic: &diagnostic)
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.status(status)
+                diagnostic.finishedStage()
+                return reply
+            }
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 

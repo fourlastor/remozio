@@ -58,9 +58,11 @@ public final class MacUninstallControls {
         failure = nil
         selection = nil
         removalSelection = nil
+        let diagnostic = SetupUninstallDiagnostics(.status, stage: .client)
         do {
             try await readCurrentStatus()
         } catch {
+            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
             await disconnect()
             status = nil
             failure = Self.problem(error)
@@ -73,11 +75,13 @@ public final class MacUninstallControls {
         defer { busy = false }
         failure = nil
         selection = nil
+        let diagnostic = SetupUninstallDiagnostics(.offer, stage: .client)
         do {
             let offer = try await connection().uninstallOffer()
             guard !closed else { return }
             selection = Selection(offer: offer)
         } catch {
+            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
             await reconcile(error)
         }
     }

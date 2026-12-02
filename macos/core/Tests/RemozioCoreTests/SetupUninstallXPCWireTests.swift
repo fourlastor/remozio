@@ -287,6 +287,19 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         }
     }
 
+    func testUninstallDiagnosticsUseOnlyFixedErrorFields() {
+        struct DiagnosticFixtureError: LocalizedError {
+            let errorDescription: String? = "private fixture data"
+        }
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(DiagnosticFixtureError()), "error_type=DiagnosticFixtureError")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(UninstallDrainError.wrongInstallation),
+            "error_type=UninstallDrainError error_case=wrong_installation")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(AdministrativeSetupChannelError.timedOut),
+            "error_type=AdministrativeSetupChannelError error_case=timed_out")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(UninstallRemovalPermission.fullDiskAccessDenied),
+            "error_type=UninstallRemovalPermission")
+    }
+
     func testLegacyActivityCannotSeeReopenWhileCancellationStillOwnsTheFence() throws {
         let fixture = try UpdateAdmissionTestFixture()
         let directory = try ProtectedSetupDirectory(anchor: fixture.activity.root.path, relativePath: "Machine",

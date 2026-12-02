@@ -90,17 +90,30 @@ final class UninstallDrainCoordinator {
     private let id = UUID()
     private let journal: UninstallDrainJournal
     private let placement: ReleaseDestinationLease
-    private let expected: PreparationFileIdentity
-    private let admission: UpdateActivationAdmission
+    private let admission: Admission
     private let capture: () throws -> UninstallPreview
     private let requireRemovalPermission: () throws -> Void
     private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
 
-    private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease, expected: PreparationFileIdentity,
-                 admission: UpdateActivationAdmission, requireRemovalPermission: @escaping () throws -> Void,
+    private enum Admission {
+        case registered(UpdateActivationAdmission, PreparationFileIdentity)
+        case legacy(UninstallLegacyActivity)
+
+        var binding: UninstallDrainRecord.Boundary {
+            switch self {
+            case .registered(_, let identity): .registered(identity)
+            case .legacy(let legacy): .legacyActivity(legacy.identity)
+            }
+        }
+    }
+
+    private var boundary: UninstallDrainRecord.Boundary { admission.binding }
+
+    private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease,
+                 admission: Admission, requireRemovalPermission: @escaping () throws -> Void,
                  verifyInstalledScope: @escaping (UninstallDrainRecord) throws -> Void,
                  capture: @escaping () throws -> UninstallPreview) {
-        self.journal = journal; self.placement = placement; self.expected = expected
+        self.journal = journal; self.placement = placement
         self.admission = admission; self.requireRemovalPermission = requireRemovalPermission
         self.verifyInstalledScope = verifyInstalledScope; self.capture = capture
     }
@@ -115,51 +128,70 @@ final class UninstallDrainCoordinator {
         }
         let profile = try PackageBootstrapProfile(teamID: setup.teamID, setupHash: setup.codeDirectoryHash,
             releaseDigest: configuration.releaseDigest)
-        func registration() throws -> PreparationFileIdentity {
-            let lease = try InstallationStorageLease.acquire(directoryPath: path, fileAccess: .readOnlySnapshot)
-            defer { lease.close() }
-            let store = try PreparationIntentStore(lease: lease, macID: configuration.macID, maximumRecords: 64,
-                initialize: false, opening: .retainedPolicyVerification)
-            defer { try? store.close() }
-            let state = try store.updateAdmissionState()
-            guard let registered = state.registration, registered.macID == configuration.macID,
-                  registered.installationID == configuration.installationID,
-                  let inventory = state.inventory, inventory.macID == configuration.macID,
-                  inventory.installationID == configuration.installationID, inventory.releaseDigest == configuration.releaseDigest,
-                  state.activation?.phase.blocksMachineWrites != true else { throw UninstallDrainError.wrongInstallation }
-            return registered.machine
-        }
-        let expected = try registration()
         let directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
             owner: 0, createIfMissing: false)
         let placement = try ReleaseDestinationLease.acquire(path: path)
-        let admission = try UpdateActivationAdmission.open(machineDirectory: path, expected: expected)
-        return .init(journal: .init(directory: directory, owner: 0), placement: placement, expected: expected,
+        func registration() throws -> PreparationFileIdentity? {
+            try readRegistration(placement: placement, macID: configuration.macID,
+                installationID: configuration.installationID, releaseDigest: configuration.releaseDigest) {
+                try InstallationStorageLease.acquire(directoryPath: path, fileAccess: .readOnlySnapshot)
+            }
+        }
+        let admission: Admission
+        let verifyBoundary: () throws -> Void
+        if let expected = try registration() {
+            admission = .registered(try UpdateActivationAdmission.open(machineDirectory: path, expected: expected), expected)
+            verifyBoundary = {
+                guard try registration() == expected else { throw UninstallDrainError.wrongInstallation }
+            }
+        } else {
+            let legacy = try UninstallLegacyActivity(activity: ReleaseActivityBarrier.open(machineDirectory: path),
+                directory: placement, verifyStore: {
+                    guard try registration() == nil else { throw UninstallDrainError.wrongInstallation }
+                })
+            admission = .legacy(legacy)
+            verifyBoundary = legacy.validate
+        }
+        return .init(journal: .init(directory: directory, owner: 0), placement: placement,
             admission: admission, requireRemovalPermission: UninstallRemovalPermission.requireFullDiskAccess,
             verifyInstalledScope: { record in
                 guard record.macID == configuration.macID, record.installationID == configuration.installationID,
-                      record.releaseDigest == configuration.releaseDigest, record.admission == expected,
-                      try registration() == expected,
+                      record.releaseDigest == configuration.releaseDigest, record.boundary == admission.binding,
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == configuration.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
+                try verifyBoundary()
             }, capture: {
                 let current = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
-                guard current.canonicalBytes == configuration.canonicalBytes, try registration() == expected else {
+                guard current.canonicalBytes == configuration.canonicalBytes else {
                     throw UninstallDrainError.wrongInstallation
                 }
+                try verifyBoundary()
                 let preview = try PackageBootstrap.previewUninstall(profile)
                 guard preview.macID == configuration.macID, preview.installationID == configuration.installationID,
-                      preview.releaseDigest == configuration.releaseDigest, try registration() == expected,
+                      preview.releaseDigest == configuration.releaseDigest,
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == current.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
+                try verifyBoundary()
                 return preview
             })
     }
 
-    func offer(invocation: XPCInvocationGuard) throws -> Offer {
+    private static func readRegistration(placement: ReleaseDestinationLease, macID: Data, installationID: Data,
+                                         releaseDigest: Data, open: () throws -> InstallationStorageLease) throws -> PreparationFileIdentity? {
+        let lease = try open()
+        defer { lease.close() }
+        let store = try PreparationIntentStore(lease: lease, macID: macID, maximumRecords: 64,
+            initialize: false, opening: .retainedPolicyVerification)
+        defer { try? store.close() }
+        return try store.uninstallAdmissionRegistration(in: placement, installationID: installationID,
+            releaseDigest: releaseDigest)?.machine
+    }
+
+    func offer(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Offer {
         guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+        willStage(.console)
         let console = try SetupRunConsole(changed: {})
-        return try offer(observe: { try Self.caller(invocation: invocation, console: console) }, now: { .now })
+        return try offer(observe: { try Self.caller(invocation: invocation, console: console) }, now: { .now }, willStage: willStage)
     }
 
     private static func caller(invocation: XPCInvocationGuard, console: SetupRunConsole) throws -> Caller {
@@ -176,11 +208,15 @@ final class UninstallDrainCoordinator {
         _ = try caller(invocation: invocation, console: SetupRunConsole(changed: {}))
     }
 
-    func status(invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
+    func status(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> UninstallDrainStatus {
         guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+        willStage(.console)
         let console = try SetupRunConsole(changed: {})
+        willStage(.operatorIdentity)
         let peer = try Self.caller(invocation: invocation, console: console)
+        willStage(.readDrain)
         let status = readStatus()
+        willStage(.operatorRecheck)
         guard try Self.caller(invocation: invocation, console: console) == peer else { throw UninstallDrainError.wrongPeer }
         return status
     }
@@ -214,7 +250,13 @@ final class UninstallDrainCoordinator {
 
     private func readStatus() -> UninstallDrainStatus {
         do {
-            guard let record = try journal.read() else { return .inactive }
+            guard let record = try journal.read() else {
+                if case .legacy(let legacy) = admission {
+                    try legacy.validate()
+                    guard try removalJournal.plan() == nil else { throw UninstallDrainError.invalidRecord }
+                }
+                return .inactive
+            }
             do {
                 if try verifiedRemovalPlan(record) != nil { return .removalCommitted }
                 try requireCurrent(record)
@@ -250,11 +292,38 @@ final class UninstallDrainCoordinator {
         let placement = try ReleaseDestinationLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner)
         let admission = try UpdateActivationAdmission(anchor: anchor, relativeDirectory: relativeDirectory,
             owner: owner, expected: expected)
-        return .init(journal: .init(directory: journal, owner: owner), placement: placement, expected: expected,
-            admission: admission, requireRemovalPermission: requireRemovalPermission,
+        return .init(journal: .init(directory: journal, owner: owner), placement: placement,
+            admission: .registered(admission, expected), requireRemovalPermission: requireRemovalPermission,
             verifyInstalledScope: { record in
-                guard record.admission == expected else { throw UninstallDrainError.wrongInstallation }
+                guard record.boundary == .registered(expected) else { throw UninstallDrainError.wrongInstallation }
             }, capture: capture)
+    }
+
+    static func openLegacyOwned(anchor: String, relativeDirectory: String, macID: Data, installationID: Data,
+                                releaseDigest: Data, capture: @escaping () throws -> UninstallPreview) throws -> Self {
+        try RuntimeMaintenanceOwnedControl.require()
+        let owner = getuid()
+        let directory = try ProtectedSetupDirectory(anchor: anchor, relativePath: relativeDirectory,
+            owner: owner, createIfMissing: false)
+        let placement = try ReleaseDestinationLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner)
+        let activity = try ReleaseActivityBarrier(
+            directory: ReleaseDestinationLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner), owner: owner)
+        let legacy = try UninstallLegacyActivity(activity: activity, directory: placement, verifyStore: {
+            guard try readRegistration(placement: placement, macID: macID, installationID: installationID, releaseDigest: releaseDigest, open: {
+                try InstallationStorageLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner, fileAccess: .readOnlySnapshot)
+            }) == nil else { throw UninstallDrainError.wrongInstallation }
+        })
+        return .init(journal: .init(directory: directory, owner: owner), placement: placement,
+            admission: .legacy(legacy), requireRemovalPermission: {}, verifyInstalledScope: { record in
+                try legacy.validate()
+                guard record.boundary == .legacyActivity(legacy.identity), record.macID == macID,
+                      record.installationID == installationID, record.releaseDigest == releaseDigest else {
+                    throw UninstallDrainError.wrongInstallation
+                }
+            }, capture: {
+                try legacy.validate()
+                return try capture()
+            })
     }
 
     func offerOwned(observe: @escaping () throws -> Caller,
@@ -270,12 +339,19 @@ final class UninstallDrainCoordinator {
         return try begin(request, offer: offer, authorize: authorize)
     }
 
-    private func offer(observe: @escaping () throws -> Caller, now: @escaping () -> ContinuousClock.Instant) throws -> Offer {
+    private func offer(observe: @escaping () throws -> Caller, now: @escaping () -> ContinuousClock.Instant,
+                       willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Offer {
+        willStage(.readDrain)
         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
+        if case .legacy = admission, try removalJournal.plan() != nil { throw UninstallDrainError.invalidRecord }
+        willStage(.operatorIdentity)
         let before = try observe()
         try before.requireConsoleUser()
+        willStage(.fullDiskAccess)
         try requireRemovalPermission()
+        willStage(.preview)
         let preview = try capture()
+        willStage(.operatorRecheck)
         let offer = try Offer(coordinator: id, preview: preview, observe: observe, now: now)
         guard offer.caller == before else { throw UninstallDrainError.wrongPeer }
         return offer
@@ -284,20 +360,34 @@ final class UninstallDrainCoordinator {
     private func begin(_ request: UninstallDrainRequest, offer: Offer, authorize: () throws -> Void) throws -> Session {
         try offer.consume(request, coordinator: id)
         try requireRemovalPermission()
-        let record = try UninstallDrainRecord(phase: .admissionClosed, preview: offer.preview, admission: expected,
+        let record = try UninstallDrainRecord(phase: .admissionClosed, preview: offer.preview, boundary: boundary,
             initiatingOwner: offer.caller.owner)
-        let drain = try admission.beginUninstallDrain()
-        func verify() throws {
-            try drain.validateMachineBoundary(directory: placement, expected: expected)
-            guard try capture() == offer.preview else { throw UninstallDrainError.stalePreview }
-            try offer.requireCurrent()
-            try drain.validateMachineBoundary(directory: placement, expected: expected)
+        func commit(_ drain: Drain, validateActivity: () throws -> Void) throws -> Session {
+            func verify() throws {
+                try validateActivity()
+                try drain.validate(in: placement)
+                guard try capture() == offer.preview else { throw UninstallDrainError.stalePreview }
+                try offer.requireCurrent()
+                try drain.validate(in: placement)
+                try validateActivity()
+            }
+            try withLegacyFence(verifying: verify) {
+                if case .legacy = admission, try removalJournal.plan() != nil { throw UninstallDrainError.invalidRecord }
+                try journal.append(record, verifying: verify, beforePublication: {
+                    try authorize()
+                    try requireRemovalPermission()
+                })
+            }
+            return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: offer.caller)
         }
-        try journal.append(record, verifying: verify, beforePublication: {
-            try authorize()
-            try requireRemovalPermission()
-        })
-        return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: offer.caller)
+        switch admission {
+        case .registered(let registered, let identity):
+            return try commit(.registered(registered.beginUninstallDrain(), identity), validateActivity: {})
+        case .legacy(let legacy):
+            let shared = try legacy.activity.acquireShared()
+            defer { shared.close() }
+            return try commit(.legacy(legacy), validateActivity: { try shared.validateShared(in: placement) })
+        }
     }
 
     /// The installed owner resumes only a protected record bound to the same installation, release and preview.
@@ -307,11 +397,19 @@ final class UninstallDrainCoordinator {
     func resumeForCancellation() throws -> Session? { try recover(cancelOnly: true) }
 
     private func recover(cancelOnly: Bool) throws -> Session? {
-        let drain = try admission.beginUninstallDrain()
-        try drain.validateMachineBoundary(directory: placement, expected: expected)
-        guard let record = try journal.read() else { return nil }
+        let drain: Drain
+        switch admission {
+        case .registered(let registered, let identity): drain = .registered(try registered.beginUninstallDrain(), identity)
+        case .legacy(let legacy): drain = .legacy(legacy)
+        }
+        try drain.validate(in: placement)
+        guard let record = try journal.read() else {
+            if case .legacy = admission, try removalJournal.plan() != nil { throw UninstallDrainError.invalidRecord }
+            return nil
+        }
+        guard record.boundary == boundary else { throw UninstallDrainError.wrongInstallation }
         func verify() throws {
-            try drain.validateMachineBoundary(directory: placement, expected: expected)
+            try drain.validate(in: placement)
             if cancelOnly {
                 guard try removalJournal.plan() == nil else { throw UninstallDrainError.removalCommitted }
                 try requireInstallation(record)
@@ -321,16 +419,24 @@ final class UninstallDrainCoordinator {
         }
         try verify()
         // Retain the already-published record through the verified directory before acknowledging recovery.
-        _ = try AdministrativeSetupPublication.publish(record.bytes, file: .uninstallDrain(record.phase),
-            directory: journal.directory, owner: journal.owner, verify: verify)
+        try withLegacyFence(verifying: verify) {
+            guard try journal.read() == record else { throw UninstallDrainError.invalidRecord }
+            _ = try AdministrativeSetupPublication.publish(record.bytes, file: .uninstallDrain(record.phase),
+                directory: journal.directory, owner: journal.owner, verify: verify)
+        }
         return Session(coordinator: self, initial: record.recording(.admissionClosed), drain: drain,
             initiatingCaller: nil, cancelOnly: cancelOnly)
+    }
+
+    private func withLegacyFence(verifying verify: () throws -> Void, _ operation: () throws -> Void) throws {
+        if case .legacy = admission { try journal.withExclusiveFence(verifying: verify, operation) }
+        else { try operation() }
     }
 
     private func requireInstallation(_ record: UninstallDrainRecord) throws {
         let preview = try capture()
         guard record.macID == preview.macID, record.installationID == preview.installationID,
-              record.releaseDigest == preview.releaseDigest, record.admission == expected else {
+              record.releaseDigest == preview.releaseDigest, record.boundary == boundary else {
             throw UninstallDrainError.wrongInstallation
         }
     }
@@ -351,10 +457,75 @@ final class UninstallDrainCoordinator {
         return plan
     }
 
+    static func verifyLegacyFinalizerPlan(_ plan: UninstallRemovalPlan) throws {
+        guard case .legacyActivity = plan.drain.boundary else { return }
+        let configuration = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
+        let coordinator = try open(configuration: configuration)
+        guard try coordinator.verifiedRemovalPlan(plan.drain) == plan else { throw UninstallDrainError.invalidRecord }
+    }
+
     private func requireCurrent(_ record: UninstallDrainRecord) throws {
-        guard try UninstallDrainRecord(phase: record.phase, preview: capture(), admission: expected,
+        guard try UninstallDrainRecord(phase: record.phase, preview: capture(), boundary: boundary,
             initiatingOwner: record.initiatingOwner) == record else {
             throw UninstallDrainError.stalePreview
+        }
+    }
+
+    fileprivate enum Drain {
+        case registered(UpdateAdmissionDrain, PreparationFileIdentity)
+        case legacy(UninstallLegacyActivity)
+
+        func validate(in directory: ReleaseDestinationLease) throws {
+            switch self {
+            case .registered(let drain, let identity): try drain.validateMachineBoundary(directory: directory, expected: identity)
+            case .legacy(let legacy): try legacy.validate()
+            }
+        }
+
+        func acquireQuiescence() throws -> Hold? {
+            switch self {
+            case .registered(let drain, let identity): try drain.acquireQuiescence().map { .registered($0, identity) }
+            case .legacy(let legacy): try legacy.acquireQuiescence().map { .legacy($0, legacy) }
+            }
+        }
+
+        func close() {
+            if case .registered(let drain, _) = self { drain.close() }
+        }
+    }
+
+    fileprivate enum Hold {
+        case registered(UpdateQuiescenceLease, PreparationFileIdentity)
+        case legacy(ReleaseActivityToken, UninstallLegacyActivity)
+
+        func validate(in directory: ReleaseDestinationLease) throws {
+            switch self {
+            case .registered(let lease, let identity): try lease.validateMachineBoundary(directory: directory, expected: identity)
+            case .legacy(let token, let legacy):
+                try token.validateExclusive(in: directory)
+                try legacy.validate()
+            }
+        }
+
+        func withExclusiveActivity<Value>(in directory: ReleaseDestinationLease,
+                                          _ body: (ReleaseActivityToken) throws -> Value) throws -> Value {
+            switch self {
+            case .registered(let lease, _): return try lease.withExclusiveActivity(body)
+            case .legacy(let token, _):
+                return try token.withExclusiveLoan(in: directory) {
+                    try validate(in: directory)
+                    let value = try body(token)
+                    try validate(in: directory)
+                    return value
+                }
+            }
+        }
+
+        func close() {
+            switch self {
+            case .registered(let lease, _): lease.close()
+            case .legacy(let token, _): token.close()
+            }
         }
     }
 
@@ -362,9 +533,9 @@ final class UninstallDrainCoordinator {
         enum Progress: Equatable { case waitingForActivity, activityQuiesced }
 
         private enum State {
-            case draining(UpdateAdmissionDrain)
-            case holding(UpdateQuiescenceLease)
-            case cancelling(UpdateAdmissionDrain)
+            case draining(Drain)
+            case holding(Hold)
+            case cancelling(Drain)
             case cancelled
         }
 
@@ -374,7 +545,7 @@ final class UninstallDrainCoordinator {
         private let lock = NSLock()
         private var state: State
 
-        fileprivate init(coordinator: UninstallDrainCoordinator, initial: UninstallDrainRecord, drain: UpdateAdmissionDrain,
+        fileprivate init(coordinator: UninstallDrainCoordinator, initial: UninstallDrainRecord, drain: Drain,
                          initiatingCaller: Caller?, cancelOnly: Bool = false) {
             self.coordinator = coordinator; self.initial = initial; self.initiatingCaller = initiatingCaller
             state = cancelOnly ? .cancelling(drain) : .draining(drain)
@@ -413,9 +584,9 @@ final class UninstallDrainCoordinator {
                 func validateLease() throws {
                     switch state {
                     case .draining(let drain), .cancelling(let drain):
-                        try drain.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                        try drain.validate(in: coordinator.placement)
                     case .holding(let lease):
-                        try lease.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                        try lease.validate(in: coordinator.placement)
                     case .cancelled: throw JournalLeaseError.invalidated
                     }
                 }
@@ -469,7 +640,7 @@ final class UninstallDrainCoordinator {
                     throw UninstallDrainError.wrongPeer
                 }
                 func verify() throws {
-                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    try hold.validate(in: coordinator.placement)
                     guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == caller,
                           try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
                     try coordinator.verifyForDrainProgress(plan.drain)
@@ -497,14 +668,14 @@ final class UninstallDrainCoordinator {
                     throw UninstallDrainError.invalidRecord
                 }
                 func verify() throws {
-                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    try hold.validate(in: coordinator.placement)
                     guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == peer,
                           try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
                     try coordinator.verifyForDrainProgress(plan.drain)
                     try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
                 }
                 try verify()
-                return try hold.withExclusiveActivity { activity in
+                return try hold.withExclusiveActivity(in: coordinator.placement) { activity in
                     let effects = try UninstallNativeRemovalPreparation(plan: plan, policy: policy,
                         activity: activity, consoleUID: peer.peer.userID, verify: verify)
                     return try UninstallRemovalExecution(journal: journal, verify: verify,
@@ -537,7 +708,7 @@ final class UninstallDrainCoordinator {
                 }
                 let finished = initial.recording(.activityQuiesced)
                 func verify() throws {
-                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    try hold.validate(in: coordinator.placement)
                     guard try observe() == peer, try coordinator.journal.read() == finished else {
                         throw UninstallDrainError.invalidRecord
                     }
@@ -568,10 +739,10 @@ final class UninstallDrainCoordinator {
         /// Quiescence covers the machine activity lease. Native job and process checks belong to the next phase.
         func poll() throws -> Progress {
             try lock.withLock {
-                let hold: UpdateQuiescenceLease
+                let hold: Hold
                 switch state {
                 case .draining(let drain):
-                    try drain.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    try drain.validate(in: coordinator.placement)
                     try coordinator.verifyForDrainProgress(initial)
                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
                     state = .holding(lease)
@@ -582,10 +753,12 @@ final class UninstallDrainCoordinator {
                 }
                 let finished = initial.recording(.activityQuiesced)
                 func verify() throws {
-                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    try hold.validate(in: coordinator.placement)
                     try coordinator.verifyForDrainProgress(initial)
                 }
-                try coordinator.journal.append(finished, verifying: verify)
+                try coordinator.withLegacyFence(verifying: verify) {
+                    try coordinator.journal.append(finished, verifying: verify)
+                }
                 return .activityQuiesced
             }
         }

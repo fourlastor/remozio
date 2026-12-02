@@ -28,7 +28,7 @@ struct UninstallRemovalPlan: Equatable, Sendable {
 
     init(drain: UninstallDrainRecord, preview: UninstallPreview) throws {
         guard drain.phase == .activityQuiesced,
-              try UninstallDrainRecord(phase: drain.phase, preview: preview, admission: drain.admission,
+              try UninstallDrainRecord(phase: drain.phase, preview: preview, boundary: drain.boundary,
                                        initiatingOwner: drain.initiatingOwner) == drain else {
             throw UninstallDrainError.stalePreview
         }

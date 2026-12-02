@@ -72,11 +72,7 @@ enum UninstallPackageRecovery {
             }
             let directory = try ProtectedSetupDirectory(anchor: root.path, relativePath: installation, owner: 0,
                 createIfMissing: false)
-            let journal = UninstallRecoveryJournal(directory: directory, owner: 0)
-            guard let plan = try UninstallRemovalJournal(directory: directory, owner: 0).plan(),
-                  installation == LowercaseHexadecimal.encode(plan.drain.installationID),
-                  let authority = try journal.read(.authority, as: UninstallRecoveryAuthority.self),
-                  try authority.planDigest == plan.digest else { throw UninstallDrainError.invalidRecord }
+            let (plan, authority) = try retainedPlan(directory: directory, installation: installation, owner: 0)
             try authority.verifyCarrier(profile)
             let history = try UninstallFinalizerAttempts(directory: directory, owner: 0).recoveryHistory(plan: plan)
             guard let completed = history.last, let child = try completed.childIdentity() else {
@@ -91,6 +87,16 @@ enum UninstallPackageRecovery {
                 custody: custody, history: history, binding: binding, deadline: deadline)
             return true
         }
+    }
+
+    static func retainedPlan(directory: ProtectedSetupDirectory, installation: String, owner: uid_t)
+        throws -> (UninstallRemovalPlan, UninstallRecoveryAuthority) {
+        guard let plan = try UninstallRemovalJournal(directory: directory, owner: owner).plan(),
+              installation == LowercaseHexadecimal.encode(plan.drain.installationID),
+              let authority = try UninstallRecoveryJournal(directory: directory, owner: owner)
+                .read(.authority, as: UninstallRecoveryAuthority.self),
+              try authority.planDigest == plan.digest else { throw UninstallDrainError.invalidRecord }
+        return (plan, authority)
     }
 
     /// The detached child enters with its existing lease after authenticating the carrier and retiring the root.
