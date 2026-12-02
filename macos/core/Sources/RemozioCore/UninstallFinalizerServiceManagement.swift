@@ -16,8 +16,7 @@ enum UninstallFinalizerServiceManagement {
         guard login.status == .notRegistered else { throw UninstallFinalizerExecution.Failure.registrationUnverified }
     }
 
-    @MainActor static func unregisterSetup(attempt: UUID, channel: UninstallFinalizerChannel, deadline: ContinuousClock.Instant,
-                                          verifyInstalledApp: () throws -> Void) throws {
+    @MainActor static func unregisterSetup(deadline: ContinuousClock.Instant, verifyInstalledApp: () throws -> Void) throws {
         guard getuid() > 0, getuid() == geteuid() else { throw UninstallDrainError.wrongPeer }
         try verifyInstalledApp()
         let login = SMAppService.mainApp
@@ -30,6 +29,5 @@ enum UninstallFinalizerServiceManagement {
         guard setup.status == .notRegistered, login.status == .notRegistered else {
             throw UninstallFinalizerExecution.Failure.registrationUnverified
         }
-        try channel.send(.serviceManagementCleared(attempt: attempt), until: deadline)
     }
 }

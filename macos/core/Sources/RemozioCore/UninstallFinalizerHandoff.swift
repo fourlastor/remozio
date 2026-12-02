@@ -76,6 +76,21 @@ struct UninstallFinalizerHandoff {
         })
     }
 
+    static func canPrepare(_ plan: UninstallRemovalPlan) throws -> Bool {
+        try requireSetupRegistered()
+        let directory: ProtectedSetupDirectory
+        do {
+            directory = try UninstallFinalizerCustody.openDirectory(installation: plan.drain.installationID, create: false)
+        } catch JournalLeaseError.system(ENOENT) {
+            return true
+        }
+        let root = try validateProtectedRoot(plan)
+        let deadline = ContinuousClock.now + .seconds(2)
+        return try UninstallFinalizerAttempts(directory: directory, owner: 0).canPrepare(plan: plan, protectedRoot: root) {
+            $0.observeExit(until: deadline) != .unconfirmed
+        }
+    }
+
     /// The caller can reach this only through Setup's fixed child mode. Every effect still requires inherited custody.
     struct Child {
         let started: ContinuousClock.Instant
@@ -85,6 +100,8 @@ struct UninstallFinalizerHandoff {
         let plan: UninstallRemovalPlan
         let binding: UninstallFinalizerBinding
         let journal: UninstallFinalizerJournal
+        let profile: PackageBootstrapProfile
+        let authority: UninstallRecoveryAuthority
 
         static func accept() throws -> Child {
             let process = try UninstallFinalizerProcess.beginChild()
@@ -101,11 +118,14 @@ struct UninstallFinalizerHandoff {
             guard try attempt.journal.phase(plan, binding: binding) == .unregisterIntent else {
                 throw UninstallDrainError.invalidRecord
             }
-            try UninstallFinalizerHandoff.validateChildSignature(plan)
+            let profile = try UninstallFinalizerHandoff.validateChildSignature(plan)
+            let authority = try UninstallRecoveryAuthority.capture(plan)
+            try authority.verifyCarrier(profile)
             try custody.validate()
             guard getppid() == process.parent else { throw UninstallFinalizerExecution.Failure.wrongAttempt }
             return .init(started: process.started, session: process.session, channel: process.channel,
-                custody: custody, plan: plan, binding: binding, journal: attempt.journal)
+                custody: custody, plan: plan, binding: binding, journal: attempt.journal,
+                profile: profile, authority: authority)
         }
 
         func finish(verifyJobsAbsent: @escaping () throws -> Void,
@@ -150,6 +170,11 @@ struct UninstallFinalizerHandoff {
                     }
                 }
             })
+            let deadline = started + UninstallFinalizerExecution.maximumLifetime
+            try UninstallPackageRecovery.completeFromFinalizer(plan: plan, profile: profile, authority: authority,
+                custody: custody, binding: binding, deadline: deadline) {
+                    try channel.send(.completed(attempt: binding.attempt), until: deadline)
+                }
         }
 
         static func requireDaemonAbsent(_ pid: pid_t) throws {
@@ -196,7 +221,7 @@ struct UninstallFinalizerHandoff {
         }
     }
 
-    private static func validateChildSignature(_ plan: UninstallRemovalPlan) throws {
+    private static func validateChildSignature(_ plan: UninstallRemovalPlan) throws -> PackageBootstrapProfile {
         let configuration = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
         guard configuration.macID == plan.drain.macID, configuration.installationID == plan.drain.installationID,
               configuration.releaseDigest == plan.drain.releaseDigest,
@@ -212,5 +237,7 @@ struct UninstallFinalizerHandoff {
         let release = try SignedReleaseInspection.inspect(URL(fileURLWithPath: MachineBootstrap.bundlePath),
             teamID: app.teamID, appIdentifier: app.identifier)
         try configuration.validate(release: release)
+        return try PackageBootstrapProfile(teamID: setup.teamID, setupHash: setup.codeDirectoryHash,
+            releaseDigest: configuration.releaseDigest)
     }
 }

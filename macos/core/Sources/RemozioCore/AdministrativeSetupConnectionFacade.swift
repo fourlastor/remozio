@@ -235,6 +235,9 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.status() }, selectLane: true, reply: reply)
     }
+    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void) {
+        withUninstall({ try $0.removalScope() }, selectLane: false, reply: reply)
+    }
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
     }

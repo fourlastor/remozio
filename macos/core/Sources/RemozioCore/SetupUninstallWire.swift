@@ -7,6 +7,7 @@ import RemozioProtocol
     func uninstallOffer(reply: @escaping @Sendable (Data) -> Void)
     func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
+    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void)
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void)
     func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
                                    reply: @escaping @Sendable (Data, FileHandle?) -> Void)
@@ -25,6 +26,8 @@ public enum SetupUninstallReplyError: UInt64, Error {
     case fullDiskAccessIndeterminate = 9
     case fullDiskAccessProbeUnavailable = 10
     case shortcutConflict = 11
+    case removalCommitted = 12
+    case uninstallRecoveryRequired = 13
 
     /// Decode the bounded failure payload from an authenticated Setup reply.
     public static func decode(_ bytes: Data) throws -> Self {
@@ -44,10 +47,12 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallDrainError.invalidOffer: self = .invalidOffer
         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
+        case UninstallDrainError.removalCommitted: self = .removalCommitted
         case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
         case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
         case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
         case PackageBootstrapError.shortcutConflict: self = .shortcutConflict
+        case PackageBootstrapError.uninstallRecoveryRequired: self = .uninstallRecoveryRequired
         default: self = .unavailable
         }
     }
@@ -56,6 +61,10 @@ public enum SetupUninstallReplyError: UInt64, Error {
 enum SetupUninstallWire {
     struct Offer: Equatable, Sendable {
         let request: UninstallDrainRequest
+        let preview: MacUninstallPreview
+    }
+    struct RemovalScope: Equatable, Sendable {
+        let previewDigest: Data
         let preview: MacUninstallPreview
     }
     enum FinalizerProgress: Equatable { case pending, ready(UUID) }
@@ -158,6 +167,31 @@ enum SetupUninstallWire {
             throw AdministrativeSetupChannelError.invalidMessage
         }
         return status
+    }
+
+    static func removalScope(_ preview: UninstallPreview?) throws -> Data {
+        let fields: [UInt64: CBORValue]
+        if let preview {
+            let bytes = try UninstallDrainRecord.previewBytes(preview)
+            guard bytes.count <= maximumPreviewBytes else { throw AdministrativeSetupChannelError.invalidMessage }
+            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope"),
+                      2: .bytes(Data(SHA256.hash(data: bytes))), 3: .bytes(bytes)]
+        } else {
+            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope")]
+        }
+        return try DeterministicCBOR.encode(.map(fields), limits: offerLimits)
+    }
+
+    static func decodeRemovalScope(_ bytes: Data) throws -> RemovalScope? {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: offerLimits),
+              fields[0] == .unsigned(version), fields[1] == .text("setup.uninstall.scope") else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        if Set(fields.keys) == [0, 1] { return nil }
+        guard Set(fields.keys) == [0, 1, 2, 3], case .bytes(let digest) = fields[2],
+              case .bytes(let preview) = fields[3], preview.count <= maximumPreviewBytes,
+              Data(SHA256.hash(data: preview)) == digest else { throw AdministrativeSetupChannelError.invalidMessage }
+        return try RemovalScope(previewDigest: digest, preview: JSONDecoder().decode(MacUninstallPreview.self, from: preview))
     }
 }
 

@@ -34,7 +34,9 @@ enum SetupClientCall: Sendable {
     }
     var handshake: Bool { switch self { case .setupRun(.hello), .retainedActivation(.hello), .hello, .enrollmentHello, .serviceAccountsHello, .runtimeHello, .activationHello, .gatewayHello, .gatewayActivationHello, .gatewaySettingsHello: true; default: false } }
 }
-enum SetupClientReply: Sendable { case version(UInt64), accepted(Bool), progress(Data?), failed }
+enum SetupClientReply: Sendable {
+    case version(UInt64), accepted(Bool), progress(Data?), uninstallFinalizer(Data, FileHandle?), failed
+}
 protocol SetupClientDriver: Sendable {
     func start(closed: @escaping @Sendable () -> Void)
     func invoke(_ call: SetupClientCall, reply: @escaping @Sendable (SetupClientReply) -> Void)

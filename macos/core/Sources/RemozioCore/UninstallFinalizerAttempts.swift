@@ -103,6 +103,20 @@ struct UninstallFinalizerAttempts {
         return attempts
     }
 
+    func canPrepare(plan: UninstallRemovalPlan, protectedRoot: UninstallPreview.FileIdentity,
+                    childExited: (RetainedSetupProcessIdentity) -> Bool) throws -> Bool {
+        try checkLegacy()
+        guard let attempt = try latest(plan: plan, protectedRoot: protectedRoot) else { return true }
+        if try attempt.isRetired(plan: plan) { return true }
+        let phase = try attempt.journal.phase(plan, binding: attempt.binding)
+        let child = try attempt.childIdentity()
+        switch phase {
+        case nil: return child == nil
+        case .unregisterIntent: return child.map(childExited) ?? false
+        default: return false
+        }
+    }
+
     private func latest(plan: UninstallRemovalPlan, protectedRoot: UninstallPreview.FileIdentity) throws -> Attempt? {
         try history(plan: plan, protectedRoot: protectedRoot).last
     }

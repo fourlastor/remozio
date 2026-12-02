@@ -13,6 +13,10 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         var onOffer: (() -> Void)?
         var finalizer: UninstallFinalizerHandoff.Armed?
         var onFinalizer: (() -> Void)?
+        func removalScope() throws -> Data {
+            operations.append("scope")
+            return try SetupUninstallWire.removalScope(nil)
+        }
         func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed? {
             operations.append("finalizer")
             defer { finalizer = nil }
@@ -166,11 +170,12 @@ final class SetupUninstallXPCWireTests: XCTestCase {
     func testStatusAndOfferCanSelectUninstallLaneWithoutNormalSetupAdmission() {
         let h = Harness(), facade = h.facade
         facade.uninstallStatus { XCTAssertEqual($0, Data([3])) }
+        facade.uninstallRemovalScope { XCTAssertNil(try? SetupUninstallWire.decodeRemovalScope($0)) }
         facade.uninstallOffer { XCTAssertEqual($0, Data([1])) }
         facade.uninstallBegin(Data(), authorization: Data()) { XCTAssertEqual($0, Data([2])) }
         facade.uninstallCancel(nil) { XCTAssertEqual($0, Data([4])) }
         facade.hello { XCTAssertEqual($0, 0) }
-        XCTAssertEqual(h.endpoint.operations, ["status", "offer", "begin", "cancel"])
+        XCTAssertEqual(h.endpoint.operations, ["status", "scope", "offer", "begin", "cancel"])
         XCTAssertEqual(h.modes, [.uninstallOnly])
         XCTAssertEqual(h.normalOpens, 0)
         facade.close()
@@ -183,6 +188,7 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable)
         }
         facade.uninstallCancel(nil) { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable) }
+        facade.uninstallRemovalScope { XCTAssertEqual(try? SetupUninstallReplyError.decode($0), .unavailable) }
         XCTAssertTrue(h.endpoint.operations.isEmpty)
         XCTAssertTrue(h.modes.isEmpty)
         XCTAssertEqual(facade.state, .undecided)
@@ -247,6 +253,22 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
     func testAssistedRecoveryReplyKeepsItsStatusCode() throws {
         try checkStatusReply(.recoveryRequired, code: 3)
+    }
+
+    func testCommittedStatusAndRefusalHaveDedicatedCodes() throws {
+        try checkStatusReply(.removalCommitted, code: 6)
+        let removal = SetupUninstallReplyError(UninstallDrainError.removalCommitted)
+        let recovery = SetupUninstallReplyError(PackageBootstrapError.uninstallRecoveryRequired)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(removal)), .removalCommitted)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(recovery)), .uninstallRecoveryRequired)
+    }
+
+    func testRemovalScopeRejectsAnUnboundPreview() throws {
+        let bytes = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("setup.uninstall.scope"),
+            2: .bytes(Data(repeating: 0, count: 32)), 3: .bytes(Data("{}".utf8))]),
+            limits: CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 11))
+        XCTAssertThrowsError(try SetupUninstallWire.decodeRemovalScope(bytes))
+        XCTAssertNil(try SetupUninstallWire.decodeRemovalScope(SetupUninstallWire.removalScope(nil)))
     }
 
     private func checkStatusReply(_ status: UninstallDrainStatus, code: UInt64) throws {

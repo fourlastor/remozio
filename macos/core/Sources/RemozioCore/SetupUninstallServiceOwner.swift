@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 /// The installed service owns the drain independent of the XPC connection that started it.
-/// The lock serializes the four synchronous selectors with the background drain.
+/// The lock serializes the uninstall selectors with the background drain.
 final class SetupUninstallServiceOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let openCoordinator: () throws -> UninstallDrainCoordinator
@@ -114,12 +114,20 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private func statusLocked(_ status: UninstallDrainStatus) -> UninstallDrainStatus {
         guard !quiescenceHeld else { return status }
         switch status {
-        case .admissionClosed, .activityQuiesced:
+        case .admissionClosed, .activityQuiesced, .removalCommitted:
             // A verified read can resume a parked worker. The durable fence remains closed.
             scheduleDrainLocked()
-            return .admissionClosed
+            return status == .removalCommitted ? .removalCommitted : .admissionClosed
         case .inactive, .retry, .recoveryRequired, .cancelOnly:
             return status
+        }
+    }
+
+    func removalScope(invocation: XPCInvocationGuard) throws -> UninstallPreview? {
+        try lock.withLock {
+            let coordinator = try checkedCoordinator()
+            guard quiescenceHeld else { return nil }
+            return try coordinator.removalScope(invocation: invocation)
         }
     }
 
@@ -225,6 +233,7 @@ protocol SetupUninstallLane: AnyObject {
     func makeOffer() throws -> Data
     func begin(_ request: Data, authorization: Data) throws -> Data
     func status() throws -> Data
+    func removalScope() throws -> Data
     func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed?
     func cancel(authorization: Data?) throws -> Data
     func close()
@@ -279,6 +288,13 @@ final class SetupUninstallConnection: SetupUninstallLane {
         try lock.withLock {
             guard !closed else { throw JournalLeaseError.closed }
             return try SetupUninstallWire.status(owner.status(invocation: invocation))
+        }
+    }
+
+    func removalScope() throws -> Data {
+        try lock.withLock {
+            guard !closed else { throw JournalLeaseError.closed }
+            return try SetupUninstallWire.removalScope(owner.removalScope(invocation: invocation))
         }
     }
 

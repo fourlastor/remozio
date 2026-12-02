@@ -164,9 +164,11 @@ final class UninstallRemovalJournalTests: XCTestCase {
         defer { session.close() }
         XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }) { XCTFail("Authorized before quiescence") })
         XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
         let plan = try session.commitRemovalOwned(observe: { peer }) {}
         removalStarted = true
         session.close()
+        XCTAssertEqual(try host.statusOwned(), .removalCommitted)
         XCTAssertEqual(try journal.plan(), plan)
         let recovered = try XCTUnwrap(host.resume())
         defer { recovered.close() }
@@ -252,6 +254,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
             let child = try childIdentity()
             try old.retainChild(child, verify: {})
+            XCTAssertFalse(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { _ in false })
+            XCTAssertTrue(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { $0 == child })
+            XCTAssertFalse(try old.isRetired(plan: plan))
             let newer = nextBinding(binding)
             XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: { throw Fault.interrupted },
                 requireRegistered: {}, requireChildExited: { _ in }))
@@ -287,6 +292,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
             try old.retainChild(childIdentity(), verify: {})
             try old.journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            XCTAssertFalse(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { _ in true })
             XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: nextBinding(binding), verify: {},
                 requireRegistered: { XCTFail("A published endpoint cannot be retired") }, requireChildExited: { _ in })) {
                 XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)

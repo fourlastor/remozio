@@ -3,11 +3,12 @@ import Foundation
 import RemozioProtocol
 
 /// The connected descriptors carry only this finalizer attempt's fixed protocol. The driver transfers one endpoint.
-final class UninstallFinalizerChannel {
+final class UninstallFinalizerChannel: Sendable {
     enum Message: Equatable {
         case prepare(installation: Data, binding: UninstallFinalizerBinding)
         case ready(attempt: UUID, pid: pid_t)
         case serviceManagementCleared(attempt: UUID)
+        case completed(attempt: UUID)
 
         private static let limits = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
 
@@ -22,6 +23,8 @@ final class UninstallFinalizerChannel {
                 fields = [0: .unsigned(2), 1: .bytes(ServiceAccountPlan.bytes(attempt)), 2: .unsigned(UInt64(pid))]
             case .serviceManagementCleared(let attempt):
                 fields = [0: .unsigned(3), 1: .bytes(ServiceAccountPlan.bytes(attempt))]
+            case .completed(let attempt):
+                fields = [0: .unsigned(4), 1: .bytes(ServiceAccountPlan.bytes(attempt))]
             }
             return try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
         }
@@ -40,6 +43,9 @@ final class UninstallFinalizerChannel {
             case .unsigned(3):
                 guard fields.count == 2 else { throw UninstallDrainError.invalidRecord }
                 result = .serviceManagementCleared(attempt: uuid(id))
+            case .unsigned(4):
+                guard fields.count == 2 else { throw UninstallDrainError.invalidRecord }
+                result = .completed(attempt: uuid(id))
             default:
                 throw UninstallDrainError.invalidRecord
             }
@@ -96,6 +102,22 @@ final class UninstallFinalizerChannel {
         var payload = Data(count: length)
         try move(&payload, sending: false, until: deadline)
         return try Message.decode(payload)
+    }
+
+    func waitForCompletion(attempt: UUID, until deadline: ContinuousClock.Instant) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            DispatchQueue.global(qos: .utility).async { [self] in
+                do {
+                    try send(.serviceManagementCleared(attempt: attempt), until: deadline)
+                    guard try receive(until: deadline) == .completed(attempt: attempt) else {
+                        throw UninstallFinalizerExecution.Failure.wrongAttempt
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     private func move(_ frame: inout Data, sending: Bool, until deadline: ContinuousClock.Instant) throws {

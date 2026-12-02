@@ -77,7 +77,7 @@ final class UninstallFinalizerCustody {
         }
     }
 
-    private static func openDirectory(installation: Data, create: Bool) throws -> ProtectedSetupDirectory {
+    static func openDirectory(installation: Data, create: Bool) throws -> ProtectedSetupDirectory {
         guard getuid() == 0, geteuid() == 0, installation.count == 16 else { throw JournalLeaseError.unsafeMetadata }
         let path = retainedRoot + "/" + LowercaseHexadecimal.encode(installation)
         return try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, createIfMissing: create)

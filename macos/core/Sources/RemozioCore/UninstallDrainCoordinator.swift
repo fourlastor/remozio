@@ -10,6 +10,7 @@ struct UninstallDrainRequest: Equatable, Sendable {
 
 public enum UninstallDrainStatus: UInt64, Sendable {
     case inactive = 0, admissionClosed = 1, activityQuiesced = 2, recoveryRequired = 3, retry = 4, cancelOnly = 5
+    case removalCommitted = 6
 
     static func readFailure(_ error: Error) -> Self {
         if let lease = error as? JournalLeaseError {
@@ -190,10 +191,34 @@ final class UninstallDrainCoordinator {
         return readStatus()
     }
 
+    func removalScope(invocation: XPCInvocationGuard) throws -> UninstallPreview? {
+        guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+        let console = try SetupRunConsole(changed: {})
+        let peer = try Self.caller(invocation: invocation, console: console)
+        guard let record = try journal.read(), record.phase == .activityQuiesced,
+              record.initiatingOwner == peer.owner else { return nil }
+        let preview: UninstallPreview
+        if let plan = try verifiedRemovalPlan(record) {
+            guard try UninstallFinalizerHandoff.canPrepare(plan) else { return nil }
+            preview = plan.preview
+        } else {
+            preview = try capture()
+        }
+        guard try UninstallDrainRecord.digest(preview) == record.previewDigest,
+              try journal.read() == record else { throw UninstallDrainError.stalePreview }
+        guard try Self.caller(invocation: invocation, console: console) == peer else {
+            throw UninstallDrainError.wrongPeer
+        }
+        return preview
+    }
+
     private func readStatus() -> UninstallDrainStatus {
         do {
             guard let record = try journal.read() else { return .inactive }
-            do { try verifyForDrainProgress(record) }
+            do {
+                if try verifiedRemovalPlan(record) != nil { return .removalCommitted }
+                try requireCurrent(record)
+            }
             catch UninstallDrainError.stalePreview {
                 try requireInstallation(record)
                 return .cancelOnly
@@ -315,13 +340,15 @@ final class UninstallDrainCoordinator {
     }
 
     private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
-        if let plan = try removalJournal.plan() {
-            guard plan.drain == record.recording(.activityQuiesced),
-                  try journal.read() == plan.drain else { throw UninstallDrainError.invalidRecord }
-            try verifyInstalledScope(plan.drain)
-        } else {
-            try requireCurrent(record)
-        }
+        if try verifiedRemovalPlan(record) == nil { try requireCurrent(record) }
+    }
+
+    private func verifiedRemovalPlan(_ record: UninstallDrainRecord) throws -> UninstallRemovalPlan? {
+        guard let plan = try removalJournal.plan() else { return nil }
+        guard plan.drain == record.recording(.activityQuiesced),
+              try journal.read() == plan.drain else { throw UninstallDrainError.invalidRecord }
+        try verifyInstalledScope(plan.drain)
+        return plan
     }
 
     private func requireCurrent(_ record: UninstallDrainRecord) throws {
