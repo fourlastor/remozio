@@ -283,6 +283,25 @@ final class PackageBootstrapTests: XCTestCase {
             "package_inspect_failed stage=destination_lease")
     }
 
+    func testUnclassifiedFailureDoesNotBlameCallerIdentity() {
+        XCTAssertEqual(PackageBootstrap.Operation.prepare.failureMessage(stage: .unclassified, error: PackageBootstrapError.invalidState),
+            "package_prepare_failed stage=unclassified error_type=PackageBootstrapError")
+    }
+
+    func testFailureMessagesOmitErrorPayloadsAndDescriptions() {
+        struct DiagnosticFixtureError: LocalizedError {
+            let errorDescription: String? = "/Users/private/token-should-not-appear"
+        }
+        let failure = DiagnosticFixtureError()
+        XCTAssertEqual(PackageBootstrap.Operation.prepare.failureMessage(stage: .payloadState, error: failure),
+            "package_prepare_failed stage=payload_state error_type=DiagnosticFixtureError")
+        XCTAssertEqual(MachineBootstrap.failureMessage(stage: .publishConfiguration, error: failure),
+            "machine_bootstrap_failed stage=publish_configuration error_type=DiagnosticFixtureError")
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .installedTree, treeFailure: detail, error: failure),
+            "package_inspect_failed stage=installed_tree error_type=DiagnosticFixtureError reason=descent.ctime object=root")
+    }
+
     func testPublicPackageOperationsRejectOrdinaryUserBeforeProtectedPaths() throws {
         guard getuid() != 0, geteuid() != 0 else { throw XCTSkip("Ordinary-user refusal") }
         let value = try profile()
