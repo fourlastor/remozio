@@ -10,7 +10,8 @@ final class UninstallFinalizerCustody {
     private let binding: UninstallFinalizerBinding
 
     var descriptor: Int32 { lock.fileDescriptor }
-    var journal: UninstallFinalizerJournal { .init(directory: directory, owner: 0) }
+    var attempts: UninstallFinalizerAttempts { .init(directory: directory, owner: 0) }
+    var shortcut: UninstallShortcutRetirement { .init(parent: "/Applications", quarantine: directory, owner: 0) }
 
     static func acquire(installation: Data, binding: UninstallFinalizerBinding,
                         verifying verify: () throws -> Void) throws -> UninstallFinalizerCustody {

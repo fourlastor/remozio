@@ -12,7 +12,8 @@ struct UninstallFinalizerProcess {
     }
 
     static func spawn(installation: Data, binding: UninstallFinalizerBinding, custody: Int32,
-                      until deadline: ContinuousClock.Instant, verify: () throws -> Void) throws -> Ready {
+                      until deadline: ContinuousClock.Instant, verify: () throws -> Void,
+                      retainChild: (pid_t) throws -> Void) throws -> Ready {
         guard getuid() == 0, geteuid() == 0, getppid() == 1, binding.daemonPID == getpid(),
               try DynamicCodeValidation.selfPath() == executable else { throw UninstallDrainError.wrongInstallation }
         try verify()
@@ -60,6 +61,7 @@ struct UninstallFinalizerProcess {
         guard try pair.driver.receive(until: deadline) == .ready(attempt: binding.attempt, pid: child) else {
             throw UninstallFinalizerExecution.Failure.wrongAttempt
         }
+        try retainChild(child)
         try verify()
         return .init(pid: child, channel: pair.driver)
     }

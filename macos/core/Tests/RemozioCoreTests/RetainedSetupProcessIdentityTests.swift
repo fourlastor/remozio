@@ -114,9 +114,7 @@ final class RetainedSetupProcessIdentityTests: XCTestCase {
     }
 
     func testNativeLookupKeepsTheCurrentProcessUnconfirmed() throws {
-        let sample = RetainedSetupProcessIdentity.PIDLookup.read(getpid())
-        XCTAssertEqual(sample.result, KERN_SUCCESS)
-        let saved = try XCTUnwrap(RetainedSetupProcessIdentity(auditedPeer: sample.token))
+        let saved = try RetainedSetupProcessIdentity.observeSpawnedChild(getpid())
         XCTAssertEqual(saved.processID, getpid())
         XCTAssertEqual(saved.observeExit(until: .now.advanced(by: .seconds(5))), .unconfirmed)
     }

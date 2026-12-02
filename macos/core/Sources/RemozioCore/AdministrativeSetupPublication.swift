@@ -52,6 +52,8 @@ public enum AdministrativeSetupPublication {
         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
         case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
         case uninstallFinalizer(UninstallFinalizerJournal.Phase)
+        case uninstallAttempt(UninstallFinalizerAttempts.Record)
+        case uninstallShortcut(UninstallShortcutRetirement.Record)
         case auditUpgradeStartupFence
         case auditUpgradeMaterial(intentID: Data)
         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
@@ -85,6 +87,8 @@ public enum AdministrativeSetupPublication {
             case .uninstallFenceLock: UninstallDrainJournal.fenceLockName
             case .uninstallRemovalPlan: UninstallRemovalJournal.planName
             case .uninstallFinalizer(let phase): phase.fileName
+            case .uninstallAttempt(let record): record.rawValue + ".cbor"
+            case .uninstallShortcut(let record): record.rawValue + ".cbor"
             case .uninstallRemovalStep(let index, let completed):
                 UninstallRemovalJournal.stepName(index: index, completed: completed)
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName

@@ -7,14 +7,25 @@ struct UninstallFinalizerHandoff {
         let attempt: UUID
         let pid: pid_t
         let channel: UninstallFinalizerChannel
+        let publishDelivery: () throws -> Void
+
+        func discard() {
+            try? channel.handle.close()
+        }
 
         /// The outgoing reply holds its own descriptor. This original cannot keep the child alive after app exit.
         func takeReplyEndpoint() throws -> FileHandle {
-            let descriptor = fcntl(channel.handle.fileDescriptor, F_DUPFD_CLOEXEC, 32)
-            guard descriptor >= 0 else { throw JournalLeaseError.system(errno) }
-            let outgoing = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            try channel.handle.close()
-            return outgoing
+            do {
+                try publishDelivery()
+                let descriptor = fcntl(channel.handle.fileDescriptor, F_DUPFD_CLOEXEC, 32)
+                guard descriptor >= 0 else { throw JournalLeaseError.system(errno) }
+                let outgoing = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                try channel.handle.close()
+                return outgoing
+            } catch {
+                discard()
+                throw error
+            }
         }
     }
 
@@ -23,19 +34,44 @@ struct UninstallFinalizerHandoff {
         guard getuid() == 0, geteuid() == 0, sourceJournal.owner == 0 else { throw JournalLeaseError.rootRequired }
         try verify()
         let root = try validateProtectedRoot(plan)
-        let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
+        let proposed = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
             protectedRoot: root, daemonPID: getpid())
         let installation = plan.drain.installationID
-        let custody = try UninstallFinalizerCustody.acquire(installation: installation, binding: binding, verifying: verify)
+        let custody = try UninstallFinalizerCustody.acquire(installation: installation, binding: proposed, verifying: verify)
         func verifyHandoff() throws {
             try verify()
             try custody.validate()
             guard try validateProtectedRoot(plan) == root else { throw UninstallDrainError.wrongInstallation }
         }
-        try custody.journal.prepare(plan, binding: binding, source: sourceJournal, verify: verifyHandoff)
+        guard let unregister = plan.effects.firstIndex(of: .unregisterSetup),
+              try sourceJournal.position(for: plan) == .init(next: unregister, hasIntent: false) else {
+            throw UninstallDrainError.invalidRecord
+        }
+        let attempt = try custody.attempts.reserve(plan: plan, binding: proposed, verify: verifyHandoff,
+            requireRegistered: requireSetupRegistered, requireChildExited: { child in
+                guard child.observeExit(until: deadline) != .unconfirmed else { throw JournalLeaseError.busy }
+            })
+        let binding = attempt.binding
+        try custody.shortcut.reconcile(plan, verify: {
+            try verifyHandoff()
+            try UninstallRemovalPermission.requireFullDiskAccess()
+        })
+        try attempt.journal.prepare(plan, binding: binding, source: sourceJournal, verify: verifyHandoff)
         let ready = try UninstallFinalizerProcess.spawn(installation: installation, binding: binding, custody: custody.descriptor,
-            until: deadline, verify: verifyHandoff)
-        return .init(attempt: binding.attempt, pid: ready.pid, channel: ready.channel)
+            until: deadline, verify: verifyHandoff, retainChild: { pid in
+                try attempt.retainChild(RetainedSetupProcessIdentity.observeSpawnedChild(pid), verify: verifyHandoff)
+            })
+        return .init(attempt: binding.attempt, pid: ready.pid, channel: ready.channel, publishDelivery: {
+            try attempt.journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {
+                try custody.validate()
+                guard ContinuousClock.now < deadline, let child = try attempt.childIdentity(),
+                      child == (try RetainedSetupProcessIdentity.observeSpawnedChild(ready.pid)),
+                      try validateProtectedRoot(plan) == root else {
+                    throw UninstallFinalizerExecution.Failure.wrongAttempt
+                }
+                try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
+            })
+        })
     }
 
     /// The caller can reach this only through Setup's fixed child mode. Every effect still requires inherited custody.
@@ -46,6 +82,7 @@ struct UninstallFinalizerHandoff {
         let custody: UninstallFinalizerCustody
         let plan: UninstallRemovalPlan
         let binding: UninstallFinalizerBinding
+        let journal: UninstallFinalizerJournal
 
         static func accept() throws -> Child {
             let process = try UninstallFinalizerProcess.beginChild()
@@ -55,22 +92,25 @@ struct UninstallFinalizerHandoff {
                 throw UninstallFinalizerExecution.Failure.wrongAttempt
             }
             let custody = try UninstallFinalizerCustody.inherit(installation: installation, binding: binding)
-            let journal = UninstallRemovalJournal(directory: custody.directory, owner: 0)
-            guard let plan = try journal.plan(), plan.drain.installationID == installation,
-                  try custody.journal.phase(plan, binding: binding) == .unregisterIntent,
+            let plans = UninstallRemovalJournal(directory: custody.directory, owner: 0)
+            guard let plan = try plans.plan(), plan.drain.installationID == installation,
                   try UninstallFinalizerHandoff.validateProtectedRoot(plan) == binding.protectedRoot else { throw UninstallDrainError.invalidRecord }
+            let attempt = try custody.attempts.current(plan: plan, binding: binding)
+            guard try attempt.journal.phase(plan, binding: binding) == .unregisterIntent else {
+                throw UninstallDrainError.invalidRecord
+            }
             try UninstallFinalizerHandoff.validateChildSignature(plan)
             try custody.validate()
             guard getppid() == process.parent else { throw UninstallFinalizerExecution.Failure.wrongAttempt }
             return .init(started: process.started, session: process.session, channel: process.channel,
-                custody: custody, plan: plan, binding: binding)
+                custody: custody, plan: plan, binding: binding, journal: attempt.journal)
         }
 
         func finish(verifyJobsAbsent: @escaping () throws -> Void,
                     inspectRetirement: @escaping () throws -> UninstallFinalizerExecution.Retirement,
                     retire: @escaping () throws -> Void) throws {
             let deadline = started + UninstallFinalizerExecution.maximumLifetime
-            let execution = UninstallFinalizerExecution(journal: custody.journal, plan: plan, binding: binding,
+            let execution = UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
                 session: session, started: started, now: { .now }, verifyOwnership: custody.validate,
                 verifyJobsAbsent: verifyJobsAbsent, inspectRetirement: inspectRetirement, retire: retire)
             try execution.verifyLive()
@@ -90,14 +130,16 @@ struct UninstallFinalizerHandoff {
             let retirement = UninstallFinalizerRetirement(source: parent, sourceName: root.lastPathComponent,
                 quarantine: custody.directory, quarantineName: binding.attempt.uuidString.lowercased(),
                 identity: binding.protectedRoot, owner: 0)
+            try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
             guard try retirement.inspect() == .exact else { throw UninstallFinalizerExecution.Failure.retirementUnverified }
             try finish(verifyJobsAbsent: {
                 try Self.requireDaemonAbsent(binding.daemonPID)
                 try UninstallFinalizerJobAbsence.verify(plan: plan)
-                try PackageBootstrap.requireApplicationEntryAbsentForUninstall()
+                try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
             }, inspectRetirement: retirement.inspect, retire: {
                 try retirement.retire {
                     try custody.validate()
+                    try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
                     guard ContinuousClock.now < started + UninstallFinalizerExecution.maximumLifetime else {
                         throw UninstallFinalizerExecution.Failure.expired
                     }
@@ -117,11 +159,9 @@ struct UninstallFinalizerHandoff {
 
     private static func validateProtectedRoot(_ plan: UninstallRemovalPlan) throws -> UninstallPreview.FileIdentity {
         let directory = URL(fileURLWithPath: MachineBootstrap.machineDirectory).deletingLastPathComponent()
-        guard plan.preview.protectedRootPath == directory.path, plan.preview.bundlePath == MachineBootstrap.bundlePath,
-              plan.preview.applicationEntryIdentity == nil else {
+        guard plan.preview.protectedRootPath == directory.path, plan.preview.bundlePath == MachineBootstrap.bundlePath else {
             throw UninstallDrainError.wrongInstallation
         }
-        try PackageBootstrap.requireApplicationEntryAbsentForUninstall()
         let parent = try ReleaseDestinationLease.acquire(path: directory.deletingLastPathComponent().path)
         defer { parent.close() }
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
@@ -132,6 +172,26 @@ struct UninstallFinalizerHandoff {
         }
         try appParent.validate()
         return try .init(parent.preparationCopyIdentity(name: directory.lastPathComponent))
+    }
+
+    private static func requireSetupRegistered() throws {
+        let label = AdministrativeSetupConfiguration.serviceName
+        let target = "system/" + label
+        let executable = MachineBootstrap.bundlePath + "/" + AdministrativeSetupConfiguration.executablePath
+        let plist = MachineBootstrap.bundlePath + "/Contents/Library/LaunchDaemons/" + AdministrativeSetupConfiguration.plistName
+        guard getppid() == 1, try DynamicCodeValidation.selfPath() == executable else {
+            throw UninstallFinalizerExecution.Failure.registrationUnverified
+        }
+        let result = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", target],
+            timeoutMilliseconds: 3_000)
+        guard result.exitCode == 0, result.errorOutput.isEmpty else {
+            throw UninstallFinalizerExecution.Failure.registrationUnverified
+        }
+        let observation = try LaunchdJobObservation.decode(result.output, target: target)
+        guard observation.kind == "LaunchDaemon", observation.path == plist, observation.program == executable,
+              observation.processID == getpid(), observation.endpoints == [label] else {
+            throw UninstallFinalizerExecution.Failure.registrationUnverified
+        }
     }
 
     private static func validateChildSignature(_ plan: UninstallRemovalPlan) throws {

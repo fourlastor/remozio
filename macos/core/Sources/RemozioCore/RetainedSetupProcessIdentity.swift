@@ -33,6 +33,14 @@ struct RetainedSetupProcessIdentity: Codable, Equatable, Sendable {
         self.init(auditedPeer: auditedPeer, bootSessionID: Self.readBootSessionID())
     }
 
+    /// Call only after a private handshake with the exact child spawned by this process.
+    static func observeSpawnedChild(_ pid: pid_t) throws -> Self {
+        let sample = PIDLookup.read(pid)
+        guard sample.result == KERN_SUCCESS, let identity = Self(auditedPeer: sample.token),
+              identity.processID == pid else { throw JournalLeaseError.identityChanged }
+        return identity
+    }
+
     init?(auditedPeer: audit_token_t, bootSessionID: UUID?) {
         guard let bootSessionID else { return nil }
         self.init(bootSessionID: bootSessionID, processID: audit_token_to_pid(auditedPeer),

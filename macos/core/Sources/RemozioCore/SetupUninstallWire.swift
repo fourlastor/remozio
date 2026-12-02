@@ -24,6 +24,7 @@ public enum SetupUninstallReplyError: UInt64, Error {
     case fullDiskAccessDenied = 8
     case fullDiskAccessIndeterminate = 9
     case fullDiskAccessProbeUnavailable = 10
+    case shortcutConflict = 11
 
     /// Decode the bounded failure payload from an authenticated Setup reply.
     public static func decode(_ bytes: Data) throws -> Self {
@@ -46,6 +47,7 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
         case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
         case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
+        case PackageBootstrapError.shortcutConflict: self = .shortcutConflict
         default: self = .unavailable
         }
     }

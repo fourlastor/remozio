@@ -378,6 +378,7 @@
 "Allow Full Disk Access for Remozio in System Settings, then try again." = "Allow Full Disk Access for Remozio in System Settings, then try again.";
 "Remozio could not check Full Disk Access. Try again." = "Remozio could not check Full Disk Access. Try again.";
 "The system file used to check Full Disk Access is missing. Uninstall cannot continue." = "The system file used to check Full Disk Access is missing. Uninstall cannot continue.";
+"The Applications shortcut changed. Uninstall needs assisted recovery." = "The Applications shortcut changed. Uninstall needs assisted recovery.";
 "Installation scope" = "Installation scope";
 "App and protected files" = "App and protected files";
 "Mac accounts with Remozio setup" = "Mac accounts with Remozio setup";

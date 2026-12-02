@@ -306,50 +306,70 @@ public enum PackageBootstrap {
     static func inspectEntry(parent: String, owner: uid_t) throws {
         _ = try inspectEntryIdentity(parent: parent, owner: owner)
     }
-    static func requireApplicationEntryAbsentForUninstall() throws {
-        // The protected-tree finalizer cannot retire a link from an administrator-writable directory.
-        guard try inspectEntryIdentity(parent: "/Applications", owner: 0, requireOwnedEntry: true) == nil else {
-            throw UninstallPreviewError.unsupportedScope
-        }
-    }
     private static func inspectEntryIdentity(parent: String, owner: uid_t,
                                              requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
         try applicationEntry(parent: parent, owner: owner, createIfMissing: false, requireOwnedEntry: requireOwnedEntry)
     }
     // The UI entry conveys no authority. Its destination can permit administrator-group writes.
-    private static func applicationEntry(parent: String, owner: uid_t, createIfMissing: Bool,
-                                         staging: ReleaseDestinationLease? = nil, requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
+    static func withApplicationDirectory<T>(parent: String, owner: uid_t,
+                                             _ body: (Int32) throws -> T) throws -> T {
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
         let fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         defer { _ = Darwin.close(fd) }
-        func validate() throws {
-            var held = stat(), named = stat(), mount = statfs()
-            guard fstat(fd, &held) == 0, lstat(parent, &named) == 0, fstatfs(fd, &mount) == 0 else { throw JournalLeaseError.system(errno) }
-            guard held.st_uid == owner, held.st_mode & S_IFMT == S_IFDIR, held.st_mode & 0o7002 == 0,
-                  held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw JournalLeaseError.unsafeMetadata }
-            try ProtectedStorageMetadata.validateMount(mount)
+        try validateApplicationDirectory(fd, parent: parent, owner: owner)
+        let value = try body(fd)
+        try validateApplicationDirectory(fd, parent: parent, owner: owner)
+        return value
+    }
+
+    static func validateApplicationDirectory(_ fd: Int32, parent: String, owner: uid_t) throws {
+        var held = stat(), named = stat(), mount = statfs()
+        guard fstat(fd, &held) == 0, lstat(parent, &named) == 0, fstatfs(fd, &mount) == 0 else {
+            throw JournalLeaseError.system(errno)
         }
+        guard held.st_uid == owner, held.st_mode & S_IFMT == S_IFDIR, held.st_mode & 0o7002 == 0,
+              held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw JournalLeaseError.unsafeMetadata }
+        try ProtectedStorageMetadata.validateMount(mount)
+    }
+
+    static func checkedApplicationLink(_ fd: Int32, name: String, owner: uid_t,
+                                       requireOwnedEntry: Bool) throws -> PreparationFileIdentity? {
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw JournalLeaseError.system(errno)
+        }
+        guard info.st_mode & S_IFMT == S_IFLNK else { throw PackageBootstrapError.shortcutConflict }
+        var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
+        let count = readlinkat(fd, name, &bytes, bytes.count)
+        guard count >= 0 else { throw JournalLeaseError.system(errno) }
+        guard Data(bytes.prefix(Int(count))) == Data(MachineBootstrap.bundlePath.utf8) else { throw PackageBootstrapError.shortcutConflict }
+        guard !requireOwnedEntry || (info.st_uid == owner && info.st_nlink == 1) else {
+            throw PackageBootstrapError.shortcutConflict
+        }
+        var named = stat()
+        guard fstatat(fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              named.st_dev == info.st_dev, named.st_ino == info.st_ino else { throw JournalLeaseError.identityChanged }
+        return .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+    }
+
+    private static func applicationEntry(parent: String, owner: uid_t, createIfMissing: Bool,
+                                         staging: ReleaseDestinationLease? = nil, requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
+        try withApplicationDirectory(parent: parent, owner: owner) { fd in
+            try applicationEntry(fd, owner: owner, createIfMissing: createIfMissing, staging: staging,
+                requireOwnedEntry: requireOwnedEntry, validate: { try validateApplicationDirectory(fd, parent: parent, owner: owner) })
+        }
+    }
+
+    private static func applicationEntry(_ fd: Int32, owner: uid_t, createIfMissing: Bool,
+                                         staging: ReleaseDestinationLease?, requireOwnedEntry: Bool,
+                                         validate: () throws -> Void) throws -> PreparationFileIdentity? {
         func matches() throws -> PreparationFileIdentity? {
-            var info = stat()
-            guard fstatat(fd, "Remozio.app", &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if !createIfMissing, errno == ENOENT { return nil }
-                throw JournalLeaseError.system(errno)
-            }
-            guard info.st_mode & S_IFMT == S_IFLNK else { throw PackageBootstrapError.shortcutConflict }
-            var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
-            let count = readlinkat(fd, "Remozio.app", &bytes, bytes.count)
-            guard count >= 0 else { throw JournalLeaseError.system(errno) }
-            guard Data(bytes.prefix(Int(count))) == Data(MachineBootstrap.bundlePath.utf8) else { throw PackageBootstrapError.shortcutConflict }
-            guard !requireOwnedEntry || (info.st_uid == owner && info.st_nlink == 1) else {
-                throw PackageBootstrapError.shortcutConflict
-            }
-            var named = stat()
-            guard fstatat(fd, "Remozio.app", &named, AT_SYMLINK_NOFOLLOW) == 0,
-                  named.st_dev == info.st_dev, named.st_ino == info.st_ino else { throw JournalLeaseError.identityChanged }
-            return .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+            let identity = try checkedApplicationLink(fd, name: "Remozio.app", owner: owner, requireOwnedEntry: requireOwnedEntry)
+            if createIfMissing, identity == nil { throw JournalLeaseError.system(ENOENT) }
+            return identity
         }
-        try validate()
         if createIfMissing {
             var existing = stat()
             if fstatat(fd, "Remozio.app", &existing, AT_SYMLINK_NOFOLLOW) == 0 {

@@ -7,7 +7,8 @@ import XCTest
 final class UninstallRemovalJournalTests: XCTestCase {
     private enum Fault: Error { case interrupted }
 
-    private func fixture() throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan) {
+    private func fixture(shortcut: UninstallPreview.FileIdentity? = nil)
+        throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan) {
         let f = try UpdateAdmissionTestFixture()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
             owner: getuid(), createIfMissing: false)
@@ -17,7 +18,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let preview = UninstallPreview(macID: Data(repeating: 1, count: 16), installationID: Data(repeating: 2, count: 16),
             inventoryRevision: Data(repeating: 3, count: 16), releaseDigest: Data(repeating: 4, count: 32),
             bundlePath: MachineBootstrap.bundlePath, bundleIdentity: .init(.init(device: 1, inode: 20)),
-            protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: nil,
+            protectedRootPath: "/synthetic/remozio", applicationEntryIdentity: shortcut,
             accounts: [.init(accountID: accountID, ownerUID: 501, ownerDirectoryID: UUID(), enrolled: true)],
             dedicatedAccounts: [.init(accountID: accountID, role: ServiceAccountRole.transport.rawValue,
                 name: ServiceAccountClaim.recordName(accountID: accountID, role: .transport), number: 49997,
@@ -241,6 +242,198 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testRearmRetainsUnexposedAttemptAndRequiresFreshEvidence() throws {
+        let (f, initial, plan, parent, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            let attempts = UninstallFinalizerAttempts(directory: parent.directory, owner: getuid())
+            try finishAccountSteps(initial, plan)
+            let old = try attempts.reserve(plan: plan, binding: binding, verify: {}, requireRegistered: {},
+                requireChildExited: { _ in XCTFail("There is no prior child") })
+            try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
+            let child = try childIdentity()
+            try old.retainChild(child, verify: {})
+            let newer = nextBinding(binding)
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: { throw Fault.interrupted },
+                requireRegistered: {}, requireChildExited: { _ in }))
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: {}, requireRegistered: {},
+                requireChildExited: { _ in throw JournalLeaseError.busy }))
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: {},
+                requireRegistered: { throw UninstallFinalizerExecution.Failure.registrationUnverified },
+                requireChildExited: { _ in XCTFail("Unverified registration cannot retire the attempt") }))
+            XCTAssertFalse(try old.isRetired(plan: plan))
+
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: {},
+                requireRegistered: { if try old.isRetired(plan: plan) { throw Fault.interrupted } },
+                requireChildExited: { XCTAssertEqual($0, child) }))
+            XCTAssertTrue(try old.isRetired(plan: plan))
+            XCTAssertThrowsError(try attempts.current(plan: plan, binding: old.binding))
+            let rearmed = try attempts.reserve(plan: plan, binding: newer, verify: {}, requireRegistered: {},
+                requireChildExited: { _ in XCTFail("The durable retirement already verified exit") })
+            XCTAssertTrue(try old.isRetired(plan: plan))
+            XCTAssertEqual(try old.journal.phase(plan, binding: binding), .unregisterIntent)
+            XCTAssertEqual(rearmed.binding, newer)
+            XCTAssertThrowsError(try attempts.current(plan: plan, binding: binding))
+            XCTAssertEqual(try attempts.current(plan: plan, binding: newer).binding, newer)
+        }
+    }
+
+    func testPossibleEndpointDeliveryAlwaysBlocksRearm() throws {
+        let (f, initial, plan, parent, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            let attempts = UninstallFinalizerAttempts(directory: parent.directory, owner: getuid())
+            try finishAccountSteps(initial, plan)
+            let old = try attempts.reserve(plan: plan, binding: binding, verify: {}, requireRegistered: {},
+                requireChildExited: { _ in XCTFail("There is no prior child") })
+            try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
+            try old.retainChild(childIdentity(), verify: {})
+            try old.journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: nextBinding(binding), verify: {},
+                requireRegistered: { XCTFail("A published endpoint cannot be retired") }, requireChildExited: { _ in })) {
+                XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)
+            }
+            XCTAssertFalse(try old.isRetired(plan: plan))
+            XCTAssertEqual(try old.journal.phase(plan, binding: binding), .mayHaveBeenDelivered)
+        }
+    }
+
+    func testLegacyUnregisterIntentCannotBeRearmed() throws {
+        let (f, initial, plan, parent, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            try finishAccountSteps(initial, plan)
+            try parent.prepare(plan, binding: binding, source: initial, verify: {})
+            let attempts = UninstallFinalizerAttempts(directory: parent.directory, owner: getuid())
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: nextBinding(binding), verify: {},
+                requireRegistered: {}, requireChildExited: { _ in })) {
+                XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)
+            }
+            XCTAssertEqual(try parent.phase(plan, binding: binding), .unregisterIntent)
+        }
+    }
+
+    func testReservationCanResumeBeforeAnyChildCanStart() throws {
+        let (f, _, plan, parent, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            let attempts = UninstallFinalizerAttempts(directory: parent.directory, owner: getuid())
+            for proposed in [binding, nextBinding(binding)] {
+                let active = try attempts.reserve(plan: plan, binding: proposed, verify: {}, requireRegistered: {},
+                    requireChildExited: { _ in XCTFail("A reservation has no child") })
+                XCTAssertEqual(active.binding, binding)
+                XCTAssertNil(try active.journal.phase(plan, binding: binding))
+            }
+        }
+    }
+
+    func testIntentWithoutChildEvidenceCannotBeRearmed() throws {
+        let (f, initial, plan, parent, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            let attempts = UninstallFinalizerAttempts(directory: parent.directory, owner: getuid())
+            try finishAccountSteps(initial, plan)
+            let attempt = try attempts.reserve(plan: plan, binding: binding, verify: {}, requireRegistered: {},
+                requireChildExited: { _ in XCTFail("There is no prior child") })
+            try attempt.journal.prepare(plan, binding: binding, source: initial, verify: {})
+            XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: nextBinding(binding), verify: {},
+                requireRegistered: {}, requireChildExited: { _ in XCTFail("Missing child evidence cannot identify a process") })) {
+                XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)
+            }
+        }
+    }
+
+    func testRetiresTheExactShortcutAndResumesAfterRename() throws {
+        try withShortcut { retirement, plan, original, saved in
+            XCTAssertThrowsError(try retirement.reconcile(plan, verify: {}, didStage: {
+                if $0 == .renamed { throw Fault.interrupted }
+            }))
+            XCTAssertThrowsError(try retirement.verifyRetired(plan, verifying: {}))
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: saved.path), MachineBootstrap.bundlePath)
+            XCTAssertThrowsError(try FileManager.default.destinationOfSymbolicLink(atPath: original.path))
+            try retirement.reconcile(plan, verify: {})
+            try retirement.reconcile(plan, verify: {})
+            try retirement.verifyRetired(plan, verifying: {})
+        }
+    }
+
+    func testShortcutRollbackRestoresForeignObjectWithoutAcceptingIt() throws {
+        try withShortcut { retirement, plan, original, saved in
+            let pinned = original.appendingPathExtension("sealed")
+            let replacement = Data("foreign".utf8)
+            XCTAssertThrowsError(try retirement.reconcile(plan, verify: {}, didStage: {
+                if $0 == .aboutToRename {
+                    try FileManager.default.moveItem(at: original, to: pinned)
+                    try replacement.write(to: original)
+                }
+            })) { XCTAssertEqual($0 as? PackageBootstrapError, .shortcutConflict) }
+            XCTAssertEqual(try Data(contentsOf: original), replacement)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: pinned.path), MachineBootstrap.bundlePath)
+            XCTAssertThrowsError(try retirement.verifyRetired(plan, verifying: {}))
+        }
+    }
+
+    func testOccupiedShortcutRollbackPreservesBothForeignObjectsAcrossRetry() throws {
+        try withShortcut { retirement, plan, original, saved in
+            let pinned = original.appendingPathExtension("sealed")
+            let moved = Data("moved".utf8), occupied = Data("occupied".utf8)
+            XCTAssertThrowsError(try retirement.reconcile(plan, verify: {}, didStage: {
+                switch $0 {
+                case .aboutToRename:
+                    try FileManager.default.moveItem(at: original, to: pinned)
+                    try moved.write(to: original)
+                case .renamed:
+                    try occupied.write(to: original)
+                }
+            })) { XCTAssertEqual($0 as? PackageBootstrapError, .shortcutConflict) }
+            XCTAssertThrowsError(try retirement.reconcile(plan, verify: {}))
+            XCTAssertEqual(try Data(contentsOf: original), occupied)
+            XCTAssertEqual(try Data(contentsOf: saved), moved)
+            XCTAssertThrowsError(try retirement.verifyRetired(plan, verifying: {}))
+        }
+    }
+
+    func testOriginallyAbsentShortcutStaysAbsentForTheFinalizer() throws {
+        try withShortcut(present: false) { retirement, plan, original, saved in
+            try retirement.reconcile(plan, verify: {})
+            try retirement.verifyRetired(plan, verifying: {})
+            XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+            try Data("replacement".utf8).write(to: original)
+            XCTAssertThrowsError(try retirement.verifyRetired(plan, verifying: {}))
+            XCTAssertEqual(try Data(contentsOf: original), Data("replacement".utf8))
+        }
+    }
+
+    private func nextBinding(_ old: UninstallFinalizerBinding) -> UninstallFinalizerBinding {
+        .init(attempt: UUID(), planDigest: old.planDigest, protectedRoot: old.protectedRoot, daemonPID: old.daemonPID)
+    }
+
+    private func childIdentity() throws -> RetainedSetupProcessIdentity {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "bootSessionID": UUID().uuidString, "processID": 500, "processVersion": 3
+        ])
+        return try JSONDecoder().decode(RetainedSetupProcessIdentity.self, from: data)
+    }
+
+    private func withShortcut(present: Bool = true,
+                              _ use: (UninstallShortcutRetirement, UninstallRemovalPlan, URL, URL) throws -> Void) throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let original = parent.appendingPathComponent("Remozio.app")
+        var shortcut: UninstallPreview.FileIdentity?
+        if present {
+            guard symlink(MachineBootstrap.bundlePath, original.path) == 0 else { throw JournalLeaseError.system(errno) }
+            var value = stat()
+            guard lstat(original.path, &value) == 0 else { throw JournalLeaseError.system(errno) }
+            shortcut = .init(.init(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino))
+        }
+        let (nativeFixture, _, plan) = try fixture(shortcut: shortcut)
+        try withExtendedLifetime(nativeFixture) {
+            let custody = try ProtectedSetupDirectory(anchor: nativeFixture.activity.root.path, relativePath: "Finalizer",
+                owner: getuid())
+            let retirement = UninstallShortcutRetirement(parent: parent.path, quarantine: custody, owner: getuid())
+            let saved = URL(fileURLWithPath: custody.path).appendingPathComponent(UninstallShortcutRetirement.quarantineName)
+            try use(retirement, plan, original, saved)
+        }
+    }
+
     func testFinalizerRefusesLiveJobsAndRetiresOnlyAfterVerifiedUnregister() throws {
         let (f, initial, plan, journal, binding) = try finalizer()
         try withExtendedLifetime(f) {
@@ -269,16 +462,20 @@ final class UninstallRemovalJournalTests: XCTestCase {
             XCTAssertThrowsError(try execution.complete(.init(attempt: binding.attempt, registration: .unverified)))
             let result = UninstallFinalizerExecution.UnregisterResult(attempt: binding.attempt, registration: .notRegistered)
             XCTAssertThrowsError(try execution.complete(result)) {
+                XCTAssertEqual($0 as? UninstallFinalizerExecution.Failure, .wrongAttempt)
+            }
+            try journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            XCTAssertThrowsError(try execution.complete(result)) {
                 XCTAssertEqual($0 as? JournalLeaseError, .busy)
             }
             XCTAssertFalse(retired)
-            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .mayHaveBeenDelivered)
             observed = systemSnapshot(count: 1, rows: "")
             XCTAssertThrowsError(try execution.complete(result)) {
                 XCTAssertEqual($0 as? RuntimeActivationError, .unavailable)
             }
             XCTAssertFalse(retired)
-            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .mayHaveBeenDelivered)
             observed = systemSnapshot(count: 0, rows: "")
             try execution.complete(result)
             XCTAssertTrue(retired)
@@ -292,6 +489,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         try withExtendedLifetime(f) {
             try finishAccountSteps(initial, plan)
             try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            try journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
             let start = ContinuousClock.now
             var now = start
             let execution = UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,

@@ -187,7 +187,8 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     }
 
     private func routeUninstall<Value>(_ action: (any SetupUninstallLane) throws -> Value, selectLane: Bool,
-                                       failure: (SetupUninstallReplyError) -> Value, reply: (Value) -> Void) {
+                                       failure: (SetupUninstallReplyError) -> Value, discard: (Value) -> Void = { _ in },
+                                       reply: (Value) -> Void) {
         guard let peer = try? verify() else {
             defer { close() }
             reply(failure(.wrongPeer))
@@ -208,10 +209,12 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         catch { result = failure(SetupUninstallReplyError(error)) }
         guard (try? verify()) == peer else {
             defer { close() }
+            discard(result)
             reply(failure(.wrongPeer))
             return
         }
         guard lock.withLock({ current == .uninstallOnly }) else {
+            discard(result)
             reply(failure(.unavailable))
             return
         }
@@ -241,7 +244,8 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
             let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
             return (try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending), armed)
-        }, selectLane: false, failure: { (SetupUninstallWire.failure($0), nil) }, reply: { result in
+        }, selectLane: false, failure: { (SetupUninstallWire.failure($0), nil) },
+            discard: { $0.1?.discard() }, reply: { result in
             do {
                 // Only duplicate after the caller and lane have been checked again by routeUninstall.
                 let outgoing = try result.1?.takeReplyEndpoint()

@@ -89,6 +89,7 @@ struct UninstallSheet: View {
         case .fullDiskAccessDenied: "Allow Full Disk Access for Remozio in System Settings, then try again."
         case .fullDiskAccessIndeterminate: "Remozio could not check Full Disk Access. Try again."
         case .fullDiskAccessProbeUnavailable: "The system file used to check Full Disk Access is missing. Uninstall cannot continue."
+        case .shortcutConflict: "The Applications shortcut changed. Uninstall needs assisted recovery."
         }
     }
 }

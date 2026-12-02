@@ -85,7 +85,6 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             guard let removalPolicy else { throw AdministrativeSetupError.unavailable }
             _ = try checkedCoordinator()
             guard quiescenceHeld, let session else { throw UpdateAdmissionBarrierError.busy }
-            try PackageBootstrap.requireApplicationEntryAbsentForUninstall()
             return try session.prepareFinalizer(previewDigest: previewDigest, invocation: invocation,
                 authorization: authorization, policy: removalPolicy)
         }
