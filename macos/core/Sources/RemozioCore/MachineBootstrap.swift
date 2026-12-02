@@ -7,23 +7,64 @@ public enum MachineBootstrapError: Error, Equatable {
     case inconsistentState, existingStorage, wrongExecutable, randomFailure
 }
 
+// Format the error type without reading the error's description, user info or payload.
+enum BootstrapFailureDetails {
+    static func message(for error: any Error) -> String {
+        let type = String(describing: Swift.type(of: error))
+        let safeType = !type.isEmpty && type.utf8.count <= 80 && type.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+        }
+        let label = " error_type=\(safeType ? type : "unknown")"
+        if case .system(let code)? = error as? JournalLeaseError { return label + " errno=\(code)" }
+        if case .security(let code)? = error as? DynamicCodeValidation.Failure { return label + " os_status=\(code)" }
+        if case .storage(let code)? = error as? PreparationStoreError { return label + " sqlite_code=\(code)" }
+        return label
+    }
+}
+
 /// One explicit installer operation. It creates no account, key, grant or service registration.
 public enum MachineBootstrap {
     public static let bundlePath = "/Library/Application Support/Remozio/Applications/Remozio.app"
     public static let machineDirectory = "/Library/Application Support/Remozio/Machine"
 
+    public enum FailureStage: String {
+        case callerIdentity = "caller_identity"
+        case destinationLease = "destination_lease"
+        case installedTree = "installed_tree"
+        case signedRelease = "signed_release"
+        case runningExecutable = "running_executable"
+        case destinationRecheck = "destination_recheck"
+        case sharedDirectory = "shared_directory"
+        case retainedState = "retained_state"
+        case retainIntent = "retain_intent"
+        case prepareStoreFiles = "prepare_store_files"
+        case openStore = "open_store"
+        case retainInventory = "retain_inventory"
+        case publishCompletion = "publish_completion"
+        case publishConfiguration = "publish_configuration"
+    }
+
+    public static func failureMessage(stage: FailureStage, error: any Error) -> String {
+        "machine_bootstrap_failed stage=\(stage.rawValue)" + BootstrapFailureDetails.message(for: error)
+    }
+
     /// The package supplies its configured publisher identity. Never infer that identity from a candidate manifest.
-    public static func run(teamID: String) throws -> AdministrativeSetupPublicationResult {
+    public static func run(teamID: String, willStage: (FailureStage) -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+        willStage(.callerIdentity)
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let bundle = URL(fileURLWithPath: bundlePath)
+        willStage(.destinationLease)
         let placement = try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
         defer { placement.close() }
-        func inspect() throws -> SignedReleaseEvidence {
+        func inspect(willCheck: (FailureStage) -> Void = { _ in }) throws -> SignedReleaseEvidence {
+            willCheck(.installedTree)
             _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+            willCheck(.signedRelease)
             let release = try SignedReleaseInspection.inspect(bundle, teamID: teamID, appIdentifier: "dev.sebastiano.remozio.macos")
             guard let host = release.manifest.components.first(where: { $0.role == .setupController }),
                   host.identifier == "dev.sebastiano.remozio.macos.setup-controller", host.relativePath == AdministrativeSetupConfiguration.executablePath,
                   let hash = release.codeDirectoryHashes[.setupController] else { throw MachineBootstrapError.wrongExecutable }
+            willCheck(.runningExecutable)
             let requirement = try XPCPeerPolicy(teamID: teamID, componentIdentifier: host.identifier,
                 approvedCodeDirectoryHashes: [hash], expectedUserID: 0).requirement
                 + " and info[\"RemozioSecurityGeneration\"] = \"\(host.generation)\""
@@ -31,10 +72,12 @@ public enum MachineBootstrap {
             guard try DynamicCodeValidation.selfPath() == bundlePath + "/" + host.relativePath else {
                 throw MachineBootstrapError.wrongExecutable
             }
+            willCheck(.destinationRecheck)
             try placement.validate()
             return release
         }
-        _ = try inspect()
+        _ = try inspect(willCheck: willStage)
+        willStage(.sharedDirectory)
         let parent = URL(fileURLWithPath: AdministrativeSetupConfiguration.startupPath).deletingLastPathComponent().path
         let directory = try ProtectedSetupDirectory.createOrOpen(path: parent, visibility: .sharedMetadata)
         defer { directory.close() }
@@ -60,7 +103,7 @@ public enum MachineBootstrap {
             guard seed.inventory.bundlePath == bundlePath, seed.configuration.machineDirectory == machineDirectory,
                   seed.configuration.codePolicy == (try policy(release, teamID: teamID)) else { throw MachineBootstrapError.inconsistentState }
             try seed.configuration.validate(inventory: seed.inventory, release: release)
-        })
+        }, willStage: willStage)
     }
 
     private static func policy(_ release: SignedReleaseEvidence, teamID: String) throws -> AuthorityCodePolicy {
@@ -108,8 +151,11 @@ public enum MachineBootstrap {
     static func run(directory: ProtectedSetupDirectory, owner: uid_t, fresh: () throws -> Seed,
                     requireFreshStorage: () throws -> Void, prepareStore: () throws -> Void,
                     openStore: (Bool, Data) throws -> PreparationIntentStore, verify: (Seed) throws -> Void,
+                    willStage: (FailureStage) -> Void = { _ in },
                     didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+        willStage(.callerIdentity)
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
+        willStage(.retainedState)
         let completion = try read(.bootstrapCompletion, directory: directory, owner: owner)
         let startup = try read(.startup, directory: directory, owner: owner)
         let seed: Seed
@@ -122,6 +168,7 @@ public enum MachineBootstrap {
         guard completion == nil || completion == seed.bytes,
               startup == nil || startup == seed.configuration.canonicalBytes,
               completion != nil || startup == nil else { throw MachineBootstrapError.inconsistentState }
+        willStage(.retainIntent)
         _ = try AdministrativeSetupPublication.publish(seed.bytes, file: .bootstrapIntent, directory: directory,
             owner: owner, verify: { try verify(seed) })
         var completed = completion != nil
@@ -138,7 +185,11 @@ public enum MachineBootstrap {
             try verify(seed)
         }
         try verifyIntent(); try didStage(.intentRetained); try verifyIntent()
-        if !completed { try prepareStore(); try didStage(.filesPrepared); try verifyIntent() }
+        if !completed {
+            willStage(.prepareStoreFiles)
+            try prepareStore(); try didStage(.filesPrepared); try verifyIntent()
+        }
+        willStage(.openStore)
         let machine: PreparationIntentStore
         do { machine = try openStore(false, seed.configuration.macID) }
         catch PreparationStoreError.incompatibleStore {
@@ -148,6 +199,7 @@ public enum MachineBootstrap {
         }
         defer { try? machine.close() }
         try didStage(.storeOpened); try verifyIntent()
+        willStage(.retainInventory)
         if !completed {
             guard try machine.records().isEmpty else { throw MachineBootstrapError.inconsistentState }
             try machine.upgradeInventoryStorage()
@@ -170,10 +222,12 @@ public enum MachineBootstrap {
             guard try machine.inventory() == inventory else { throw MachineBootstrapError.inconsistentState }
         }
         try verifyCurrent(); try didStage(.inventoryRetained)
+        willStage(.publishCompletion)
         _ = try AdministrativeSetupPublication.publish(seed.bytes, file: .bootstrapCompletion, directory: directory,
             owner: owner, verify: verifyCurrent)
         completed = true
         try didStage(.completionPublished)
+        willStage(.publishConfiguration)
         let result = try AdministrativeSetupPublication.publish(seed.configuration, directory: directory,
             owner: owner, verify: verifyCurrent)
         try didStage(.configurationPublished)
