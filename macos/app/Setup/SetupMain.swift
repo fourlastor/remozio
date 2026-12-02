@@ -12,10 +12,15 @@ struct SetupMain {
               ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
             fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry|--preview-uninstall PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
         }
-        let packageOperation = PackageBootstrap.Operation(rawValue: CommandLine.arguments[1])
+        let operation = CommandLine.arguments[1]
+        let packageOperation = PackageBootstrap.Operation(rawValue: operation)
         // Exit 77 refuses a caller outside the Root account.
         guard getuid() == 0, geteuid() == 0 else {
-            if let packageOperation { reportPackageFailure(packageOperation, stage: .callerIdentity) }
+            if let packageOperation {
+                logPackageMessage(packageOperation.failureMessage(stage: .callerIdentity, error: JournalLeaseError.rootRequired))
+            } else if operation == "--bootstrap-installation" {
+                logPackageMessage(MachineBootstrap.failureMessage(stage: .callerIdentity, error: JournalLeaseError.rootRequired))
+            }
             fail("Setup startup requires the Root account.", code: EX_NOPERM)
         }
         // Exit 78 reports configuration or startup failure.
@@ -23,12 +28,15 @@ struct SetupMain {
             let profile: PackageBootstrapProfile
             do { profile = try PackageBootstrapProfile(argument: CommandLine.arguments[2]) }
             catch {
-                reportPackageFailure(packageOperation, stage: .profileArgument)
+                logPackageMessage(packageOperation.failureMessage(stage: .profileArgument, error: error))
                 failPackage()
             }
-            func report(_ stage: PackageBootstrap.FailureStage) { reportPackageFailure(packageOperation, stage: stage) }
+            var failureStage: PackageBootstrap.FailureStage = .unclassified
+            var treeFailure: InstalledTreeFailure?
+            func report(_ stage: PackageBootstrap.FailureStage) { failureStage = stage }
             func reportTree(_ stage: PackageBootstrap.FailureStage, _ detail: InstalledTreeFailure) {
-                reportPackageFailure(packageOperation, stage: stage, treeFailure: detail)
+                failureStage = stage
+                treeFailure = detail
             }
             func reportTreeRetry(_ stage: PackageBootstrap.FailureStage, _ detail: InstalledTreeFailure, _ attempt: Int) {
                 logPackageMessage(PackageBootstrap.installedTreeRetryMessage(stage: stage, failure: detail, attempt: attempt))
@@ -44,14 +52,19 @@ struct SetupMain {
                         onTreeRetry: reportTreeRetry, onFailure: report)
                 case .previewUninstall:
                     let snapshot = try PackageBootstrap.previewUninstall(profile, onTreeFailure: reportTree, onFailure: report)
+                    failureStage = .resultEncoding
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
                     FileHandle.standardOutput.write(try encoder.encode(snapshot) + Data([10]))
                 }
                 return
-            } catch UninstallPreviewError.unstable {
-                fail("The uninstall preview became unstable.", code: EX_TEMPFAIL)
-            } catch { failPackage() }
+            } catch {
+                logPackageMessage(packageOperation.failureMessage(stage: failureStage, treeFailure: treeFailure, error: error))
+                if (error as? UninstallPreviewError) == .unstable {
+                    fail("The uninstall preview became unstable.", code: EX_TEMPFAIL)
+                }
+                failPackage()
+            }
         }
         if CommandLine.arguments[1] == "--disable-pairing-v2" {
             do {
@@ -68,12 +81,16 @@ struct SetupMain {
                 fail("Pairing disable did not complete. Verify the installed account before retrying.", code: EX_CONFIG)
             }
         }
-        if CommandLine.arguments[1] == "--bootstrap-installation" {
+        if operation == "--bootstrap-installation" {
+            var failureStage: MachineBootstrap.FailureStage = .callerIdentity
             do {
-                _ = try MachineBootstrap.run(teamID: CommandLine.arguments[2])
+                _ = try MachineBootstrap.run(teamID: CommandLine.arguments[2], willStage: { failureStage = $0 })
                 FileHandle.standardError.write(Data("Machine bootstrap prepared. Account enrollment and service registration remain separate.\n".utf8))
                 return
-            } catch { fail("Machine bootstrap refused or failed. Retained installation state was not reset.", code: EX_CONFIG) }
+            } catch {
+                logPackageMessage(MachineBootstrap.failureMessage(stage: failureStage, error: error))
+                fail("Machine bootstrap refused or failed. Retained installation state was not reset.", code: EX_CONFIG)
+            }
         }
         let path = CommandLine.arguments[2]
         let termination: DaemonTermination
@@ -103,11 +120,6 @@ struct SetupMain {
         }
     }
     private static let packageLog = Logger(subsystem: "dev.sebastiano.remozio.macos.setup-controller", category: "package-bootstrap")
-
-    private static func reportPackageFailure(_ operation: PackageBootstrap.Operation, stage: PackageBootstrap.FailureStage,
-        treeFailure: InstalledTreeFailure? = nil) {
-        logPackageMessage(operation.failureMessage(stage: stage, treeFailure: treeFailure))
-    }
 
     private static func logPackageMessage(_ message: String) {
         packageLog.error("\(message, privacy: .public)")

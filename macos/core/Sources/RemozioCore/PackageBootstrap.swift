@@ -48,7 +48,7 @@ public enum PackageBootstrap {
         case ensureEntry = "--ensure-app-entry"
         case previewUninstall = "--preview-uninstall"
 
-        public func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil) -> String {
+        public func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil, error: (any Error)? = nil) -> String {
             let label: String
             switch self {
             case .prepare: label = "package_prepare_failed"
@@ -56,7 +56,7 @@ public enum PackageBootstrap {
             case .ensureEntry: label = "package_ensure_entry_failed"
             case .previewUninstall: label = "uninstall_preview_failed"
             }
-            let message = "\(label) stage=\(stage.rawValue)"
+            let message = "\(label) stage=\(stage.rawValue)" + (error.map(BootstrapFailureDetails.message(for:)) ?? "")
             guard let treeFailure, stage == .installedTree || stage == .installedTreeRecheck else { return message }
             return message + " reason=\(treeFailure.point.rawValue).\(treeFailure.field.rawValue) object=\(treeFailure.object.rawValue)"
         }
@@ -67,6 +67,7 @@ public enum PackageBootstrap {
     }
 
     public enum FailureStage: String {
+        case unclassified
         case profileArgument = "profile_argument"
         case callerIdentity = "caller_identity"
         case applicationEntry = "application_entry"
@@ -80,6 +81,7 @@ public enum PackageBootstrap {
         case profilePins = "profile_pins"
         case installedState = "installed_state"
         case uninstallPreview = "uninstall_preview"
+        case resultEncoding = "result_encoding"
         case sharedDirectoryRecheck = "shared_directory_recheck"
         case destinationLeaseRecheck = "destination_lease_recheck"
         case installedTreeRecheck = "installed_tree_recheck"
