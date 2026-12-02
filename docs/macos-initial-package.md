@@ -100,6 +100,14 @@ AppleDouble records can contain only empty Finder data and Apple's non-authorita
 Resource forks, custom attributes and other metadata formats are refused.
 The output report records the package hash, public pins and untested boundaries.
 
+## Uninstall recovery package
+
+The ordinary installer stops before creating new installation files when it finds retained uninstall custody. Its error message directs the operator to **Remozio Uninstall Recovery.pkg**.
+
+Use the package builder's `--uninstall-recovery` option with an explicit Developer ID Installer identity to build the separate recovery candidate. The package carries the verified Setup helper and has no application payload. Notarize the package before distribution.
+
+The recovery package accepts a verified completed retirement at the retained publisher and code generation floor. It removes only the exact quarantined objects in the sealed plan. A live or ambiguous attempt, a replacement, or unknown custody requires attended review. After recovery completes, start the ordinary installer separately.
+
 ## Interactive gates
 
 The current controls prove ordinary-user refusal, retained-state handling and archive preparation.

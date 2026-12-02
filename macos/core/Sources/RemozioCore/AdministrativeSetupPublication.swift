@@ -54,6 +54,7 @@ public enum AdministrativeSetupPublication {
         case uninstallFinalizer(UninstallFinalizerJournal.Phase)
         case uninstallAttempt(UninstallFinalizerAttempts.Record)
         case uninstallShortcut(UninstallShortcutRetirement.Record)
+        case uninstallRecovery(UninstallRecoveryJournal.Record)
         case auditUpgradeStartupFence
         case auditUpgradeMaterial(intentID: Data)
         case auditUpgradeGraph(intentID: Data, contentDigest: Data)
@@ -89,6 +90,7 @@ public enum AdministrativeSetupPublication {
             case .uninstallFinalizer(let phase): phase.fileName
             case .uninstallAttempt(let record): record.rawValue + ".cbor"
             case .uninstallShortcut(let record): record.rawValue + ".cbor"
+            case .uninstallRecovery(let record): record.name
             case .uninstallRemovalStep(let index, let completed):
                 UninstallRemovalJournal.stepName(index: index, completed: completed)
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
@@ -162,6 +164,7 @@ public enum AdministrativeSetupPublication {
                     throw AdministrativeSetupPublicationError.invalidArtifact
                 }
                 return
+            case .uninstallRecovery(let record): try record.validate(); return
             case .phoneRepairNotice(let phone, let epoch):
                 guard phone.count == 16, epoch.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }
                 return

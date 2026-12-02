@@ -14,8 +14,8 @@ struct SetupMain {
         }
         // Exit 64 reports invalid command usage.
         guard CommandLine.arguments.count == 3,
-              ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
-            fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry|--preview-uninstall PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
+              ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--recover-uninstall-package", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {
+            fail("Usage: RemozioSetup --configuration /absolute/protected/setup.cbor | --bootstrap-installation PUBLISHER_TEAM_ID | --prepare-package|--inspect-package|--ensure-app-entry|--preview-uninstall|--recover-uninstall-package PINNED_PROFILE | --disable-pairing-v2 ACCOUNT_ID", code: EX_USAGE)
         }
         let operation = CommandLine.arguments[1]
         let packageOperation = PackageBootstrap.Operation(rawValue: operation)
@@ -55,6 +55,9 @@ struct SetupMain {
                 case .ensureEntry:
                     try PackageBootstrap.ensureApplicationEntry(profile, onTreeFailure: reportTree,
                         onTreeRetry: reportTreeRetry, onFailure: report)
+                case .recoverUninstall:
+                    let recovered = try PackageBootstrap.recoverUninstall(profile, onFailure: report)
+                    print(recovered ? "Remozio uninstall recovery completed." : "No pending Remozio uninstall recovery was found.")
                 case .previewUninstall:
                     let snapshot = try PackageBootstrap.previewUninstall(profile, onTreeFailure: reportTree, onFailure: report)
                     failureStage = .resultEncoding
@@ -65,6 +68,12 @@ struct SetupMain {
                 return
             } catch {
                 logPackageMessage(packageOperation.failureMessage(stage: failureStage, treeFailure: treeFailure, error: error))
+                if packageOperation == .recoverUninstall {
+                    fail("Uninstall recovery could not complete. Retained custody needs attended review.", code: EX_CONFIG)
+                }
+                if (error as? PackageBootstrapError) == .uninstallRecoveryRequired {
+                    fail("Remozio uninstall recovery is pending. Run Remozio Uninstall Recovery.pkg before installing.", code: EX_CONFIG)
+                }
                 if (error as? UninstallPreviewError) == .unstable {
                     fail("The uninstall preview became unstable.", code: EX_TEMPFAIL)
                 }

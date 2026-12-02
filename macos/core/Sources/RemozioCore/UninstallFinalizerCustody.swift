@@ -3,7 +3,8 @@ import Foundation
 
 /// Holds exclusive custody outside the retired tree. The child retains the same open-file description across spawn.
 final class UninstallFinalizerCustody {
-    private static let retainedRoot = "/Library/Application Support/RemozioUninstall"
+    static let retainedName = "RemozioUninstall"
+    private static let retainedRoot = "/Library/Application Support/" + retainedName
     private static let lockContents = Data([1])
     let directory: ProtectedSetupDirectory
     private let lock: FileHandle
@@ -15,22 +16,29 @@ final class UninstallFinalizerCustody {
 
     static func acquire(installation: Data, binding: UninstallFinalizerBinding,
                         verifying verify: () throws -> Void) throws -> UninstallFinalizerCustody {
-        try verify()
-        let root = try ProtectedSetupDirectory.createOrOpen(path: retainedRoot)
-        defer { root.close() }
-        let directory = try openDirectory(installation: installation, create: true)
-        try requireExternal(directory, binding: binding)
-        try verify()
-        _ = try AdministrativeSetupPublication.publish(lockContents, file: .uninstallFenceLock,
-            directory: directory, owner: 0, verify: verify)
+        try UninstallPackageRecovery.withOuterFence { parent in
+            try UninstallPackageRecovery.requireNoClosing(parent: parent, owner: 0)
+            try verify()
+            let root = try ProtectedSetupDirectory.createOrOpen(path: retainedRoot)
+            defer { root.close() }
+            let directory = try openDirectory(installation: installation, create: true)
+            try requireExternal(directory, binding: binding)
+            try verify()
+            _ = try AdministrativeSetupPublication.publish(lockContents, file: .uninstallFenceLock,
+                directory: directory, owner: 0, verify: verify)
+            let custody = try openForRecovery(directory: directory, binding: binding)
+            try verify()
+            return custody
+        }
+    }
+
+    static func openForRecovery(directory: ProtectedSetupDirectory, binding: UninstallFinalizerBinding) throws -> UninstallFinalizerCustody {
         let descriptor = try directory.withDirectory { parent in
             let fd = openat(parent, UninstallDrainJournal.fenceLockName, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
             guard fd >= 0 else { throw JournalLeaseError.system(errno) }
             return fd
         }
-        let custody = try UninstallFinalizerCustody(directory: directory, descriptor: descriptor, binding: binding)
-        try verify()
-        return custody
+        return try UninstallFinalizerCustody(directory: directory, descriptor: descriptor, binding: binding)
     }
 
     static func inherit(installation: Data, binding: UninstallFinalizerBinding) throws -> UninstallFinalizerCustody {

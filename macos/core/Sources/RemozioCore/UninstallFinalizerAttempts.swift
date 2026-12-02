@@ -90,13 +90,30 @@ struct UninstallFinalizerAttempts {
         return attempt
     }
 
+    func recoveryHistory(plan: UninstallRemovalPlan) throws -> [Attempt] {
+        try checkLegacy()
+        guard let first = try Self.read(.first, in: directory, owner: owner) else {
+            throw UninstallDrainError.invalidRecord
+        }
+        let binding = try UninstallFinalizerBinding.decode(first)
+        let attempts = try history(plan: plan, protectedRoot: binding.protectedRoot)
+        guard let terminal = attempts.last, try !terminal.isRetired(plan: plan),
+              try terminal.journal.phase(plan, binding: terminal.binding) == .complete,
+              try terminal.childIdentity() != nil else { throw UninstallDrainError.invalidRecord }
+        return attempts
+    }
+
     private func latest(plan: UninstallRemovalPlan, protectedRoot: UninstallPreview.FileIdentity) throws -> Attempt? {
+        try history(plan: plan, protectedRoot: protectedRoot).last
+    }
+
+    private func history(plan: UninstallRemovalPlan, protectedRoot: UninstallPreview.FileIdentity) throws -> [Attempt] {
         guard try UninstallRemovalJournal(directory: directory, owner: owner).plan() == plan else {
             throw UninstallDrainError.invalidRecord
         }
         let digest = try plan.digest
         var link = try Self.read(.first, in: directory, owner: owner)
-        var current: Attempt?
+        var attempts: [Attempt] = []
         var visited = Set<UUID>()
         while let bytes = link {
             let binding = try UninstallFinalizerBinding.decode(bytes)
@@ -105,9 +122,9 @@ struct UninstallFinalizerAttempts {
             let attempt = try open(binding, create: false)
             link = try attempt.record(.successor)
             if link != nil, try !attempt.isRetired(plan: plan) { throw UninstallDrainError.invalidRecord }
-            current = attempt
+            attempts.append(attempt)
         }
-        return current
+        return attempts
     }
 
     private func checkLegacy() throws {
