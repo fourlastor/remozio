@@ -10,6 +10,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private let requireFenceAbsent: () throws -> Void
     private let verifyHost: @Sendable () throws -> Void
     private let admissionReopened: @Sendable () -> Void
+    private let removalPolicy: AuthorityCodePolicy?
     private var coordinator: UninstallDrainCoordinator?
     private var session: UninstallDrainCoordinator.Session?
     private var worker: Task<Void, Never>?
@@ -23,15 +24,15 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             requireFenceAbsent: {
                 let placement = try ReleaseDestinationLease.acquire(path: configuration.machineDirectory)
                 try placement.withDirectory { try UninstallDrainJournal.requireAbsent(parent: $0) }
-            }, verifyHost: verifyHost, admissionReopened: admissionReopened)
+            }, verifyHost: verifyHost, admissionReopened: admissionReopened, removalPolicy: configuration.codePolicy)
     }
 
     private init(openCoordinator: @escaping () throws -> UninstallDrainCoordinator,
                  requireFenceAbsent: @escaping () throws -> Void,
                  verifyHost: @escaping @Sendable () throws -> Void,
-                 admissionReopened: @escaping @Sendable () -> Void) {
+                 admissionReopened: @escaping @Sendable () -> Void, removalPolicy: AuthorityCodePolicy? = nil) {
         self.openCoordinator = openCoordinator; self.requireFenceAbsent = requireFenceAbsent
-        self.verifyHost = verifyHost; self.admissionReopened = admissionReopened
+        self.verifyHost = verifyHost; self.admissionReopened = admissionReopened; self.removalPolicy = removalPolicy
     }
 
     // Ordinary-owner fixtures drive the same service critical section and worker tick.
@@ -75,6 +76,18 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             session = try checkedCoordinator().begin(request, offer: offer, authorization: authorization, invocation: invocation)
             scheduleDrainLocked()
             return .admissionClosed
+        }
+    }
+
+    func prepareFinalizer(_ previewDigest: Data, authorization: Data,
+                          invocation: XPCInvocationGuard) throws -> UninstallFinalizerHandoff.Armed? {
+        try lock.withLock {
+            guard let removalPolicy else { throw AdministrativeSetupError.unavailable }
+            _ = try checkedCoordinator()
+            guard quiescenceHeld, let session else { throw UpdateAdmissionBarrierError.busy }
+            try PackageBootstrap.requireApplicationEntryAbsentForUninstall()
+            return try session.prepareFinalizer(previewDigest: previewDigest, invocation: invocation,
+                authorization: authorization, policy: removalPolicy)
         }
     }
 
@@ -213,6 +226,7 @@ protocol SetupUninstallLane: AnyObject {
     func makeOffer() throws -> Data
     func begin(_ request: Data, authorization: Data) throws -> Data
     func status() throws -> Data
+    func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed?
     func cancel(authorization: Data?) throws -> Data
     func close()
 }
@@ -249,6 +263,16 @@ final class SetupUninstallConnection: SetupUninstallLane {
             }
             return try SetupUninstallWire.status(owner.begin(SetupUninstallWire.begin(request), offer: offer,
                 authorization: authorization, invocation: invocation))
+        }
+    }
+
+    func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed? {
+        try lock.withLock {
+            guard !closed else { throw JournalLeaseError.closed }
+            guard previewDigest.count == 32, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            return try owner.prepareFinalizer(previewDigest, authorization: authorization, invocation: invocation)
         }
     }
 

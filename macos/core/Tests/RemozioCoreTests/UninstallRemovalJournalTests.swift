@@ -205,4 +205,184 @@ final class UninstallRemovalJournalTests: XCTestCase {
             }
         }
     }
+
+    private func finalizer() throws -> (UpdateAdmissionTestFixture, UninstallRemovalJournal, UninstallRemovalPlan,
+                                        UninstallFinalizerJournal, UninstallFinalizerBinding) {
+        let (f, initial, plan) = try fixture()
+        let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Finalizer", owner: getuid())
+        let binding = UninstallFinalizerBinding(attempt: UUID(), planDigest: try plan.digest,
+            protectedRoot: .init(f.identity), daemonPID: 456)
+        try initial.retain(plan, verify: {})
+        return (f, initial, plan, .init(directory: directory, owner: getuid()), binding)
+    }
+
+    private func finishAccountSteps(_ initial: UninstallRemovalJournal, _ plan: UninstallRemovalPlan) throws {
+        let boundary = try XCTUnwrap(plan.effects.firstIndex(of: .unregisterSetup))
+        for index in 0..<boundary {
+            try initial.retainIntent(for: plan, at: index, verify: {})
+            try initial.retainCompletion(for: plan, at: index, verify: {})
+        }
+    }
+
+    func testFinalizerHandoffRequiresAllAccountStepsAndUsesOneAttempt() throws {
+        let (f, initial, plan, journal, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            XCTAssertEqual(try UninstallFinalizerBinding.decode(binding.bytes), binding)
+            XCTAssertThrowsError(try journal.prepare(plan, binding: binding, source: initial, verify: {}))
+            XCTAssertNil(try UninstallRemovalJournal(directory: journal.directory, owner: getuid()).plan())
+            try finishAccountSteps(initial, plan)
+            try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+            XCTAssertThrowsError(try journal.prepare(plan, binding: binding, source: initial, verify: {}))
+            let newer = UninstallFinalizerBinding(attempt: UUID(), planDigest: binding.planDigest,
+                protectedRoot: binding.protectedRoot, daemonPID: binding.daemonPID)
+            XCTAssertThrowsError(try journal.phase(plan, binding: newer))
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+        }
+    }
+
+    func testFinalizerRefusesLiveJobsAndRetiresOnlyAfterVerifiedUnregister() throws {
+        let (f, initial, plan, journal, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            try finishAccountSteps(initial, plan)
+            try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            let start = ContinuousClock.now
+            let extraLabel = "dev.remozio.account.abcdef0123456789abcdef0123456789.gateway"
+            let row = "\t\t0\t-\t\(extraLabel)\n"
+            func systemSnapshot(count: Int, rows: String) -> BoundedNativeCommand.Result {
+                let text = "system = {\n\tservice count = \(count)\n\tservices = {\n" + rows + "\t}\n}\n"
+                return .init(exitCode: 0, output: Data(text.utf8), errorOutput: Data())
+            }
+            var observed = systemSnapshot(count: 1, rows: row)
+            var retired = false
+            let execution = UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
+                session: .init(pid: 500, processGroup: 500, session: 500), started: start, now: { start },
+                verifyOwnership: {}, verifyJobsAbsent: {
+                    try UninstallFinalizerJobAbsence.requireAbsent(sealedLabels: [AdministrativeSetupConfiguration.serviceName],
+                        system: { observed }, directoryEntries: { [] })
+                },
+                inspectRetirement: { retired ? .retired : .exact }, retire: {
+                    XCTAssertEqual(try journal.phase(plan, binding: binding), .retirementIntent)
+                    retired = true
+                })
+            XCTAssertThrowsError(try execution.complete(.init(attempt: UUID(), registration: .notRegistered)))
+            XCTAssertThrowsError(try execution.complete(.init(attempt: binding.attempt, registration: .unverified)))
+            let result = UninstallFinalizerExecution.UnregisterResult(attempt: binding.attempt, registration: .notRegistered)
+            XCTAssertThrowsError(try execution.complete(result)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .busy)
+            }
+            XCTAssertFalse(retired)
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+            observed = systemSnapshot(count: 1, rows: "")
+            XCTAssertThrowsError(try execution.complete(result)) {
+                XCTAssertEqual($0 as? RuntimeActivationError, .unavailable)
+            }
+            XCTAssertFalse(retired)
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .unregisterIntent)
+            observed = systemSnapshot(count: 0, rows: "")
+            try execution.complete(result)
+            XCTAssertTrue(retired)
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .complete)
+            XCTAssertThrowsError(try execution.complete(result))
+        }
+    }
+
+    func testFinalizerLeaseExpiresWithoutRecordingAnUnverifiedEffect() throws {
+        let (f, initial, plan, journal, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            try finishAccountSteps(initial, plan)
+            try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            let start = ContinuousClock.now
+            var now = start
+            let execution = UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
+                session: .init(pid: 500, processGroup: 500, session: 500), started: start, now: { now },
+                verifyOwnership: {}, verifyJobsAbsent: {}, inspectRetirement: { .exact }, retire: {
+                    now = start + UninstallFinalizerExecution.maximumLifetime
+                })
+            let result = UninstallFinalizerExecution.UnregisterResult(attempt: binding.attempt, registration: .notRegistered)
+            XCTAssertThrowsError(try execution.complete(result)) {
+                XCTAssertEqual($0 as? UninstallFinalizerExecution.Failure, .expired)
+            }
+            XCTAssertEqual(try journal.phase(plan, binding: binding), .retirementIntent)
+            XCTAssertThrowsError(try execution.complete(result))
+        }
+    }
+
+    func testFinalizerRejectsSetupProcessGroup() throws {
+        let inherited = UninstallFinalizerExecution.Session(pid: 500, processGroup: 456, session: 456)
+        XCTAssertThrowsError(try inherited.verify(daemon: 456)) {
+            XCTAssertEqual($0 as? UninstallFinalizerExecution.Failure, .wrongSession)
+        }
+        XCTAssertThrowsError(try UninstallFinalizerHandoff.Child.requireDaemonAbsent(getpid())) {
+            XCTAssertEqual($0 as? JournalLeaseError, .busy)
+        }
+    }
+
+    func testFinalizerRetiresAWorkingExecutableWithoutChangingItsBytes() throws {
+        let f = try UpdateAdmissionTestFixture()
+        try withExtendedLifetime(f) {
+            let anchor = f.activity.root.path
+            let source = try ProtectedSetupDirectory(anchor: anchor, relativePath: "Source", owner: getuid())
+            let destination = try ProtectedSetupDirectory(anchor: anchor, relativePath: "Quarantine", owner: getuid())
+            let tree = URL(fileURLWithPath: source.path).appendingPathComponent("Remozio.app")
+            try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+            let executable = tree.appendingPathComponent("observer")
+            let inputSource = URL(fileURLWithPath: anchor).appendingPathComponent("observer.c")
+            let fixture = """
+                #include <unistd.h>
+                int main(void) {
+                    unsigned char ready = 1, finished = 2, input;
+                    if (write(STDOUT_FILENO, &ready, 1) != 1) return 1;
+                    if (read(STDIN_FILENO, &input, 1) != 0) return 2;
+                    return write(STDOUT_FILENO, &finished, 1) == 1 ? 0 : 3;
+                }
+                """
+            try Data(fixture.utf8).write(to: inputSource)
+            let compiler = Process()
+            compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            compiler.arguments = ["clang", "-Wall", "-Wextra", "-Werror",
+                                  inputSource.path, "-o", executable.path]
+            try compiler.run()
+            compiler.waitUntilExit()
+            guard compiler.terminationReason == .exit, compiler.terminationStatus == 0 else { throw CocoaError(.executableNotLoadable) }
+            let before = try Data(contentsOf: executable)
+            var info = stat()
+            guard lstat(tree.path, &info) == 0 else { throw JournalLeaseError.system(errno) }
+            let identity = UninstallPreview.FileIdentity(.init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino))
+            let retirement = UninstallFinalizerRetirement(source: source, sourceName: "Remozio.app", quarantine: destination,
+                quarantineName: "Remozio.retired", identity: identity, owner: getuid())
+            let input = Pipe(), output = Pipe()
+            let process = Process()
+            process.executableURL = executable
+            process.standardInput = input
+            process.standardOutput = output
+            try process.run()
+            defer {
+                try? input.fileHandleForWriting.close()
+                if process.isRunning { process.terminate() }
+                process.waitUntilExit()
+            }
+            func requireByte(_ byte: UInt8) throws {
+                var reader = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                guard poll(&reader, 1, 2000) == 1, reader.revents & Int16(POLLIN) != 0 else {
+                    throw JournalLeaseError.system(ETIMEDOUT)
+                }
+                guard try output.fileHandleForReading.read(upToCount: 1) == Data([byte]) else {
+                    throw JournalLeaseError.invalidated
+                }
+            }
+            try requireByte(1)
+            XCTAssertEqual(try retirement.inspect(), .exact)
+            try retirement.retire(verifying: {})
+            XCTAssertEqual(try retirement.inspect(), .retired)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+            let moved = URL(fileURLWithPath: destination.path).appendingPathComponent("Remozio.retired/observer")
+            XCTAssertEqual(try Data(contentsOf: moved), before)
+            try input.fileHandleForWriting.close()
+            try requireByte(2)
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+    }
 }

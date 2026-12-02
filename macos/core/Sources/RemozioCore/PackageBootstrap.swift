@@ -306,6 +306,12 @@ public enum PackageBootstrap {
     static func inspectEntry(parent: String, owner: uid_t) throws {
         _ = try inspectEntryIdentity(parent: parent, owner: owner)
     }
+    static func requireApplicationEntryAbsentForUninstall() throws {
+        // The protected-tree finalizer cannot retire a link from an administrator-writable directory.
+        guard try inspectEntryIdentity(parent: "/Applications", owner: 0, requireOwnedEntry: true) == nil else {
+            throw UninstallPreviewError.unsupportedScope
+        }
+    }
     private static func inspectEntryIdentity(parent: String, owner: uid_t,
                                              requireOwnedEntry: Bool = false) throws -> PreparationFileIdentity? {
         try applicationEntry(parent: parent, owner: owner, createIfMissing: false, requireOwnedEntry: requireOwnedEntry)

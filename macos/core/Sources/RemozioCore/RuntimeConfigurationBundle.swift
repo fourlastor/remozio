@@ -4,6 +4,7 @@ import RemozioProtocol
 /// Fixed per-account locations. Only privileged setup may create or publish these paths.
 struct RuntimePreparationPaths: Sendable {
     static let sharedDirectory = "/Library/Application Support/Remozio"
+    static let namespacePrefix = "dev.remozio.account."
     let privateDirectory: String
     let serviceDirectory: String
     let authorityDirectory: String
@@ -14,7 +15,7 @@ struct RuntimePreparationPaths: Sendable {
         authorityDirectory = try AccountPreparationController.authorityDirectory(accountID: accountID)
         privateDirectory = (authorityDirectory as NSString).deletingLastPathComponent + "/Runtime"
         serviceDirectory = Self.sharedDirectory + "/Services/" + suffix
-        namespace = "dev.remozio.account." + suffix
+        namespace = Self.namespacePrefix + suffix
     }
     var commandConfiguration: String { privateDirectory + "/" + AdministrativeSetupPublication.File.commandConfiguration.name }
     var policy: String { privateDirectory + "/" + AdministrativeSetupPublication.File.elevationPolicy.name }

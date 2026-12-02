@@ -7,6 +7,11 @@ import RemozioCore
 struct SetupMain {
     // Exit 0 reports successful one-shot setup or actual orderly service closure.
     static func main() async {
+        if Array(CommandLine.arguments.dropFirst()) == [UninstallFinalizerEntry.mode] {
+            guard getuid() == 0, geteuid() == 0 else { fail("Setup finalizer requires the Root account.", code: EX_NOPERM) }
+            do { try UninstallFinalizerEntry.run(); return }
+            catch { fail("Setup finalizer could not complete its authorized handoff.", code: EX_CONFIG) }
+        }
         // Exit 64 reports invalid command usage.
         guard CommandLine.arguments.count == 3,
               ["--configuration", "--bootstrap-installation", "--prepare-package", "--inspect-package", "--ensure-app-entry", "--preview-uninstall", "--disable-pairing-v2"].contains(CommandLine.arguments[1]) else {

@@ -186,36 +186,41 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         recovery({ reply($0.progress(request)) }, refuse: { reply(nil) })
     }
 
-    private func withUninstall(_ action: (any SetupUninstallLane) throws -> Data, selectLane: Bool,
-                               reply: (Data) -> Void) {
+    private func routeUninstall<Value>(_ action: (any SetupUninstallLane) throws -> Value, selectLane: Bool,
+                                       failure: (SetupUninstallReplyError) -> Value, reply: (Value) -> Void) {
         guard let peer = try? verify() else {
             defer { close() }
-            reply(SetupUninstallWire.failure(.wrongPeer))
+            reply(failure(.wrongPeer))
             return
         }
-        guard let uninstall else { reply(SetupUninstallWire.failure(.unavailable)); return }
+        guard let uninstall else { reply(failure(.unavailable)); return }
         let admitted = lock.withLock {
             if current == .uninstallOnly { return true }
             guard current == .undecided, selectLane, select(.uninstallOnly) else { return false }
             current = .uninstallOnly
             return true
         }
-        guard admitted else { reply(SetupUninstallWire.failure(.unavailable)); return }
+        guard admitted else { reply(failure(.unavailable)); return }
         touch()
         defer { touch() }
-        let result: Data
+        let result: Value
         do { result = try action(uninstall) }
-        catch { result = SetupUninstallWire.failure(SetupUninstallReplyError(error)) }
+        catch { result = failure(SetupUninstallReplyError(error)) }
         guard (try? verify()) == peer else {
             defer { close() }
-            reply(SetupUninstallWire.failure(.wrongPeer))
+            reply(failure(.wrongPeer))
             return
         }
         guard lock.withLock({ current == .uninstallOnly }) else {
-            reply(SetupUninstallWire.failure(.unavailable))
+            reply(failure(.unavailable))
             return
         }
         reply(result)
+    }
+
+    private func withUninstall(_ action: (any SetupUninstallLane) throws -> Data, selectLane: Bool,
+                               reply: (Data) -> Void) {
+        routeUninstall(action, selectLane: selectLane, failure: SetupUninstallWire.failure, reply: reply)
     }
 
     func uninstallOffer(reply: @escaping @Sendable (Data) -> Void) {
@@ -229,6 +234,22 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     }
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
+    }
+
+    func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
+                                   reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
+        routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
+            let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
+            return (try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending), armed)
+        }, selectLane: false, failure: { (SetupUninstallWire.failure($0), nil) }, reply: { result in
+            do {
+                // Only duplicate after the caller and lane have been checked again by routeUninstall.
+                let outgoing = try result.1?.takeReplyEndpoint()
+                reply(result.0, outgoing)
+            } catch {
+                reply(SetupUninstallWire.failure(SetupUninstallReplyError(error)), nil)
+            }
+        })
     }
 
     // MARK: Normal routing

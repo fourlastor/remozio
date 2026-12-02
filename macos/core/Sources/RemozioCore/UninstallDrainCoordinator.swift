@@ -427,7 +427,32 @@ final class UninstallDrainCoordinator {
             state = .cancelled
         }
 
-        /// Reserved for the signed finalizer experiment. The XPC service exports no removal selector.
+        func prepareFinalizer(previewDigest: Data, invocation: XPCInvocationGuard, authorization: Data,
+                              policy: AuthorityCodePolicy) throws -> UninstallFinalizerHandoff.Armed? {
+            guard previewDigest == initial.previewDigest else { throw UninstallDrainError.stalePreview }
+            let progress = try advanceRemovalPreparation(invocation: invocation, authorization: authorization, policy: policy)
+            guard progress == .readyForFinalizer else { return nil }
+            let console = try SetupRunConsole(changed: {})
+            return try lock.withLock {
+                guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
+                let caller = try UninstallDrainCoordinator.caller(invocation: invocation, console: console)
+                let journal = coordinator.removalJournal
+                guard let plan = try journal.plan(), plan.drain == initial.recording(.activityQuiesced),
+                      caller.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == caller else {
+                    throw UninstallDrainError.wrongPeer
+                }
+                func verify() throws {
+                    try hold.validateMachineBoundary(directory: coordinator.placement, expected: coordinator.expected)
+                    guard try UninstallDrainCoordinator.caller(invocation: invocation, console: console) == caller,
+                          try journal.plan() == plan else { throw UninstallDrainError.wrongPeer }
+                    try coordinator.verifyForDrainProgress(plan.drain)
+                    try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
+                }
+                return try UninstallFinalizerHandoff.arm(plan: plan, sourceJournal: journal,
+                    until: .now + .seconds(30), verify: verify)
+            }
+        }
+
         func advanceRemovalPreparation(invocation: XPCInvocationGuard, authorization: Data,
                                        policy: AuthorityCodePolicy) throws -> UninstallRemovalExecution.Progress {
             guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }

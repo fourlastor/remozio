@@ -386,7 +386,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     func testEverySelectorOfTheExportedInterfaceHasARouteInThisTest() {
         let routed = Set(Self.selectors.keys).union([Self.statusSelector,
             "recoveryHelloWithReply:", "startRecovery:authorization:reply:", "recoveryProgress:reply:",
-            "uninstallOfferWithReply:", "uninstallBegin:authorization:reply:", "uninstallStatusWithReply:", "uninstallCancel:reply:"])
+            "uninstallOfferWithReply:", "uninstallBegin:authorization:reply:", "uninstallStatusWithReply:", "uninstallCancel:reply:", "uninstallPrepareFinalizer:authorization:reply:"])
         XCTAssertEqual(Self.exportedSelectors(), routed)
         XCTAssertTrue(Self.hellos.isSubset(of: Set(Self.selectors.keys)))
         XCTAssertTrue(Facade.self.instancesRespond(to: NSSelectorFromString(Self.statusSelector)))

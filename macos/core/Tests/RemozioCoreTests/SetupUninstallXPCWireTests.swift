@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import RemozioProtocol
 import Security
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
@@ -10,6 +11,14 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         private(set) var operations: [String] = []
         var beginError: (any Error)?
         var onOffer: (() -> Void)?
+        var finalizer: UninstallFinalizerHandoff.Armed?
+        var onFinalizer: (() -> Void)?
+        func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed? {
+            operations.append("finalizer")
+            defer { finalizer = nil }
+            onFinalizer?()
+            return finalizer
+        }
         func makeOffer() throws -> Data {
             operations.append("offer")
             onOffer?()
@@ -51,6 +60,77 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             2: .bytes(ServiceAccountPlan.bytes(request.offerID)), 3: .bytes(request.previewDigest), 4: .text("/caller/path")]),
             limits: CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 11))
         XCTAssertThrowsError(try SetupUninstallWire.begin(callerPath))
+    }
+
+    func testFinalizerCannotSelectTheUninstallLaneOrReturnDescriptorAfterPeerChanges() throws {
+        let h = Harness(), pair = try UninstallFinalizerChannel.pair()
+        let attempt = UUID()
+        h.endpoint.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver)
+        h.facade.uninstallPrepareFinalizer(Data(), authorization: Data()) { data, endpoint in
+            XCTAssertEqual(try? SetupUninstallReplyError.decode(data), .unavailable)
+            XCTAssertNil(endpoint)
+        }
+        XCTAssertTrue(h.endpoint.operations.isEmpty)
+        h.facade.uninstallStatus { XCTAssertEqual($0, Data([3])) }
+        h.endpoint.onFinalizer = { [unowned h] in h.verified = false }
+        h.facade.uninstallPrepareFinalizer(Data(), authorization: Data()) { data, endpoint in
+            XCTAssertEqual(try? SetupUninstallReplyError.decode(data), .wrongPeer)
+            XCTAssertNil(endpoint)
+        }
+        XCTAssertEqual(h.endpoint.operations, ["status", "finalizer", "close"])
+    }
+
+    private final class FinalizerHost: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+        let lane = Lane()
+
+        func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+            let endpoint = AdministrativeSetupConnectionFacade(verify: { [weak connection] in
+                guard let connection, NSXPCConnection.current() === connection,
+                      connection.effectiveUserIdentifier == getuid(), connection.processIdentifier == getpid() else {
+                    throw XPCPeerPolicyError.wrongPeer
+                }
+                return .init(processID: connection.processIdentifier, userID: connection.effectiveUserIdentifier,
+                    auditSessionID: connection.auditSessionIdentifier)
+            }, select: { $0 == .uninstallOnly }, openNormal: { _ in throw AdministrativeSetupError.unavailable },
+                status: { _ in .unavailable }, uninstall: lane, invalidate: {})
+            connection.exportedInterface = NSXPCInterface(with: AdministrativeSetupServiceXPCProtocol.self)
+            connection.exportedObject = endpoint
+            connection.activate()
+            return true
+        }
+    }
+
+    func testAnonymousXPCClosesDaemonDescriptorWhileClientKeepsItsEndpoint() throws {
+        let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
+        let original = pair.driver.handle.fileDescriptor
+        let host = FinalizerHost()
+        host.lane.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver)
+        let listener = NSXPCListener.anonymous()
+        listener.delegate = host; listener.activate()
+        let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
+        connection.remoteObjectInterface = NSXPCInterface(with: SetupUninstallXPCProtocol.self)
+        connection.activate()
+        defer { connection.invalidate(); listener.invalidate(); withExtendedLifetime(host) {} }
+        let client = try XCTUnwrap(connection.remoteObjectProxyWithErrorHandler { _ in XCTFail("Finalizer XPC failed") }
+            as? any SetupUninstallXPCProtocol)
+        let selected = expectation(description: "Select uninstall lane")
+        client.uninstallStatus { result in XCTAssertEqual(result, Data([3])); selected.fulfill() }
+        wait(for: [selected], timeout: 5)
+        let handedOff = expectation(description: "Receive duplicated descriptor")
+        let handle = Mutex<FileHandle?>(nil)
+        client.uninstallPrepareFinalizer(Data(repeating: 1, count: 32), authorization: Data()) { progress, endpoint in
+            XCTAssertEqual(try? SetupUninstallWire.decodeFinalizerProgress(progress), .ready(attempt))
+            handle.withLock { $0 = endpoint }
+            handedOff.fulfill()
+        }
+        wait(for: [handedOff], timeout: 5)
+        let recipient = try XCTUnwrap(handle.withLock { $0 })
+        XCTAssertEqual(fcntl(original, F_GETFD), -1)
+        try recipient.close()
+        var events = pollfd(fd: pair.child.handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&events, 1, 2000), 1)
+        var byte: UInt8 = 0
+        XCTAssertEqual(Darwin.read(pair.child.handle.fileDescriptor, &byte, 1), 0)
     }
 
     func testStatusAndOfferCanSelectUninstallLaneWithoutNormalSetupAdmission() {

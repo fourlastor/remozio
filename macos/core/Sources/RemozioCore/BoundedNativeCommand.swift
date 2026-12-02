@@ -5,12 +5,17 @@ import Foundation
 /// Output stays in memory and must not be logged. The child receives no caller environment or descriptors.
 enum BoundedNativeCommand {
     static let maximumLaunchdDumpBytes = 64 * 1024 * 1024
+    static let maximumLaunchdSystemBytes = 4 * 1024 * 1024
     enum Failure: Error, Equatable { case invalidConfiguration, system(Int32), timedOut, outputLimit, abnormalExit }
     struct Result { let exitCode: Int32; let output: Data; let errorOutput: Data }
     static func run(executable: String, arguments: [String], timeoutMilliseconds: UInt64 = 10_000,
                     maximumOutputBytes: Int = 65_536) throws -> Result {
-        // launchctl dumpstate is the non-targeted observation for a user domain. Its output stays bounded and unlogged.
-        let outputLimit = executable == "/bin/launchctl" && arguments == ["dumpstate"] ? maximumLaunchdDumpBytes : 65_536
+        let outputLimit: Int
+        switch (executable, arguments) {
+        case ("/bin/launchctl", ["dumpstate"]): outputLimit = maximumLaunchdDumpBytes
+        case ("/bin/launchctl", ["print", "system"]): outputLimit = maximumLaunchdSystemBytes
+        default: outputLimit = 65_536
+        }
         guard executable.hasPrefix("/"), executable.utf8.count < Int(PATH_MAX), !executable.utf8.contains(0),
               arguments.count <= 32, arguments.allSatisfy({ $0.utf8.count < 4096 && !$0.utf8.contains(0) }),
               (10...30_000).contains(timeoutMilliseconds), (1...outputLimit).contains(maximumOutputBytes) else { throw Failure.invalidConfiguration }

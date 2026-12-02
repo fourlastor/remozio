@@ -8,6 +8,8 @@ import RemozioProtocol
     func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void)
+    func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
+                                   reply: @escaping @Sendable (Data, FileHandle?) -> Void)
 }
 
 public enum SetupUninstallReplyError: UInt64, Error {
@@ -54,10 +56,34 @@ enum SetupUninstallWire {
         let request: UninstallDrainRequest
         let preview: MacUninstallPreview
     }
+    enum FinalizerProgress: Equatable { case pending, ready(UUID) }
+
     static let version: UInt64 = 1
     static let maximumPreviewBytes = 256 * 1024
     private static let small = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
     private static let offerLimits = try! CBORLimits(maxBytes: maximumPreviewBytes + 256, maxDepth: 1, maxItems: 11)
+
+    static func finalizerProgress(_ progress: FinalizerProgress) throws -> Data {
+        let attempt: CBORValue
+        switch progress {
+        case .pending: attempt = .null
+        case .ready(let id): attempt = .bytes(ServiceAccountPlan.bytes(id))
+        }
+        return try DeterministicCBOR.encode(.map([0: .unsigned(version), 1: .text("setup.uninstall.finalizer"),
+            2: attempt]), limits: small)
+    }
+
+    static func decodeFinalizerProgress(_ data: Data) throws -> FinalizerProgress {
+        guard case .map(let fields) = try DeterministicCBOR.decode(data, limits: small),
+              Set(fields.keys) == [0, 1, 2], fields[0] == .unsigned(version),
+              fields[1] == .text("setup.uninstall.finalizer") else { throw AdministrativeSetupChannelError.invalidMessage }
+        switch fields[2] {
+        case .some(.null): return .pending
+        case .bytes(let bytes) where bytes.count == 16:
+            return .ready(bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) })
+        default: throw AdministrativeSetupChannelError.invalidMessage
+        }
+    }
 
     static func failure(_ error: SetupUninstallReplyError) -> Data {
         // The fixed tag and raw code always fit the bounded encoder.
