@@ -6,6 +6,35 @@ import XCTest
 final class UninstallPackageRecoveryTests: XCTestCase {
     private enum Interruption: Error { case stopped }
 
+    func testRecoveryIgnoresReusedDaemonPIDAfterPreviousBoot() throws {
+        try UninstallPackageRecovery.requireFinalizerProcessesExited(.previousBoot) {
+            throw JournalLeaseError.busy
+        }
+    }
+
+    func testRecoveryChecksDaemonPIDAfterSameBootChildExit() throws {
+        for observation: RetainedSetupProcessIdentity.ExitObservation in [.missingPID, .replacedPID] {
+            var checked = false
+            try UninstallPackageRecovery.requireFinalizerProcessesExited(observation) {
+                checked = true
+            }
+            XCTAssertTrue(checked)
+            XCTAssertThrowsError(try UninstallPackageRecovery.requireFinalizerProcessesExited(observation) {
+                throw JournalLeaseError.busy
+            }) {
+                XCTAssertEqual($0 as? JournalLeaseError, .busy)
+            }
+        }
+    }
+
+    func testRecoveryRefusesUnconfirmedChildExitBeforeDaemonProbe() {
+        XCTAssertThrowsError(try UninstallPackageRecovery.requireFinalizerProcessesExited(.unconfirmed) {
+            XCTFail("The daemon probe requires a confirmed child exit")
+        }) {
+            XCTAssertEqual($0 as? JournalLeaseError, .busy)
+        }
+    }
+
     func testOrdinaryPreparationOnlyObservesPendingCustody() throws {
         try withParent { path, outer in
             try UninstallPackageRecovery.requireInstallAdmission(parent: outer, owner: getuid())

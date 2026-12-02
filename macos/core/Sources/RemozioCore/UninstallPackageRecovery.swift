@@ -81,8 +81,9 @@ enum UninstallPackageRecovery {
             let binding = completed.binding
             let custody = try UninstallFinalizerCustody.openForRecovery(directory: directory, binding: binding)
             let deadline = ContinuousClock.now + .seconds(90)
-            try UninstallFinalizerHandoff.Child.requireDaemonAbsent(binding.daemonPID)
-            guard child.observeExit(until: deadline) != .unconfirmed else { throw JournalLeaseError.busy }
+            try requireFinalizerProcessesExited(child.observeExit(until: deadline)) {
+                try UninstallFinalizerHandoff.Child.requireDaemonAbsent(binding.daemonPID)
+            }
             try UninstallFinalizerJobAbsence.verify(plan: plan)
             let scope = try UninstallRecoveryPurge.Scope(installation: plan.drain.installationID, planDigest: plan.digest,
                 attempt: binding.attempt, packageHash: profile.setupHash, packageRelease: profile.releaseDigest,
@@ -111,6 +112,19 @@ enum UninstallPackageRecovery {
                 try closure.finish(outer: parent, records: records, verify: parent.validate)
             }
             return true
+        }
+    }
+
+    static func requireFinalizerProcessesExited(_ childExit: RetainedSetupProcessIdentity.ExitObservation,
+                                                requireDaemonAbsent: () throws -> Void) throws {
+        switch childExit {
+        case .previousBoot:
+            // The daemon recorded this child at spawn, so both belonged to the previous boot.
+            return
+        case .missingPID, .replacedPID:
+            try requireDaemonAbsent()
+        case .unconfirmed:
+            throw JournalLeaseError.busy
         }
     }
 
