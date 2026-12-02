@@ -218,7 +218,14 @@ public final class PreparationIntentStore {
                 let numbers = Set(plans.values.flatMap { $0.claims.map(\.number) })
                 guard try loadReservedServiceAccountNumbers() == numbers else { throw UninstallPreviewError.unsupportedScope }
             }
-            return .init(inventory: inventory, preparations: preparations, servicePlans: plans)
+            var journalIntentIDs: [Data: Data] = [:]
+            if version >= 9 {
+                for (id, state) in try loadGatewayJournalPreparations() {
+                    guard let intent = state.intent, intent.material.runtime.services == plans[id] else { throw UninstallPreviewError.unsupportedScope }
+                    journalIntentIDs[id] = intent.id
+                }
+            }
+            return .init(inventory: inventory, preparations: preparations, servicePlans: plans, journalIntentIDs: journalIntentIDs)
         }
     }
 
@@ -1070,14 +1077,17 @@ public final class PreparationIntentStore {
         try intent.validate(foreground: foreground, inventory: inventory)
     }
     private func loadGatewayJournalPreparation(accountID: Data) throws -> GatewayJournalPreparationState {
+        try loadGatewayJournalPreparations()[accountID] ?? .init(intent: nil, initialized: false)
+    }
+    private func loadGatewayJournalPreparations() throws -> [Data: GatewayJournalPreparationState] {
         try statement("SELECT account,intent,material,files,digest,initialized,record FROM gateway_journal_preparation_v1 ORDER BY account LIMIT 65") { row in
-            var result = GatewayJournalPreparationState(intent: nil, initialized: false), accounts = Set<Data>()
+            var result: [Data: GatewayJournalPreparationState] = [:]
             while try step(row) == SQLITE_ROW {
-                guard accounts.count < 64 else { throw PreparationStoreError.corruptRecord }
+                guard result.count < 64 else { throw PreparationStoreError.corruptRecord }
                 let intent: GatewayJournalSetupIntent
                 do { intent = try .decode(blob(row, column: 6, maximum: 131072)) } catch { throw PreparationStoreError.corruptRecord }
                 let account = try blob(row, column: 0, maximum: 16)
-                guard accounts.insert(account).inserted, intent.accountID == account, intent.material.runtime.services.macID == macID,
+                guard result[account] == nil, intent.accountID == account, intent.material.runtime.services.macID == macID,
                       try blob(row, column: 1, maximum: 16) == intent.id,
                       try blob(row, column: 2, maximum: 16) == intent.material.materialID,
                       try blob(row, column: 3, maximum: 32) == intent.fileDigest,
@@ -1085,7 +1095,7 @@ public final class PreparationIntentStore {
                       sqlite3_column_type(row, 5) == SQLITE_INTEGER, [0, 1].contains(sqlite3_column_int64(row, 5)) else {
                     throw PreparationStoreError.corruptRecord
                 }
-                if account == accountID { result = .init(intent: intent, initialized: sqlite3_column_int64(row, 5) == 1) }
+                result[account] = .init(intent: intent, initialized: sqlite3_column_int64(row, 5) == 1)
             }
             return result
         }

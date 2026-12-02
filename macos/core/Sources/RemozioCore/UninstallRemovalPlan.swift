@@ -17,7 +17,7 @@ struct UninstallRemovalPlan: Equatable, Sendable {
     }
 
     // Bump this when changing how a preview becomes the ordered removal effects.
-    static let effectsVersion: UInt64 = 1
+    static let effectsVersion: UInt64 = 2
     static let maximumEffects = 2_048
     static let maximumBytes = SetupUninstallWire.maximumPreviewBytes + 1_024
     private static let limits = try! CBORLimits(maxBytes: maximumBytes, maxDepth: 1, maxItems: 9)
@@ -38,8 +38,16 @@ struct UninstallRemovalPlan: Equatable, Sendable {
               Set(jobs.map(\.label)).count == jobs.count,
               Set(accounts.map(\.number)).count == accounts.count,
               jobs.allSatisfy({ job in
-                  guard let role = AuthorityCodeRole(rawValue: job.role) else { return false }
-                  return role == .authority || role == .transport || role == .notificationGateway
+                  switch job.kind {
+                  case .service(let raw):
+                      let role = AuthorityCodeRole(rawValue: raw)
+                      return role == .authority || role == .transport || role == .notificationGateway
+                  case .gatewayJournalSetup(let intentID):
+                      return intentID.count == 16 && job.domainUID == nil && job.plistIdentity != nil &&
+                          job.plistDigest?.count == 32 && accounts.contains {
+                              $0.accountID == job.accountID && $0.role == ServiceAccountRole.gateway.rawValue && $0.number == job.executionUID
+                          }
+                  }
               }) else { throw UninstallDrainError.invalidRecord }
 
         var effects: [Effect] = jobs.map(Effect.stopJob)

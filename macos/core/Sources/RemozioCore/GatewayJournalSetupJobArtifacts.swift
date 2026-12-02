@@ -45,7 +45,7 @@ enum GatewayJournalSetupJobArtifacts {
     }
     static func validateRetainedJob(_ job: GatewayJournalSetupJobManifest, jobs: ProtectedSetupDirectory, owner: uid_t,
                                     verifyCurrent: () throws -> Void) throws {
-        let file = AdministrativeSetupPublication.File.gatewayJournalJob(accountID: job.configuration.intent.accountID, intentID: job.configuration.intent.id)
+        let file = AdministrativeSetupPublication.File.gatewayJournalJob(accountID: job.accountID, intentID: job.intentID)
         guard file.name == job.label + ".plist" else { throw GatewayPreparationError.invalidRecord }
         try AdministrativeSetupPublication.validateRetained(job.bytes, file: file, directory: jobs, owner: owner, verify: verifyCurrent)
     }
@@ -105,10 +105,10 @@ enum GatewayJournalSetupJobArtifacts {
         try verify(); return .init(files: result)
     }
     static func removeJobFile(job: GatewayJournalSetupJobManifest, jobs: ProtectedSetupDirectory, owner: uid_t,
-                              jobIsAbsent: () throws -> Bool, verifyCurrent: () throws -> Void,
+                              expectedIdentity: PreparationFileIdentity? = nil, jobIsAbsent: () throws -> Bool, verifyCurrent: () throws -> Void,
                               didValidate: () throws -> Void = {}, didRemove: () throws -> Void = {}) throws -> Removal {
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
-        let file = AdministrativeSetupPublication.File.gatewayJournalJob(accountID: job.configuration.intent.accountID, intentID: job.configuration.intent.id)
+        let file = AdministrativeSetupPublication.File.gatewayJournalJob(accountID: job.accountID, intentID: job.intentID)
         try file.validate()
         guard file.name == job.label + ".plist" else { throw GatewayPreparationError.invalidRecord }
         func verify() throws { try verifyCurrent(); try jobs.validate() }
@@ -131,6 +131,10 @@ enum GatewayJournalSetupJobArtifacts {
                 return held
             }
             let original = try inspect()
+            if let expectedIdentity {
+                guard expectedIdentity == PreparationFileIdentity(device: UInt32(bitPattern: original.st_dev), inode: original.st_ino)
+                else { throw JournalLeaseError.identityChanged }
+            }
             guard original.st_size == job.bytes.count, original.st_size > 0, original.st_size <= ProtectedServiceConfiguration.maximumBytes else {
                 throw GatewayPreparationError.changedScope
             }
