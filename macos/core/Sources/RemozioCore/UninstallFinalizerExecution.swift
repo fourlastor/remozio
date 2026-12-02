@@ -39,6 +39,7 @@ struct UninstallFinalizerExecution {
         try verifyLive()
         guard unregister.attempt == binding.attempt else { throw Failure.wrongAttempt }
         guard unregister.registration == .notRegistered else { throw Failure.registrationUnverified }
+        guard try journal.phase(plan, binding: binding) == .mayHaveBeenDelivered else { throw Failure.wrongAttempt }
         try verifyQuiet()
         try journal.advance(to: .unregisterVerified, plan: plan, binding: binding, verify: verifyQuiet)
         try journal.advance(to: .retirementIntent, plan: plan, binding: binding, verify: verifyQuiet)

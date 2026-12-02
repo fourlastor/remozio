@@ -39,11 +39,12 @@ struct UninstallFinalizerBinding: Equatable, Sendable {
 /// The caller owns an exclusive finalizer lease for every write, including the initial handoff.
 struct UninstallFinalizerJournal {
     enum Phase: String, CaseIterable {
-        case unregisterIntent, unregisterVerified, retirementIntent, complete
+        case unregisterIntent, mayHaveBeenDelivered, unregisterVerified, retirementIntent, complete
 
         var fileName: String {
             switch self {
             case .unregisterIntent: "unregister-intent.cbor"
+            case .mayHaveBeenDelivered: "handoff-publication.cbor"
             case .unregisterVerified: "unregister-verified.cbor"
             case .retirementIntent: "retirement-intent.cbor"
             case .complete: "retirement-complete.cbor"
@@ -82,7 +83,10 @@ struct UninstallFinalizerJournal {
 
     func phase(_ plan: UninstallRemovalPlan, binding: UninstallFinalizerBinding) throws -> Phase? {
         try directory.validate()
-        guard try plans.plan() == plan, try plan.digest == binding.planDigest else { throw UninstallDrainError.invalidRecord }
+        let retainedPlan = try plans.plan()
+        guard retainedPlan == nil || retainedPlan == plan, try plan.digest == binding.planDigest else {
+            throw UninstallDrainError.invalidRecord
+        }
         let bytes = try binding.bytes
         var found: Phase?
         var missed = false
@@ -96,6 +100,7 @@ struct UninstallFinalizerJournal {
                 missed = true
             }
         }
+        guard found == nil || retainedPlan != nil else { throw UninstallDrainError.invalidRecord }
         try directory.validate()
         return found
     }

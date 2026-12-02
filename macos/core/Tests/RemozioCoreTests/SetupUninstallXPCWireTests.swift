@@ -65,7 +65,9 @@ final class SetupUninstallXPCWireTests: XCTestCase {
     func testFinalizerCannotSelectTheUninstallLaneOrReturnDescriptorAfterPeerChanges() throws {
         let h = Harness(), pair = try UninstallFinalizerChannel.pair()
         let attempt = UUID()
-        h.endpoint.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver)
+        h.endpoint.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver, publishDelivery: {
+            XCTFail("The changed peer cannot publish or receive the handoff")
+        })
         h.facade.uninstallPrepareFinalizer(Data(), authorization: Data()) { data, endpoint in
             XCTAssertEqual(try? SetupUninstallReplyError.decode(data), .unavailable)
             XCTAssertNil(endpoint)
@@ -78,6 +80,29 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             XCTAssertNil(endpoint)
         }
         XCTAssertEqual(h.endpoint.operations, ["status", "finalizer", "close"])
+        assertEndpointClosed(pair.child)
+    }
+
+    func testFailedPublicationClosesEndpointAndReturnsNoDescriptor() throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let armed = UninstallFinalizerHandoff.Armed(attempt: UUID(), pid: 500, channel: pair.driver,
+            publishDelivery: { throw JournalLeaseError.identityChanged })
+        XCTAssertThrowsError(try armed.takeReplyEndpoint())
+        assertEndpointClosed(pair.child)
+    }
+
+    func testShortcutConflictHasAnExplicitUninstallReply() throws {
+        let failure = SetupUninstallReplyError(PackageBootstrapError.shortcutConflict)
+        XCTAssertEqual(try SetupUninstallReplyError.decode(SetupUninstallWire.failure(failure)), .shortcutConflict)
+    }
+
+    private func assertEndpointClosed(_ channel: UninstallFinalizerChannel) {
+        var events = pollfd(fd: channel.handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&events, 1, 2000)
+        XCTAssertEqual(ready, 1)
+        guard ready == 1 else { return }
+        var byte: UInt8 = 0
+        XCTAssertEqual(Darwin.read(channel.handle.fileDescriptor, &byte, 1), 0)
     }
 
     private final class FinalizerHost: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
@@ -104,7 +129,11 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         let pair = try UninstallFinalizerChannel.pair(), attempt = UUID()
         let original = pair.driver.handle.fileDescriptor
         let host = FinalizerHost()
-        host.lane.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver)
+        let published = Mutex(false)
+        host.lane.finalizer = .init(attempt: attempt, pid: 500, channel: pair.driver, publishDelivery: {
+            XCTAssertNotEqual(fcntl(original, F_GETFD), -1)
+            published.withLock { $0 = true }
+        })
         let listener = NSXPCListener.anonymous()
         listener.delegate = host; listener.activate()
         let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
@@ -120,6 +149,7 @@ final class SetupUninstallXPCWireTests: XCTestCase {
         let handle = Mutex<FileHandle?>(nil)
         client.uninstallPrepareFinalizer(Data(repeating: 1, count: 32), authorization: Data()) { progress, endpoint in
             XCTAssertEqual(try? SetupUninstallWire.decodeFinalizerProgress(progress), .ready(attempt))
+            XCTAssertTrue(published.withLock { $0 })
             handle.withLock { $0 = endpoint }
             handedOff.fulfill()
         }
