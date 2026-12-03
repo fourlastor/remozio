@@ -66,7 +66,7 @@ final class UninstallDrainCoordinator {
             self.coordinator = coordinator; self.preview = preview; self.observe = observe; self.now = now
             caller = try observe()
             try caller.requireConsoleUser()
-            expires = now() + .seconds(120)
+            expires = now() + SetupUninstallWire.offerLifetime
             request = .init(offerID: UUID(), previewDigest: try UninstallDrainRecord.digest(preview))
         }
 
