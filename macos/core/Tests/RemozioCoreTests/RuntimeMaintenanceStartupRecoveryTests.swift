@@ -525,10 +525,44 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
     }
     func testStoppedWithTheOldEpochCannotOpenHealthyOrReleaseItsDrain() throws {
         try withAsyncStartup(.stopped, epoch: 71) { h, driver in
-            let error = await Self.failed(h, driver)
-            XCTAssertEqual(error as? AuthorityMaintenanceClientError, .needsOwnerRecovery)
+            let startup = try h.open(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
+            let beforeDeadline = deadline.advanced(by: .seconds(-1))
+            let timing = RuntimeMaintenanceStartupRecovery.RestoringProcessTiming(
+                now: { driver.metrics.probes.withLock { $0 == 0 ? beforeDeadline : deadline } },
+                sleep: { _ in throw StartupTestError.expected })
+            do {
+                _ = try await Self.complete(h, driver, startup: startup, until: deadline, restoringProcessTiming: timing)
+                XCTFail("The old epoch must refuse healthy restoration")
+            } catch {
+                XCTAssertEqual(error as? AuthorityMaintenanceClientError, .needsOwnerRecovery)
+            }
+            XCTAssertEqual(driver.metrics.probes.withLock { $0 }, 1)
             XCTAssertEqual(h.writes, [.restoring, .needsOwnerRecovery]); XCTAssertTrue(driver.metrics.actions.withLock { $0 }.isEmpty)
             XCTAssertEqual(try h.frame().window?.failure, .healthFailed); XCTAssertEqual(driver.metrics.gates.withLock { $0 }, 0)
+            try withExtendedLifetime(startup) {
+                XCTAssertThrowsError(try h.barrier.acquireAdmission()) {
+                    XCTAssertEqual($0 as? UpdateAdmissionBarrierError, .busy)
+                }
+            }
+        }
+    }
+
+    func testProcessCheckDeadlineBeforeAnyHealthRefusalRecordsServiceUnavailable() throws {
+        try withAsyncStartup(.stopped) { h, driver in
+            let startup = try h.open(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
+            let timing = RuntimeMaintenanceStartupRecovery.RestoringProcessTiming(now: { deadline },
+                sleep: { _ in throw StartupTestError.expected })
+            do {
+                _ = try await Self.complete(h, driver, startup: startup, until: deadline, restoringProcessTiming: timing)
+                XCTFail("The process check deadline must refuse restoration")
+            } catch {
+                XCTAssertEqual(error as? RuntimeActivationError, .unavailable)
+            }
+            XCTAssertEqual(h.registrations, 1)
+            XCTAssertEqual(h.observations, 0)
+            XCTAssertEqual(driver.metrics.probes.withLock { $0 }, 0)
+            XCTAssertEqual(h.writes, [.restoring, .needsOwnerRecovery])
+            XCTAssertEqual(try h.frame().window?.failure, .serviceUnavailable)
         }
     }
     func testLostDecisionProbeRetriesUntilDeadlineAndRecordsOneServiceFailure() throws {
