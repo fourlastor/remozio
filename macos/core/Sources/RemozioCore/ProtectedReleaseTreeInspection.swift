@@ -58,8 +58,8 @@ enum ProtectedReleaseTreeInspection {
         return try walker.inspectRoot(parent: parent, name: name, originalRoot: &originalRoot)
     }
 
-    /// Only package inspection replays a walk. Each replay must pass every existing check.
-    static func inspectPackage(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits,
+    /// Retry an installed app walk only when the root ctime changes.
+    static func inspectWithRootCTimeRetry(parent: Int32, name: String, owner: uid_t, limits: ReleaseCopyLimits,
         verifyPlacement: () throws -> Void,
         onFailure: (InstalledTreeFailure) -> Void, onRetry: (InstalledTreeFailure, Int) -> Void,
         visitOwnedObject: ((Int32, InstalledTreeFailure.Object) throws -> Void)? = nil) throws -> ReleaseCopyCounts {

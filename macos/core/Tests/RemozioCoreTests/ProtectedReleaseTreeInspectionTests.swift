@@ -253,9 +253,38 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         onRetry: (InstalledTreeFailure, Int) -> Void,
         visit: @escaping (Int32, InstalledTreeFailure.Object) throws -> Void) throws -> ReleaseCopyCounts {
         guard getuid() != 0 else { throw XCTSkip("Owned tree mutation requires an ordinary user") }
-        return try lease.withDirectory { parent in
-            try ProtectedReleaseTreeInspection.inspectPackage(parent: parent, name: "Fixture.app", owner: geteuid(),
-                limits: .init(), verifyPlacement: lease.validate, onFailure: onFailure, onRetry: onRetry, visitOwnedObject: visit)
+        return try lease.inspectInstalledApplicationWithRootCTimeRetry(name: "Fixture.app",
+            onFailure: onFailure, onRetry: onRetry, visitOwnedObject: visit)
+    }
+
+    func testInstalledApplicationInspectionReplaysAfterOnlyRootCTimeChanges() throws {
+        try fixture { _, lease in
+            let before = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            var roots = 0
+            var attempts: [Int] = []
+            let counts = try inspectPackage(lease, onFailure: { _ in XCTFail("Unexpected terminal refusal") },
+                onRetry: { failure, attempt in
+                    XCTAssertEqual(failure.point, .descent)
+                    XCTAssertEqual(failure.field, .ctime)
+                    XCTAssertEqual(failure.object, .root)
+                    attempts.append(attempt)
+                }, visit: { fd, object in
+                    guard object == .root else { return }
+                    roots += 1
+                    guard roots == 1 else { return }
+                    var original = stat()
+                    guard fstat(fd, &original) == 0 else { throw JournalLeaseError.system(errno) }
+                    let mode = original.st_mode & 0o777
+                    guard fchmod(fd, mode ^ mode_t(S_IXOTH)) == 0, fchmod(fd, mode) == 0 else {
+                        throw JournalLeaseError.system(errno)
+                    }
+                })
+            let after = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            XCTAssertNotEqual(before, after)
+            XCTAssertTrue(before.matchesExceptForRootAttributes(after))
+            XCTAssertEqual(roots, 2)
+            XCTAssertEqual(attempts, [1])
+            XCTAssertEqual(counts.entries, 4)
         }
     }
 
