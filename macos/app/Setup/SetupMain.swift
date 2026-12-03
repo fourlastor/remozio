@@ -100,7 +100,9 @@ struct SetupMain {
             var treeFailure: InstalledTreeFailure?
             do {
                 _ = try MachineBootstrap.run(teamID: CommandLine.arguments[2], onTreeFailure: { treeFailure = $0 },
-                    willStage: { stage in
+                    onTreeRetry: { failure, attempt in
+                        logPackageMessage(MachineBootstrap.installedTreeRetryMessage(failure: failure, attempt: attempt))
+                    }, willStage: { stage in
                         failureStage = stage
                         treeFailure = nil
                     })

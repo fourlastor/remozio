@@ -126,6 +126,12 @@ final class MachineBootstrapTests: XCTestCase {
         }
     }
 
+    func testInstalledTreeRetryReportsFixedFields() {
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(MachineBootstrap.installedTreeRetryMessage(failure: detail, attempt: 1),
+            "machine_bootstrap_inspect_retry stage=installed_tree reason=descent.ctime object=root attempt=1")
+    }
+
     func testEveryInterruptedStageResumesTheSameIdentityWithoutReplacingInventory() throws {
         for interrupted in MachineBootstrap.Stage.allCases {
             try fixture { f in

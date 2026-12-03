@@ -71,8 +71,14 @@ public enum MachineBootstrap {
         return message + BootstrapFailureDetails.treeMessage(treeFailure)
     }
 
+    public static func installedTreeRetryMessage(failure: InstalledTreeFailure, attempt: Int) -> String {
+        "machine_bootstrap_inspect_retry stage=\(FailureStage.installedTree.rawValue)"
+            + BootstrapFailureDetails.treeMessage(failure) + " attempt=\(attempt)"
+    }
+
     /// The package supplies its configured publisher identity. Never infer that identity from a candidate manifest.
     public static func run(teamID: String, onTreeFailure: ((InstalledTreeFailure) -> Void)? = nil,
+                           onTreeRetry: ((InstalledTreeFailure, Int) -> Void)? = nil,
                            willStage: (FailureStage) -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         willStage(.callerIdentity)
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -85,7 +91,7 @@ public enum MachineBootstrap {
             var detail: InstalledTreeFailure?
             do {
                 _ = try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
-                    onFailure: { detail = $0 })
+                    onFailure: { detail = $0 }, onRetry: { onTreeRetry?($0, $1) })
             } catch {
                 willStage(.installedTree)
                 if let detail { onTreeFailure?(detail) }
