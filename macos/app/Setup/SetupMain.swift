@@ -97,12 +97,17 @@ struct SetupMain {
         }
         if operation == "--bootstrap-installation" {
             var failureStage: MachineBootstrap.FailureStage = .callerIdentity
+            var treeFailure: InstalledTreeFailure?
             do {
-                _ = try MachineBootstrap.run(teamID: CommandLine.arguments[2], willStage: { failureStage = $0 })
+                _ = try MachineBootstrap.run(teamID: CommandLine.arguments[2], onTreeFailure: { treeFailure = $0 },
+                    willStage: { stage in
+                        failureStage = stage
+                        treeFailure = nil
+                    })
                 FileHandle.standardError.write(Data("Machine bootstrap prepared. Account enrollment and service registration remain separate.\n".utf8))
                 return
             } catch {
-                logPackageMessage(MachineBootstrap.failureMessage(stage: failureStage, error: error))
+                logPackageMessage(MachineBootstrap.failureMessage(stage: failureStage, treeFailure: treeFailure, error: error))
                 fail("Machine bootstrap refused or failed. Retained installation state was not reset.", code: EX_CONFIG)
             }
         }

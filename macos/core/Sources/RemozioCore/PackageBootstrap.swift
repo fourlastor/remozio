@@ -61,12 +61,12 @@ public enum PackageBootstrap {
             }
             let message = "\(label) stage=\(stage.rawValue)" + (error.map(BootstrapFailureDetails.message(for:)) ?? "")
             guard let treeFailure, stage == .installedTree || stage == .installedTreeRecheck else { return message }
-            return message + " reason=\(treeFailure.point.rawValue).\(treeFailure.field.rawValue) object=\(treeFailure.object.rawValue)"
+            return message + BootstrapFailureDetails.treeMessage(treeFailure)
         }
     }
 
     public static func installedTreeRetryMessage(stage: FailureStage, failure: InstalledTreeFailure, attempt: Int) -> String {
-        "package_inspect_retry stage=\(stage.rawValue) reason=\(failure.point.rawValue).\(failure.field.rawValue) object=\(failure.object.rawValue) attempt=\(attempt)"
+        "package_inspect_retry stage=\(stage.rawValue)" + BootstrapFailureDetails.treeMessage(failure) + " attempt=\(attempt)"
     }
 
     public enum FailureStage: String {
