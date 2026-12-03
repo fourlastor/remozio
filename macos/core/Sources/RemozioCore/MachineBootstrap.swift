@@ -84,7 +84,8 @@ public enum MachineBootstrap {
             willCheck(.installedTree)
             var detail: InstalledTreeFailure?
             do {
-                _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent, onFailure: { detail = $0 })
+                _ = try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
+                    onFailure: { detail = $0 })
             } catch {
                 willStage(.installedTree)
                 if let detail { onTreeFailure?(detail) }

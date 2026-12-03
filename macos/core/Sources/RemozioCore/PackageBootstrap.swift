@@ -216,7 +216,7 @@ public enum PackageBootstrap {
         func inspectTree(_ stage: FailureStage) throws {
             var detail: InstalledTreeFailure?
             do {
-                _ = try placement.inspectPackageInstalledApplication(name: bundle.lastPathComponent,
+                _ = try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
                     onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) })
             } catch {
                 if let onTreeFailure, let detail { onTreeFailure(stage, detail) }

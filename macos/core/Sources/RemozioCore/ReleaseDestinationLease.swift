@@ -107,12 +107,21 @@ public final class ReleaseDestinationLease {
         }
     }
 
-    func inspectPackageInstalledApplication(name: String, limits: ReleaseCopyLimits = try! .init(),
-        onFailure: (InstalledTreeFailure) -> Void, onRetry: (InstalledTreeFailure, Int) -> Void) throws -> ReleaseCopyCounts {
+    func inspectInstalledApplicationWithRootCTimeRetry(name: String, limits: ReleaseCopyLimits = try! .init(),
+        onFailure: (InstalledTreeFailure) -> Void, onRetry: (InstalledTreeFailure, Int) -> Void = { _, _ in },
+        visitOwnedObject: ((Int32, InstalledTreeFailure.Object) throws -> Void)? = nil) throws -> ReleaseCopyCounts {
         guard name.hasSuffix(".app") else { throw ReleaseCopyError.invalidInput }
-        return try withDirectory { parent in
-            try ProtectedReleaseTreeInspection.inspectPackage(parent: parent, name: name, owner: owner, limits: limits,
-                verifyPlacement: validate, onFailure: onFailure, onRetry: onRetry)
+        var detail: InstalledTreeFailure?
+        do {
+            return try withDirectory { parent in
+                try ProtectedReleaseTreeInspection.inspectWithRootCTimeRetry(parent: parent, name: name, owner: owner,
+                    limits: limits, verifyPlacement: validate, onFailure: { detail = $0 }, onRetry: onRetry,
+                    visitOwnedObject: visitOwnedObject)
+            }
+        } catch {
+            // A lease recheck can replace the walk's error and closes the lease on failure.
+            if !closed, let detail { onFailure(detail) }
+            throw error
         }
     }
 
