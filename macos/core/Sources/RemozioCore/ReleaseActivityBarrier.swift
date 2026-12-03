@@ -54,6 +54,14 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock { try validateLocked() }
     }
 
+    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            try validateLocked()
+            return try checkedIdentityLocked(in: target)
+        }
+    }
+
     /// Checks the uninstall fence for a reservation whose operation acquires its own activity.
     func requireOrdinaryAdmission() throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
@@ -178,17 +186,24 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock {
             guard holders.contains(id), mode == expectedMode else { throw JournalLeaseError.invalidated }
             try validateLocked()
-            try directory.withDirectory { heldDirectory in
-                try target.withDirectory { targetDirectory in
-                    var held = stat(), named = stat()
-                    guard fstat(heldDirectory, &held) == 0, fstat(targetDirectory, &named) == 0 else {
-                        throw JournalLeaseError.system(errno)
-                    }
-                    guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
-                        throw JournalLeaseError.identityChanged
-                    }
-                    try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active)
+            _ = try checkedIdentityLocked(in: target)
+        }
+    }
+
+    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+        try directory.withDirectory { heldDirectory in
+            try target.withDirectory { targetDirectory in
+                var held = stat(), named = stat()
+                guard fstat(heldDirectory, &held) == 0, fstat(targetDirectory, &named) == 0 else {
+                    throw JournalLeaseError.system(errno)
                 }
+                guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
+                    throw JournalLeaseError.identityChanged
+                }
+                try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active >= 0 ? active : nil)
+                var activity = stat()
+                guard fstat(baseline, &activity) == 0 else { throw JournalLeaseError.system(errno) }
+                return .init(device: UInt32(bitPattern: activity.st_dev), inode: activity.st_ino)
             }
         }
     }

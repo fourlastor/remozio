@@ -352,6 +352,18 @@
 
 "Prepare to uninstall…" = "Prepare to uninstall…";
 "Prepare to uninstall Remozio" = "Prepare to uninstall Remozio";
+"Uninstall" = "Uninstall";
+"Uninstall Remozio" = "Uninstall Remozio";
+"Uninstall Remozio…" = "Uninstall Remozio…";
+"Uninstall Remozio?" = "Uninstall Remozio?";
+"Continue uninstall…" = "Continue uninstall…";
+"Uninstall in progress" = "Uninstall in progress";
+"Remozio was removed" = "Remozio was removed";
+"This removes the reviewed installation and its data. You cannot cancel after removal starts. macOS will ask for administrator approval." = "This removes the reviewed installation and its data. You cannot cancel after removal starts. macOS will ask for administrator approval.";
+"The result could not be confirmed. If the installer reports pending uninstall recovery, use the matching signed recovery package." = "The result could not be confirmed. If the installer reports pending uninstall recovery, use the matching signed recovery package.";
+"Uninstall started. Check the current status before continuing. Assisted recovery may be required." = "Uninstall started. Check the current status before continuing. Assisted recovery may be required.";
+"Removal has started and can no longer be canceled." = "Removal has started and can no longer be canceled.";
+"Complete pending uninstall recovery with the matching signed recovery package." = "Complete pending uninstall recovery with the matching signed recovery package.";
 "Checking or updating uninstall preparation…" = "Checking or updating uninstall preparation…";
 "Closing this window keeps the preparation active." = "Closing this window keeps the preparation active.";
 "Retry status" = "Retry status";
@@ -365,7 +377,7 @@
 "The current uninstall status is unavailable." = "The current uninstall status is unavailable.";
 "Uninstall preparation is inactive. Review the installation before pausing requests." = "Uninstall preparation is inactive. Review the installation before pausing requests.";
 "New requests are paused while existing work finishes." = "New requests are paused while existing work finishes.";
-"Existing work has finished. Cancel preparation to resume requests." = "Existing work has finished. Cancel preparation to resume requests.";
+"Existing work has finished. Review the removal or cancel preparation to resume requests." = "Existing work has finished. Review the removal or cancel preparation to resume requests.";
 "Remozio could not read the current status. Retry to check again." = "Remozio could not read the current status. Retry to check again.";
 "The installation changed during preparation. Cancel with administrator approval to resume requests." = "The installation changed during preparation. Cancel with administrator approval to resume requests.";
 "Uninstall preparation needs assisted recovery." = "Uninstall preparation needs assisted recovery.";

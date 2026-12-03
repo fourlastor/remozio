@@ -35,10 +35,22 @@ struct RemozioApp: App {
                 CommandCallerSettingsForm()
                 AuditUpgradeSettingsSection()
                 GatewaySettingsSection()
+                UninstallSettingsSection()
             }
             .formStyle(.grouped)
             .frame(minWidth: 440, idealWidth: 500, minHeight: 240)
         }
+    }
+}
+
+private struct UninstallSettingsSection: View {
+    @State private var showingUninstall = false
+
+    var body: some View {
+        Section("Uninstall") {
+            Button("Uninstall Remozio…") { showingUninstall = true }
+        }
+        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
     }
 }
 

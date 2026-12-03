@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 import RemozioProtocol
 
 /// The local app selects this lane through a peer-checked Setup connection.
@@ -7,6 +8,7 @@ import RemozioProtocol
     func uninstallOffer(reply: @escaping @Sendable (Data) -> Void)
     func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void)
+    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void)
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void)
     func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
                                    reply: @escaping @Sendable (Data, FileHandle?) -> Void)
@@ -25,6 +27,8 @@ public enum SetupUninstallReplyError: UInt64, Error {
     case fullDiskAccessIndeterminate = 9
     case fullDiskAccessProbeUnavailable = 10
     case shortcutConflict = 11
+    case removalCommitted = 12
+    case uninstallRecoveryRequired = 13
 
     /// Decode the bounded failure payload from an authenticated Setup reply.
     public static func decode(_ bytes: Data) throws -> Self {
@@ -44,18 +48,119 @@ public enum SetupUninstallReplyError: UInt64, Error {
         case UninstallDrainError.invalidOffer: self = .invalidOffer
         case AdministrativeSetupChannelError.invalidMessage, is CBORError: self = .invalidRequest
         case UninstallDrainError.alreadyStarted: self = .alreadyStarted
+        case UninstallDrainError.removalCommitted: self = .removalCommitted
         case UninstallRemovalPermission.fullDiskAccessDenied: self = .fullDiskAccessDenied
         case UninstallRemovalPermission.fullDiskAccessIndeterminate: self = .fullDiskAccessIndeterminate
         case UninstallRemovalPermission.fullDiskAccessProbeUnavailable: self = .fullDiskAccessProbeUnavailable
         case PackageBootstrapError.shortcutConflict: self = .shortcutConflict
+        case PackageBootstrapError.uninstallRecoveryRequired: self = .uninstallRecoveryRequired
         default: self = .unavailable
         }
+    }
+}
+
+struct SetupUninstallDiagnostics {
+    enum Operation: String {
+        case offer, status
+        case prepareFinalizer = "prepare_finalizer"
+    }
+
+    enum Stage: String {
+        case connection, console, preview, response, client
+        case routePeer = "route_peer"
+        case routeOwner = "route_owner"
+        case routeLane = "route_lane"
+        case routeDispatch = "route_dispatch"
+        case routeReply = "route_reply"
+        case verifyHost = "verify_host"
+        case openCoordinator = "open_coordinator"
+        case readDrain = "read_drain"
+        case operatorIdentity = "operator_identity"
+        case fullDiskAccess = "full_disk_access"
+        case operatorRecheck = "operator_recheck"
+        case fallbackHost = "fallback_host"
+        case fallbackOperator = "fallback_operator"
+        case fallbackFence = "fallback_fence"
+        case finalizerQuiescence = "finalizer_quiescence"
+        case commitRemoval = "commit_removal"
+        case effectPlan = "effect_plan"
+        case effectIntent = "effect_intent"
+        case effectInspect = "effect_inspect"
+        case effectPerform = "effect_perform"
+        case effectVerify = "effect_verify"
+        case effectCompletion = "effect_completion"
+        case finalizerArm = "finalizer_arm"
+        case finalizerEndpoint = "finalizer_endpoint"
+        case clientAuthorization = "client_authorization"
+        case clientRequest = "client_request"
+        case clientReply = "client_reply"
+        case clientHandoff = "client_handoff"
+    }
+
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "uninstall-lane")
+    private let operation: Operation
+    private let started = DispatchTime.now()
+    private var stageStarted = DispatchTime.now()
+    private var stage: Stage
+
+    init(_ operation: Operation, stage: Stage) {
+        self.operation = operation
+        self.stage = stage
+    }
+
+    mutating func begin(_ next: Stage) {
+        finishedStage()
+        stage = next
+        stageStarted = .now()
+    }
+
+    func finishedStage() {
+        let duration = elapsed(since: stageStarted)
+        Self.logger.notice("uninstall_lane_phase operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(duration, privacy: .public)")
+    }
+
+    func failed(_ error: any Error, reply: SetupUninstallReplyError?, fallback: Bool = false) {
+        let event = fallback ? "uninstall_lane_fallback" : "uninstall_lane_failed"
+        let fields = Self.errorFields(error)
+        let code = reply.map { String($0.rawValue) } ?? "none"
+        let duration = elapsed(since: stageStarted)
+        let total = elapsed(since: started)
+        Self.logger.error("\(event, privacy: .public) operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) \(fields, privacy: .public) reply=\(code, privacy: .public) elapsed_ms=\(duration, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    func refused(_ reply: SetupUninstallReplyError) {
+        let total = elapsed(since: started)
+        Self.logger.error("uninstall_lane_refused operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) reply=\(reply.rawValue, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    static func errorFields(_ error: any Error) -> String {
+        let type = String(describing: Swift.type(of: error))
+        let safeType = !type.isEmpty && type.utf8.count <= 80 && type.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+        }
+        let fields = "error_type=\(safeType ? type : "unknown")"
+        if case UninstallDrainError.wrongInstallation = error { return fields + " error_case=wrong_installation" }
+        if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
+        if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
+        if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        if case .invalidResult(let code, let hasError)? = error as? UninstallNativeReceipts.QueryFailure {
+            return fields + " exit_code=\(code) stderr_present=\(hasError)"
+        }
+        return fields
+    }
+
+    private func elapsed(since time: DispatchTime) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - time.uptimeNanoseconds) / 1_000_000
     }
 }
 
 enum SetupUninstallWire {
     struct Offer: Equatable, Sendable {
         let request: UninstallDrainRequest
+        let preview: MacUninstallPreview
+    }
+    struct RemovalScope: Equatable, Sendable {
+        let previewDigest: Data
         let preview: MacUninstallPreview
     }
     enum FinalizerProgress: Equatable { case pending, ready(UUID) }
@@ -158,6 +263,31 @@ enum SetupUninstallWire {
             throw AdministrativeSetupChannelError.invalidMessage
         }
         return status
+    }
+
+    static func removalScope(_ preview: UninstallPreview?) throws -> Data {
+        let fields: [UInt64: CBORValue]
+        if let preview {
+            let bytes = try UninstallDrainRecord.previewBytes(preview)
+            guard bytes.count <= maximumPreviewBytes else { throw AdministrativeSetupChannelError.invalidMessage }
+            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope"),
+                      2: .bytes(Data(SHA256.hash(data: bytes))), 3: .bytes(bytes)]
+        } else {
+            fields = [0: .unsigned(version), 1: .text("setup.uninstall.scope")]
+        }
+        return try DeterministicCBOR.encode(.map(fields), limits: offerLimits)
+    }
+
+    static func decodeRemovalScope(_ bytes: Data) throws -> RemovalScope? {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: offerLimits),
+              fields[0] == .unsigned(version), fields[1] == .text("setup.uninstall.scope") else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        if Set(fields.keys) == [0, 1] { return nil }
+        guard Set(fields.keys) == [0, 1, 2, 3], case .bytes(let digest) = fields[2],
+              case .bytes(let preview) = fields[3], preview.count <= maximumPreviewBytes,
+              Data(SHA256.hash(data: preview)) == digest else { throw AdministrativeSetupChannelError.invalidMessage }
+        return try RemovalScope(previewDigest: digest, preview: JSONDecoder().decode(MacUninstallPreview.self, from: preview))
     }
 }
 

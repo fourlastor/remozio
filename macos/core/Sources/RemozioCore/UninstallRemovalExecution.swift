@@ -13,7 +13,7 @@ struct UninstallRemovalExecution {
     let perform: (UninstallRemovalPlan.Effect) throws -> Void
 
     /// A permission failure keeps the same intent. Recovery observes the exact target again.
-    func advance(_ plan: UninstallRemovalPlan) throws -> Progress {
+    func advance(_ plan: UninstallRemovalPlan, willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Progress {
         try verify()
         let position = try journal.position(for: plan)
         let index = position.next
@@ -22,9 +22,12 @@ struct UninstallRemovalExecution {
         if effect == .unregisterSetup { return .readyForFinalizer }
         guard effect != .removeProtectedFiles else { throw UninstallDrainError.invalidRecord }
         // Retaining an existing intent flushes it again after an interrupted publication.
+        willStage(.effectIntent)
         try journal.retainIntent(for: plan, at: index, verify: verify)
         try verify()
+        willStage(.effectInspect)
         if try inspect(effect) == .exact {
+            willStage(.effectPerform)
             try verify()
             try requirePermission()
             do {
@@ -34,7 +37,9 @@ struct UninstallRemovalExecution {
             }
             try verify()
         }
+        willStage(.effectVerify)
         guard try inspect(effect) == .absent else { throw Failure.effectNotVerified }
+        willStage(.effectCompletion)
         try journal.retainCompletion(for: plan, at: index, verify: verify)
         return .advanced(index)
     }

@@ -134,6 +134,28 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testReceiptQueryRecognizesOnlyExactMatchAndEmptyNoMatch() throws {
+        let receipt = "dev.sebastiano.remozio.macos.pkg.application"
+        let expected = Data((receipt + "\n").utf8)
+        func query(_ exit: Int32, _ output: Data = Data(), error: Data = Data())
+            throws -> UninstallRemovalExecution.TargetState {
+            try UninstallNativeReceipts.classifyQuery(.init(exitCode: exit, output: output, errorOutput: error),
+                identifier: receipt)
+        }
+        XCTAssertEqual(try query(0, expected), .exact)
+        XCTAssertEqual(try query(1), .absent)
+        XCTAssertThrowsError(try query(0))
+        XCTAssertThrowsError(try query(0, expected + expected))
+        XCTAssertThrowsError(try query(0, Data("other.receipt\n".utf8)))
+        XCTAssertThrowsError(try query(1, expected))
+        XCTAssertThrowsError(try query(1, error: Data("query details".utf8))) {
+            let fields = SetupUninstallDiagnostics.errorFields($0)
+            XCTAssertTrue(fields.contains("exit_code=1 stderr_present=true"))
+            XCTAssertFalse(fields.contains("query details"))
+        }
+        XCTAssertThrowsError(try query(2))
+    }
+
     func testLostPermissionStopsBeforeTheEffect() throws {
         let (f, journal, plan) = try fixture()
         try withExtendedLifetime(f) {
@@ -164,9 +186,11 @@ final class UninstallRemovalJournalTests: XCTestCase {
         defer { session.close() }
         XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }) { XCTFail("Authorized before quiescence") })
         XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
         let plan = try session.commitRemovalOwned(observe: { peer }) {}
         removalStarted = true
         session.close()
+        XCTAssertEqual(try host.statusOwned(), .removalCommitted)
         XCTAssertEqual(try journal.plan(), plan)
         let recovered = try XCTUnwrap(host.resume())
         defer { recovered.close() }
@@ -252,6 +276,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
             let child = try childIdentity()
             try old.retainChild(child, verify: {})
+            XCTAssertFalse(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { _ in false })
+            XCTAssertTrue(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { $0 == child })
+            XCTAssertFalse(try old.isRetired(plan: plan))
             let newer = nextBinding(binding)
             XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: newer, verify: { throw Fault.interrupted },
                 requireRegistered: {}, requireChildExited: { _ in }))
@@ -287,6 +314,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
             try old.journal.prepare(plan, binding: binding, source: initial, verify: {})
             try old.retainChild(childIdentity(), verify: {})
             try old.journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            XCTAssertFalse(try attempts.canPrepare(plan: plan, protectedRoot: binding.protectedRoot) { _ in true })
             XCTAssertThrowsError(try attempts.reserve(plan: plan, binding: nextBinding(binding), verify: {},
                 requireRegistered: { XCTFail("A published endpoint cannot be retired") }, requireChildExited: { _ in })) {
                 XCTAssertEqual($0 as? UninstallDrainError, .alreadyStarted)

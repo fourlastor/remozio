@@ -188,52 +188,79 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
 
     private func routeUninstall<Value>(_ action: (any SetupUninstallLane) throws -> Value, selectLane: Bool,
                                        failure: (SetupUninstallReplyError) -> Value, discard: (Value) -> Void = { _ in },
+                                       operation: SetupUninstallDiagnostics.Operation? = nil,
                                        reply: (Value) -> Void) {
-        guard let peer = try? verify() else {
+        var diagnostic = operation.map { SetupUninstallDiagnostics($0, stage: .routePeer) }
+        let peer: XPCPeerCredentials
+        do {
+            peer = try verify()
+        } catch {
+            diagnostic?.failed(error, reply: .wrongPeer)
             defer { close() }
             reply(failure(.wrongPeer))
             return
         }
-        guard let uninstall else { reply(failure(.unavailable)); return }
+        diagnostic?.begin(.routeOwner)
+        guard let uninstall else {
+            diagnostic?.refused(.unavailable)
+            reply(failure(.unavailable))
+            return
+        }
+        diagnostic?.begin(.routeLane)
         let admitted = lock.withLock {
             if current == .uninstallOnly { return true }
             guard current == .undecided, selectLane, select(.uninstallOnly) else { return false }
             current = .uninstallOnly
             return true
         }
-        guard admitted else { reply(failure(.unavailable)); return }
+        guard admitted else {
+            diagnostic?.refused(.unavailable)
+            reply(failure(.unavailable))
+            return
+        }
         touch()
         defer { touch() }
+        diagnostic?.begin(.routeDispatch)
         let result: Value
         do { result = try action(uninstall) }
         catch { result = failure(SetupUninstallReplyError(error)) }
-        guard (try? verify()) == peer else {
+        diagnostic?.begin(.routeReply)
+        do {
+            guard try verify() == peer else { throw XPCPeerPolicyError.wrongPeer }
+        } catch {
+            diagnostic?.failed(error, reply: .wrongPeer)
             defer { close() }
             discard(result)
             reply(failure(.wrongPeer))
             return
         }
         guard lock.withLock({ current == .uninstallOnly }) else {
+            diagnostic?.refused(.unavailable)
             discard(result)
             reply(failure(.unavailable))
             return
         }
+        diagnostic?.finishedStage()
         reply(result)
     }
 
     private func withUninstall(_ action: (any SetupUninstallLane) throws -> Data, selectLane: Bool,
+                               operation: SetupUninstallDiagnostics.Operation? = nil,
                                reply: (Data) -> Void) {
-        routeUninstall(action, selectLane: selectLane, failure: SetupUninstallWire.failure, reply: reply)
+        routeUninstall(action, selectLane: selectLane, failure: SetupUninstallWire.failure, operation: operation, reply: reply)
     }
 
     func uninstallOffer(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.makeOffer() }, selectLane: true, reply: reply)
+        withUninstall({ try $0.makeOffer() }, selectLane: true, operation: .offer, reply: reply)
     }
     func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.begin(request, authorization: authorization) }, selectLane: false, reply: reply)
     }
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.status() }, selectLane: true, reply: reply)
+        withUninstall({ try $0.status() }, selectLane: true, operation: .status, reply: reply)
+    }
+    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void) {
+        withUninstall({ try $0.removalScope() }, selectLane: false, reply: reply)
     }
     func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
@@ -243,14 +270,27 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
                                    reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
         routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
             let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
-            return (try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending), armed)
+            let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .response)
+            do {
+                let bytes = try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending)
+                diagnostic.finishedStage()
+                return (bytes, armed)
+            } catch {
+                armed?.discard()
+                diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+                throw error
+            }
         }, selectLane: false, failure: { (SetupUninstallWire.failure($0), nil) },
-            discard: { $0.1?.discard() }, reply: { result in
+            discard: { $0.1?.discard() }, operation: .prepareFinalizer, reply: { result in
+            guard let armed = result.1 else { reply(result.0, nil); return }
+            let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .finalizerEndpoint)
             do {
                 // Only duplicate after the caller and lane have been checked again by routeUninstall.
-                let outgoing = try result.1?.takeReplyEndpoint()
+                let outgoing = try armed.takeReplyEndpoint()
+                diagnostic.finishedStage()
                 reply(result.0, outgoing)
             } catch {
+                diagnostic.failed(error, reply: SetupUninstallReplyError(error))
                 reply(SetupUninstallWire.failure(SetupUninstallReplyError(error)), nil)
             }
         })

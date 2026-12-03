@@ -24,14 +24,12 @@ enum MacSetupServiceLocation {
 }
 
 private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
-    private let service = SMAppService.daemon(plistName: AdministrativeSetupConfiguration.plistName)
-
-    func inspect() throws -> MacSetupServiceState { try perform(registering: false) }
-    func register() throws -> MacSetupServiceState { try perform(registering: true) }
+    func inspect() throws -> MacSetupServiceState { try Self.perform(registering: false) }
+    func register() throws -> MacSetupServiceState { try Self.perform(registering: true) }
 
     func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) throws -> AdministrativeSetupChannel {
         var channel: AdministrativeSetupChannel?
-        let state = try perform(registering: false) { release in
+        let state = try Self.perform(registering: false) { release in
             guard let component = release.manifest.components.first(where: { $0.role == .setupController }),
                   let team = component.teamID, let hash = release.codeDirectoryHashes[.setupController] else {
                 throw SetupRegistrationError.wrongRelease
@@ -47,7 +45,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     }
     func portableImportChannel(preferRecovery: Bool = false) throws -> PortableSetupImportChannel {
         var channel: PortableSetupImportChannel?
-        let state = try perform(registering: false) { release in
+        let state = try Self.perform(registering: false) { release in
             guard let component = release.manifest.components.first(where: { $0.role == .setupController }),
                   let team = component.teamID, let hash = release.codeDirectoryHashes[.setupController] else {
                 throw SetupRegistrationError.wrongRelease
@@ -69,7 +67,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     func auditUpgradeChannel(expected: SetupAuditUpgradeProgress? = nil, timeoutMilliseconds: UInt64 = 60_000,
                              operationTimeoutMilliseconds: UInt64 = 60_000) throws -> AuditUpgradeSetupChannel {
         var channel: AuditUpgradeSetupChannel?
-        let state = try perform(registering: false) { release in
+        let state = try Self.perform(registering: false) { release in
             let roles: [AuthorityCodeRole] = [.app, .authority, .transport, .notificationGateway, .commandFrontend, .commandMonitor, .commandChild, .setupController]
             let policy = try AuthorityCodePolicy(entries: roles.map { role in
                 guard let component = release.manifest.components.first(where: { $0.role == role }),
@@ -96,7 +94,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     }
     func ordinarySetupTransport() throws -> MacOrdinarySetupTransport? {
         var transport: MacOrdinarySetupTransport?
-        let state = try perform(registering: false) { release in
+        let state = try Self.perform(registering: false) { release in
             if MacOrdinarySetupTransport.supports(release) {
                 transport = .init(release: release)
             }
@@ -107,14 +105,14 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
 
     func recoveryClient(lane: MacSetupRecoveryLane) throws -> MacSetupRecoveryChannel {
         var channel: MacSetupRecoveryChannel?
-        let state = try perform(registering: false) { release in
+        let state = try Self.perform(registering: false) { release in
             channel = try MacSetupRecoveryChannel(lane: lane, verifiedRelease: release)
         }
         guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
         return channel
     }
 
-    private func perform(registering: Bool, onVerified: ((SignedReleaseEvidence) throws -> Void)? = nil) throws -> MacSetupServiceState {
+    static func perform(registering: Bool, onVerified: ((SignedReleaseEvidence) throws -> Void)? = nil) throws -> MacSetupServiceState {
         guard getuid() > 0, getuid() == geteuid() else { throw SetupRegistrationError.wrongProcess }
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
         let ownBundle = Bundle.main.bundleURL.resolvingSymlinksInPath().path
@@ -131,6 +129,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
                 == AdministrativeSetupConfiguration.executablePath else { throw SetupRegistrationError.wrongRelease }
         try validateManifest(bundle)
         try placement.validate()
+        let service = SMAppService.daemon(plistName: AdministrativeSetupConfiguration.plistName)
         var registrationAttempted = false
         if registering {
             switch MacSetupServiceStatus.state(service.status, manifestVerified: true) {
@@ -155,7 +154,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
     }
 
     private struct Identity { let team: String; let hash: Data; let requirement: String }
-    private func runningIdentity() throws -> Identity {
+    private static func runningIdentity() throws -> Identity {
         // Trust starts with the running process, not the candidate bundle's release declaration.
         var code: SecCode?, staticCode: SecStaticCode?, information: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
@@ -170,7 +169,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
         try DynamicCodeValidation.validateSelf(requirement: requirement)
         return Identity(team: team, hash: hash, requirement: requirement)
     }
-    private func validateManifest(_ bundle: URL) throws {
+    private static func validateManifest(_ bundle: URL) throws {
         let expected: [String: Any] = ["Label": AdministrativeSetupConfiguration.serviceName,
             "BundleProgram": AdministrativeSetupConfiguration.executablePath,
             "ProgramArguments": [AdministrativeSetupConfiguration.executablePath, "--configuration", AdministrativeSetupConfiguration.startupPath],
@@ -246,6 +245,12 @@ public enum MacAccountSetupConnection {
 
     static func openRecoveryClient(lane: MacSetupRecoveryLane) async throws -> MacSetupRecoveryChannel {
         try await NativeMacSetupServiceDriver().recoveryClient(lane: lane)
+    }
+
+    static func requireInstalledUninstallDriver() throws {
+        guard try NativeMacSetupServiceDriver.perform(registering: false) == .enabled else {
+            throw SetupRegistrationError.unavailable
+        }
     }
 
     public static func openPortableImport(preferRecovery: Bool = false) async throws -> PortableSetupImportChannel {

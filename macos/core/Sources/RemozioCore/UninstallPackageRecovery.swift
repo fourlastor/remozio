@@ -48,12 +48,16 @@ enum UninstallPackageRecovery {
     static func run(profile: PackageBootstrapProfile) throws -> Bool {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         return try withOuterFence { parent in
+            let deadline = ContinuousClock.now + .seconds(90)
             if let receipts = try openOptional(parent: parent, name: recordDirectory, owner: 0) {
                 let records = UninstallRecoveryJournal(directory: receipts, owner: 0)
                 if let closure = try records.read(.closing, as: UninstallRecoveryClosure.self) {
                     try requirePackage(profile, for: closure.scope)
                     try closure.authority.verifyCarrier(profile)
-                    try closure.finish(outer: parent, records: records, verify: parent.validate)
+                    try closure.finish(outer: parent, records: records) {
+                        guard ContinuousClock.now < deadline else { throw UninstallFinalizerExecution.Failure.expired }
+                        try parent.validate()
+                    }
                     return true
                 }
             }
@@ -68,11 +72,7 @@ enum UninstallPackageRecovery {
             }
             let directory = try ProtectedSetupDirectory(anchor: root.path, relativePath: installation, owner: 0,
                 createIfMissing: false)
-            let journal = UninstallRecoveryJournal(directory: directory, owner: 0)
-            guard let plan = try UninstallRemovalJournal(directory: directory, owner: 0).plan(),
-                  installation == LowercaseHexadecimal.encode(plan.drain.installationID),
-                  let authority = try journal.read(.authority, as: UninstallRecoveryAuthority.self),
-                  try authority.planDigest == plan.digest else { throw UninstallDrainError.invalidRecord }
+            let (plan, authority) = try retainedPlan(directory: directory, installation: installation, owner: 0)
             try authority.verifyCarrier(profile)
             let history = try UninstallFinalizerAttempts(directory: directory, owner: 0).recoveryHistory(plan: plan)
             guard let completed = history.last, let child = try completed.childIdentity() else {
@@ -80,38 +80,102 @@ enum UninstallPackageRecovery {
             }
             let binding = completed.binding
             let custody = try UninstallFinalizerCustody.openForRecovery(directory: directory, binding: binding)
-            let deadline = ContinuousClock.now + .seconds(90)
             try requireFinalizerProcessesExited(child.observeExit(until: deadline)) {
                 try UninstallFinalizerHandoff.Child.requireDaemonAbsent(binding.daemonPID)
             }
-            try UninstallFinalizerJobAbsence.verify(plan: plan)
-            let scope = try UninstallRecoveryPurge.Scope(installation: plan.drain.installationID, planDigest: plan.digest,
-                attempt: binding.attempt, packageHash: profile.setupHash, packageRelease: profile.releaseDigest,
-                root: binding.protectedRoot, shortcut: plan.preview.applicationEntryIdentity)
-            func verify() throws {
-                guard ContinuousClock.now < deadline else { throw UninstallFinalizerExecution.Failure.expired }
-                try parent.validate()
-                try root.validate()
-                try custody.validate()
-                try requireOriginalsAbsent(plan, parent: parent)
-            }
-            try verify()
-            try custody.shortcut.verifyRecoveryEvidence(plan, verifying: verify)
-            _ = try inventory(directory: directory, attempts: history, scope: scope, allowQuarantine: true)
-            try UninstallRecoveryPurge(journal: journal, scope: scope).run(deadline: deadline, verify: verify)
-            let entries = try inventory(directory: directory, attempts: history, scope: scope, allowQuarantine: false)
-            let receipts = try ProtectedSetupDirectory(anchor: parent.path, relativePath: recordDirectory, owner: 0)
-            let records = UninstallRecoveryJournal(directory: receipts, owner: 0)
-            let closure = try UninstallRecoveryClosure(
-                receipt: .init(installation: installation, planDigest: plan.digest, attempt: binding.attempt),
-                authority: authority, scope: scope, parent: root.withPrivateDirectory(UninstallRecoveryFiles.held),
-                installation: directory.withPrivateDirectory(UninstallRecoveryFiles.held), entries: entries)
-            try records.publish(closure, as: .closing, verify: verify)
-            // The outer fence keeps new openers out while closure removes the per-installation fence.
-            try withExtendedLifetime(custody) {
-                try closure.finish(outer: parent, records: records, verify: parent.validate)
-            }
+            try purgeAndClose(plan: plan, profile: profile, authority: authority, parent: parent, root: root,
+                custody: custody, history: history, binding: binding, deadline: deadline)
             return true
+        }
+    }
+
+    static func retainedPlan(directory: ProtectedSetupDirectory, installation: String, owner: uid_t)
+        throws -> (UninstallRemovalPlan, UninstallRecoveryAuthority) {
+        guard let plan = try UninstallRemovalJournal(directory: directory, owner: owner).plan(),
+              installation == LowercaseHexadecimal.encode(plan.drain.installationID),
+              let authority = try UninstallRecoveryJournal(directory: directory, owner: owner)
+                .read(.authority, as: UninstallRecoveryAuthority.self),
+              try authority.planDigest == plan.digest else { throw UninstallDrainError.invalidRecord }
+        return (plan, authority)
+    }
+
+    /// The detached child enters with its existing lease after authenticating the carrier and retiring the root.
+    static func completeFromFinalizer(plan: UninstallRemovalPlan, profile: PackageBootstrapProfile,
+                                      authority: UninstallRecoveryAuthority, custody: UninstallFinalizerCustody,
+                                      binding: UninstallFinalizerBinding, deadline: ContinuousClock.Instant,
+                                      completed: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try withOuterFence { parent in
+            try requireNoClosing(parent: parent, owner: 0)
+            let installation = LowercaseHexadecimal.encode(plan.drain.installationID)
+            let directory = custody.directory
+            try custody.validate()
+            guard let root = try openOptional(parent: parent, name: UninstallFinalizerCustody.retainedName, owner: 0),
+                  directory.path == root.path + "/" + installation,
+                  try root.withPrivateDirectory({ try UninstallRecoveryFiles.named($0, installation) })
+                    == directory.withPrivateDirectory(UninstallRecoveryFiles.held),
+                  try UninstallRecoveryJournal(directory: directory, owner: 0)
+                    .read(.authority, as: UninstallRecoveryAuthority.self) == authority,
+                  try authority.planDigest == plan.digest else { throw UninstallDrainError.invalidRecord }
+            let history = try custody.attempts.recoveryHistory(plan: plan)
+            guard let terminal = history.last, terminal.binding == binding,
+                  let child = try terminal.childIdentity(), child == (try RetainedSetupProcessIdentity.observeSpawnedChild(getpid())) else {
+                throw UninstallFinalizerExecution.Failure.wrongAttempt
+            }
+            try purgeAndClose(plan: plan, profile: profile, authority: authority, parent: parent, root: root,
+                custody: custody, history: history, binding: binding, deadline: deadline)
+            try UninstallFinalizerJobAbsence.verify(plan: plan)
+            try completed()
+        }
+    }
+
+    private static func purgeAndClose(plan: UninstallRemovalPlan, profile: PackageBootstrapProfile,
+                                      authority: UninstallRecoveryAuthority, parent: ProtectedSetupDirectory,
+                                      root: ProtectedSetupDirectory, custody: UninstallFinalizerCustody,
+                                      history: [UninstallFinalizerAttempts.Attempt], binding: UninstallFinalizerBinding,
+                                      deadline: ContinuousClock.Instant) throws {
+        let directory = custody.directory
+        let installation = LowercaseHexadecimal.encode(plan.drain.installationID)
+        let journal = UninstallRecoveryJournal(directory: directory, owner: 0)
+        let scope = try UninstallRecoveryPurge.Scope(installation: plan.drain.installationID, planDigest: plan.digest,
+            attempt: binding.attempt, packageHash: profile.setupHash, packageRelease: profile.releaseDigest,
+            root: binding.protectedRoot, shortcut: plan.preview.applicationEntryIdentity)
+        func verify() throws {
+            try verifyClosure()
+            try root.validate()
+            try custody.validate()
+        }
+        func verifyClosure() throws {
+            guard ContinuousClock.now < deadline else { throw UninstallFinalizerExecution.Failure.expired }
+            try parent.validate()
+            try requireOriginalsAbsent(plan, parent: parent)
+        }
+        try verify()
+        try UninstallFinalizerJobAbsence.verify(plan: plan)
+        try custody.shortcut.verifyRecoveryEvidence(plan, verifying: verify)
+        _ = try inventory(directory: directory, attempts: history, scope: scope, allowQuarantine: true)
+        try UninstallRecoveryPurge(journal: journal, scope: scope).run(deadline: deadline, verify: verify)
+        let entries = try inventory(directory: directory, attempts: history, scope: scope, allowQuarantine: false)
+        let receipts = try ProtectedSetupDirectory(anchor: parent.path, relativePath: recordDirectory, owner: 0)
+        let records = UninstallRecoveryJournal(directory: receipts, owner: 0)
+        let closure = try UninstallRecoveryClosure(
+            receipt: .init(installation: installation, planDigest: plan.digest, attempt: binding.attempt),
+            authority: authority, scope: scope, parent: root.withPrivateDirectory(UninstallRecoveryFiles.held),
+            installation: directory.withPrivateDirectory(UninstallRecoveryFiles.held), entries: entries)
+        try records.publish(closure, as: .closing, verify: verify)
+        // The outer fence keeps new openers out while closure removes the per-installation fence.
+        try withExtendedLifetime(custody) {
+            try closure.finish(outer: parent, records: records, verify: verifyClosure)
+        }
+        try verifyClosure()
+        guard try records.read(.receipt(installation), as: UninstallRecoveryClosure.Receipt.self) == closure.receipt else {
+            throw UninstallDrainError.invalidRecord
+        }
+        try requireNoClosing(parent: parent, owner: 0)
+        if let remaining = try openOptional(parent: parent, name: UninstallFinalizerCustody.retainedName, owner: 0) {
+            guard try remaining.withPrivateDirectory({ try UninstallRecoveryFiles.named($0, installation) }) == nil else {
+                throw JournalLeaseError.identityChanged
+            }
         }
     }
 

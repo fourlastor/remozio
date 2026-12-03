@@ -5,9 +5,10 @@ import Security
 enum MacSetupRecoveryLane: Equatable, Sendable { case status, recovery, uninstall }
 
 enum MacSetupUninstallCall: Sendable {
-    case offer, status
+    case offer, status, removalScope
     case begin(Data, authorization: Data)
     case cancel(authorization: Data?)
+    case prepareFinalizer(Data, authorization: Data)
 }
 
 enum MacSetupRecoveryCall: Sendable {
@@ -60,9 +61,14 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
             switch operation {
             case .offer: uninstall.uninstallOffer { reply(.progress($0)) }
             case .status: uninstall.uninstallStatus { reply(.progress($0)) }
+            case .removalScope: uninstall.uninstallRemovalScope { reply(.progress($0)) }
             case .begin(let request, let authorization):
                 uninstall.uninstallBegin(request, authorization: authorization) { reply(.progress($0)) }
             case .cancel(let authorization): uninstall.uninstallCancel(authorization) { reply(.progress($0)) }
+            case .prepareFinalizer(let digest, let authorization):
+                uninstall.uninstallPrepareFinalizer(digest, authorization: authorization) {
+                    reply(.uninstallFinalizer($0, $1))
+                }
             }
             return
         }
@@ -114,6 +120,13 @@ actor MacSetupRecoveryChannel {
         self.init(lane: lane, driver: NativeMacSetupRecoveryChannelDriver(lane: lane, policy: policy),
             statusV3: SetupRetainedStatusV3Wire.supports(verifiedRelease),
             supportsPhaseStatus: SetupPhaseStatusWire.supports(verifiedRelease),
+            scheduleTimeout: { expire in
+                Task {
+                    do { try await Task.sleep(for: lane == .uninstall ? .seconds(60) : .seconds(5)) }
+                    catch { return }
+                    await expire()
+                }
+            },
             verifyAccount: {
                 guard getpid() == pid, getuid() == uid, geteuid() == uid else {
                     throw AdministrativeSetupChannelError.wrongAccount
@@ -175,6 +188,46 @@ actor MacSetupRecoveryChannel {
 
     func uninstallStatus() async throws -> UninstallDrainStatus {
         try SetupUninstallWire.decodeStatus(await uninstallRequest(.status, canOpen: true))
+    }
+
+    func uninstallRemovalScope() async throws -> SetupUninstallWire.RemovalScope? {
+        try SetupUninstallWire.decodeRemovalScope(await uninstallRequest(.removalScope))
+    }
+
+    func uninstallPrepareFinalizer(previewDigest: Data, readAuthorization: @Sendable () throws -> Data)
+        async throws -> (attempt: UUID, endpoint: FileHandle)? {
+        var diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .clientAuthorization)
+        do {
+            guard previewDigest.count == 32 else { throw AdministrativeSetupChannelError.invalidMessage }
+            let form = try uninstallAuthorization(readAuthorization)
+            guard form.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            diagnostic.begin(.clientRequest)
+            let reply = try await invoke(.uninstall(.prepareFinalizer(previewDigest, authorization: form)))
+            diagnostic.begin(.clientReply)
+            guard case .uninstallFinalizer(let data, let handle) = reply else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            do {
+                if let error = try? SetupUninstallReplyError.decode(data) { throw error }
+                switch (try SetupUninstallWire.decodeFinalizerProgress(data), handle) {
+                case (.pending, nil):
+                    diagnostic.finishedStage()
+                    return nil
+                case (.ready(let attempt), let endpoint?):
+                    diagnostic.finishedStage()
+                    return (attempt, endpoint)
+                default: throw AdministrativeSetupChannelError.invalidMessage
+                }
+            } catch {
+                try? handle?.close()
+                throw error
+            }
+        } catch {
+            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
+            throw error
+        }
     }
 
     func uninstallBegin(_ request: UninstallDrainRequest,
@@ -304,7 +357,12 @@ actor MacSetupRecoveryChannel {
                             try requirePeer()
                         }
                         submission = submitting ?? submission
-                        driver.send(call) { [weak self] value in Task { await self?.complete(id, with: value) } }
+                        driver.send(call) { [weak self] value in
+                            Task {
+                                guard let self else { Self.discardEndpoint(value); return }
+                                await self.complete(id, with: value)
+                            }
+                        }
                     } catch { finish(.closed) }
                 }) else { close(); return }
             }
@@ -313,14 +371,19 @@ actor MacSetupRecoveryChannel {
             driver.close()
             Task { await self?.close() }
         }
-        try Task.checkCancellation()
-        guard state != .closed, lifetime.ifOpen({}) else { throw AdministrativeSetupChannelError.closed }
-        return reply
+        do {
+            try Task.checkCancellation()
+            guard state != .closed, lifetime.ifOpen({}) else { throw AdministrativeSetupChannelError.closed }
+            return reply
+        } catch {
+            Self.discardEndpoint(reply)
+            throw error
+        }
     }
 
     private func complete(_ id: UUID, with reply: SetupClientReply) {
-        guard pending?.id == id else { return }
-        guard lifetime.ifOpen({}) else { close(); return }
+        guard pending?.id == id else { Self.discardEndpoint(reply); return }
+        guard lifetime.ifOpen({}) else { Self.discardEndpoint(reply); close(); return }
         if case .failed = reply { close(); return }
         do {
             try verifyAccount()
@@ -328,7 +391,11 @@ actor MacSetupRecoveryChannel {
             guard current.userID == 0, peer == nil || peer == current else { throw XPCPeerPolicyError.wrongPeer }
             peer = current
             resolve(.success(reply))
-        } catch { close() }
+        } catch { Self.discardEndpoint(reply); close() }
+    }
+
+    private static func discardEndpoint(_ reply: SetupClientReply) {
+        if case .uninstallFinalizer(_, let handle) = reply { try? handle?.close() }
     }
 
     private func expire(_ id: UUID, preserveConnection: Bool) {

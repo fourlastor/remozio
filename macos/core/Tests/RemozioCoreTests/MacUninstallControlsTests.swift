@@ -22,16 +22,20 @@ final class MacUninstallControlsTests: XCTestCase {
         let beginReply: Data
         let expectedRequest: UninstallDrainRequest
         let expectsCancelAuthorization: Bool
+        let scope: Data
+        private let finalizerReplies: Mutex<[SetupClientReply]>
         private let sentBegin = Mutex(false)
         static let form = Data(repeating: 3, count: MemoryLayout<AuthorizationExternalForm>.size)
 
         init(_ label: String, _ events: EventLog, offer: Data, initialStatus: UninstallDrainStatus,
              beginReply: Data, expectedRequest: UninstallDrainRequest, statusAfterBegin: UninstallDrainStatus? = nil,
-             expectsCancelAuthorization: Bool = false) {
+             expectsCancelAuthorization: Bool = false, scope: Data = Data(), finalizerReplies: [SetupClientReply] = []) {
             self.label = label; self.events = events; self.offer = offer; self.initialStatus = initialStatus
             self.beginReply = beginReply; self.expectedRequest = expectedRequest
             self.statusAfterBegin = statusAfterBegin
             self.expectsCancelAuthorization = expectsCancelAuthorization
+            self.scope = scope
+            self.finalizerReplies = Mutex(finalizerReplies)
         }
 
         func activate(onClose: @escaping @Sendable () -> Void) {}
@@ -48,6 +52,14 @@ final class MacUninstallControlsTests: XCTestCase {
             case .offer:
                 events.append(label + ".offer")
                 reply(.progress(offer))
+            case .removalScope:
+                events.append(label + ".scope")
+                reply(.progress(scope))
+            case .prepareFinalizer(let digest, let authorization):
+                events.append(label + ".prepareFinalizer")
+                XCTAssertEqual(digest, expectedRequest.previewDigest)
+                XCTAssertEqual(authorization, Self.form)
+                reply(finalizerReplies.withLock { $0.isEmpty ? .failed : $0.removeFirst() })
             case .begin(let bytes, let authorization):
                 events.append(label + ".begin")
                 sentBegin.withLock { $0 = true }
@@ -64,7 +76,11 @@ final class MacUninstallControlsTests: XCTestCase {
 
     @MainActor private func harness(firstStatus: UninstallDrainStatus = .inactive, beginError: SetupUninstallReplyError? = nil,
                                     statusAfterBegin: UninstallDrainStatus? = nil,
-                                    expectsCancelAuthorization: Bool = false) throws -> (MacUninstallControls, EventLog) {
+                                    expectsCancelAuthorization: Bool = false, hasRemovalScope: Bool = false,
+                                    finalizerReplies: [SetupClientReply] = [],
+                                    finish: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in
+                                        throw AdministrativeSetupChannelError.invalidMessage
+                                    }) throws -> (MacUninstallControls, EventLog) {
         let preview = Data("""
             {"bundlePath":"/Test/Remozio.app","protectedRootPath":"/Test","applicationEntryPath":"/Applications/Remozio.app",
              "accounts":[],"dedicatedAccounts":[],"recordedJobs":[],"receiptIdentifiers":[]}
@@ -75,9 +91,12 @@ final class MacUninstallControlsTests: XCTestCase {
             limits: CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 11))
         let beginReply = try beginError.map(SetupUninstallWire.failure) ?? SetupUninstallWire.status(.admissionClosed)
         let events = EventLog()
+        let scope = try hasRemovalScope ? DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text("setup.uninstall.scope"),
+            2: .bytes(request.previewDigest), 3: .bytes(preview)]), limits: CBORLimits(maxBytes: 512, maxDepth: 1, maxItems: 11))
+            : SetupUninstallWire.removalScope(nil)
         let first = Driver("first", events, offer: bytes, initialStatus: firstStatus, beginReply: beginReply,
                            expectedRequest: request, statusAfterBegin: statusAfterBegin,
-                           expectsCancelAuthorization: expectsCancelAuthorization)
+                           expectsCancelAuthorization: expectsCancelAuthorization, scope: scope, finalizerReplies: finalizerReplies)
         let next = Driver("fresh", events, offer: bytes, initialStatus: .admissionClosed, beginReply: beginReply,
                           expectedRequest: request)
         var openingFirst = true
@@ -87,7 +106,7 @@ final class MacUninstallControlsTests: XCTestCase {
         }, makeAuthorization: {
             .init(prepare: { events.append("authorize") },
                   readForm: { events.append("export"); return Driver.form }, close: {})
-        })
+        }, finishRemoval: finish)
         return (controls, events)
     }
 
@@ -155,5 +174,74 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertEqual(controls.status, .inactive)
         XCTAssertEqual(events.entries,
                        ["first.status", "first.offer", "authorize", "export", "first.begin", "first.cancel"])
+    }
+
+    @MainActor func testReopenedCommittedRemovalHidesCancelAndRequiresExplicitAuthorization() async throws {
+        let (controls, events) = try harness(firstStatus: .removalCommitted, hasRemovalScope: true)
+        defer { controls.close() }
+        await controls.refresh()
+        XCTAssertEqual(controls.status, .removalCommitted)
+        XCTAssertFalse(controls.canCancel)
+        XCTAssertEqual(controls.removalSelection?.preview.bundlePath, "/Test/Remozio.app")
+        await controls.cancel()
+        await controls.readPreview()
+        XCTAssertEqual(events.entries, ["first.status", "first.scope"])
+    }
+
+    @MainActor func testCommittedRemovalWithNoEligibleScopeOffersNoMutation() async throws {
+        let (controls, events) = try harness(firstStatus: .removalCommitted)
+        defer { controls.close() }
+        await controls.refresh()
+        XCTAssertFalse(controls.canCancel)
+        XCTAssertNil(controls.removalSelection)
+        XCTAssertEqual(events.entries, ["first.status", "first.scope"])
+    }
+
+    @MainActor func testFinalizerProgressUsesOneAuthorizationAndReportsMatchingCompletion() async throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let attempt = UUID()
+        let (controls, events) = try harness(firstStatus: .activityQuiesced, hasRemovalScope: true,
+            finalizerReplies: [
+                .uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.pending), nil),
+                .uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle),
+            ], finish: { actual, endpoint in
+                XCTAssertEqual(actual, attempt)
+                XCTAssertEqual(endpoint, pair.driver.handle)
+            })
+        defer { controls.close() }
+        await controls.refresh()
+        let selection = try XCTUnwrap(controls.removalSelection)
+        await controls.remove(selection)
+        XCTAssertEqual(controls.removalResult, .completed)
+        XCTAssertFalse(controls.canCancel)
+        XCTAssertEqual(events.entries, ["first.status", "first.scope", "authorize", "export",
+            "first.prepareFinalizer", "export", "first.prepareFinalizer"])
+    }
+
+    @MainActor func testUnconfirmedFinalizerKeepsCancelHidden() async throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let (controls, _) = try harness(firstStatus: .activityQuiesced, hasRemovalScope: true,
+            finalizerReplies: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(UUID())), pair.driver.handle)])
+        defer { controls.close() }
+        await controls.refresh()
+        let selection = try XCTUnwrap(controls.removalSelection)
+        await controls.remove(selection)
+        XCTAssertEqual(controls.removalResult, .unconfirmed)
+        XCTAssertFalse(controls.canCancel)
+    }
+
+    @MainActor func testPendingReplyWithUnexpectedDescriptorClosesItBeforeReconciliation() async throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let (controls, events) = try harness(firstStatus: .activityQuiesced, hasRemovalScope: true,
+            finalizerReplies: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.pending), pair.driver.handle)])
+        defer { controls.close() }
+        await controls.refresh()
+        let selection = try XCTUnwrap(controls.removalSelection)
+        await controls.remove(selection)
+        XCTAssertNil(controls.removalResult)
+        XCTAssertEqual(controls.status, .admissionClosed)
+        XCTAssertThrowsError(try pair.child.receive(until: .now + .seconds(1)))
+        XCTAssertEqual(events.entries, ["first.status", "first.scope", "authorize", "export",
+            "first.prepareFinalizer", "fresh.status"])
     }
 }

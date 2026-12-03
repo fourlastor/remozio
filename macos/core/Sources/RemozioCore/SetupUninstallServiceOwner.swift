@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 /// The installed service owns the drain independent of the XPC connection that started it.
-/// The lock serializes the four synchronous selectors with the background drain.
+/// The lock serializes the uninstall selectors with the background drain.
 final class SetupUninstallServiceOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let openCoordinator: () throws -> UninstallDrainCoordinator
@@ -42,10 +42,11 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             verifyHost: {}, admissionReopened: {})
     }
 
-    private func checkedCoordinator() throws -> UninstallDrainCoordinator {
+    private func checkedCoordinator(willOpen: () -> Void = {}) throws -> UninstallDrainCoordinator {
         guard !closed else { throw JournalLeaseError.closed }
         try verifyHost()
         if let coordinator { return coordinator }
+        willOpen()
         let opened = try openCoordinator()
         coordinator = opened
         return opened
@@ -65,8 +66,13 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         }
     }
 
-    func offer(invocation: XPCInvocationGuard) throws -> UninstallDrainCoordinator.Offer {
-        try lock.withLock { try checkedCoordinator().offer(invocation: invocation) }
+    func offer(invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws
+        -> UninstallDrainCoordinator.Offer {
+        try lock.withLock {
+            willStage(.verifyHost)
+            let coordinator = try checkedCoordinator { willStage(.openCoordinator) }
+            return try coordinator.offer(invocation: invocation, willStage: willStage)
+        }
     }
 
     func begin(_ request: UninstallDrainRequest, offer: UninstallDrainCoordinator.Offer,
@@ -80,31 +86,40 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     func prepareFinalizer(_ previewDigest: Data, authorization: Data,
-                          invocation: XPCInvocationGuard) throws -> UninstallFinalizerHandoff.Armed? {
+                          invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+        throws -> UninstallFinalizerHandoff.Armed? {
         try lock.withLock {
+            willStage(.verifyHost)
             guard let removalPolicy else { throw AdministrativeSetupError.unavailable }
-            _ = try checkedCoordinator()
+            _ = try checkedCoordinator { willStage(.openCoordinator) }
+            willStage(.finalizerQuiescence)
             guard quiescenceHeld, let session else { throw UpdateAdmissionBarrierError.busy }
             return try session.prepareFinalizer(previewDigest: previewDigest, invocation: invocation,
-                authorization: authorization, policy: removalPolicy)
+                authorization: authorization, policy: removalPolicy, willStage: willStage)
         }
     }
 
-    func status(invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
+    func status(invocation: XPCInvocationGuard, diagnostic: inout SetupUninstallDiagnostics) throws -> UninstallDrainStatus {
         try lock.withLock {
             do {
-                return statusLocked(try checkedCoordinator().status(invocation: invocation))
+                diagnostic.begin(.verifyHost)
+                let coordinator = try checkedCoordinator { diagnostic.begin(.openCoordinator) }
+                return statusLocked(try coordinator.status(invocation: invocation) { diagnostic.begin($0) })
             } catch let error where error is XPCPeerPolicyError || (error as? UninstallDrainError) == .wrongPeer {
                 throw error
             } catch {
+                diagnostic.failed(error, reply: nil, fallback: true)
                 let readFailure = UninstallDrainStatus.readFailure(error)
                 // Refuse an unreadable scope even when registration cannot be reconstructed at startup.
                 guard !closed else { throw JournalLeaseError.closed }
+                diagnostic.begin(.fallbackHost)
                 try verifyHost()
+                diagnostic.begin(.fallbackOperator)
                 try UninstallDrainCoordinator.requireOperator(invocation)
                 do {
+                    diagnostic.begin(.fallbackFence)
                     try requireFenceAbsent()
-                    return .inactive
+                    return readFailure
                 } catch UpdateAdmissionBarrierError.busy { return readFailure }
                 catch { return .readFailure(error) }
             }
@@ -114,12 +129,20 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private func statusLocked(_ status: UninstallDrainStatus) -> UninstallDrainStatus {
         guard !quiescenceHeld else { return status }
         switch status {
-        case .admissionClosed, .activityQuiesced:
+        case .admissionClosed, .activityQuiesced, .removalCommitted:
             // A verified read can resume a parked worker. The durable fence remains closed.
             scheduleDrainLocked()
-            return .admissionClosed
+            return status == .removalCommitted ? .removalCommitted : .admissionClosed
         case .inactive, .retry, .recoveryRequired, .cancelOnly:
             return status
+        }
+    }
+
+    func removalScope(invocation: XPCInvocationGuard) throws -> UninstallPreview? {
+        try lock.withLock {
+            let coordinator = try checkedCoordinator()
+            guard quiescenceHeld else { return nil }
+            return try coordinator.removalScope(invocation: invocation)
         }
     }
 
@@ -225,6 +248,7 @@ protocol SetupUninstallLane: AnyObject {
     func makeOffer() throws -> Data
     func begin(_ request: Data, authorization: Data) throws -> Data
     func status() throws -> Data
+    func removalScope() throws -> Data
     func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed?
     func cancel(authorization: Data?) throws -> Data
     func close()
@@ -243,13 +267,21 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func makeOffer() throws -> Data {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            offer = nil
-            let current = try owner.offer(invocation: invocation)
-            let reply = try SetupUninstallWire.offer(request: current.request, preview: current.preview)
-            offer = current
-            return reply
+        var diagnostic = SetupUninstallDiagnostics(.offer, stage: .connection)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                offer = nil
+                let current = try owner.offer(invocation: invocation) { diagnostic.begin($0) }
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.offer(request: current.request, preview: current.preview)
+                offer = current
+                diagnostic.finishedStage()
+                return reply
+            }
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 
@@ -266,19 +298,46 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed? {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            guard previewDigest.count == 32, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                throw AdministrativeSetupChannelError.invalidMessage
+        var diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .connection)
+        do {
+            let result = try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                guard previewDigest.count == 32, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                    throw AdministrativeSetupChannelError.invalidMessage
+                }
+                return try owner.prepareFinalizer(previewDigest, authorization: authorization, invocation: invocation) {
+                    diagnostic.begin($0)
+                }
             }
-            return try owner.prepareFinalizer(previewDigest, authorization: authorization, invocation: invocation)
+            diagnostic.finishedStage()
+            return result
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 
     func status() throws -> Data {
+        var diagnostic = SetupUninstallDiagnostics(.status, stage: .connection)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                let status = try owner.status(invocation: invocation, diagnostic: &diagnostic)
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.status(status)
+                diagnostic.finishedStage()
+                return reply
+            }
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
+        }
+    }
+
+    func removalScope() throws -> Data {
         try lock.withLock {
             guard !closed else { throw JournalLeaseError.closed }
-            return try SetupUninstallWire.status(owner.status(invocation: invocation))
+            return try SetupUninstallWire.removalScope(owner.removalScope(invocation: invocation))
         }
     }
 

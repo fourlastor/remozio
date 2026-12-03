@@ -36,7 +36,7 @@ final class UninstallFinalizerChannelTests: XCTestCase {
     func testDecoderRejectsUnknownKindUnexpectedFieldsAndNoncanonicalCBOR() {
         let id = Data(repeating: 1, count: 16)
         let fields: [Data] = [
-            Data([0xa2, 0x00, 0x04, 0x01, 0x50]) + id,
+            Data([0xa2, 0x00, 0x05, 0x01, 0x50]) + id,
             Data([0xa3, 0x00, 0x03, 0x01, 0x50]) + id + Data([0x02, 0x00]),
             Data([0xa1, 0x00, 0x03]),
             Data([0xa2, 0x00, 0x18, 0x03, 0x01, 0x50]) + id,
@@ -52,6 +52,32 @@ final class UninstallFinalizerChannelTests: XCTestCase {
             try pair.driver.handle.write(contentsOf: header)
             XCTAssertThrowsError(try pair.child.receive(until: .now + .seconds(2))) {
                 XCTAssertEqual($0 as? UninstallDrainError, .invalidRecord)
+            }
+        }
+    }
+
+    @MainActor func testCompletionMustNameTheAuthenticatedAttempt() async throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let attempt = UUID(), deadline = ContinuousClock.now + .seconds(2)
+        try pair.child.send(.completed(attempt: attempt), until: deadline)
+        try await pair.driver.waitForCompletion(attempt: attempt, until: deadline)
+        XCTAssertEqual(try pair.child.receive(until: deadline), .serviceManagementCleared(attempt: attempt))
+    }
+
+    @MainActor func testWrongAttemptAndClosedChannelCannotConfirmRemoval() async throws {
+        for sendsWrongAttempt in [true, false] {
+            let pair = try UninstallFinalizerChannel.pair()
+            let deadline = ContinuousClock.now + .seconds(2)
+            if sendsWrongAttempt {
+                try pair.child.send(.completed(attempt: UUID()), until: deadline)
+            } else {
+                try pair.child.handle.close()
+            }
+            do {
+                try await pair.driver.waitForCompletion(attempt: UUID(), until: deadline)
+                XCTFail("Accepted completion without the matching frame")
+            } catch {
+                if sendsWrongAttempt { XCTAssertEqual(error as? UninstallFinalizerExecution.Failure, .wrongAttempt) }
             }
         }
     }
