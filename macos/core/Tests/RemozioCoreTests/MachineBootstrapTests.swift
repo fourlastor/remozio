@@ -104,9 +104,25 @@ final class MachineBootstrapTests: XCTestCase {
                 XCTAssertEqual(error as? JournalLeaseError, .system(ETIMEDOUT))
                 if let stage {
                     XCTAssertEqual(MachineBootstrap.failureMessage(stage: stage, error: error),
-                        "machine_bootstrap_failed stage=prepare_store_files error_type=JournalLeaseError errno=\(ETIMEDOUT)")
+                        "machine_bootstrap_failed stage=prepare_store_files error_type=JournalLeaseError errno=\(ETIMEDOUT) error_case=system")
                 }
             }
+        }
+    }
+
+    func testBootstrapFailureReportsTheLeaseCaseAndOnlyMatchingTreeDetails() {
+        let cases: [(JournalLeaseError, String)] = [
+            (.rootRequired, "root_required"), (.serviceIdentityRequired, "service_identity_required"),
+            (.invalidPath, "invalid_path"), (.busy, "busy"), (.unsafeMetadata, "unsafe_metadata"),
+            (.identityChanged, "identity_changed"), (.invalidated, "invalidated"), (.closed, "closed"),
+        ]
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        for (error, name) in cases {
+            let type = "error_type=JournalLeaseError error_case=\(name)"
+            XCTAssertEqual(MachineBootstrap.failureMessage(stage: .installedTree, treeFailure: detail, error: error),
+                "machine_bootstrap_failed stage=installed_tree \(type) reason=descent.ctime object=root")
+            XCTAssertEqual(MachineBootstrap.failureMessage(stage: .destinationLease, treeFailure: detail, error: error),
+                "machine_bootstrap_failed stage=destination_lease \(type)")
         }
     }
 

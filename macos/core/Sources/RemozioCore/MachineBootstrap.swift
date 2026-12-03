@@ -7,7 +7,7 @@ public enum MachineBootstrapError: Error, Equatable {
     case inconsistentState, existingStorage, wrongExecutable, randomFailure
 }
 
-// Format the error type without reading the error's description, user info or payload.
+// Format fixed error fields without reading the error's description or user info.
 enum BootstrapFailureDetails {
     static func message(for error: any Error) -> String {
         let type = String(describing: Swift.type(of: error))
@@ -15,10 +15,31 @@ enum BootstrapFailureDetails {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
         }
         let label = " error_type=\(safeType ? type : "unknown")"
-        if case .system(let code)? = error as? JournalLeaseError { return label + " errno=\(code)" }
+        if let lease = error as? JournalLeaseError {
+            if case .system(let code) = lease { return label + " errno=\(code) error_case=system" }
+            return label + " error_case=\(journalCase(lease))"
+        }
         if case .security(let code)? = error as? DynamicCodeValidation.Failure { return label + " os_status=\(code)" }
         if case .storage(let code)? = error as? PreparationStoreError { return label + " sqlite_code=\(code)" }
         return label
+    }
+
+    static func treeMessage(_ failure: InstalledTreeFailure) -> String {
+        " reason=\(failure.point.rawValue).\(failure.field.rawValue) object=\(failure.object.rawValue)"
+    }
+
+    private static func journalCase(_ error: JournalLeaseError) -> String {
+        switch error {
+        case .rootRequired: "root_required"
+        case .serviceIdentityRequired: "service_identity_required"
+        case .invalidPath: "invalid_path"
+        case .busy: "busy"
+        case .unsafeMetadata: "unsafe_metadata"
+        case .identityChanged: "identity_changed"
+        case .invalidated: "invalidated"
+        case .closed: "closed"
+        case .system: "system"
+        }
     }
 }
 
@@ -44,12 +65,15 @@ public enum MachineBootstrap {
         case publishConfiguration = "publish_configuration"
     }
 
-    public static func failureMessage(stage: FailureStage, error: any Error) -> String {
-        "machine_bootstrap_failed stage=\(stage.rawValue)" + BootstrapFailureDetails.message(for: error)
+    public static func failureMessage(stage: FailureStage, treeFailure: InstalledTreeFailure? = nil, error: any Error) -> String {
+        let message = "machine_bootstrap_failed stage=\(stage.rawValue)" + BootstrapFailureDetails.message(for: error)
+        guard stage == .installedTree, let treeFailure else { return message }
+        return message + BootstrapFailureDetails.treeMessage(treeFailure)
     }
 
     /// The package supplies its configured publisher identity. Never infer that identity from a candidate manifest.
-    public static func run(teamID: String, willStage: (FailureStage) -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+    public static func run(teamID: String, onTreeFailure: ((InstalledTreeFailure) -> Void)? = nil,
+                           willStage: (FailureStage) -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         willStage(.callerIdentity)
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let bundle = URL(fileURLWithPath: bundlePath)
@@ -58,7 +82,14 @@ public enum MachineBootstrap {
         defer { placement.close() }
         func inspect(willCheck: (FailureStage) -> Void = { _ in }) throws -> SignedReleaseEvidence {
             willCheck(.installedTree)
-            _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
+            var detail: InstalledTreeFailure?
+            do {
+                _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent, onFailure: { detail = $0 })
+            } catch {
+                willStage(.installedTree)
+                if let detail { onTreeFailure?(detail) }
+                throw error
+            }
             willCheck(.signedRelease)
             let release = try SignedReleaseInspection.inspect(bundle, teamID: teamID, appIdentifier: "dev.sebastiano.remozio.macos")
             guard let host = release.manifest.components.first(where: { $0.role == .setupController }),
