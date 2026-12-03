@@ -183,6 +183,50 @@ final class UninstallLegacyActivityTests: XCTestCase {
         XCTAssertEqual(try host.statusOwned(), .recoveryRequired)
     }
 
+    func testCommittedLegacyRemovalResumesTheRetainedMissingReceiptIntent() throws {
+        let (fixture, inventory) = try fresh()
+        let peer = caller()
+        let root = try ProtectedSetupDirectory(anchor: fixture.root.path, relativePath: "machine", owner: getuid(), createIfMissing: false)
+        let journal = UninstallRemovalJournal(directory: root, owner: getuid())
+        let plan: UninstallRemovalPlan
+        do {
+            let host = try coordinator(fixture, inventory: inventory)
+            let offer = try host.offerOwned(observe: { peer })
+            let session = try host.beginOwned(offer.request, offer: offer) {}
+            defer { session.close() }
+            XCTAssertEqual(try session.poll(), .activityQuiesced)
+            plan = try session.commitRemovalOwned(observe: { peer }, authorize: {})
+            try journal.retainIntent(for: plan, at: 0, verify: {})
+            try journal.retainCompletion(for: plan, at: 0, verify: {})
+            try journal.retainIntent(for: plan, at: 1, verify: {})
+        }
+
+        let reopened = try coordinator(fixture, inventory: inventory)
+        XCTAssertEqual(try reopened.statusOwned(), .removalCommitted)
+        let session = try XCTUnwrap(reopened.resume())
+        defer { session.close() }
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        let retained = try session.commitRemovalOwned(observe: { peer }, authorize: {})
+        XCTAssertEqual(retained, plan)
+        XCTAssertEqual(try journal.position(for: retained), .init(next: 1, hasIntent: true))
+
+        let receipt = try XCTUnwrap(plan.preview.receiptIdentifiers.first)
+        var stages: [SetupUninstallDiagnostics.Stage] = []
+        let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {
+            XCTFail("An absent receipt must not request permission for a mutation")
+        }, inspect: { effect in
+            XCTAssertEqual(effect, .forgetReceipt(receipt))
+            return try UninstallNativeReceipts.classifyQuery(.init(exitCode: 1, output: Data(), errorOutput: Data()),
+                identifier: receipt)
+        }, perform: { _ in
+            XCTFail("An absent receipt must not be forgotten")
+        })
+        XCTAssertEqual(try worker.advance(retained) { stages.append($0) }, .advanced(1))
+        XCTAssertEqual(stages, [.effectIntent, .effectInspect, .effectVerify, .effectCompletion])
+        XCTAssertEqual(try journal.position(for: retained), .init(next: 2, hasIntent: false))
+        XCTAssertThrowsError(try activity(fixture).acquireShared())
+    }
+
     func testLegacyPlanReachesFinalizerAndPackageRecoveryWithExactBytes() throws {
         let (fixture, inventory) = try fresh()
         let host = try coordinator(fixture, inventory: inventory)

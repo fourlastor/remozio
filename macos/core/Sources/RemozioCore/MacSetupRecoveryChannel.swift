@@ -196,24 +196,36 @@ actor MacSetupRecoveryChannel {
 
     func uninstallPrepareFinalizer(previewDigest: Data, readAuthorization: @Sendable () throws -> Data)
         async throws -> (attempt: UUID, endpoint: FileHandle)? {
-        guard previewDigest.count == 32 else { throw AdministrativeSetupChannelError.invalidMessage }
-        let form = try uninstallAuthorization(readAuthorization)
-        guard form.count == MemoryLayout<AuthorizationExternalForm>.size else {
-            throw AdministrativeSetupChannelError.invalidMessage
-        }
-        let reply = try await invoke(.uninstall(.prepareFinalizer(previewDigest, authorization: form)))
-        guard case .uninstallFinalizer(let data, let handle) = reply else {
-            throw AdministrativeSetupChannelError.invalidMessage
-        }
+        var diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .clientAuthorization)
         do {
-            if let error = try? SetupUninstallReplyError.decode(data) { throw error }
-            switch (try SetupUninstallWire.decodeFinalizerProgress(data), handle) {
-            case (.pending, nil): return nil
-            case (.ready(let attempt), let endpoint?): return (attempt, endpoint)
-            default: throw AdministrativeSetupChannelError.invalidMessage
+            guard previewDigest.count == 32 else { throw AdministrativeSetupChannelError.invalidMessage }
+            let form = try uninstallAuthorization(readAuthorization)
+            guard form.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            diagnostic.begin(.clientRequest)
+            let reply = try await invoke(.uninstall(.prepareFinalizer(previewDigest, authorization: form)))
+            diagnostic.begin(.clientReply)
+            guard case .uninstallFinalizer(let data, let handle) = reply else {
+                throw AdministrativeSetupChannelError.invalidMessage
+            }
+            do {
+                if let error = try? SetupUninstallReplyError.decode(data) { throw error }
+                switch (try SetupUninstallWire.decodeFinalizerProgress(data), handle) {
+                case (.pending, nil):
+                    diagnostic.finishedStage()
+                    return nil
+                case (.ready(let attempt), let endpoint?):
+                    diagnostic.finishedStage()
+                    return (attempt, endpoint)
+                default: throw AdministrativeSetupChannelError.invalidMessage
+                }
+            } catch {
+                try? handle?.close()
+                throw error
             }
         } catch {
-            try? handle?.close()
+            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
             throw error
         }
     }

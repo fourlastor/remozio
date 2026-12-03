@@ -175,10 +175,13 @@ public final class MacUninstallControls {
                     readAuthorization: grant.readForm) {
                     status = .removalCommitted
                     defer { try? finalizer.endpoint.close() }
+                    let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .clientHandoff)
                     do {
                         try await finishRemoval(finalizer.attempt, finalizer.endpoint)
+                        diagnostic.finishedStage()
                         removalResult = .completed
                     } catch {
+                        diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
                         removalResult = .unconfirmed
                     }
                     await disconnect()

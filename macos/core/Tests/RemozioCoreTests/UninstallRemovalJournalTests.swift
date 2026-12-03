@@ -134,6 +134,28 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testReceiptQueryRecognizesOnlyExactMatchAndEmptyNoMatch() throws {
+        let receipt = "dev.sebastiano.remozio.macos.pkg.application"
+        let expected = Data((receipt + "\n").utf8)
+        func query(_ exit: Int32, _ output: Data = Data(), error: Data = Data())
+            throws -> UninstallRemovalExecution.TargetState {
+            try UninstallNativeReceipts.classifyQuery(.init(exitCode: exit, output: output, errorOutput: error),
+                identifier: receipt)
+        }
+        XCTAssertEqual(try query(0, expected), .exact)
+        XCTAssertEqual(try query(1), .absent)
+        XCTAssertThrowsError(try query(0))
+        XCTAssertThrowsError(try query(0, expected + expected))
+        XCTAssertThrowsError(try query(0, Data("other.receipt\n".utf8)))
+        XCTAssertThrowsError(try query(1, expected))
+        XCTAssertThrowsError(try query(1, error: Data("query details".utf8))) {
+            let fields = SetupUninstallDiagnostics.errorFields($0)
+            XCTAssertTrue(fields.contains("exit_code=1 stderr_present=true"))
+            XCTAssertFalse(fields.contains("query details"))
+        }
+        XCTAssertThrowsError(try query(2))
+    }
+
     func testLostPermissionStopsBeforeTheEffect() throws {
         let (f, journal, plan) = try fixture()
         try withExtendedLifetime(f) {

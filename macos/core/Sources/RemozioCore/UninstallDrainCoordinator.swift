@@ -626,10 +626,13 @@ final class UninstallDrainCoordinator {
         }
 
         func prepareFinalizer(previewDigest: Data, invocation: XPCInvocationGuard, authorization: Data,
-                              policy: AuthorityCodePolicy) throws -> UninstallFinalizerHandoff.Armed? {
+                              policy: AuthorityCodePolicy, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+            throws -> UninstallFinalizerHandoff.Armed? {
             guard previewDigest == initial.previewDigest else { throw UninstallDrainError.stalePreview }
-            let progress = try advanceRemovalPreparation(invocation: invocation, authorization: authorization, policy: policy)
+            let progress = try advanceRemovalPreparation(invocation: invocation, authorization: authorization,
+                policy: policy, willStage: willStage)
             guard progress == .readyForFinalizer else { return nil }
+            willStage(.finalizerArm)
             let console = try SetupRunConsole(changed: {})
             return try lock.withLock {
                 guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
@@ -652,10 +655,13 @@ final class UninstallDrainCoordinator {
         }
 
         func advanceRemovalPreparation(invocation: XPCInvocationGuard, authorization: Data,
-                                       policy: AuthorityCodePolicy) throws -> UninstallRemovalExecution.Progress {
+                                       policy: AuthorityCodePolicy, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+            throws -> UninstallRemovalExecution.Progress {
             guard coordinator.journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+            willStage(.commitRemoval)
             let console = try SetupRunConsole(changed: {})
             _ = try commitRemoval(invocation: invocation, authorization: authorization)
+            willStage(.effectPlan)
             return try lock.withLock {
                 guard case .holding(let hold) = state else { throw UpdateAdmissionBarrierError.busy }
                 let peer = try UninstallDrainCoordinator.caller(invocation: invocation, console: console)
@@ -680,7 +686,7 @@ final class UninstallDrainCoordinator {
                         activity: activity, consoleUID: peer.peer.userID, verify: verify)
                     return try UninstallRemovalExecution(journal: journal, verify: verify,
                         requirePermission: UninstallRemovalPermission.requireFullDiskAccess,
-                        inspect: effects.inspect, perform: effects.perform).advance(plan)
+                        inspect: effects.inspect, perform: effects.perform).advance(plan, willStage: willStage)
                 }
             }
         }

@@ -270,14 +270,27 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
                                    reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
         routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
             let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
-            return (try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending), armed)
+            let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .response)
+            do {
+                let bytes = try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending)
+                diagnostic.finishedStage()
+                return (bytes, armed)
+            } catch {
+                armed?.discard()
+                diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+                throw error
+            }
         }, selectLane: false, failure: { (SetupUninstallWire.failure($0), nil) },
-            discard: { $0.1?.discard() }, reply: { result in
+            discard: { $0.1?.discard() }, operation: .prepareFinalizer, reply: { result in
+            guard let armed = result.1 else { reply(result.0, nil); return }
+            let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .finalizerEndpoint)
             do {
                 // Only duplicate after the caller and lane have been checked again by routeUninstall.
-                let outgoing = try result.1?.takeReplyEndpoint()
+                let outgoing = try armed.takeReplyEndpoint()
+                diagnostic.finishedStage()
                 reply(result.0, outgoing)
             } catch {
+                diagnostic.failed(error, reply: SetupUninstallReplyError(error))
                 reply(SetupUninstallWire.failure(SetupUninstallReplyError(error)), nil)
             }
         })

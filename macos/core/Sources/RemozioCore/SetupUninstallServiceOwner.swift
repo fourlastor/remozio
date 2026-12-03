@@ -86,13 +86,16 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     func prepareFinalizer(_ previewDigest: Data, authorization: Data,
-                          invocation: XPCInvocationGuard) throws -> UninstallFinalizerHandoff.Armed? {
+                          invocation: XPCInvocationGuard, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+        throws -> UninstallFinalizerHandoff.Armed? {
         try lock.withLock {
+            willStage(.verifyHost)
             guard let removalPolicy else { throw AdministrativeSetupError.unavailable }
-            _ = try checkedCoordinator()
+            _ = try checkedCoordinator { willStage(.openCoordinator) }
+            willStage(.finalizerQuiescence)
             guard quiescenceHeld, let session else { throw UpdateAdmissionBarrierError.busy }
             return try session.prepareFinalizer(previewDigest: previewDigest, invocation: invocation,
-                authorization: authorization, policy: removalPolicy)
+                authorization: authorization, policy: removalPolicy, willStage: willStage)
         }
     }
 
@@ -295,12 +298,22 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func prepareFinalizer(_ previewDigest: Data, authorization: Data) throws -> UninstallFinalizerHandoff.Armed? {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            guard previewDigest.count == 32, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                throw AdministrativeSetupChannelError.invalidMessage
+        var diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .connection)
+        do {
+            let result = try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                guard previewDigest.count == 32, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                    throw AdministrativeSetupChannelError.invalidMessage
+                }
+                return try owner.prepareFinalizer(previewDigest, authorization: authorization, invocation: invocation) {
+                    diagnostic.begin($0)
+                }
             }
-            return try owner.prepareFinalizer(previewDigest, authorization: authorization, invocation: invocation)
+            diagnostic.finishedStage()
+            return result
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 

@@ -60,7 +60,10 @@ public enum SetupUninstallReplyError: UInt64, Error {
 }
 
 struct SetupUninstallDiagnostics {
-    enum Operation: String { case offer, status }
+    enum Operation: String {
+        case offer, status
+        case prepareFinalizer = "prepare_finalizer"
+    }
 
     enum Stage: String {
         case connection, console, preview, response, client
@@ -78,6 +81,20 @@ struct SetupUninstallDiagnostics {
         case fallbackHost = "fallback_host"
         case fallbackOperator = "fallback_operator"
         case fallbackFence = "fallback_fence"
+        case finalizerQuiescence = "finalizer_quiescence"
+        case commitRemoval = "commit_removal"
+        case effectPlan = "effect_plan"
+        case effectIntent = "effect_intent"
+        case effectInspect = "effect_inspect"
+        case effectPerform = "effect_perform"
+        case effectVerify = "effect_verify"
+        case effectCompletion = "effect_completion"
+        case finalizerArm = "finalizer_arm"
+        case finalizerEndpoint = "finalizer_endpoint"
+        case clientAuthorization = "client_authorization"
+        case clientRequest = "client_request"
+        case clientReply = "client_reply"
+        case clientHandoff = "client_handoff"
     }
 
     private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "uninstall-lane")
@@ -126,6 +143,9 @@ struct SetupUninstallDiagnostics {
         if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
         if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
         if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        if case .invalidResult(let code, let hasError)? = error as? UninstallNativeReceipts.QueryFailure {
+            return fields + " exit_code=\(code) stderr_present=\(hasError)"
+        }
         return fields
     }
 
