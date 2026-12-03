@@ -6,6 +6,7 @@ import Observation
 public final class MacUninstallControls {
     public struct Selection: Equatable, Sendable {
         fileprivate let offer: SetupUninstallWire.Offer
+        fileprivate let expiresAt: ContinuousClock.Instant
         public var preview: MacUninstallPreview { offer.preview }
     }
 
@@ -29,6 +30,7 @@ public final class MacUninstallControls {
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
     @ObservationIgnored private let makeAuthorization: @MainActor () throws -> SetupOperatorAuthorization
     @ObservationIgnored private let finishRemoval: @MainActor (UUID, FileHandle) async throws -> Void
+    @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
 
     public convenience init() {
         self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
@@ -39,10 +41,11 @@ public final class MacUninstallControls {
          makeAuthorization: @escaping @MainActor () throws -> SetupOperatorAuthorization,
          finishRemoval: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in
              throw AdministrativeSetupChannelError.invalidMessage
-         }) {
+         }, now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }) {
         self.openChannel = openChannel
         self.makeAuthorization = makeAuthorization
         self.finishRemoval = finishRemoval
+        self.now = now
     }
 
     public var canCancel: Bool {
@@ -79,7 +82,8 @@ public final class MacUninstallControls {
         do {
             let offer = try await connection().uninstallOffer()
             guard !closed else { return }
-            selection = Selection(offer: offer)
+            // Setup created the offer before replying, so it expires no later than this time.
+            selection = Selection(offer: offer, expiresAt: now() + SetupUninstallWire.offerLifetime)
         } catch {
             diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
             await reconcile(error)
@@ -92,6 +96,10 @@ public final class MacUninstallControls {
         defer { busy = false }
         selection = nil
         failure = nil
+        guard now() < confirmed.expiresAt else {
+            await reconcile(SetupUninstallReplyError.offerExpired)
+            return
+        }
         let grant: SetupOperatorAuthorization
         do {
             grant = try makeAuthorization()
@@ -108,6 +116,10 @@ public final class MacUninstallControls {
             return
         }
         guard !closed else { return }
+        guard now() < confirmed.expiresAt else {
+            await reconcile(SetupUninstallReplyError.offerExpired)
+            return
+        }
         do {
             status = try await current.uninstallBegin(confirmed.offer.request, readAuthorization: grant.readForm)
             ownsDrain = status == .admissionClosed || status == .activityQuiesced
@@ -209,6 +221,7 @@ public final class MacUninstallControls {
 
     private func connection() async throws -> MacSetupRecoveryChannel {
         if let current { return current }
+        guard !closed, !Task.isCancelled else { throw AdministrativeSetupChannelError.closed }
         let opened = try await openChannel()
         guard !closed, !Task.isCancelled else {
             await opened.close()
@@ -240,8 +253,17 @@ public final class MacUninstallControls {
     }
 
     private func readCurrentStatus() async throws {
-        let channel = try await connection()
-        let observation = try await channel.uninstallStatus()
+        let reusedConnection = current != nil
+        var channel = try await connection()
+        let observation: UninstallDrainStatus
+        do {
+            observation = try await channel.uninstallStatus()
+        } catch AdministrativeSetupChannelError.closed where reusedConnection {
+            // A cached lane can close between two reads. Retry only the status read.
+            await disconnect()
+            channel = try await connection()
+            observation = try await channel.uninstallStatus()
+        }
         var scope: SetupUninstallWire.RemovalScope?
         if observation == .activityQuiesced || observation == .removalCommitted {
             do {

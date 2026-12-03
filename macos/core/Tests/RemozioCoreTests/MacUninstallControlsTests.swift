@@ -78,6 +78,10 @@ final class MacUninstallControlsTests: XCTestCase {
                                     statusAfterBegin: UninstallDrainStatus? = nil,
                                     expectsCancelAuthorization: Bool = false, hasRemovalScope: Bool = false,
                                     finalizerReplies: [SetupClientReply] = [],
+                                    nextStatus: UninstallDrainStatus = .admissionClosed,
+                                    now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+                                    prepareAuthorization: @escaping @MainActor () async throws -> Void = {},
+                                    didOpenChannel: @escaping @MainActor (MacSetupRecoveryChannel) -> Void = { _ in },
                                     finish: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in
                                         throw AdministrativeSetupChannelError.invalidMessage
                                     }) throws -> (MacUninstallControls, EventLog) {
@@ -97,16 +101,21 @@ final class MacUninstallControlsTests: XCTestCase {
         let first = Driver("first", events, offer: bytes, initialStatus: firstStatus, beginReply: beginReply,
                            expectedRequest: request, statusAfterBegin: statusAfterBegin,
                            expectsCancelAuthorization: expectsCancelAuthorization, scope: scope, finalizerReplies: finalizerReplies)
-        let next = Driver("fresh", events, offer: bytes, initialStatus: .admissionClosed, beginReply: beginReply,
+        let next = Driver("fresh", events, offer: bytes, initialStatus: nextStatus, beginReply: beginReply,
                           expectedRequest: request)
         var openingFirst = true
         let controls = MacUninstallControls(openChannel: {
             defer { openingFirst = false }
-            return MacSetupRecoveryChannel(lane: .uninstall, driver: openingFirst ? first : next)
+            let channel = MacSetupRecoveryChannel(lane: .uninstall, driver: openingFirst ? first : next)
+            didOpenChannel(channel)
+            return channel
         }, makeAuthorization: {
-            .init(prepare: { events.append("authorize") },
+            .init(prepare: {
+                events.append("authorize")
+                try await prepareAuthorization()
+            },
                   readForm: { events.append("export"); return Driver.form }, close: {})
-        }, finishRemoval: finish)
+        }, finishRemoval: finish, now: now)
         return (controls, events)
     }
 
@@ -127,6 +136,51 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertNil(controls.selection)
         XCTAssertEqual(events.entries,
                        ["first.status", "first.offer", "authorize", "export", "first.begin", "fresh.status"])
+    }
+
+    @MainActor func testOfferThatExpiresDuringAuthorizationKeepsTheExpiryMessageWhenTheChannelCloses() async throws {
+        var time = ContinuousClock.now
+        var channel: MacSetupRecoveryChannel?
+        let (controls, events) = try harness(nextStatus: .inactive, now: { time }, prepareAuthorization: {
+            time = time + SetupUninstallWire.offerLifetime
+            await channel?.close()
+        }, didOpenChannel: { channel = $0 })
+        defer { controls.close() }
+        await controls.refresh()
+        await controls.readPreview()
+        let selection = try XCTUnwrap(controls.selection)
+
+        await controls.begin(selection)
+        XCTAssertEqual(controls.failure, .offerExpired)
+        XCTAssertEqual(controls.status, .inactive)
+        XCTAssertNil(controls.selection)
+        XCTAssertEqual(events.entries, ["first.status", "first.offer", "authorize", "fresh.status"])
+
+        await controls.readPreview()
+        XCTAssertNil(controls.failure)
+        XCTAssertNotNil(controls.selection)
+        XCTAssertEqual(events.entries.last, "fresh.offer")
+    }
+
+    @MainActor func testFirstRefreshAfterFailedBeginReopensAClosedStatusChannel() async throws {
+        var channel: MacSetupRecoveryChannel?
+        let (controls, events) = try harness(beginError: .wrongPeer, didOpenChannel: { channel = $0 })
+        defer { controls.close() }
+        await controls.refresh()
+        await controls.readPreview()
+        let selection = try XCTUnwrap(controls.selection)
+        await controls.begin(selection)
+        XCTAssertEqual(controls.failure, .wrongPeer)
+        let reconciled = try XCTUnwrap(channel)
+        await reconciled.close()
+
+        await controls.refresh()
+        XCTAssertNil(controls.failure)
+        XCTAssertEqual(controls.status, .admissionClosed)
+        XCTAssertFalse(channel === reconciled)
+        XCTAssertEqual(events.entries, [
+            "first.status", "first.offer", "authorize", "export", "first.begin", "fresh.status", "fresh.status",
+        ])
     }
 
     @MainActor func testCancelOnlyPromptsAgainOnTheInitiatingConnection() async throws {

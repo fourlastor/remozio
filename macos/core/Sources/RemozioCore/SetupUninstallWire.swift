@@ -166,6 +166,7 @@ enum SetupUninstallWire {
     enum FinalizerProgress: Equatable { case pending, ready(UUID) }
 
     static let version: UInt64 = 1
+    static let offerLifetime: Duration = .seconds(120)
     static let maximumPreviewBytes = 256 * 1024
     private static let small = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
     private static let offerLimits = try! CBORLimits(maxBytes: maximumPreviewBytes + 256, maxDepth: 1, maxItems: 11)
