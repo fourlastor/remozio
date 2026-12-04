@@ -32,26 +32,53 @@ final class FrontendTerminalTests: XCTestCase {
     override func tearDownWithError() throws {
         if let directory { try FileManager.default.removeItem(at: directory) }
     }
-    private func run(_ mode: String, injectSecondStopTimeout: Bool = false) throws {
+    private struct TargetSetupFailure: Decodable, Equatable {
+        let status: Int32
+        let phase: String
+        let errno: Int32
+    }
+
+    private struct FixtureReport: Decodable {
+        let failure: Int32
+        let phase: String
+        let errno: Int32
+        let sessionOwnerReaped: Bool
+        let targetReaped: Bool
+        let targetSetupFailure: TargetSetupFailure?
+    }
+
+    private func run(_ mode: String, injection: String? = nil, expectedStatus: Int32 = 0,
+                     expectedPhase: String = "complete", expectedErrno: Int32 = 0,
+                     expectedTargetFailure: TargetSetupFailure? = nil) throws {
         let process = Process(); process.executableURL = driver
-        process.arguments = injectSecondStopTimeout ? [mode, "--inject-second-stop-timeout"] : [mode]
+        process.arguments = [mode] + (injection.map { [$0] } ?? [])
         let output = Pipe(); process.standardOutput = output
         try process.run(); process.waitUntilExit()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         let details = String(decoding: data, as: UTF8.self)
-        let expectedFailure: Int32 = injectSecondStopTimeout ? 66 : 0
+        let expectedFailure: Int32 = expectedTargetFailure?.status ?? expectedStatus
         XCTAssertEqual(process.terminationStatus, expectedFailure, details)
-        let record = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(record["failure"] as? Int, Int(expectedFailure), details)
-        XCTAssertEqual(record["phase"] as? String, injectSecondStopTimeout ? "secondStop" : "complete", details)
-        XCTAssertEqual(record["errno"] as? Int, injectSecondStopTimeout ? Int(ETIMEDOUT) : 0, details)
-        XCTAssertEqual(record["sessionOwnerReaped"] as? Bool, true, details)
-        XCTAssertEqual(record["targetReaped"] as? Bool, true, details)
+        let report = try JSONDecoder().decode(FixtureReport.self, from: data)
+        XCTAssertEqual(report.failure, expectedFailure, details)
+        XCTAssertEqual(report.phase, expectedPhase, details)
+        XCTAssertEqual(report.errno, expectedErrno, details)
+        XCTAssertTrue(report.sessionOwnerReaped, details)
+        XCTAssertTrue(report.targetReaped, details)
+        XCTAssertEqual(report.targetSetupFailure, expectedTargetFailure, details)
     }
     func testIndependentOwnerRestoresFreshSettingsAndPreservesUnreadInput() throws { try run("lifecycle") }
     func testDynamicTerminalAliasUsesAnIndependentPhysicalTerminalOwner() throws { try run("terminal-alias") }
     func testSecondStopTimeoutReportsPhaseAndReapsTarget() throws {
-        try run("terminal-alias", injectSecondStopTimeout: true)
+        try run("terminal-alias", injection: "--inject-second-stop-timeout", expectedStatus: 66,
+                expectedPhase: "secondStop", expectedErrno: ETIMEDOUT)
+    }
+    func testTargetSetpgidFailureReportsStatusPhaseAndErrno() throws {
+        try run("terminal-alias", injection: "--fail-target-setpgid", expectedPhase: "firstStop",
+                expectedTargetFailure: TargetSetupFailure(status: 30, phase: "targetSetpgid", errno: EPERM))
+    }
+    func testTargetSigactionFailureReportsStatusPhaseAndErrno() throws {
+        try run("terminal-alias", injection: "--fail-target-sigaction", expectedPhase: "firstStop",
+                expectedTargetFailure: TargetSetupFailure(status: 29, phase: "targetSigaction", errno: EINVAL))
     }
     func testBackgroundResumeWaitsWithoutTakingForeground() throws { try run("background") }
     func testKernelRejectsForegroundLossDuringRawActivation() throws { try run("kernel-race") }
