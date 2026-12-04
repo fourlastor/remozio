@@ -82,7 +82,8 @@ int main(int argc, char **argv) {
     size_t written = 0, status_used = 0; unsigned char status_bytes[64];
     bool blocked_cancel_sent = false;
     uint64_t started = milliseconds(), deadline = started + 12000;
-    while ((!status_closed || !monitor_reaped) && milliseconds() < deadline) {
+    /* The target can exit between the event sample and the monitor reap. */
+    while ((!status_closed || !monitor_reaped || (events >= 0 && !exit_seen)) && milliseconds() < deadline) {
         if (configuration[1] >= 0 && !before) {
             size_t wanted = stalled_config ? 40 : partial_config ? 47 : frame_count;
             if (written < wanted) {
