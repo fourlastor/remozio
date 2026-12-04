@@ -49,6 +49,11 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     // Obtaining it alone does not establish that every release role participates in this barrier.
     func acquireExclusive() throws -> ReleaseActivityToken { try acquire(.exclusive) }
 
+    /// First registration recovery still respects the uninstall fence.
+    func acquireFirstUpdateAdmissionProvisioning() throws -> ReleaseActivityToken {
+        try acquire(.exclusive, firstUpdateAdmission: true)
+    }
+
     func validate() throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock { try validateLocked() }
@@ -71,7 +76,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    private func acquire(_ requested: Mode, uninstall: Bool = false) throws -> ReleaseActivityToken {
+    private func acquire(_ requested: Mode, uninstall: Bool = false, firstUpdateAdmission: Bool = false) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -91,7 +96,7 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
                         throw JournalLeaseError.system(errno)
                     }
                     try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
-                    if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner) }
+                    if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner, firstUpdateAdmission: firstUpdateAdmission) }
                     return fd
                 } } catch { if opened >= 0 { _ = Darwin.close(opened) }; throw error }
                 active = fd; mode = requested
@@ -104,9 +109,12 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    private static func requireNewWorkOpen(_ parent: Int32, owner: uid_t) throws {
+    private static func requireNewWorkOpen(_ parent: Int32, owner: uid_t, firstUpdateAdmission: Bool = false) throws {
         do { try UninstallDrainJournal.requireOrdinaryAdmission(parent: parent, owner: owner) }
         catch UpdateAdmissionBarrierError.busy { throw ReleaseActivityError.busy }
+        if !firstUpdateAdmission, try UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent) {
+            throw ReleaseActivityError.busy
+        }
     }
 
     fileprivate func retainShared(_ id: UUID) throws -> ReleaseActivityToken {

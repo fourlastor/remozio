@@ -238,6 +238,9 @@ public final class PreparationIntentStore {
         let registration: UpdateAdmissionRegistrationRecord? = try transaction(write: false) {
             try requireInventorySchema()
             try requireUpdateAdmissionDirectory(directory)
+            guard try directory.withDirectory({ try !UpdateAdmissionFirstRegistrationIntent.isPresent(parent: $0) }) else {
+                throw UninstallDrainError.wrongInstallation
+            }
             guard let inventory = try loadInventoryRecord(), inventory.installationID == installationID,
                   inventory.releaseDigest == releaseDigest else { throw UninstallDrainError.wrongInstallation }
             let schema = try scalar("PRAGMA user_version")
@@ -2196,28 +2199,32 @@ public final class PreparationIntentStore {
     /// Explicit storage upgrade. The caller first verifies the installed reader declarations.
     func upgradeUpdateCandidateStorage(expectedInstalledReleaseDigest: Data) throws {
         try transaction(write: true) {
-            try identity(macID)
-            var version = try scalar("PRAGMA user_version")
-            guard version >= 6 else { throw RuntimePreparationError.incomplete }
-            guard expectedInstalledReleaseDigest.count == 32, let inventory = try loadInventoryRecord(),
-                  inventory.releaseDigest == expectedInstalledReleaseDigest else { throw RuntimePreparationError.changedScope }
-            if version >= 15 { _ = try loadUpdateCandidate(); return }
-            _ = try loadAll()
-            if version < 12 { try upgradeAuditPreparationStorage(); version = try scalar("PRAGMA user_version") }
-            if version == 12 {
-                try exec("CREATE TABLE runtime_audit_graph_v1(account BLOB NOT NULL CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase IN (1,2)),content BLOB NOT NULL CHECK(length(content)=32),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 28672),PRIMARY KEY(account,content)) STRICT, WITHOUT ROWID")
-                try exec("CREATE TABLE runtime_audit_graph_chunks_v1(account BLOB NOT NULL CHECK(length(account)=16),content BLOB NOT NULL CHECK(length(content)=32),part INTEGER NOT NULL CHECK(part BETWEEN 0 AND 511),bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 16384),PRIMARY KEY(account,content,part)) STRICT, WITHOUT ROWID")
-                try exec("PRAGMA user_version=13"); version = 13
-            }
-            if version == 13 {
-                try exec("CREATE TABLE runtime_audit_cutover_v1(account BLOB PRIMARY KEY CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),content BLOB NOT NULL CHECK(length(content)=32),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 1 AND 4),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 30720)) STRICT, WITHOUT ROWID")
-                try exec("PRAGMA user_version=14"); version = 14
-            }
-            guard version == 14 else { throw PreparationStoreError.incompatibleStore }
-            try exec("CREATE TABLE update_scheduling_candidate_v1(id INTEGER PRIMARY KEY CHECK(id=1),generation BLOB NOT NULL CHECK(length(generation)=8),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
-            try exec("PRAGMA user_version=15")
-            try identity(macID)
+            try upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
         }
+    }
+
+    private func upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: Data) throws {
+        try identity(macID)
+        var version = try scalar("PRAGMA user_version")
+        guard version >= 6 else { throw RuntimePreparationError.incomplete }
+        guard expectedInstalledReleaseDigest.count == 32, let inventory = try loadInventoryRecord(),
+              inventory.releaseDigest == expectedInstalledReleaseDigest else { throw RuntimePreparationError.changedScope }
+        if version >= 15 { _ = try loadUpdateCandidate(); return }
+        _ = try loadAll()
+        if version < 12 { try upgradeAuditPreparationStorage(); version = try scalar("PRAGMA user_version") }
+        if version == 12 {
+            try exec("CREATE TABLE runtime_audit_graph_v1(account BLOB NOT NULL CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase IN (1,2)),content BLOB NOT NULL CHECK(length(content)=32),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 28672),PRIMARY KEY(account,content)) STRICT, WITHOUT ROWID")
+            try exec("CREATE TABLE runtime_audit_graph_chunks_v1(account BLOB NOT NULL CHECK(length(account)=16),content BLOB NOT NULL CHECK(length(content)=32),part INTEGER NOT NULL CHECK(part BETWEEN 0 AND 511),bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 16384),PRIMARY KEY(account,content,part)) STRICT, WITHOUT ROWID")
+            try exec("PRAGMA user_version=13"); version = 13
+        }
+        if version == 13 {
+            try exec("CREATE TABLE runtime_audit_cutover_v1(account BLOB PRIMARY KEY CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),content BLOB NOT NULL CHECK(length(content)=32),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 1 AND 4),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 30720)) STRICT, WITHOUT ROWID")
+            try exec("PRAGMA user_version=14"); version = 14
+        }
+        guard version == 14 else { throw PreparationStoreError.incompatibleStore }
+        try exec("CREATE TABLE update_scheduling_candidate_v1(id INTEGER PRIMARY KEY CHECK(id=1),generation BLOB NOT NULL CHECK(length(generation)=8),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
+        try exec("PRAGMA user_version=15")
+        try identity(macID)
     }
     func updateCandidate() throws -> UpdateSchedulingCandidateRecord? {
         try transaction(write: false) {
@@ -2341,16 +2348,73 @@ public final class PreparationIntentStore {
             try upgradeUpdateCandidateStorage(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
         }
         try transaction(write: true) {
-            try identity(macID)
-            guard let inventory = try loadInventoryRecord(), inventory.releaseDigest == expectedInstalledReleaseDigest else {
-                throw RuntimePreparationError.changedScope
+            try upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
+        }
+    }
+
+    private func upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: Data) throws {
+        try identity(macID)
+        guard let inventory = try loadInventoryRecord(), inventory.releaseDigest == expectedInstalledReleaseDigest else {
+            throw RuntimePreparationError.changedScope
+        }
+        let version = try scalar("PRAGMA user_version")
+        if version >= 16 { _ = try loadUpdateAdmissionRegistration(); return }
+        guard version == 15 else { throw PreparationStoreError.incompatibleStore }
+        _ = try loadAll(); _ = try loadUpdateCandidate()
+        try exec("CREATE TABLE update_admission_registration_v1(id INTEGER PRIMARY KEY CHECK(id=1),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
+        try exec("PRAGMA user_version=16"); try identity(macID)
+    }
+
+    /// Commits the first registration and its schema in the same writer transaction.
+    func commitFirstUpdateAdmissionRegistration(directory: ReleaseDestinationLease,
+        runtime: RuntimeReleaseCompatibilitySnapshot.Inputs, inventory: InstallationInventory,
+        prepareFiles: (_ verifySource: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord,
+        verifyFiles: (UpdateAdmissionRegistrationRecord) throws -> Void,
+        beforeCommit: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord {
+        var written: UpdateAdmissionRegistrationRecord?
+        let value = try transaction(write: true, beforeCommit: {
+            try beforeCommit()
+            guard let written else { throw PreparationStoreError.invalidTransition }
+            try verifyFiles(written)
+        }) {
+            func verifySource() throws {
+                try identity(macID); try requireUpdateAdmissionDirectory(directory)
+                guard (6...14).contains(runtime.schemaVersion),
+                      try loadRetainedRuntimeCompatibilityInputs() == runtime,
+                      try loadInventoryRecord() == inventory else { throw PreparationStoreError.staleRevision }
             }
-            let version = try scalar("PRAGMA user_version")
-            if version >= 16 { _ = try loadUpdateAdmissionRegistration(); return }
-            guard version == 15 else { throw PreparationStoreError.incompatibleStore }
-            _ = try loadAll(); _ = try loadUpdateCandidate()
-            try exec("CREATE TABLE update_admission_registration_v1(id INTEGER PRIMARY KEY CHECK(id=1),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
-            try exec("PRAGMA user_version=16"); try identity(macID)
+            try verifySource()
+            let prepared = try prepareFiles(verifySource)
+            try verifySource()
+            guard prepared.designatedOwner == nil,
+                  prepared.accounts.map(\.accountID) == inventory.accounts.map(\.accountID) else {
+                throw PreparationStoreError.invalidTransition
+            }
+            try upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: inventory.releaseDigest)
+            try upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: inventory.releaseDigest)
+            let retained = try retainUpdateAdmissionRegistrationInTransaction(prepared, replacing: nil,
+                runtime: loadRetainedRuntimeCompatibilityInputs()) {
+                try self.requireUpdateAdmissionDirectory(directory); try verifyFiles(prepared)
+            }
+            written = retained
+            return retained
+        }
+        do {
+            try verifyCommittedFirstUpdateAdmissionRegistration(value, directory: directory, inventory: inventory, verifyFiles: verifyFiles)
+            return value
+        } catch {
+            unavailable = true; shutdown(); throw error
+        }
+    }
+
+    func verifyCommittedFirstUpdateAdmissionRegistration(_ value: UpdateAdmissionRegistrationRecord,
+        directory: ReleaseDestinationLease, inventory: InstallationInventory,
+        verifyFiles: (UpdateAdmissionRegistrationRecord) throws -> Void) throws {
+        try transaction(write: false) {
+            try identity(macID); try requireUpdateAdmissionDirectory(directory)
+            guard try scalar("PRAGMA user_version") == 16, try loadInventoryRecord() == inventory,
+                  try loadUpdateAdmissionRegistration() == value else { throw PreparationStoreError.staleRevision }
+            try verifyFiles(value); try requireUpdateAdmissionDirectory(directory)
         }
     }
 
