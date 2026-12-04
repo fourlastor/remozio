@@ -5,15 +5,36 @@ import RemozioMach
 import RemozioProtocol
 
 enum AuthorityMaintenanceStartup {
-    enum Failure: String, Sendable { case prepare, install }
+    enum PrepareCause: String, Error, Sendable {
+        case runtimeValidation = "runtime-validation"
+        case releaseInspection = "release-inspection"
+        case releaseValidation = "release-validation"
+        case channelScope = "channel-scope"
+        case peerPolicy = "peer-policy"
+        case listenerSetup = "listener-setup"
+        case unknown
+    }
+    enum Failure: Equatable, Sendable {
+        case prepare(PrepareCause)
+        case install
+    }
+    static func prepareStep<Value>(_ cause: PrepareCause, _ body: () throws -> Value) throws -> Value {
+        do { return try body() } catch { throw cause }
+    }
     static func prepare(_ body: () throws -> (@Sendable () async throws -> Void)?,
         report: @escaping @Sendable (Failure) -> Void = { failure in
-            Logger(subsystem: "dev.sebastiano.remozio", category: "maintenance").error("Maintenance unavailable: \(failure.rawValue, privacy: .public)")
+            let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "maintenance")
+            switch failure {
+            case let .prepare(cause):
+                logger.error("Maintenance unavailable: prepare cause=\(cause.rawValue, privacy: .public)")
+            case .install:
+                logger.error("Maintenance unavailable: install")
+            }
         }) -> (@Sendable () async -> Void)? {
         do {
             guard let install = try body() else { return nil }
             return { do { try await install() } catch { report(.install) } }
-        } catch { report(.prepare); return nil }
+        } catch { report(.prepare(error as? PrepareCause ?? .unknown)); return nil }
     }
     static func start(service: @Sendable () async throws -> Void, maintenance: (@Sendable () async -> Void)?,
         after: @Sendable () async throws -> Void) async throws {
@@ -292,8 +313,10 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
               let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }),
               let setup = configuration.codePolicy.entries.first(where: { $0.role == .setupController && $0.active }),
               let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active }) else { return nil }
-        try validateRuntime()
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
+        try AuthorityMaintenanceStartup.prepareStep(.runtimeValidation) { try validateRuntime() }
+        let release = try AuthorityMaintenanceStartup.prepareStep(.releaseInspection) {
+            try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
+        }
         let name = AuthorityMaintenanceChannelScope.formatName, version = AuthorityMaintenanceChannelScope.protocolVersion
         guard [authority, setup].allSatisfy({ entry in
             guard let formats = release.manifest.components.first(where: { $0.role == entry.role })?.formats else { return false }
@@ -302,11 +325,17 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
                     formats.contains(where: { $0.name == kind.rawValue && $0.readers.contains(1) && $0.writers.contains(1) })
                 }
         }) else { return nil }
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        try AuthorityMaintenanceChannelScope.validate(release, authority: authority, setup: setup)
-        let policy = try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
-            approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
-        try listener.prepareMaintenance(policy: policy)
+        try AuthorityMaintenanceStartup.prepareStep(.releaseValidation) {
+            try configuration.validateRelease(release, bundlePath: bundle.path)
+        }
+        try AuthorityMaintenanceStartup.prepareStep(.channelScope) {
+            try AuthorityMaintenanceChannelScope.validate(release, authority: authority, setup: setup)
+        }
+        let policy = try AuthorityMaintenanceStartup.prepareStep(.peerPolicy) {
+            try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
+                approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
+        }
+        try AuthorityMaintenanceStartup.prepareStep(.listenerSetup) { try listener.prepareMaintenance(policy: policy) }
         return { [self] in
             let access = try await AuthorityMaintenanceChannelAccess.openNative(service: service, registration: self)
             let owner = try AuthorityMaintenanceConnections(accountID: configuration.command.accountID,

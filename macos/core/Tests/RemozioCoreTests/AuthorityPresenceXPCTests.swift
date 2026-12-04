@@ -1024,13 +1024,37 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         let app = f.peer(.init(.app, getuid()), rootWire: false); try await app.hello(); _ = try await app.current()
         XCTAssertEqual(f.state.lock.withLock { f.state.rootMade }, 0)
     }
+    func testMaintenancePrepareReportsFixedCauseLabels() {
+        let privateError = NSError(domain: "fixture", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "/private/account/maintenance-configuration"])
+        let labels: [(AuthorityMaintenanceStartup.PrepareCause, String)] = [
+            (.runtimeValidation, "runtime-validation"), (.releaseInspection, "release-inspection"),
+            (.releaseValidation, "release-validation"), (.channelScope, "channel-scope"),
+            (.peerPolicy, "peer-policy"), (.listenerSetup, "listener-setup"),
+        ]
+        for (cause, label) in labels {
+            let events = Box<[AuthorityMaintenanceStartup.Failure]>([])
+            let maintenance = AuthorityMaintenanceStartup.prepare({
+                try AuthorityMaintenanceStartup.prepareStep(cause) { throw privateError }
+            }, report: { events.value = [$0] })
+            XCTAssertNil(maintenance)
+            XCTAssertEqual(events.value, [.prepare(cause)])
+            XCTAssertEqual(cause.rawValue, label)
+        }
+        let fallback = Box<[AuthorityMaintenanceStartup.Failure]>([])
+        let maintenance = AuthorityMaintenanceStartup.prepare({ throw privateError }, report: { fallback.value = [$0] })
+        XCTAssertNil(maintenance)
+        XCTAssertEqual(fallback.value, [.prepare(.unknown)])
+        XCTAssertEqual(AuthorityMaintenanceStartup.PrepareCause.unknown.rawValue, "unknown")
+    }
+
     func testMuxMaintenancePrepareFailurePreservesOrdinaryStartupBeforeAndAfterUnion() async throws {
         for union in [false, true] {
             let f = try MuxFixture(requirement: runningTestRequirement(), attach: false, prepare: union, start: false)
             let events = Box<[AuthorityMaintenanceStartup.Failure]>([]), settings = Box(false)
             let maintenance = AuthorityMaintenanceStartup.prepare({ throw Failure.denied }, report: { events.value = [$0] })
             let runner = try await startOrdinaryMux(f, maintenance: maintenance, settings: settings)
-            XCTAssertEqual(events.value, [.prepare]); XCTAssertTrue(settings.value)
+            XCTAssertEqual(events.value, [.prepare(.unknown)]); XCTAssertTrue(settings.value)
             XCTAssertEqual(f.state.lock.withLock { f.state.policies.count }, union ? 2 : 1)
             if union { XCTAssertTrue(f.state.lock.withLock { f.state.policies.last!.contains(" or ") }) }
             try await requireMuxAppWithoutMaintenance(f); XCTAssertEqual(runner.status, .running); try await runner.close()
