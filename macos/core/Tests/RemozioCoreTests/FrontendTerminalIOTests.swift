@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -72,6 +73,22 @@ final class FrontendTerminalIOTests: XCTestCase {
         XCTAssertEqual(result["reportReadErrno"] as? Int, 0)
         XCTAssertEqual(result["workerExitCode"] as? Int, 87)
         XCTAssertEqual(result["workerSignal"] as? Int, 0)
+        XCTAssertTrue(result["workerSetupFailure"] is NSNull)
+    }
+    func testReadRaceReportsWorkerSetupFailureBeforeEarlyExit() throws {
+        let result = try run("frontend-terminal-read-race", wrapper: true,
+            arguments: ["--worker-setpgid-failure"], expectedFailure: 34)
+        XCTAssertEqual(result["supervisorPhase"] as? Int, 2)
+        XCTAssertEqual(result["reportReadResult"] as? Int, 0)
+        XCTAssertEqual(result["reportReadErrno"] as? Int, 0)
+        XCTAssertEqual(result["workerExitCode"] as? Int, 10)
+        XCTAssertEqual(result["workerSignal"] as? Int, 0)
+        XCTAssertEqual(result["statusObservedBeforeCleanup"] as? Bool, true)
+        XCTAssertEqual(result["cleanupKillAttempted"] as? Bool, false)
+        let failure = try XCTUnwrap(result["workerSetupFailure"] as? [String: Any])
+        XCTAssertEqual(failure["status"] as? Int, 10)
+        XCTAssertEqual(failure["step"] as? String, "setpgid")
+        XCTAssertEqual(failure["errno"] as? Int, Int(EPERM))
     }
     func testReadRacePreservesWorkerSignal() throws {
         let result = try run("frontend-terminal-read-race", wrapper: true,
