@@ -1474,7 +1474,11 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
                 try self.custody.requireBeforePendingRetry()
                 if discardWitness { try owner.discardStartupCandidate() }
             }
-            try await requireRestoringProcess(timing: restoringProcessTiming, until: deadline)
+            guard try await requireRestoringProcess(timing: restoringProcessTiming, until: deadline) == .live else {
+                // This attempt did not observe a new process state. Keep the prior health refusal.
+                if refreshWitness { break }
+                throw RuntimeMaintenanceStartupFailure(.serviceUnavailable, RuntimeActivationError.unavailable)
+            }
             // Check protected metadata and job liveness before creating the new connection.
             let context = try await blockingPhase {
                 try owner.validateBeforePending()
@@ -1540,8 +1544,12 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
         try custody.requireRestoring(restoring)
         return .init(custody: custody, window: restoring, previous: previous, receipt: receipt)
     }
-    private func requireRestoringProcess(timing: RestoringProcessTiming, until deadline: ContinuousClock.Instant) async throws {
-        while timing.now() < deadline {
+    private enum RestoringProcessCheck: Equatable { case live, deadlineBeforeObservation }
+
+    private func requireRestoringProcess(timing: RestoringProcessTiming, until deadline: ContinuousClock.Instant)
+        async throws -> RestoringProcessCheck {
+        guard timing.now() < deadline else { return .deadlineBeforeObservation }
+        repeat {
             try Task.checkCancellation()
             try await blockingPhase { try self.custody.requireRestoring(self.window) }
             let live: Bool
@@ -1561,9 +1569,9 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
                     }
                 }
             } catch { throw RuntimeMaintenanceStartupFailure(Self.failure(error, fallback: .serviceUnavailable), error) }
-            if live { return }
+            if live { return .live }
             try await timing.sleep(min(deadline, timing.now().advanced(by: .milliseconds(250))))
-        }
+        } while timing.now() < deadline
         throw RuntimeMaintenanceStartupFailure(.serviceUnavailable, RuntimeActivationError.unavailable)
     }
 }
