@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -31,18 +32,27 @@ final class FrontendTerminalTests: XCTestCase {
     override func tearDownWithError() throws {
         if let directory { try FileManager.default.removeItem(at: directory) }
     }
-    private func run(_ mode: String) throws {
-        let process = Process(); process.executableURL = driver; process.arguments = [mode]
+    private func run(_ mode: String, injectSecondStopTimeout: Bool = false) throws {
+        let process = Process(); process.executableURL = driver
+        process.arguments = injectSecondStopTimeout ? [mode, "--inject-second-stop-timeout"] : [mode]
         let output = Pipe(); process.standardOutput = output
         try process.run(); process.waitUntilExit()
         let data = output.fileHandleForReading.readDataToEndOfFile()
-        XCTAssertEqual(process.terminationStatus, 0, String(decoding: data, as: UTF8.self))
+        let details = String(decoding: data, as: UTF8.self)
+        let expectedFailure: Int32 = injectSecondStopTimeout ? 66 : 0
+        XCTAssertEqual(process.terminationStatus, expectedFailure, details)
         let record = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(record["failure"] as? Int, 0)
-        XCTAssertEqual(record["sessionOwnerReaped"] as? Bool, true)
+        XCTAssertEqual(record["failure"] as? Int, Int(expectedFailure), details)
+        XCTAssertEqual(record["phase"] as? String, injectSecondStopTimeout ? "secondStop" : "complete", details)
+        XCTAssertEqual(record["errno"] as? Int, injectSecondStopTimeout ? Int(ETIMEDOUT) : 0, details)
+        XCTAssertEqual(record["sessionOwnerReaped"] as? Bool, true, details)
+        XCTAssertEqual(record["targetReaped"] as? Bool, true, details)
     }
     func testIndependentOwnerRestoresFreshSettingsAndPreservesUnreadInput() throws { try run("lifecycle") }
     func testDynamicTerminalAliasUsesAnIndependentPhysicalTerminalOwner() throws { try run("terminal-alias") }
+    func testSecondStopTimeoutReportsPhaseAndReapsTarget() throws {
+        try run("terminal-alias", injectSecondStopTimeout: true)
+    }
     func testBackgroundResumeWaitsWithoutTakingForeground() throws { try run("background") }
     func testKernelRejectsForegroundLossDuringRawActivation() throws { try run("kernel-race") }
     func testIgnoredBlockedDefaultAndRestartingSignalsPreventRawMode() throws { try run("signal-guards") }
