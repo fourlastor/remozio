@@ -16,7 +16,8 @@ final class UninstallLegacyActivity {
     func validate() throws {
         try verifyStore()
         try directory.withDirectory { parent in
-            guard try UninstallRecoveryFiles.named(parent, UpdateAdmissionBarrier.fileName) == nil,
+            guard try !UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent),
+                  try UninstallRecoveryFiles.named(parent, UpdateAdmissionBarrier.fileName) == nil,
                   try UninstallFinalizerJobAbsence.readDirectory(parent).allSatisfy({ !UpdateAdmissionScope.isAccountFileName($0) })
             else { throw UninstallDrainError.wrongInstallation }
         }

@@ -47,7 +47,7 @@ public enum AdministrativeSetupPublication {
 
     enum File {
         case phoneRepairNotice(phone: Data, epoch: Data)
-        case startup, bootstrapIntent, bootstrapCompletion
+        case startup, bootstrapIntent, bootstrapCompletion, firstUpdateAdmissionIntent
         case maintenanceCloseMarker, pairingColdDisableIntent
         case uninstallDrain(UninstallDrainRecord.Phase), uninstallFenceLock
         case uninstallRemovalPlan, uninstallRemovalStep(index: Int, completed: Bool)
@@ -82,6 +82,7 @@ public enum AdministrativeSetupPublication {
             case .startup: URL(fileURLWithPath: AdministrativeSetupConfiguration.startupPath).lastPathComponent
             case .bootstrapIntent: "bootstrap-intent.cbor"
             case .bootstrapCompletion: "bootstrap-complete.cbor"
+            case .firstUpdateAdmissionIntent: UpdateAdmissionFirstRegistrationIntent.fileName
             case .runtimeRecord: "runtime-material.cbor"
             case .maintenanceCloseMarker: AuthorityMaintenanceCloseMarker.fileName
             case .uninstallDrain(let phase): phase.fileName
@@ -130,6 +131,7 @@ public enum AdministrativeSetupPublication {
             if case .auditUpgradeGraph = self { return RuntimeAuditUpgradeGraph.maximumBytes }
             if case .phoneRepairNotice = self { return PhoneRepairNoticeFrame.maximumBytes }
             if case .uninstallRemovalPlan = self { return UninstallRemovalPlan.maximumBytes }
+            if case .firstUpdateAdmissionIntent = self { return UpdateAdmissionFirstRegistrationIntent.maximumBytes }
             return ProtectedServiceConfiguration.maximumBytes
         }
         var mode: mode_t {
