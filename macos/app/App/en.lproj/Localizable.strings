@@ -363,7 +363,7 @@
 "Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac." = "Remozio will stop, end pending requests, and remove the app, its data, and its service accounts from this Mac.";
 "Open Privacy Settings" = "Open Privacy Settings";
 "Try Again" = "Try Again";
-"Allow Full Disk Access for Remozio to continue." = "Allow Full Disk Access for Remozio to continue.";
+"Grant Full Disk Access to Remozio, then reopen the app and choose Uninstall again." = "Grant Full Disk Access to Remozio, then reopen the app and choose Uninstall again.";
 "Remozio is still finishing work. Try uninstalling again in a moment." = "Remozio is still finishing work. Try uninstalling again in a moment.";
 "The Remozio shortcut changed. Use the matching recovery package." = "The Remozio shortcut changed. Use the matching recovery package.";
 "Remozio could not check Full Disk Access. Try again." = "Remozio could not check Full Disk Access. Try again.";

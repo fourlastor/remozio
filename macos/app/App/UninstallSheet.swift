@@ -54,7 +54,7 @@ struct UninstallSheet: View {
 
     private func failureText(_ error: SetupUninstallReplyError) -> LocalizedStringKey {
         switch error {
-        case .fullDiskAccessDenied: "Allow Full Disk Access for Remozio to continue."
+        case .fullDiskAccessDenied: "Grant Full Disk Access to Remozio, then reopen the app and choose Uninstall again."
         case .authorizationDenied: "macOS did not grant administrator approval."
         case .activityTimedOut: "Remozio is still finishing work. Try uninstalling again in a moment."
         case .uninstallRecoveryRequired, .removalCommitted: "Use the matching Remozio Uninstall Recovery package to finish removing Remozio."
