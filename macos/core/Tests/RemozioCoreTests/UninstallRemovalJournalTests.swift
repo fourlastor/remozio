@@ -75,6 +75,9 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 .retireDomain(plan.preview.dedicatedAccounts[0]), .verifyServiceProcesses,
                 .deleteUser(plan.preview.dedicatedAccounts[0]), .deleteGroup(plan.preview.dedicatedAccounts[0]),
             ])
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteUser(plan.preview.dedicatedAccounts[0])), "delete_user")
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.deleteGroup(plan.preview.dedicatedAccounts[0])), "delete_group")
+            XCTAssertEqual(SetupUninstallDiagnostics.effectName(.forgetReceipt("private fixture")), "forget_receipt")
             let wrongScope = try UninstallDrainRecord(phase: .activityQuiesced, preview: plan.preview, admission: f.identity,
                 initiatingOwner: .init(uid: 501, directoryID: UUID()))
             let replacement = try UninstallRemovalPlan(drain: wrongScope, preview: plan.preview)

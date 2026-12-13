@@ -264,7 +264,10 @@ final class SetupUninstallConnection: SetupUninstallLane {
             guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
                 throw SetupAdministratorAuthorizationError.invalidExternalForm
             }
-            return try SetupUninstallWire.status(owner.begin(authorization: authorization, invocation: invocation))
+            let status = try owner.begin(authorization: authorization, invocation: invocation)
+            let reply = try SetupUninstallWire.status(status)
+            SetupUninstallDiagnostics.recordStatus(status, operation: .begin)
+            return reply
         }
     }
 
@@ -291,6 +294,7 @@ final class SetupUninstallConnection: SetupUninstallLane {
                 let status = try owner.status(invocation: invocation, diagnostic: &diagnostic)
                 diagnostic.begin(.response)
                 let reply = try SetupUninstallWire.status(status)
+                SetupUninstallDiagnostics.recordStatus(status, operation: .status)
                 diagnostic.finishedStage()
                 return reply
             }

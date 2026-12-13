@@ -21,6 +21,7 @@ struct UninstallRemovalExecution {
         let effect = plan.effects[index]
         if effect == .unregisterSetup { return .readyForFinalizer }
         guard effect != .removeProtectedFiles else { throw UninstallDrainError.invalidRecord }
+        SetupUninstallDiagnostics.recordEffect(effect, index: index)
         // Retaining an existing intent flushes it again after an interrupted publication.
         willStage(.effectIntent)
         try journal.retainIntent(for: plan, at: index, verify: verify)
