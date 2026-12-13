@@ -111,45 +111,36 @@ internal object EnrollmentEncoding {
         return EnrollmentKeyReference(role, bytes(key, 0u), text(key, 1u), bytes(key, 2u))
     }
 
-    fun encode(row: StoredPhoneEnrollment, schema: ULong = if (row.rePair != null || row.successorRecordID != null) 3u else 2u): CborValue {
+    fun encode(row: StoredPhoneEnrollment): CborValue {
         val e = row.enrollment
         val relay = e.relayCredential?.let { c -> CborValue.Fields(mapOf(
             0uL to CborValue.Text(c.endpoint.host), 1uL to CborValue.Unsigned(c.endpoint.port.toULong()),
             2uL to CborValue.Text(c.endpoint.path), 3uL to CborValue.Text(c.clientId), 4uL to CborValue.Text(c.clientSecret))) } ?: CborValue.Null
         val pairing = row.pairing?.let { CborValue.ArrayValue(listOf(CborValue.Bytes(it.transcript.encode()),
             it.replacingRecordID ?: CborValue.Null, CborValue.Unsigned(it.minimumEnvelopeVersion))) } ?: CborValue.Null
-        val values = mutableMapOf<ULong, CborValue>(
-            14uL to pairing,
+        val rePair = row.rePair?.let { CborValue.ArrayValue(listOf(
+            CborValue.Bytes(it.invitation.encode()), CborValue.Bytes(it.proposal.encode()),
+            CborValue.Unsigned(if (it.proofMayHaveBeenSent) 1u else 0u),
+        )) } ?: CborValue.Null
+        return CborValue.Fields(mapOf(
             0uL to e.recordID, 1uL to e.macID, 2uL to e.accountID, 3uL to e.phoneID, 4uL to e.epoch,
             5uL to CborValue.Text(e.label), 6uL to e.authorityPublicKey, 7uL to e.transportPublicKey,
             8uL to encodeKey(e.transportKey), 9uL to encodeKey(e.decisionKey), 10uL to encodeKey(e.biometricKey),
             11uL to e.enrollmentTag, 12uL to relay, 13uL to CborValue.Unsigned(when (row.phase) { EnrollmentPhase.PREPARED -> 0uL; EnrollmentPhase.ACTIVE -> 1uL; EnrollmentPhase.REMOVED -> 2uL }),
-        )
-        if (schema == 3uL) {
-            values[15u] = row.rePair?.let { CborValue.ArrayValue(listOf(
-                CborValue.Bytes(it.invitation.encode()), CborValue.Bytes(it.proposal.encode()),
-                CborValue.Unsigned(if (it.proofMayHaveBeenSent) 1u else 0u),
-            )) } ?: CborValue.Null
-            values[16u] = row.successorRecordID ?: CborValue.Null
-        }
-        return CborValue.Fields(values)
+            14uL to pairing, 15uL to rePair, 16uL to (row.successorRecordID ?: CborValue.Null),
+        ))
     }
 
-    fun decode(value: CborValue, schema: ULong = 2u): StoredPhoneEnrollment {
-        val f = fields(value, when (schema) {
-            1uL -> 13
-            2uL -> 14
-            3uL -> 16
-            else -> error("Unknown enrollment schema")
-        })
-        val pairing = if (schema == 1uL || f[14u] == CborValue.Null) null else {
+    fun decode(value: CborValue): StoredPhoneEnrollment {
+        val f = fields(value, 16)
+        val pairing = if (f[14u] == CborValue.Null) null else {
             val row = (f[14u] as? CborValue.ArrayValue)?.values ?: throw IllegalArgumentException()
             require(row.size == 3)
             PreparedPairing(PairingTranscript.decode((row[0] as CborValue.Bytes).copyBytes()),
                 if (row[1] == CborValue.Null) null else (row[1] as CborValue.Bytes).copyBytes(),
                 (row[2] as CborValue.Unsigned).value)
         }
-        val rePair = if (schema != 3uL || f[15u] == CborValue.Null) null else {
+        val rePair = if (f[15u] == CborValue.Null) null else {
             val values = (f[15u] as CborValue.ArrayValue).values
             require(values.size == 3)
             val marker = (values[2] as CborValue.Unsigned).value
@@ -157,7 +148,7 @@ internal object EnrollmentEncoding {
             PreparedRePair(RePairInvitation.decode((values[0] as CborValue.Bytes).copyBytes()),
                 PairingPhoneProposal.decode((values[1] as CborValue.Bytes).copyBytes()), marker == 1uL)
         }
-        val successor = if (schema != 3uL || f[16u] == CborValue.Null) null else id(bytes(f, 16u))
+        val successor = if (f[16u] == CborValue.Null) null else id(bytes(f, 16u))
         val relay = if (f[12u] == CborValue.Null) null else {
             val r = fields(f.getValue(12u), 4)
             val port = uint(r, 1u); require(port in 1u..65_535u)

@@ -7,7 +7,7 @@ import kotlinx.serialization.json.*
 import org.junit.Test
 import kotlin.test.*
 
-/** Real AES-GCM against the archive that the JVM-only store wrote before the move. */
+/** Real AES-GCM checks for the enrollment envelope. */
 class EnrollmentCipherJvmTest {
     private val vector = Json.parseToJsonElement(TestVectors.enrollmentArchive).jsonObject
     private fun hex(name: String) = vector.getValue(name).jsonPrimitive.content.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -15,14 +15,14 @@ class EnrollmentCipherJvmTest {
     private val key = SecretKeySpec(hex("aesKey"), "AES")
     private val cipher = EnrollmentCipher(key, maximumBytes)
 
-    @Test fun readsTheArchiveWrittenBeforeTheMove() {
+    @Test fun decryptsTheEnvelopeAndRefusesTheOldArchiveSchema() {
         assertContentEquals(hex("plaintextSchema2"), cipher.decrypt(hex("encryptedArchive")))
         val storage = object : EnrollmentStorage {
             override fun read(maximumBytes: Int) = hex("encryptedArchive")
             override fun replace(ciphertext: ByteArray) = error("A read must not write")
             override fun close() { }
         }
-        assertEquals(3, EncryptedEnrollmentStore.open(storage, cipher, 10).snapshot().entries.size)
+        assertFailsWith<EnrollmentStoreUnavailable> { EncryptedEnrollmentStore.open(storage, cipher, 10) }
     }
 
     @Test fun writesTheMagicTheNonceTheCiphertextAndTheTag() {

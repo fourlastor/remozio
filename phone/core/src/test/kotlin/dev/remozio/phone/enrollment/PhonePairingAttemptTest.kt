@@ -119,7 +119,7 @@ class PhonePairingAttemptTest {
         val disk = Disk()
         val bytes = DeterministicCbor.encode(CborValue.Fields(mapOf(
             0uL to CborValue.Unsigned(3u), 1uL to CborValue.Unsigned(9u),
-            2uL to CborValue.ArrayValue(rows.map { EnrollmentEncoding.encode(it, 3u) }),
+            2uL to CborValue.ArrayValue(rows.map(EnrollmentEncoding::encode)),
             3uL to CborValue.ArrayValue(emptyList()),
         )), CborLimits(65_536, 8, 1_016))
         disk.storage.replace(disk.cipher.encrypt(bytes))

@@ -1,5 +1,6 @@
 package dev.remozio.phone.enrollment
 
+import dev.remozio.protocol.CborLimits
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
@@ -9,8 +10,10 @@ import kotlin.test.*
 class EnrollmentStoreOwnershipTest {
     private val vector = archiveVector()
     private val maximumRecords = vector.getValue("maximumRecords").jsonPrimitive.int
-    private val cipher = EnrollmentCipher(PlainAead, vector.getValue("maximumPlaintextBytes").jsonPrimitive.int)
-    private fun disk() = Disk(cipher.encrypt(vector.hex("plaintextSchema2")))
+    private val maximumBytes = vector.getValue("maximumPlaintextBytes").jsonPrimitive.int
+    private val cipher = EnrollmentCipher(PlainAead, maximumBytes)
+    private val limits = CborLimits(maximumBytes, 8, maximumRecords * 100 + 16)
+    private fun disk() = Disk(cipher.encrypt(currentArchiveFixture(vector, limits)))
     private fun open(disk: Disk) = EncryptedEnrollmentStore.open(disk, cipher, maximumRecords)
 
     @Test fun onlyOneOfManyWritersAtTheSameRevisionCommits() = runTest {
