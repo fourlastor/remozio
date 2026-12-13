@@ -58,13 +58,13 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
                 presence: AuthorityPresenceRuntime, clock: AuthorityClock,
                 pairingConfiguration: AuthorityPairingSetupConfiguration? = nil, signer: EnclaveAuthorityRequestSigner? = nil,
                 minimumEnvelopeVersion: UInt64 = 1, auditVersions: Set<UInt64> = [], maximumConnections: Int = 4, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                maximumOperations: Int = 4, gatewayRevocations: AuthorityGatewayRevocationState? = nil,
+                maximumOperations: Int = 4,
                 pushRelay: PushRelayRoot? = nil) throws {
         try self.init(configuration: configuration, journal: journal, presence: presence, clock: clock,
             pairingConfiguration: pairingConfiguration, signer: signer, minimumEnvelopeVersion: minimumEnvelopeVersion,
             auditVersions: auditVersions, maximumConnections: maximumConnections,
             handshakeTimeoutMilliseconds: handshakeTimeoutMilliseconds, maximumOperations: maximumOperations,
-            gatewayRevocations: gatewayRevocations, pushRelay: pushRelay, owned: nil)
+            pushRelay: pushRelay, owned: nil)
     }
     static func openOwned(configuration: AuthorityPresenceEndpointConfiguration, journal: AuthorityJournal,
         presence: AuthorityPresenceRuntime, clock: AuthorityClock, controls: OwnedControls, maximumConnections: Int = 1) throws -> AuthorityPresenceXPCListener {
@@ -76,7 +76,7 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
                 presence: AuthorityPresenceRuntime, clock: AuthorityClock,
                 pairingConfiguration: AuthorityPairingSetupConfiguration? = nil, signer: EnclaveAuthorityRequestSigner? = nil,
                 minimumEnvelopeVersion: UInt64 = 1, auditVersions: Set<UInt64> = [], maximumConnections: Int = 4, handshakeTimeoutMilliseconds: UInt64 = 5000,
-                maximumOperations: Int = 4, gatewayRevocations: AuthorityGatewayRevocationState? = nil,
+                maximumOperations: Int = 4,
                 pushRelay: PushRelayRoot? = nil, owned: OwnedControls?) throws {
         self.owned = owned; self.pushRelay = pushRelay
         registry = try AuthorityConnectionRegistry(maximum: maximumConnections, timeoutMilliseconds: handshakeTimeoutMilliseconds)
@@ -90,7 +90,7 @@ public final class AuthorityPresenceXPCListener: NSObject, NSXPCListenerDelegate
             }
             pairingAccess = try .init(journal: journal, signer: signer, appPolicy: configuration.appPolicy,
                 configuration: pairingConfiguration, minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions,
-                now: { try clock.now() }, gatewayRevocations: gatewayRevocations)
+                now: { try clock.now() })
         } else { pairingAccess = nil }
         maintenancePairingOwners = pairingAccess.map { .init(admission: $0.maintenanceAdmission) }
         listener = owned?.listener ?? NSXPCListener(machServiceName: configuration.serviceName)

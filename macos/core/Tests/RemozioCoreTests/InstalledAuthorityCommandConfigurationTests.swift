@@ -44,9 +44,7 @@ final class InstalledAuthorityCommandConfigurationTests: XCTestCase {
             continuityDirectory: "/Library/Remozio/continuity")
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: scoped ? paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName : "/Library/Remozio/key.cbor", authorityPublicKey: key)
         let wake = try AuthorityWakeStartupConfiguration(request: request,
-            registration: .init(ownerID: id(23), macID: id(21), accountID: id(22), gatewayID: id(24), lifecycleEpoch: id(25), rootPublicKey: key), relaySenderID: id(26),
-            gatewayServiceName: scoped ? paths.gatewayService : "dev.sebastiano.remozio.macos.gateway", gatewayUID: 402, teamID: "ABCDEFGHIJ", gatewayIdentifier: identifier(.notificationGateway),
-            gatewayHashes: [id(UInt8(AuthorityCodeRole.notificationGateway.rawValue), 20)])
+            ownerID: id(23), lifecycleEpoch: id(25), relaySenderID: id(26))
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: 501, appServiceName: scoped ? paths.presenceService : "dev.sebastiano.remozio.macos.presence",
             teamID: "ABCDEFGHIJ", appIdentifier: identifier(.app), appHashes: [id(1, 20)], policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000))
         return try .init(presence: presence, serviceName: scoped ? paths.commandService : "dev.sebastiano.remozio.macos.commands", policyPath: scoped ? paths.policy : "/Library/Remozio/elevation.cbor", environment: [],

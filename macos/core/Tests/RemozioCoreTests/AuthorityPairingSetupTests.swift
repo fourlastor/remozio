@@ -43,7 +43,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let environment = Environment()
         let access: AuthorityPairingSetupAccess
         let pairingConfiguration: AuthorityPairingSetupConfiguration
-        let gatewayRevocations: AuthorityGatewayRevocationState?
+        let gatewayRegistration: GatewayRegistrationIdentity?
         let policy: XPCPeerPolicy
         let writer: AuditEpochWriter
         let limits = try! CBORLimits(maxBytes: 16384, maxDepth: 12, maxItems: 1024)
@@ -82,8 +82,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                     gatewayID: Data(repeating: 41, count: 16), lifecycleEpoch: Data(repeating: 42, count: 16),
                     rootPublicKey: authority.publicKey.x963Representation)
                 try db.write { try $0.configureGatewayAuthority(registration) }
-                gatewayRevocations = AuthorityGatewayRevocationState(registration: registration)
-            } else { gatewayRevocations = nil }
+                gatewayRegistration = registration
+            } else { gatewayRegistration = nil }
             let contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1)
             _ = try db.write { try $0.configureApprovalAuthority(capabilities: .init(contracts: [contract: []]), allowedContracts: [contract]) }
             let descriptor = try AuditEpochDescriptor.decode(DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(mac),
@@ -112,7 +112,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 appPolicy: policy, configuration: pairingConfiguration,
                 minimumEnvelopeVersion: 1, auditVersions: auditVersions, now: { environment.now() }, unixMilliseconds: { 1000 }, validateSelf: { _ in
                     if environment.selfDenied.value { throw Failure.denied }
-                }, gatewayRevocations: gatewayRevocations, readColdDisableIntent: readColdDisableIntent,
+                }, readColdDisableIntent: readColdDisableIntent,
                 commit: { attempt, proof, event, authorize, validate in
                     environment.commitEntries.value += 1
                     return try journal.commitPairingFixture(attempt, biometricProof: proof, authorityPublicKey: authority.publicKey.x963Representation,
@@ -723,7 +723,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let beforeRestriction = try await channel.canRePair(eligible)
         XCTAssertTrue(beforeRestriction)
 
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
             accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
@@ -768,7 +768,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         defer { withExtendedLifetime(owners) {} }
         let listed = try await channel.pairedPhonesForManagement()
         let phone = try XCTUnwrap(listed.phones.first)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
             accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
             phoneID: phone.phoneID, enrollmentEpoch: Data(repeating: 97, count: 16), candidateID: Data(repeating: 98, count: 16),
@@ -1715,28 +1715,6 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual($0 as? EnrollmentJournalError, .unavailableEnrollment)
         }
         try f.assertCheckpoint()
-        await channel.close()
-    }
-
-    func testPairedPhoneReaderReportsGatewayHealthWithoutAnEnrollmentOrAWrite() async throws {
-        let f = try Fixture(configureGateway: true), gateway = try XCTUnwrap(f.gatewayRevocations)
-        let channel = client(f, driver: try ClientDriver(f))
-        _ = try await channel.start()
-        let previous = try f.continuity.read(), owner = UUID()
-        let clear = try await channel.gatewayRevocationStatus()
-        XCTAssertEqual(clear.health, .clear)
-        gateway.begin(owner)
-        gateway.recordGrantHealth(.gatewayUpdateNeeded, owner: owner)
-        let overview = try await channel.gatewayRevocationStatus()
-        let sheet = try await channel.pairedPhones()
-        XCTAssertTrue(sheet.phones.isEmpty)
-        XCTAssertEqual(overview.health, .gatewayUpdateNeeded)
-        XCTAssertEqual(overview, sheet.gatewayRevocationStatus)
-        gateway.recordGrantHealth(.grantAbandonmentInconclusive, owner: owner)
-        let inconclusive = try await channel.gatewayRevocationStatus()
-        XCTAssertEqual(inconclusive.health, .grantAbandonmentInconclusive)
-        XCTAssertEqual(try f.continuity.read(), previous)
-        XCTAssertEqual(f.environment.authorized.value, 0)
         await channel.close()
     }
 
@@ -5186,7 +5164,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         let stage = try self.stage(f, proposal(f).0)
         let predecessor = try XCTUnwrap(stage.transcript.replacement)
         let other = try ordinary(f, phone: 12).phone.scope
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         func receipt(phone: Data, epoch: Data, revision: UInt64) throws -> GatewayControlReceipt {
             let binding = try GatewayPhoneEpochBinding(ownerID: registration.ownerID, macID: registration.macID,
                 accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
@@ -5247,7 +5225,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         let f = try Fixture(configureGateway: true)
         let (proposal, key) = try proposal(f)
         let attempt = try stage(f, proposal)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let phone = proposal.phone.scope.phoneID
         let binding = try GatewayTokenBinding(ownerID: registration.ownerID, macID: registration.macID,
             accountID: registration.accountID, relaySenderID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch,
@@ -5484,7 +5462,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
 
     private func eligibleGrant(_ f: Fixture) throws -> GatewayControlTombstone {
         let transcript = try ordinary(f, phone: 90), scope = transcript.phone.scope
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         let enrollment = try GatewayPhoneEnrollment(phoneID: scope.phoneID, epoch: scope.enrollmentEpoch,
             tag: transcript.enrollmentTag, active: true)
         let trust = GatewayAuthorityTrust(registration: registration, enrollment: enrollment, active: true)
@@ -5525,7 +5503,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
             if tier == 14 { try installHistory(f) }
             if tier >= 15 { try writes(f) { try $0.installCommandSubmissionReplay() } }
             if tier == 16 {
-                let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+                let registration = try XCTUnwrap(f.gatewayRegistration)
                 try writes(f) { try $0.installGatewaySubmissionHistory(registration) }
             }
             if tier >= 17 { try writes(f) { try $0.installUpdateSchedulingStorage() } }
@@ -5557,7 +5535,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 14)
         try writes(f) { try $0.installCommandSubmissionReplay() }
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 15)
-        let registration = try XCTUnwrap(f.gatewayRevocations?.registration)
+        let registration = try XCTUnwrap(f.gatewayRegistration)
         try writes(f) { try $0.installGatewaySubmissionHistory(registration) }
         XCTAssertEqual(try f.journal.read { try $0.featureTier }, 16)
         try writes(f) { try $0.installUpdateSchedulingStorage() }

@@ -40,11 +40,6 @@ struct GatewayConfigurationBundle: CustomStringConvertible, CustomDebugStringCon
         guard Set([rootCode.teamID, gatewayCode.teamID, transportCode.teamID, appCode.teamID]).count == 1 else {
             throw GatewayPreparationError.changedScope
         }
-        let previous = foreground.host.command, oldPresence = previous.presence, oldWake = oldPresence.wake
-        guard oldWake.leaseMilliseconds <= settings.authorityLeaseMillis,
-              oldWake.phonePush == nil || oldWake.phonePush?.canonicalBytes == material.phonePush.canonicalBytes else {
-            throw GatewayPreparationError.changedScope
-        }
         let endpoint = try GatewayWakeEndpointConfiguration(serviceName: paths.gatewayWakeService, transportUID: transportClaim.number,
             teamID: transportCode.teamID, componentIdentifier: transportCode.identifier,
             approvedCodeDirectoryHashes: [transportCode.codeDirectoryHash], maximumConnections: wakeMaximumConnections,
@@ -54,25 +49,8 @@ struct GatewayConfigurationBundle: CustomStringConvertible, CustomDebugStringCon
             serviceUID: gatewayClaim.number, ownerUID: services.ownerUID, serviceName: paths.gatewayService,
             teamID: rootCode.teamID, authorityIdentifier: rootCode.identifier, authorityHashes: [rootCode.codeDirectoryHash],
             project: material.phonePush.projectID, packageName: material.phonePush.packageName, settings: settings, wakeEndpoint: endpoint)
-        let wake = try AuthorityWakeStartupConfiguration(request: oldWake.request, registration: oldWake.registration,
-            relaySenderID: oldWake.relaySenderID, gatewayServiceName: oldWake.gatewayServiceName, gatewayUID: gatewayClaim.number, teamID: gatewayCode.teamID,
-            gatewayIdentifier: gatewayCode.identifier, gatewayHashes: [gatewayCode.codeDirectoryHash],
-            leaseMilliseconds: oldWake.leaseMilliseconds, pollMilliseconds: oldWake.pollMilliseconds,
-            timeoutMilliseconds: oldWake.timeoutMilliseconds, phonePush: material.phonePush)
-        let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: services.ownerUID,
-            appServiceName: oldPresence.endpoint.serviceName, teamID: appCode.teamID, appIdentifier: appCode.identifier,
-            appHashes: [appCode.codeDirectoryHash], policy: oldPresence.presence.policy, pairing: oldPresence.pairing)
-        let command = try AuthorityCommandStartupConfiguration(presence: presence, serviceName: previous.serviceName,
-            policyPath: previous.policyPath, environment: previous.environment, submissionLimits: previous.submissionLimits,
-            captureLimits: previous.captureLimits, maximumSessions: previous.maximumSessions,
-            receiveWaitMilliseconds: previous.receiveWaitMilliseconds, replyTimeoutMilliseconds: previous.replyTimeoutMilliseconds,
-            maximumAncestryEntries: previous.maximumAncestryEntries, approvalLifetimeMilliseconds: previous.approvalLifetimeMilliseconds,
-            execution: previous.execution)
-        let host = foreground.host
-        commandHost = try .init(machineDirectory: host.machineDirectory, installationID: host.installationID,
-            releaseDigest: host.releaseDigest, codePolicy: host.codePolicy, command: command, label: host.label,
-            plistName: host.plistName, jobPlacement: host.jobPlacement,
-            gatewaySettingsControlEnabled: host.gatewaySettingsControlEnabled)
+        // Root no longer reads gateway values, so the gateway install keeps the Root command as it is.
+        commandHost = foreground.host
         let r = material.runtime.gateway
         let binding = try GatewaySubmissionBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID,
             gatewayID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch)

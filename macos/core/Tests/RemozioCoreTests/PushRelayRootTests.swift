@@ -44,6 +44,12 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
     private var limits: CBORLimits { get throws { try .init(maxBytes: 4096, maxDepth: 12, maxItems: 256) } }
 
     private var contract: RequestContract { get throws { try .init(requestKind: .command, wireVersion: 1, schemaVersion: 1) } }
+    private func database(initialize: Bool) throws -> JournalDatabase {
+        let limits = try limits
+        return try JournalDatabase(lease: ProtectedJournalLease(anchor: fixture.root.path, relativeDirectory: "store", owner: getuid()),
+            macID: id(1), accountID: id(2), recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
+            maximumConsumptions: 30, busyMilliseconds: 100, initialize: initialize)
+    }
     private func journal(enrolled: Bool = false) throws -> AuthorityJournal {
         let limits = try limits
         let contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1)
@@ -51,9 +57,7 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         let descriptor = try AuditEpochDescriptor.decode(DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(id(1)),
             2: .bytes(id(2)), 3: .bytes(id(3)), 4: .unsigned(3), 5: .unsigned(1), 6: .null, 7: .null, 8: .null]), limits: limits),
             limits: limits)
-        let db = try JournalDatabase(lease: ProtectedJournalLease(anchor: fixture.root.path, relativeDirectory: "store", owner: getuid()),
-            macID: id(1), accountID: id(2), recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-            maximumConsumptions: 30, busyMilliseconds: 100, initialize: true)
+        let db = try database(initialize: true)
         let revision = try db.write { try $0.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract]) }
         let writer = try db.write { try $0.createEpoch(descriptor) }
         if enrolled {
@@ -73,9 +77,9 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         return AuthorityJournal(requests: requests)
     }
     private func relay(_ journal: AuthorityJournal) -> PushRelayRoot {
-        let registration = try! GatewayRegistrationIdentity(ownerID: id(20), macID: id(1), accountID: id(2), gatewayID: id(21),
-            lifecycleEpoch: id(22), rootPublicKey: signer.publicKey)
-        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(registration: registration, relaySenderID: id(23)),
+        let identity = try! PushRelayBindingIdentity(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
+            lifecycleEpoch: id(22))
+        return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(identity: identity),
             clock: { [clock] in clock.now() }, wall: { [clock] in clock.wall() },
             routing: { _, _ in PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false) })
     }
@@ -334,6 +338,33 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(wake, 200, #"{"result":"sent"}"#))
         try relay.reconcile()
         XCTAssertEqual(try relay.work().items, [], "One request wakes the phone once")
+    }
+
+    func testRelayRegistrationsSurviveAJournalReopenWithoutChangingTrust() throws {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start()
+        try ready(journal, relay)
+        try offer(journal, phone: 5)
+        try relay.reconcile()
+        let register = try XCTUnwrap(relay.work().items.first)
+        try relay.result(reply(register, 200, #"{"result":"ok"}"#))
+        try offer(journal, phone: 6, token: "token-b")
+        let stored = try candidate(phone: 6)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(6), candidate: stored, from: .register, to: .active) }
+        }
+        let before = try phones(journal)
+        XCTAssertEqual(before.map(\.state), [.challenge, .active], "One pending challenge and one committed registration")
+        let settings = try journal.withRequests { try $0.pushRelaySnapshot().settings }
+        let trust = try journal.read { try $0.approvalTrustSnapshot().revision }
+        relay.close(); try journal.close()
+
+        let reopened = try database(initialize: false)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.read { try $0.withPushRelay { try $0?.phones() } } ?? [], before)
+        XCTAssertEqual(try reopened.read { try $0.withPushRelay { try $0?.settings() } }, settings)
+        XCTAssertEqual(try reopened.read { try $0.approvalTrustSnapshot().revision }, trust,
+            "Reopening the journal must not change the approval trust revision")
     }
 
     func testAMacHasAtMostSixteenPhones() throws {

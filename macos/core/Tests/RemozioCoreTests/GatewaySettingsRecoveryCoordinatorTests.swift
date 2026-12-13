@@ -183,43 +183,5 @@ final class GatewaySettingsRecoveryCoordinatorTests: XCTestCase, @unchecked Send
         XCTAssertFalse(f.state.value.withLock { $0.events }.contains("pause"))
         try await f.closeOwners()
     }
-    func testOldCoordinatorCleanupCannotPauseTheRealRootServiceAfterASettingsSuccessorCommits() async throws {
-        let f = try Fixture(), base = f.operations(), root = try AuthorityWakeSettingsTests.Fixture(install: false)
-        let baseline = try base.plan(Data(repeating: 1, count: 16)), oldDigest = try baseline.commit.observationDigest
-        try root.capability.install(root.options, commitDigest: oldDigest, verifyCurrent: {})
-        let service = try root.service([AuthorityWakeSettingsTests.Driver(), AuthorityWakeSettingsTests.Driver(), AuthorityWakeSettingsTests.Driver()])
-        try await service.start()
-        let ticket = Mutex<AuthorityPhonePushRecoveryTicket?>(nil), pausedDigests = Mutex<[Data]>([])
-        let operations = GatewaySettingsRecoveryCoordinator.Operations(verifyCurrent: base.verifyCurrent, verifyPlan: base.verifyPlan,
-            pause: { plan in
-                let digest = try plan.commit.observationDigest
-                pausedDigests.withLock { $0.append(digest) }
-                let current = try await service.quiescePhonePushRecovery(commitDigest: digest, verifyCurrent: {})
-                ticket.withLock { $0 = current }; try await base.pause(plan)
-            }, plan: base.plan, publish: base.publish, control: base.control, observe: base.observe, remove: base.remove,
-            resume: { plan, proof in
-                let current = try XCTUnwrap(ticket.withLock { $0 })
-                try await service.resumePhonePushRecovery(current, verifyCurrent: { try proof.requireValid(for: plan) })
-                try await service.installPhonePush(root.options, commitDigest: plan.commit.observationDigest, verifyCurrent: {})
-                try await base.resume(plan, proof)
-            })
-        let coordinator = GatewaySettingsRecoveryCoordinator(operations: operations)
-        let recovered = try await coordinator.refresh(); XCTAssertTrue(recovered)
-        let next = try f.ready.revision(2, previous: f.revision)
-        let successor = try GatewayRuntimeSettingsRecoveryPlan(state: .init(active: next, pending: nil, phase: nil),
-            activation: f.ready.activation, journal: f.ready.fixture.state(), foreground: f.ready.fixture.runtime.plan,
-            inventory: XCTUnwrap(f.ready.fixture.runtime.machine.inventory()), attemptID: Data(repeating: 9, count: 16))
-        let selected = try successor.commit.observationDigest
-        let change = try AuthorityPhonePushSettingsChange(revisionDigest: next.digest, previousCommitDigest: oldDigest, selectedCommitDigest: selected)
-        try await service.quiescePhonePushSettings(change, verifyCurrent: {})
-        try await service.acceptPhonePushSettings(change, verifyCurrent: {})
-        try await service.installPhonePush(root.options, commitDigest: selected, verifyCurrent: {})
-        await coordinator.close()
-        XCTAssertEqual(pausedDigests.withLock { $0.last }, oldDigest)
-        XCTAssertEqual(root.capability.installedCommitDigest, selected); XCTAssertNotNil(root.capability.publication)
-        XCTAssertTrue(f.state.value.withLock { $0.available })
-        XCTAssertEqual(root.starts.withLock { $0 }, 1)
-        try await service.close(); try await f.closeOwners()
-    }
 
 }

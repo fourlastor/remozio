@@ -2,67 +2,39 @@ import Darwin
 import Foundation
 import RemozioProtocol
 
-/// Protected Root startup inputs. Gateway identity and code pins come from installation, never incoming hints.
+/// Protected Root startup inputs for phone wakes. Setup creates the binding values once; incoming requests never supply them.
 public struct AuthorityWakeStartupConfiguration: Sendable, CustomStringConvertible {
     public let request: AuthorityRequestStartupConfiguration
-    public let registration: GatewayRegistrationIdentity
-    /// Created once by Setup with the service account plan. The phone token binding carries it.
-    public let relaySenderID: Data
-    public let gatewayServiceName: String
-    public let gatewayPolicy: XPCPeerPolicy
-    public let leaseMilliseconds: UInt64
+    /// The fixed values of every phone token binding. The Mac and account come from the request service.
+    public let relay: PushRelayBindingIdentity
+    /// How often Root decides the push relay work from journal state.
     public let pollMilliseconds: UInt64
-    public let timeoutMilliseconds: UInt64
-    public let phonePush: AuthorityPhonePushStartupConfiguration?
     public let canonicalBytes: Data
     public var description: String { "AuthorityWakeStartupConfiguration(redacted)" }
-    public init(request: AuthorityRequestStartupConfiguration, registration: GatewayRegistrationIdentity,
-                relaySenderID: Data, gatewayServiceName: String, gatewayUID: UInt32, teamID: String, gatewayIdentifier: String,
-                gatewayHashes: Set<Data>, leaseMilliseconds: UInt64 = 10_000, pollMilliseconds: UInt64 = 1000,
-                timeoutMilliseconds: UInt64 = 5000, phonePush: AuthorityPhonePushStartupConfiguration? = nil) throws {
-        guard relaySenderID.count == 16, request.service.macID == registration.macID, request.service.accountID == registration.accountID,
-              request.authorityPublicKey == registration.rootPublicKey, gatewayUID > 0, gatewayUID < UInt32.max,
-              gatewayUID != request.service.transportPolicy.expectedUserID,
-              MacServiceNamespace.validServiceName(gatewayServiceName),
-              (200...60_000).contains(leaseMilliseconds), (100...leaseMilliseconds / 2).contains(pollMilliseconds),
-              (1...leaseMilliseconds / 2).contains(timeoutMilliseconds) else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-        gatewayPolicy = try XPCPeerPolicy(teamID: teamID, componentIdentifier: gatewayIdentifier,
-            approvedCodeDirectoryHashes: gatewayHashes, expectedUserID: gatewayUID)
-        _ = try phonePush?.registrationPolicy(registration)
-        self.phonePush = phonePush
-        self.request = request; self.registration = registration; self.relaySenderID = relaySenderID; self.gatewayServiceName = gatewayServiceName
-        self.leaseMilliseconds = leaseMilliseconds; self.pollMilliseconds = pollMilliseconds; self.timeoutMilliseconds = timeoutMilliseconds
-        var fields: [UInt64: CBORValue] = [0: .unsigned(phonePush == nil ? 1 : 2), 1: .bytes(request.canonicalBytes),
-            2: .bytes(try registration.encode()), 3: .text(gatewayServiceName), 4: .unsigned(UInt64(gatewayUID)),
-            5: .text(teamID), 6: .text(gatewayIdentifier),
-            7: .array(gatewayHashes.sorted { $0.lexicographicallyPrecedes($1) }.map(CBORValue.bytes)),
-            8: .unsigned(leaseMilliseconds), 9: .unsigned(pollMilliseconds), 10: .unsigned(timeoutMilliseconds),
-            12: .bytes(relaySenderID)]
-        if let phonePush { fields[11] = .bytes(phonePush.canonicalBytes) }
-        canonicalBytes = try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
+    /// Format 1 and 2 held the gateway configuration with other meanings for keys 2 to 5. They are not read.
+    static let formatVersion: UInt64 = 3
+    public var relaySenderID: Data { relay.relaySenderID }
+    public init(request: AuthorityRequestStartupConfiguration, ownerID: Data, lifecycleEpoch: Data, relaySenderID: Data,
+                pollMilliseconds: UInt64 = 1000) throws {
+        guard (100...5000).contains(pollMilliseconds) else { throw AuthorityServiceConfigurationError.invalidConfiguration }
+        relay = try PushRelayBindingIdentity(ownerID: ownerID, macID: request.service.macID, accountID: request.service.accountID,
+            relaySenderID: relaySenderID, lifecycleEpoch: lifecycleEpoch)
+        self.request = request; self.pollMilliseconds = pollMilliseconds
+        canonicalBytes = try DeterministicCBOR.encode(.map([0: .unsigned(Self.formatVersion), 1: .bytes(request.canonicalBytes),
+            2: .bytes(ownerID), 3: .bytes(lifecycleEpoch), 4: .bytes(relaySenderID), 5: .unsigned(pollMilliseconds)]), limits: Self.limits)
     }
     public static func load(path: String) throws -> Self { try decode(ProtectedServiceConfiguration.read(path: path)) }
     public static func decode(_ bytes: Data) throws -> Self {
-        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits), ((fields[0] == .unsigned(1) && Set(fields.keys) == Set(UInt64(0)...10).union([12])) ||
-               (fields[0] == .unsigned(2) && Set(fields.keys) == Set(UInt64(0)...12))), case .bytes(let relaySenderID) = fields[12], case .bytes(let request) = fields[1], case .bytes(let registration) = fields[2],
-              case .text(let name) = fields[3], case .unsigned(let uid) = fields[4], let gatewayUID = UInt32(exactly: uid),
-              case .text(let team) = fields[5], case .text(let component) = fields[6], case .array(let hashes) = fields[7],
-              case .unsigned(let lease) = fields[8], case .unsigned(let poll) = fields[9], case .unsigned(let timeout) = fields[10] else {
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits), fields[0] == .unsigned(formatVersion),
+              Set(fields.keys) == Set(UInt64(0)...5), case .bytes(let request) = fields[1], case .bytes(let ownerID) = fields[2],
+              case .bytes(let lifecycleEpoch) = fields[3], case .bytes(let relaySenderID) = fields[4],
+              case .unsigned(let poll) = fields[5] else {
             throw AuthorityServiceConfigurationError.invalidConfiguration
         }
-        let values = try hashes.map { value -> Data in
-            guard case .bytes(let hash) = value else { throw AuthorityServiceConfigurationError.invalidConfiguration }; return hash
-        }
-        let phonePush: AuthorityPhonePushStartupConfiguration?
-        if fields[0] == .unsigned(2) {
-            guard case .bytes(let config) = fields[11] else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-            phonePush = try .decode(config)
-        } else { phonePush = nil }
-        let result = try Self(request: AuthorityRequestStartupConfiguration.decode(request), registration: GatewayRegistrationIdentity.decode(registration),
-            relaySenderID: relaySenderID, gatewayServiceName: name, gatewayUID: gatewayUID, teamID: team, gatewayIdentifier: component, gatewayHashes: Set(values),
-            leaseMilliseconds: lease, pollMilliseconds: poll, timeoutMilliseconds: timeout, phonePush: phonePush)
+        let result = try Self(request: AuthorityRequestStartupConfiguration.decode(request), ownerID: ownerID,
+            lifecycleEpoch: lifecycleEpoch, relaySenderID: relaySenderID, pollMilliseconds: poll)
         guard result.canonicalBytes == bytes else { throw AuthorityServiceConfigurationError.invalidConfiguration }
         return result
     }
-    private static var limits: CBORLimits { get throws { try .init(maxBytes: ProtectedServiceConfiguration.maximumBytes, maxDepth: 2, maxItems: 48) } }
+    private static var limits: CBORLimits { get throws { try .init(maxBytes: ProtectedServiceConfiguration.maximumBytes, maxDepth: 2, maxItems: 16) } }
 }

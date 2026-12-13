@@ -12,8 +12,8 @@ public struct AuthorityPresenceStartupConfiguration: Sendable, CustomStringConve
     public init(wake: AuthorityWakeStartupConfiguration, ownerUID: UInt32, appServiceName: String,
                 teamID: String, appIdentifier: String, appHashes: Set<Data>, policy: PresenceConfiguration,
                 pairing: AuthorityPairingSetupConfiguration? = nil) throws {
-        guard ownerUID != wake.request.service.transportPolicy.expectedUserID, ownerUID != wake.gatewayPolicy.expectedUserID,
-              appServiceName != wake.request.service.serviceName, appServiceName != wake.gatewayServiceName else { throw AuthorityPresenceError.invalidConfiguration }
+        guard ownerUID != wake.request.service.transportPolicy.expectedUserID,
+              appServiceName != wake.request.service.serviceName else { throw AuthorityPresenceError.invalidConfiguration }
         presence = try .init(macID: wake.request.service.macID, accountID: wake.request.service.accountID, ownerUID: ownerUID, policy: policy)
         endpoint = try .init(serviceName: appServiceName, appPolicy: .init(teamID: teamID, componentIdentifier: appIdentifier,
             approvedCodeDirectoryHashes: appHashes, expectedUserID: ownerUID))

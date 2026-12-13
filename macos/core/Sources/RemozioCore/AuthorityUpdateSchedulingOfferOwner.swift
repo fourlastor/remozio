@@ -12,12 +12,12 @@ actor AuthorityUpdateSchedulingOfferOwner {
     private(set) var status = Status.idle
 
     init(intervalMilliseconds: Int, refresh: @escaping @Sendable () async throws -> UpdateSchedulingSnapshot?) throws {
-        guard (100...60_000).contains(intervalMilliseconds) else { throw AuthorityWakePublisherError.invalidConfiguration }
+        guard (100...60_000).contains(intervalMilliseconds) else { throw AuthorityWakeError.invalidConfiguration }
         interval = intervalMilliseconds; self.refresh = refresh
     }
     deinit { worker?.cancel() }
     func start() throws {
-        guard !started, !closed else { throw AuthorityWakePublisherError.closed }
+        guard !started, !closed else { throw AuthorityWakeError.closed }
         started = true
         worker = Task.detached { [weak self, refresh, interval] in
             while !Task.isCancelled {

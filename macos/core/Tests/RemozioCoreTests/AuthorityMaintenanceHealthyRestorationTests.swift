@@ -201,29 +201,29 @@ final class AuthorityMaintenanceHealthyRestorationTests: XCTestCase {
     }
     /// The real wake service readiness, called where the native closures call it. Installed Root identity is not proved here.
     func testHealthyReopenRechecksReadinessBeforeReleasingTheHold() throws {
-        let root = try AuthorityWakeSettingsTests.Fixture(install: false)
-        try root.capability.install(root.options, commitDigest: Data(SHA256.hash(data: root.options.canonicalBytes)), verifyCurrent: {})
-        let service = try root.service([AuthorityWakeSettingsTests.Driver()],
-            binding: .init(accountID: root.h.registration.accountID, rootEpoch: root.h.clock))
-        let expected = try AuthorityHealthyMaintenanceReadiness(accountID: root.h.registration.accountID, phonePush: root.options)
+        let root = try AuthorityWakeServiceFixture(), service = try root.service()
+        let account = root.h.registration.accountID, expectedAccount = Mutex(account)
         try Self.blocking { try await service.start() }
         defer { try? Self.blocking { try await service.close() } }
         try fixture { f in
-            f.readiness.withLock { $0 = { try await service.requireHealthyReadiness(expected, boundary: {}) } }
+            f.readiness.withLock { $0 = {
+                let expected = try AuthorityHealthyMaintenanceReadiness(accountID: expectedAccount.withLock { $0 })
+                try await service.requireHealthyReadiness(expected, boundary: {})
+            } }
             let endpoint = try f.endpoint(); defer { endpoint.close() }; f.hello(endpoint)
             let opened = try XCTUnwrap(f.call(endpoint, f.request())); XCTAssertEqual(opened.outcome, .applied)
             let pending = try f.pending(); try f.persist(pending)
             let rows = try runtimeMaintenanceFixtureRows(f.files.databasePath)
-            // The provider stops after the open: the installed commit is gone while the retained commit stays.
-            root.capability.suspend(); XCTAssertNil(root.capability.installedCommitDigest)
+            // Readiness fails after the open: the service no longer answers for the expected account.
+            expectedAccount.withLock { $0 = Data(repeating: 9, count: 16) }
             let reopen = try f.request(.reopen, binding: opened.binding, revision: pending.revision)
             XCTAssertEqual(try f.call(endpoint, reopen)?.outcome, .refused)
             XCTAssertEqual(f.healthyReopens.withLock { $0 }, 1)
             XCTAssertEqual(try f.hold.gateHold(attemptID: f.restoring.id), .held); XCTAssertFalse(f.admission.hasArmedShutdown)
             XCTAssertEqual(try runtimeMaintenanceFixtureRows(f.files.databasePath), rows)
             // Readiness returns, but the refusal closed the connection that owned the candidate. Nothing else can release the hold.
-            try root.capability.install(root.options, commitDigest: Data(SHA256.hash(data: root.options.canonicalBytes)), verifyCurrent: {})
-            try Self.blocking { try await service.requireHealthyReadiness(expected, boundary: {}) }
+            expectedAccount.withLock { $0 = account }
+            try Self.blocking { try await service.requireHealthyReadiness(.init(accountID: account), boundary: {}) }
             let fresh = try f.endpoint(); defer { fresh.close() }; f.hello(fresh)
             XCTAssertEqual(try f.call(fresh, reopen)?.outcome, .refused)
             XCTAssertEqual(f.healthyReopens.withLock { $0 }, 1)

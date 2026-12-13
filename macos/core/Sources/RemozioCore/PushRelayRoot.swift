@@ -115,7 +115,7 @@ public final class PushRelayRoot: @unchecked Sendable {
 
     /// One bounded turn. It reads journal state and open wake work, and queues the requests the relay needs.
     func reconcile() throws {
-        try state.withLock { guard !$0.closed else { throw AuthorityWakePublisherError.closed } }
+        try state.withLock { guard !$0.closed else { throw AuthorityWakeError.closed } }
         let snapshot = try journal.withRequests { try $0.pushRelaySnapshot() }
         let moment = try clock()
         guard let settings = snapshot.settings else {

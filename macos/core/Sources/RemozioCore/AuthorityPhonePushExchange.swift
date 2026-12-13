@@ -8,16 +8,6 @@ public typealias AuthorityPhonePushRegistrationProvider = @Sendable (
     @Sendable (JournalTransaction) throws -> Void
 ) throws -> PhonePushRegistrationFrame
 
-extension AuthorityPhonePushRegistration {
-    public func provider(clock: @escaping @Sendable () throws -> AuthorityMoment,
-                         wall: @escaping @Sendable () throws -> UInt64) -> AuthorityPhonePushRegistrationProvider {
-        { owner, binding, frame, validate in
-            try owner.phonePushRegistration(frame, binding: binding, provider: self,
-                now: clock(), wall: wall(), validateTransport: validate)
-        }
-    }
-}
-
 /// Shape and scope checks supplement authenticated IPC. They do not establish provider possession or current trust.
 enum AuthorityPhonePushExchange {
     static func request(_ request: PhonePushRegistrationFrame, binding: AuthorityPeerBinding) throws {

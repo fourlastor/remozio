@@ -14,6 +14,8 @@ struct InstalledAccountJobManifest: Sendable {
     let machServices: Set<String>
     var path: String { Self.directory + "/" + declaration.plistName! }
 
+    /// `gatewaySettingsControlEnabled` adds the gateway settings control Mach service to the Root job. Setup still uses it
+    /// for the gateway settings fence, so it stays until Setup stops installing the gateway (#1185).
     init(accountID: Data, role: AuthorityCodeRole, executionUID: UInt32, userName: String,
          bundlePath: String, gatewaySettingsControlEnabled: Bool = false, settingsConsumerHostEnabled: Bool = false,
          installedReadinessEnabled: Bool = false, retainedSetupHealthEnabled: Bool = false) throws {

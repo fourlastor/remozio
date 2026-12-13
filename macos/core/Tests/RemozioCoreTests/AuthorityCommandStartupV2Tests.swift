@@ -14,9 +14,8 @@ final class AuthorityCommandStartupV2Tests: XCTestCase {
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/key.cbor", authorityPublicKey: key)
         let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
             lifecycleEpoch: id(5), rootPublicKey: key)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: registration,
-            relaySenderID: Data(repeating: 0x5a, count: 16), gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402, teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)])
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: registration.ownerID,
+            lifecycleEpoch: registration.lifecycleEpoch, relaySenderID: Data(repeating: 0x5a, count: 16))
         return try .init(wake: wake, ownerUID: 501, appServiceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234",
             appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [id(6, 20)], policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000))
     }
@@ -31,18 +30,15 @@ final class AuthorityCommandStartupV2Tests: XCTestCase {
     func testVersionOneKeepsLegacyBytesAndDoesNotEnableExecution() throws {
         let current = try config()
         let legacyBytes = try XCTUnwrap(Data(base64Encoded: """
-            rQABAVkCsqoAAQFZAk+sAAEBWQExpQABAVjHsAACAVABAQEBAQEBAQEBAQEBAQEBAlACAgICAgICAgICAgICAgICA3gYL0xp
-            YnJhcnkvUmVtb3ppby9qb3VybmFsBHVkZXYucmVtb3ppby5hdXRob3JpdHkFalRFQU1JRDEyMzQGdWRldi5yZW1vemlvLnRy
-            YW5zcG9ydAeBVAMDAwMDAwMDAwMDAwMDAwMDAwMDCBkBkQkaAAQAAAoBC4AMCA0ZE4gOCA94Gy9MaWJyYXJ5L1JlbW96aW8v
-            Y29udGludWl0eQJ4GS9MaWJyYXJ5L1JlbW96aW8va2V5LmNib3IDWEEEcTX6T9k6Cdzpi79oG0v89Q58DWNU5ir7C/8qNClh
-            eGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJAQZA+gCWJ+mAFADAwMDAwMDAwMDAwMDAwMDAVABAQEBAQEBAQEB
-            AQEBAQEBAlACAgICAgICAgICAgICAgICA1AEBAQEBAQEBAQEBAQEBAQEBFAFBQUFBQUFBQUFBQUFBQUFBVhBBHE1+k/ZOgnc
-            6Yu/aBtL/PUOfA1jVOYq+wv/KjQpYXhl7UwfAt25Aj7lalV+UV1qncZsEfIglg3llDNN9Yh3ZyQDeBhkZXYucmVtb3ppby5n
-            YXRld2F5LnJvb3QEGQGSBWpURUFNSUQxMjM0BnNkZXYucmVtb3ppby5nYXRld2F5B4FUBAQEBAQEBAQEBAQEBAQEBAQEBAQI
-            GScQCRkD6AoZE4gMUFpaWlpaWlpaWlpaWlpaWloCGQH1A3RkZXYucmVtb3ppby5wcmVzZW5jZQRqVEVBTUlEMTIzNAVvZGV2
-            LnJlbW96aW8ubWFjBoFUBgYGBgYGBgYGBgYGBgYGBgYGBgYHGgAB1MAIGROICRkD6AJzZGV2LnJlbW96aW8uY29tbWFuZAN4
-            Hy9MaWJyYXJ5L1JlbW96aW8vZWxldmF0aW9uLmNib3IEgAWjABkgAAEIAhkEAAajABoAAQAAAQgCGRAABxggCBj6CRkTiAoQ
-            CxnqYAwD
+            rQABAVkCGaoAAQFZAZamAAMBWQFVpQABAVjrsAACAVABAQEBAQEBAQEBAQEBAQEBAlACAgICAgICAgICAgICAgICA3gYL0xp
+            YnJhcnkvUmVtb3ppby9qb3VybmFsBHgmZGV2LnNlYmFzdGlhbm8ucmVtb3ppby5tYWNvcy5hdXRob3JpdHkFalRFQU1JRDEy
+            MzQGeCZkZXYuc2ViYXN0aWFuby5yZW1vemlvLm1hY29zLnRyYW5zcG9ydAeBVAMDAwMDAwMDAwMDAwMDAwMDAwMDCBkBkQka
+            AAQAAAoBC4AMCA0ZE4gOCA94Gy9MaWJyYXJ5L1JlbW96aW8vY29udGludWl0eQJ4GS9MaWJyYXJ5L1JlbW96aW8va2V5LmNi
+            b3IDWEEEcTX6T9k6Cdzpi79oG0v89Q58DWNU5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJAQZ
+            A+gCUAMDAwMDAwMDAwMDAwMDAwMDUAUFBQUFBQUFBQUFBQUFBQUEUFpaWlpaWlpaWlpaWlpaWloFGQPoAhkB9QN4JWRldi5z
+            ZWJhc3RpYW5vLnJlbW96aW8ubWFjb3MucHJlc2VuY2UEalRFQU1JRDEyMzQFeBxkZXYuc2ViYXN0aWFuby5yZW1vemlvLm1h
+            Y29zBoFUBgYGBgYGBgYGBgYGBgYGBgYGBgYHGgAB1MAIGROICRkD6AJzZGV2LnJlbW96aW8uY29tbWFuZAN4Hy9MaWJyYXJ5
+            L1JlbW96aW8vZWxldmF0aW9uLmNib3IEgAWjABkgAAEIAhkEAAajABoAAQAAAQgCGRAABxggCBj6CRkTiAoQCxnqYAwD
             """, options: .ignoreUnknownCharacters))
         let legacy = try AuthorityCommandStartupConfiguration.decode(legacyBytes)
         XCTAssertEqual(legacy.canonicalBytes, legacyBytes)

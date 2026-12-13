@@ -27,14 +27,7 @@
   "AuthorityCommandExecutionWorkerTests": 0.31,
   "AuthorityCommandStartupConfigurationTests": 0.096,
   "AuthorityCommandStartupV2Tests": 0.004,
-  "AuthorityGatewayExtensionMonitorTests": 0.481,
-  "AuthorityGatewayRecoveryAccessTests": 24.149,
-  "AuthorityGatewayRecoverySnapshotTests": 3.497,
-  "AuthorityGatewayRecoverySupervisorTests": 17.693,
-  "AuthorityGatewaySettingsListenerSupervisorTests": 0.452,
-  "AuthorityGatewaySettingsRuntimeTests": 0.134,
   "AuthorityGatewaySettingsStartupPlanTests": 1.911,
-  "AuthorityGatewaySettingsStartupRecoveryTests": 1.547,
   "AuthorityHealthyMaintenanceReadinessTests": 1.208,
   "AuthorityInitializationIntentTests": 0.619,
   "AuthorityJournalCutoverInspectionTests": 1.1,
@@ -79,14 +72,9 @@
   "AuthorityPairingSetupTests": 8.799,
   "AuthorityPendingRequestsTests": 0.06,
   "AuthorityPhoneAuditIPCTests": 0.195,
-  "AuthorityPhonePushCapabilityTests": 0.939,
   "AuthorityPhonePushIPCTests": 0.012,
-  "AuthorityPhonePushPublisherTests": 12.258,
   "AuthorityPhonePushRecoveryIPCTests": 0.01,
-  "AuthorityPhonePushRecoveryTests": 1.417,
   "AuthorityPhonePushRegistrationTests": 1.846,
-  "AuthorityPhonePushSettingsTests": 0.767,
-  "AuthorityPhonePushStartupCapabilityTests": 0.71,
   "AuthorityPhonePushStartupConfigurationTests": 0.009,
   "AuthorityPhoneRoutingIPCTests": 0.145,
   "AuthorityPhoneUpdateSchedulingExchangeTests": 0.006,
@@ -109,10 +97,6 @@
   "AuthorityUpdateSchedulingOfferOwnerTests": 0.523,
   "AuthorityUpdateSchedulingStartupTests": 0.568,
   "AuthorityUpdateSchedulingTransportTests": 0.111,
-  "AuthorityWakePublisherTests": 2.744,
-  "AuthorityWakeRecoveryTests": 1.157,
-  "AuthorityWakeSettingsTests": 0.825,
-  "AuthorityWakeStartupSettingsTests": 0.465,
   "AuthorityXPCChannelTests": 0.047,
   "AuthorityXPCEndpointTests": 0.003,
   "AuthorityXPCListenerTests": 0.107,
@@ -238,11 +222,7 @@
   "GatewaySettingsConsumerOwnerTests": 3.212,
   "GatewaySettingsConsumerPreflightTests": 0.661,
   "GatewaySettingsControlChannelTests": 0.33,
-  "GatewaySettingsControlEndpointTests": 0.207,
-  "GatewaySettingsControlListenerTests": 0.234,
   "GatewaySettingsControlMessageTests": 0.001,
-  "GatewaySettingsControlNativeClientTests": 0.002,
-  "GatewaySettingsControlNativeTests": 0.001,
   "GatewaySettingsControlPreflightTests": 0.003,
   "GatewaySettingsGatewayRuntimeTests": 0.714,
   "GatewaySettingsInitialPublicationTests": 1.384,
@@ -254,7 +234,6 @@
   "GatewaySettingsSetupOwnerTests": 2.506,
   "GatewaySettingsSetupXPCTests": 4.177,
   "GatewaySettingsTransitionContextTests": 0.93,
-  "GatewaySettingsTransitionOperationTests": 15.481,
   "GatewaySettingsTransitionSnapshotTests": 0.761,
   "GatewaySettingsTransportRuntimeTests": 0.521,
   "GatewaySetupAsyncOwnerTests": 1.399,
@@ -631,20 +610,6 @@
   "XPCPeerPolicyTests": 0.013
  },
  "methods": {
-  "AuthorityGatewayExtensionMonitorTests": {
-   "testConcurrentClosersWaitForTheAdmittedRefreshAndItsActualReleaseLock": 0.018,
-   "testMissingFailedMalformedAndValidRefreshesKeepDistinctStatesAndCanRecover": 0.461,
-   "testStartAndIntervalAdmissionRemainBoundedAndCloseBeforeStartIsTerminal": 0.002
-  },
-  "AuthorityHealthyMaintenanceReadinessTests": {
-   "testAnUnreadableGatewayRuntimeRefusesInsteadOfLookingAbsent": 0.181,
-   "testDeclaredPhonePushNeedsTheConfiguredCommitInstalledAndRetained": 0.171,
-   "testDeclaredPhonePushNeverReadsTheGatewayRuntime": 0.061,
-   "testDeclaredPhonePushRefusesAMissingOrAnotherCommit": 0.147,
-   "testTheGatewaySettingsBindingMustExistForTheMaintenanceAccount": 0.059,
-   "testUndeclaredPhonePushFollowsThePublishedGatewayRuntime": 0.434,
-   "testUndeclaredPhonePushNeedsNoInstalledOrRetainedCommit": 0.155
-  },
   "AuthorityJournalCutoverInspectionTests": {
    "testConstructorOwnerFailureReleasesBothTransferredLeases": 0.038,
    "testEmptyJournalRemainsUnchangedAndBothWriterLeasesStayHeld": 0.033,
@@ -861,21 +826,6 @@
    "testRetirementFromFailedAttemptCannotRetireReplacement": 0.413,
    "testRetryBoundsAndCloseBeforeStart": 0.0,
    "testTransientFailuresRetryWithCappedBackoffThenOwnOneService": 0.881
-  },
-  "AuthorityWakeSettingsTests": {
-   "testALateRegistrationReplyCannotPublishAfterTheSettingsBarrier": 0.168,
-   "testARequestRetirementWhilePausedPreventsASettingsRestart": 0.155,
-   "testConcurrentShutdownJoinsTheSettingsDrainBeforeClosingTheJournal": 0.133,
-   "testDuplicateQuiescenceWaitsForTheSameDrainAndCannotAdmitADifferentChange": 0.085,
-   "testFailedOrCompetingAcceptanceKeepsThePublisherPausedUntilTheSameChangeResumes": 0.145,
-   "testPauseAndRestartKeepTheForegroundOwnerAndItsOriginalRequestDeadline": 0.139
-  },
-  "AuthorityWakeStartupSettingsTests": {
-   "testActiveRestoreFailureKeepsPublicationPausedAndRejectsScopeChangingRetries": 0.118,
-   "testCloseAfterFailedStartupSettlesForegroundWithoutStartingOptionalWork": 0.052,
-   "testOrdinaryRunningServiceRejectsLateStartupWithoutChangingItsPublisher": 0.086,
-   "testPendingFailureStartsForegroundOnlyAndExactRetryWaitsForFreshQuiescence": 0.112,
-   "testSuccessfulPendingRestoreCannotStartTheFirstPublisherBeforeExplicitAcceptance": 0.097
   },
   "GatewayRuntimePublicationTests": {
    "testConflictingOrLinkedSiblingRefusesBeforeAnyOtherPublication": 1.161,

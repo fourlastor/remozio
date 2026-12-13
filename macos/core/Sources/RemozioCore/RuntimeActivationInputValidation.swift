@@ -25,13 +25,12 @@ enum RuntimeActivationInputValidation {
         }
         let services = reference.services, paths = try RuntimePreparationPaths(accountID: services.accountID)
         guard let claim = services.claims.first(where: { $0.role == .transport }),
-              let gateway = services.claims.first(where: { $0.role == .gateway }),
               host.jobPlacement == .systemAccount, host.installationID == services.installationID, host.releaseDigest == installedReleaseDigest,
               host.command.macID == services.macID, host.command.accountID == services.accountID, host.command.callerUID == services.ownerUID,
-              host.command.presence.wake.registration == reference.gateway, host.command.presence.wake.relaySenderID == services.relaySenderID,
+              host.command.presence.wake.relay.ownerID == reference.gateway.ownerID,
+              host.command.presence.wake.relay.lifecycleEpoch == reference.gateway.lifecycleEpoch,
+              host.command.presence.wake.relaySenderID == services.relaySenderID,
               host.command.presence.wake.request.authorityPublicKey == services.authorityPublicKey,
-              host.command.presence.wake.gatewayPolicy.expectedUserID == gateway.number,
-              host.command.presence.wake.gatewayServiceName == paths.gatewayService,
               host.command.presence.wake.request.service.transportPolicy.expectedUserID == claim.number,
               try host.command.presence.pairing?.transportPublicKey == reference.transportPublicKeyX963,
               transport.transport.macID == services.macID, transport.transport.accountID == services.accountID,

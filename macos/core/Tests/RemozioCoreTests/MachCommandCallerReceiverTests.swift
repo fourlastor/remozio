@@ -9645,9 +9645,8 @@ extension MachCommandCallerReceiverTests {
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/key.cbor", authorityPublicKey: key)
         let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
             lifecycleEpoch: id(5), rootPublicKey: key)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: registration,
-            relaySenderID: Data(repeating: 0x5a, count: 16), gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402, teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)])
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: registration.ownerID,
+            lifecycleEpoch: registration.lifecycleEpoch, relaySenderID: Data(repeating: 0x5a, count: 16))
         return try .init(wake: wake, ownerUID: geteuid(), appServiceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234",
             appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [id(6, 20)],
             policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000))
@@ -10085,12 +10084,8 @@ extension MachCommandCallerReceiverTests {
                     rejected.withLock { $0 = true }
                 })
             defer { resume.signal(); worker.requestStop() }
-            let registration = try GatewayRegistrationIdentity(ownerID: Data(repeating: 3, count: 16),
-                macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
-                gatewayID: Data(repeating: 4, count: 16), lifecycleEpoch: Data(repeating: 5, count: 16),
-                rootPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
-            var service: AuthorityWakeService? = try .init(makePublisher: { throw GatewayRootChannelError.closed },
-                hints: AuthorityWakeHintSource(registration: registration), interval: 100, startRequests: {}, closeRequests: {
+            var service: AuthorityWakeService? = try .init(accountID: Data(repeating: 2, count: 16),
+                interval: 100, startRequests: {}, closeRequests: {
                     XCTAssertTrue(rejected.withLock { $0 })
                     XCTAssertEqual(try journal.withRequests { try $0.state(requestID: requestID).phase }, .cancelled)
                     XCTAssertEqual(try journal.withRequests { try $0.historicalOutcome(requestID: requestID) }?.revision, 1)

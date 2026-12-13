@@ -61,7 +61,7 @@ final class RuntimeAuditMaterialUpgradeTests: XCTestCase {
         XCTAssertEqual(old.command.presence.wake.request.service.auditVersions, [])
         XCTAssertEqual(bundle.command.presence.wake.request.service.auditVersions, [1])
         XCTAssertEqual(bundle.command.presence.pairing?.transportPublicKey, old.command.presence.pairing?.transportPublicKey)
-        XCTAssertEqual(bundle.command.presence.wake.registration, old.command.presence.wake.registration)
+        XCTAssertEqual(bundle.command.presence.wake.relay, old.command.presence.wake.relay)
         XCTAssertEqual(bundle.transport.transport.identityPublicKeyInfo, old.transport.transport.identityPublicKeyInfo)
         let plan = try RuntimeActivationPlan(account: f.account, initialization: initialization,
             runtime: .init(reference: target.reference, configurationPublished: true), inventory: inventory,

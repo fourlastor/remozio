@@ -27,7 +27,7 @@ struct GatewayMaterialReference: Equatable, Sendable, CustomStringConvertible, C
               ![transport, runtime.services.authorityPublicKey, phonePush.gatewayReceiptPublicKey].contains(wakePublicKey) else {
             throw GatewayPreparationError.invalidRecord
         }
-        _ = try phonePush.registrationPolicy(runtime.gateway)
+        try phonePush.requireDistinctReceiptKey(runtime.gateway)
         self.materialID = materialID; self.runtime = runtime; self.phonePush = phonePush; self.materialDigest = materialDigest
         self.wakeCredentialID = wakeCredentialID; self.wakePublicKey = wakePublicKey
     }

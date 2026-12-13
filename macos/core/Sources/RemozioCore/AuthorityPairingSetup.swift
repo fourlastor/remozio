@@ -128,13 +128,11 @@ final class AuthorityPairingSetupAccess: Sendable {
     private let random: @Sendable (Int) throws -> Data
     private let validateSelf: @Sendable (JournalTransaction) throws -> Void
     private let commitPairing: Commit
-    private let gatewayRevocations: AuthorityGatewayRevocationState?
     private let readColdDisableIntent: @Sendable () throws -> Data?
 
     convenience init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, appPolicy: XPCPeerPolicy,
                      configuration: AuthorityPairingSetupConfiguration, minimumEnvelopeVersion: UInt64, auditVersions: Set<UInt64>,
-                     now: @escaping @Sendable () throws -> AuthorityMoment,
-                     gatewayRevocations: AuthorityGatewayRevocationState? = nil) throws {
+                     now: @escaping @Sendable () throws -> AuthorityMoment) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try self.init(journal: journal, macID: signer.macID, accountID: signer.accountID, authorityPublicKey: signer.publicKey,
             appPolicy: appPolicy, configuration: configuration, minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions, now: now,
@@ -143,7 +141,6 @@ final class AuthorityPairingSetupAccess: Sendable {
                 guard value.isFinite, value >= 0, value < Double(UInt64.max) else { throw AuthorityPairingSetupError.unavailable }
                 return UInt64(value)
             }, random: Self.secureRandom, validateSelf: AuthoritySelfValidation.validate,
-            gatewayRevocations: gatewayRevocations,
             readColdDisableIntent: { try PairingColdDisableIntent.read(accountID: signer.accountID) }, commit: { attempt, proof, event, authorize, validate in
                 try journal.commitPairing(attempt, biometricProof: proof, signer: signer, addEventID: event,
                     receiptTimeMs: nil, recheckAdministrator: authorize, now: now, validateSetupCode: validate).receipt
@@ -156,7 +153,6 @@ final class AuthorityPairingSetupAccess: Sendable {
          now: @escaping @Sendable () throws -> AuthorityMoment, unixMilliseconds: @escaping @Sendable () throws -> UInt64,
          random: @escaping @Sendable (Int) throws -> Data = AuthorityPairingSetupAccess.secureRandom,
          validateSelf: @escaping @Sendable (JournalTransaction) throws -> Void,
-         gatewayRevocations: AuthorityGatewayRevocationState? = nil,
          readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
          commit: @escaping Commit) throws {
         guard macID.count == 16, accountID.count == 16, appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max,
@@ -185,7 +181,6 @@ final class AuthorityPairingSetupAccess: Sendable {
         self.configuration = configuration; self.minimumEnvelopeVersion = minimumEnvelopeVersion; self.auditVersions = auditVersions
         appEntry = retained.0; appRevision = retained.1
         self.now = now; self.unixMilliseconds = unixMilliseconds; self.random = random; self.validateSelf = validateSelf; self.commitPairing = commit
-        self.gatewayRevocations = gatewayRevocations
         self.readColdDisableIntent = readColdDisableIntent
     }
 
@@ -447,13 +442,10 @@ final class AuthorityPairingSetupAccess: Sendable {
         try journal.read { tx in
             try self.requireCurrent(tx)
             let trust = try tx.requestDeliveryTrust()
-            let now = try self.now()
             let gateway = try tx.hasApprovalGateway()
-            let availability: PairedPhoneRevocationAvailability = gateway
-                ? self.gatewayRevocations?.availability(now: now) ?? .gatewayUnavailable : .available
+            let availability: PairedPhoneRevocationAvailability = gateway ? .gatewayUnavailable : .available
             let inconclusiveSince = try tx.firstUnconfirmedGrantAbandonment()
-            let liveHealth = self.gatewayRevocations?.health(trust.enrollments, now: now)
-                ?? GatewayRevocationHealth.read(trust.enrollments, availability: availability)
+            let liveHealth = GatewayRevocationHealth.read(trust.enrollments, availability: availability)
             let health = inconclusiveSince != nil && (liveHealth == .clear || liveHealth == .pending)
                 ? .grantAbandonmentInconclusive : liveHealth
             let rePairable = try includeRePair ? tx.rePairPredecessors(in: trust.enrollments) : []
@@ -503,18 +495,10 @@ final class AuthorityPairingSetupAccess: Sendable {
                     switch intent.progress {
                     case .applied: return .gatewayApplied
                     case .blocked: return .gatewayBlocked
-                    case .pending:
-                        if try self.gatewayRevocations?.availability(now: self.now()) == .gatewayUnsupported { return .gatewayUnsupported }
-                        if let gateway = self.gatewayRevocations,
-                           let receipt = try? tx.gatewayLocalRevocation(for: selection.phone, registration: intent.registration),
-                           gateway.deliveryStatus(receipt.operationID) == .gatewayInconclusive { return .gatewayInconclusive }
-                        return .gatewayPending
+                    case .pending: return .gatewayPending
                     }
                 }
-                guard try tx.hasApprovalGateway() else { return .revokedOnMac }
-                guard let gateway = self.gatewayRevocations,
-                      let control = try tx.gatewayLocalRevocation(for: selection.phone, registration: gateway.registration) else { return .gatewayNotRequired }
-                return gateway.deliveryStatus(control.operationID)
+                return try tx.hasApprovalGateway() ? .gatewayNotRequired : .revokedOnMac
             }
         } catch GatewayAuthorityError.wrongScope { return .gatewayBlocked }
         catch GatewayAuthorityError.unconfigured { return .gatewayBlocked }

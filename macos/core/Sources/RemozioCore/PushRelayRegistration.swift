@@ -10,17 +10,15 @@ import RemozioProtocol
 /// because only the device that holds the token can receive the challenge.
 struct PushRelayRegistration: Sendable {
     static let candidateLifetimeMilliseconds: UInt64 = 300_000
-    /// Fixed owner, Mac, account and lifecycle identifiers for the binding. They come from protected setup.
-    let registration: GatewayRegistrationIdentity
-    /// The installation's relay sender ID from the protected service account plan.
-    let relaySenderID: Data
+    /// The fixed values of every binding. They come from Root's protected startup configuration.
+    let identity: PushRelayBindingIdentity
     private var limits: CBORLimits { get throws { try .init(maxBytes: 4096, maxDepth: 8, maxItems: 128) } }
 
     func process(_ request: PhonePushRegistrationFrame, binding: AuthorityPeerBinding, transaction tx: JournalTransaction,
                  wall: UInt64) throws -> PhonePushRegistrationFrame {
         try tx.requireDirectApprovalBinding(binding)
         let scope = binding.scope
-        guard registration.macID == scope.macID, registration.accountID == scope.accountID else { throw GatewayAuthorityError.wrongScope }
+        guard identity.macID == scope.macID, identity.accountID == scope.accountID else { throw GatewayAuthorityError.wrongScope }
         switch request {
         case .offer(let correlation, let offer):
             guard let settings = try tx.withPushRelay({ try $0?.settings() }), let project = settings.projectID,
@@ -53,7 +51,7 @@ struct PushRelayRegistration: Sendable {
         try tx.requireDirectApprovalBinding(binding)
         guard case .resume(let correlation, let offer) = request else { throw AuthorityXPCError.invalidMessage }
         let scope = binding.scope
-        guard registration.macID == scope.macID, registration.accountID == scope.accountID else { throw GatewayAuthorityError.wrongScope }
+        guard identity.macID == scope.macID, identity.accountID == scope.accountID else { throw GatewayAuthorityError.wrongScope }
         guard let settings = try tx.withPushRelay({ try $0?.settings() }), let project = settings.projectID,
               let package = settings.packageName else { return .outcome(correlationID: correlation, failure: .unavailable) }
         guard offer.projectID == project, offer.packageName == package else { return .outcome(correlationID: correlation, failure: .incompatible) }
@@ -84,8 +82,8 @@ struct PushRelayRegistration: Sendable {
         }) else { throw EnrollmentJournalError.unavailableEnrollment }
         let (expiry, overflow) = wall.addingReportingOverflow(Self.candidateLifetimeMilliseconds)
         guard !overflow else { throw GatewayAuthorityError.invalidClock }
-        let r = registration
-        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, relaySenderID: relaySenderID,
+        let r = identity
+        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, relaySenderID: r.relaySenderID,
             lifecycleEpoch: r.lifecycleEpoch, phoneID: scope.phoneID, enrollmentEpoch: scope.enrollmentEpoch,
             candidateID: Self.random(16), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Self.random(32),
             enrollmentTag: enrollment.notificationTag)
@@ -94,4 +92,20 @@ struct PushRelayRegistration: Sendable {
     }
 
     static func random(_ count: Int) -> Data { SymmetricKey(size: .init(bitCount: count * 8)).withUnsafeBytes { Data($0) } }
+}
+
+/// The fixed values that every phone token binding carries. Setup creates them once for the installation.
+public struct PushRelayBindingIdentity: Equatable, Sendable {
+    public let ownerID: Data
+    public let macID: Data
+    public let accountID: Data
+    public let relaySenderID: Data
+    public let lifecycleEpoch: Data
+    public init(ownerID: Data, macID: Data, accountID: Data, relaySenderID: Data, lifecycleEpoch: Data) throws {
+        guard [ownerID, macID, accountID, relaySenderID, lifecycleEpoch].allSatisfy({ $0.count == 16 }) else {
+            throw AuthorityServiceConfigurationError.invalidConfiguration
+        }
+        self.ownerID = ownerID; self.macID = macID; self.accountID = accountID
+        self.relaySenderID = relaySenderID; self.lifecycleEpoch = lifecycleEpoch
+    }
 }

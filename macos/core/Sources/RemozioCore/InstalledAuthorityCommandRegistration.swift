@@ -247,25 +247,6 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try admissionStartup?.validate()
         }
     }
-    /// Read optional scope under the original machine lease, before check-in closes it.
-    func captureGatewaySettingsStartup() throws -> AuthorityGatewaySettingsStartupRecovery.Snapshot {
-        try lock.withLock {
-            guard !taken else { throw InstalledAuthorityCommandError.unavailable }
-            try validate()
-            return AuthorityGatewaySettingsStartupRecovery.capture(machine: machine, authority: configuration)
-        }
-    }
-    /// Only an initially unreadable snapshot needs another short machine lease. No lease survives an asynchronous call.
-    func reloadGatewaySettingsStartup() throws -> AuthorityGatewaySettingsStartupRecovery.Snapshot {
-        try validateRuntime()
-        let current = try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.command.macID)
-        do {
-            try validateRuntime()
-            let snapshot = AuthorityGatewaySettingsStartupRecovery.capture(machine: current, authority: configuration)
-            try current.close(); try validateRuntime()
-            return snapshot
-        } catch { try? current.close(); throw error }
-    }
     func takeReceiveRight() throws -> mach_port_t {
         try lock.withLock {
             guard !taken else { throw InstalledAuthorityCommandError.unavailable }
@@ -283,31 +264,6 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             return port
         }
     }
-    /// Build the optional control service only from retained codec 3 metadata and current signed scope.
-    func makeGatewaySettingsListener(service: AuthorityWakeService) throws -> GatewaySettingsControlXPCListener? {
-        guard configuration.gatewaySettingsControlEnabled else { return nil }
-        let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        try validateRuntime(); try activity.validate()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        guard let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }),
-              let setup = configuration.codePolicy.entries.first(where: { $0.role == .setupController && $0.active }),
-              let binding = service.gatewaySettingsBinding,
-              binding.accountID == configuration.command.accountID else { throw GatewayPreparationError.changedScope }
-        let verify: @Sendable () throws -> Void = { [weak self] in
-            guard let self else { throw InstalledAuthorityCommandError.unavailable }
-            try self.validateRuntime()
-        }
-        let access = try AuthorityGatewaySettingsAccess(service: service, binding: binding, verifyCurrent: verify)
-        let barrier = releaseActivity
-        let listener = try GatewaySettingsControlXPCListener(accountID: configuration.command.accountID,
-            authorityCode: authority, setupCode: setup, release: release, access: access,
-            acquireActivity: { try barrier.acquireShared() })
-        try validateRuntime(); try activity.validate()
-        return listener
-    }
-
     func prepareMaintenance(service: AuthorityWakeService) throws -> (@Sendable () async throws -> Void)? {
         guard configuration.jobPlacement == .systemAccount, let listener = service.maintenancePresence(),
               let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }),
@@ -346,7 +302,6 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
     }
     /// The installed restart owner supplies its retained completion selection and starts this only after ordinary Authority startup.
     func startInstalledReadinessListener(service: AuthorityWakeService, requirement: MachineUpdateRestartHealthPlan.Requirement,
-        gateway: MachineUpdateAuthorityReadinessGateway?, phonePushCommitDigest: Data?,
         verifySelection: @escaping @Sendable () throws -> Void) throws -> MachineUpdateConsumerHealthXPCListener {
         try verifySelection(); try validateRuntime()
         let app = configuration.codePolicy.entries.first { $0.role == .app && $0.active }!
@@ -356,17 +311,15 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
                 guard let self else { throw InstalledAuthorityCommandError.unavailable }
                 try self.validateRuntime(); try verifySelection()
             }, acquireActivity: { [releaseActivity] in try releaseActivity.acquireShared() })
-        if let gateway { try gateway.requireSelection(for: scope.requirement) }
         let listener = try MachineUpdateConsumerHealthXPCListener(authority: scope) { request in
-            try await service.answerInstalledReadiness(request, expected: requirement, gateway: gateway,
-                phonePushCommitDigest: phonePushCommitDigest, verifyCurrent: scope.validate)
+            try await service.answerInstalledReadiness(request, expected: requirement, verifyCurrent: scope.validate)
         }
         do { try listener.start(); return listener }
         catch { listener.close(); throw error }
     }
 
     /// Reads current protected state with a short writer. The caller cannot carry the writer across an await.
-    private func withGatewayRecoveryMachine<T>(_ operation: (PreparationIntentStore, SignedReleaseEvidence) throws -> T) throws -> T {
+    private func withProtectedMachine<T>(_ operation: (PreparationIntentStore, SignedReleaseEvidence) throws -> T) throws -> T {
         let activity = try releaseActivity.acquireShared(); defer { activity.close() }
         try validateRuntime(); try activity.validate()
         let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
@@ -470,21 +423,14 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         instance.prepareCloseMarker = prepareCloseMarker
         return instance
     }
-    /// A fresh expectation for one healthy maintenance readiness check. It reads the protected gateway runtime with the
-    /// same loader and verification as the gateway extension monitor. No machine store or hold lock is held.
+    /// A fresh expectation for one healthy maintenance readiness check. No machine store or hold lock is held.
     func healthyMaintenanceReadiness() throws -> AuthorityHealthyMaintenanceReadiness {
         let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        let verify: () throws -> Void = { [self] in try validateRuntime(); try activity.validate() }
-        try verify()
-        let expected = try AuthorityHealthyMaintenanceReadiness.current(accountID: configuration.command.accountID,
-            configuredPhonePush: configuration.command.presence.wake.phonePush) {
-            try GatewayRuntimeLoader.load(authority: configuration, verifyCurrent: verify)
-        }
-        try verify()
-        return expected
+        try validateRuntime(); try activity.validate()
+        return try AuthorityHealthyMaintenanceReadiness(accountID: configuration.command.accountID)
     }
     func captureMaintenanceAccount() throws -> RuntimeMaintenanceWindowRecord.Account {
-        try withGatewayRecoveryMachine { current, _ in
+        try withProtectedMachine { current, _ in
             guard configuration.jobPlacement == .systemAccount,
                   let account = try current.accountPreparation(ownerUID: configuration.command.callerUID),
                   account.accountID == configuration.command.accountID, account.storagePrepared,
@@ -502,7 +448,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         let armed = try request.action == .reopen ? request.binding.map { binding in
             _ = try admission.reopenTarget(matching: binding); return binding
         } : nil
-        try withGatewayRecoveryMachine { current, release in
+        try withProtectedMachine { current, release in
             let row = try current.runtimeMaintenanceCommandRecord(request, account: account, incarnation: incarnation,
                 armedBinding: armed, candidate: release)
             if request.action == .open {
@@ -515,7 +461,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data) throws -> RuntimeMaintenanceWindowRecord? {
         guard request.action == .open, account.accountID == configuration.command.accountID,
               account.ownerUID == configuration.command.callerUID else { throw RuntimePreparationError.changedScope }
-        return try withGatewayRecoveryMachine { current, release in
+        return try withProtectedMachine { current, release in
             let row = try current.runtimeMaintenanceHealthyRecord(request, account: account, incarnation: incarnation, candidate: release)
             if let row {
                 guard let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
@@ -529,7 +475,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         guard request.action == .reopen, let binding = request.binding,
               account.accountID == configuration.command.accountID, account.ownerUID == configuration.command.callerUID,
               let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
-        try withGatewayRecoveryMachine { current, release in
+        try withProtectedMachine { current, release in
             guard let row = try current.runtimeMaintenanceHealthyRecord(request, account: account, incarnation: incarnation,
                 restoring: restoring, candidate: release) else { throw RuntimePreparationError.changedScope }
             try hold.reopenHealthy(row, restoring: restoring, binding: binding, incarnation: incarnation) {
@@ -544,7 +490,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data) throws -> RuntimeMaintenanceWindowRecord {
         guard account.accountID == configuration.command.accountID,
               account.ownerUID == configuration.command.callerUID else { throw RuntimePreparationError.changedScope }
-        return try withGatewayRecoveryMachine { current, release in
+        return try withProtectedMachine { current, release in
             try current.runtimeMaintenanceUnboundCommandRecord(request, account: account,
                 incarnation: incarnation, candidate: release)
         }
@@ -556,7 +502,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
               let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
         _ = try admission.reopenTarget(matching: binding)
         let armed = binding
-        try withGatewayRecoveryMachine { current, release in
+        try withProtectedMachine { current, release in
             let row = try current.runtimeMaintenanceCommandRecord(request, account: account, incarnation: incarnation,
                 armedBinding: armed, candidate: release)
             try hold.reopen(row, binding: armed, incarnation: incarnation) {
@@ -573,7 +519,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
               account.ownerUID == configuration.command.callerUID,
               let startup = admissionStartup, let hold = startup.maintenanceHold else { throw RuntimePreparationError.changedScope }
         func read() throws -> RuntimeMaintenanceWindowRecord {
-            try withGatewayRecoveryMachine { current, release in
+            try withProtectedMachine { current, release in
                 try AuthorityMaintenanceGateRequest.requireFormats(release)
                 return try current.runtimeMaintenanceGateRecord(request, account: account, candidate: release)
             }
@@ -617,7 +563,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         validateAccount: @Sendable (JournalTransaction) throws -> Void,
         _ body: (LiveUpdateSchedulingCandidate) throws -> Value) throws -> Value {
         try withoutActuallyEscaping(validateAccount) { validator in
-            try withGatewayRecoveryMachine { store, release in
+            try withProtectedMachine { store, release in
                 try selection.requireCurrent(plan: store.runtimeActivation(accountID: configuration.command.accountID).plan,
                     configuration: configuration, release: release, bundlePath: bundle.path)
                 guard let selected = try store.updateCandidate(), selected.selected else { throw UpdateSchedulingJournalError.notOffered }
@@ -683,81 +629,6 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         }
     }
 
-    func gatewayRecoveryStatus() throws -> AuthorityGatewayRecoverySnapshot.Status {
-        try withGatewayRecoveryMachine { machine, _ in
-            try AuthorityGatewayRecoverySnapshot.status(machine: machine, authority: configuration)
-        }
-    }
-    private func verifyGatewayRecovery(_ snapshot: AuthorityGatewayRecoverySnapshot) throws {
-        try withGatewayRecoveryMachine { machine, release in
-            try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                try scope.verifyNative(release, verifyCurrent: validateRuntime)
-            }
-        }
-    }
-    /// The shared release token covers the complete authenticated exchange. Every metadata read closes its own writer.
-    private func withGatewayRecoveryChannel<T: Sendable>(_ snapshot: AuthorityGatewayRecoverySnapshot,
-        role: GatewaySettingsConsumerRole, generation: UUID?,
-        operation: @Sendable (GatewaySettingsConsumerChannel) async throws -> T) async throws -> T {
-        let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        let verify: @Sendable () throws -> Void = { [self] in
-            try activity.validate(); try verifyGatewayRecovery(snapshot); try activity.validate()
-        }
-        try verify(); try Task.checkCancellation()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        let channel = try GatewaySettingsConsumerChannel.recovery(role: role,
-            services: snapshot.plan.pair.authority.material.runtime.services, codePolicy: configuration.codePolicy,
-            release: release, expectedGeneration: generation, verifyCurrent: verify)
-        do {
-            let result = try await operation(channel)
-            await channel.close(); try verify(); try Task.checkCancellation()
-            return result
-        } catch { await channel.close(); throw error }
-    }
-    func makeGatewayRecoveryAccess(service: AuthorityWakeService) throws -> AuthorityGatewayRecoveryAccess {
-        guard configuration.gatewaySettingsControlEnabled,
-              service.gatewaySettingsBinding?.accountID == configuration.command.accountID else {
-            throw GatewayPreparationError.changedScope
-        }
-        return try .init(service: service, operations: .init(verifyCurrent: { [self] in try validateRuntime() },
-            capture: { [self] id in
-                try withGatewayRecoveryMachine { machine, release in
-                    let snapshot = try AuthorityGatewayRecoverySnapshot.load(machine: machine, authority: configuration, attemptID: id)
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        try scope.verifyNative(release, verifyCurrent: validateRuntime)
-                    }
-                    return snapshot
-                }
-            }, verify: { [self] snapshot in try verifyGatewayRecovery(snapshot) },
-            publish: { [self] snapshot, ticket in
-                try withGatewayRecoveryMachine { machine, release in
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        _ = try GatewayRuntimeSettingsRecoveryPublication.prepare(scope, release: release,
-                            verifyCurrent: validateRuntime, requireRootPaused: ticket.requireValid)
-                    }
-                }
-            }, control: { [self] snapshot, role, action, generation in
-                try await withGatewayRecoveryChannel(snapshot, role: role, generation: generation) { channel in
-                    try await channel.execute(snapshot.plan.fence, action: action)
-                }
-            }, observe: { [self] snapshot, role in
-                try await withGatewayRecoveryChannel(snapshot, role: role, generation: nil) { channel in
-                    try await channel.observeBinding()
-                }
-            }, remove: { [self] snapshot, ticket, proof in
-                try withGatewayRecoveryMachine { machine, release in
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        _ = try GatewayRuntimeSettingsRecoveryPublication.removeAccepted(scope, release: release,
-                            verifyCurrent: validateRuntime, requireFreshAcceptance: {
-                                try ticket.requireValid(); try proof.requireValid(for: snapshot.plan)
-                            })
-                    }
-                }
-            }))
-    }
-
     func close() throws {
         try lock.withLock {
             guard !closed else { return }
@@ -786,10 +657,6 @@ extension AuthorityRuntimeRunner {
                     retainedStartup: retainedStartup)
                 do {
                     let startupView = try retainedStartup?.makeStartupView()
-                    let optionalStartup: AuthorityGatewaySettingsStartupRecovery.Snapshot
-                    if registration.configuration.command.presence.wake.phonePush == nil {
-                        optionalStartup = try registration.captureGatewaySettingsStartup()
-                    } else { optionalStartup = .absent }
                     let schedulingFactory: AuthorityUpdateSchedulingStartupFactory?
                     switch registration.captureUpdateSchedulingStartup() {
                     case .selected(let selection):
@@ -805,62 +672,11 @@ extension AuthorityRuntimeRunner {
                         updateAdmission: registration.admissionStartup?.boundary, updateSchedulingFactory: schedulingFactory,
                         preparePermanentReplay: { try registration.preparePermanentReplay($0) },
                         reconcileExpired: Self.reconcileCoordinatorExpiration)
-                    let recovery = AuthorityGatewaySettingsStartupRecovery(snapshot: optionalStartup, service: service,
-                        reload: { try registration.reloadGatewaySettingsStartup() })
-                    let consumerRecovery = AuthorityGatewayRecoverySupervisor(operations: .init(
-                        status: { try registration.gatewayRecoveryStatus() },
-                        makeCoordinator: { try registration.makeGatewayRecoveryAccess(service: service).makeCoordinator() }))
-                    let monitor: AuthorityGatewayExtensionMonitor?
-                    if registration.configuration.command.presence.wake.phonePush == nil {
-                        monitor = try AuthorityGatewayExtensionMonitor {
-                            do {
-                                try Task.checkCancellation()
-                                let activity = try registration.releaseActivity.acquireShared()
-                                defer { activity.close() }
-                                let verify: @Sendable () throws -> Void = {
-                                    try registration.validateRuntime(); try activity.validate()
-                                }
-                                guard try await recovery.prepare(verifyCurrent: verify) else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                guard try await consumerRecovery.refresh() else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                guard let loaded = try GatewayRuntimeLoader.load(authority: registration.configuration, verifyCurrent: verify) else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                try Task.checkCancellation()
-                                _ = try await service.installPhonePush(loaded.configuration.material.phonePush,
-                                    commitDigest: loaded.commit.observationDigest, verifyCurrent: verify)
-                                try verify(); try Task.checkCancellation()
-                                return try loaded.commit.observationDigest
-                            } catch {
-                                await service.suspendPhonePush(); throw error
-                            }
-                        }
-                    } else { monitor = nil }
-                    let settings = try AuthorityGatewaySettingsListenerSupervisor {
-                        guard registration.configuration.gatewaySettingsControlEnabled else { return nil }
-                        return AuthorityGatewaySettingsRuntime {
-                            try registration.makeGatewaySettingsListener(service: service)
-                        }
-                    }
                     let maintenance = AuthorityMaintenanceStartup.prepare { try registration.prepareMaintenance(service: service) }
                     return InstalledAuthorityCommandRegistration.maintenanceRuntimeInstance(commands: registration.maintenanceCommands, start: {
-                        let activity = try registration.releaseActivity.acquireShared()
-                        do {
-                            _ = try await recovery.prepare(verifyCurrent: {
-                                try registration.validateRuntime(); try activity.validate()
-                            })
-                            try activity.validate(); activity.close()
-                        } catch { activity.close(); throw error }
                         try await AuthorityMaintenanceStartup.start(service: { try await service.start() }, maintenance: maintenance,
-                            after: {
-                                try startupView?.start()
-                                try await settings.start(); try await monitor?.start()
-                            })
+                            after: { try startupView?.start() })
                     }, close: {
-                        await monitor?.close(); await consumerRecovery.close(); await settings.close()
                         var failure: (any Error)?
                         do { try await startupView?.closeAndWait() } catch { failure = error }
                         do { try await service.close() } catch { if failure == nil { failure = error } }

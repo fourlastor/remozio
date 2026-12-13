@@ -219,7 +219,6 @@ struct RuntimeConfigurationBundle: CustomStringConvertible {
         let gateway = try entry(.notificationGateway)
         _ = try entry(.commandFrontend); _ = try entry(.commandMonitor); _ = try entry(.commandChild)
         guard let transportClaim = reference.services.claims.first(where: { $0.role == .transport }),
-              let gatewayClaim = reference.services.claims.first(where: { $0.role == .gateway }),
               app.teamID == authority.teamID, app.teamID == transportCode.teamID, app.teamID == gateway.teamID else {
             throw RuntimePreparationError.invalidRecord
         }
@@ -233,9 +232,8 @@ struct RuntimeConfigurationBundle: CustomStringConvertible {
         let request = try AuthorityRequestStartupConfiguration(service: service,
             keyRecordPath: paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
             authorityPublicKey: reference.services.authorityPublicKey)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: reference.gateway,
-            relaySenderID: reference.services.relaySenderID, gatewayServiceName: paths.gatewayService, gatewayUID: gatewayClaim.number, teamID: gateway.teamID,
-            gatewayIdentifier: gateway.identifier, gatewayHashes: [gateway.codeDirectoryHash])
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: reference.gateway.ownerID,
+            lifecycleEpoch: reference.gateway.lifecycleEpoch, relaySenderID: reference.services.relaySenderID)
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: account.ownerUID,
             appServiceName: paths.presenceService, teamID: app.teamID, appIdentifier: app.identifier,
             appHashes: [app.codeDirectoryHash], policy: presencePolicy,
@@ -374,8 +372,8 @@ struct RuntimeConfigurationBundle: CustomStringConvertible {
               service.auditVersions == Set(reference.auditDeliveryVersion.map { [$0] } ?? []),
               request.keyRecordPath == paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
               request.authorityPublicKey == services.authorityPublicKey,
-              wake.registration == reference.gateway, wake.relaySenderID == reference.services.relaySenderID, wake.gatewayServiceName == paths.gatewayService,
-              matches(wake.gatewayPolicy, gatewayPeer),
+              wake.relay.ownerID == reference.gateway.ownerID, wake.relay.lifecycleEpoch == reference.gateway.lifecycleEpoch,
+              wake.relaySenderID == reference.services.relaySenderID,
               presence.presence.macID == account.macID, presence.presence.accountID == account.accountID,
               presence.presence.ownerUID == account.ownerUID, presence.endpoint.serviceName == paths.presenceService,
               matches(presence.endpoint.appPolicy, appPeer),

@@ -177,11 +177,11 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
               command.macID == services.macID, command.accountID == services.accountID, command.callerUID == services.ownerUID,
               let transportClaim = services.claims.first(where: { $0.role == .transport }),
               let gatewayClaim = services.claims.first(where: { $0.role == .gateway }),
-              request.authorityPublicKey == services.authorityPublicKey, wake.registration == reference.gateway, wake.relaySenderID == reference.services.relaySenderID,
+              request.authorityPublicKey == services.authorityPublicKey, wake.relay.ownerID == reference.gateway.ownerID,
+              wake.relay.lifecycleEpoch == reference.gateway.lifecycleEpoch, wake.relaySenderID == reference.services.relaySenderID,
               request.keyRecordPath == paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
               service.serviceName == paths.authorityService,
               service.auditVersions == Set(reference.auditDeliveryVersion.map { [$0] } ?? []),
-              wake.gatewayServiceName == paths.gatewayService,
               try presence.pairing?.transportPublicKey == reference.transportPublicKeyX963,
               command.execution?.monitorPath == gateway.bundlePath + "/Contents/Helpers/RemozioCommandMonitor",
               command.execution?.childPath == gateway.bundlePath + "/Contents/Helpers/RemozioCommandChild" else {
@@ -190,7 +190,6 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
         try transportHost.validate(transport: transport.transport, pairing: transport.control)
         try transportHost.validate(transport: transport.transport, pairing: clients.pairing)
         try require(service.transportPolicy, role: .transport, uid: transportClaim.number, policy: policy)
-        try require(wake.gatewayPolicy, role: .notificationGateway, uid: gatewayClaim.number, policy: policy)
         try require(presence.endpoint.appPolicy, role: .app, uid: services.ownerUID, policy: policy)
         let p = clients.presence, f = clients.frontend
         guard p.macID == services.macID, p.accountID == services.accountID, p.ownerUID == services.ownerUID,
@@ -212,7 +211,7 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
     }
     private static func command(_ old: AuthorityCommandStartupConfiguration, policy: AuthorityCodePolicy) throws -> AuthorityCommandStartupConfiguration {
         let p = old.presence, w = p.wake, r = w.request, s = r.service
-        let t = try code(.transport, policy), g = try code(.notificationGateway, policy), a = try code(.app, policy)
+        let t = try code(.transport, policy), a = try code(.app, policy)
         let service = try AuthorityServiceConfiguration(macID: s.macID, accountID: s.accountID,
             journalDirectory: s.journalDirectory, serviceName: s.serviceName, teamID: t.teamID,
             transportIdentifier: t.identifier, transportHashes: [t.codeDirectoryHash], transportUID: s.transportPolicy.expectedUserID,
@@ -222,10 +221,8 @@ struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, Custo
             continuityDirectory: s.continuityDirectory)
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: r.keyRecordPath,
             authorityPublicKey: r.authorityPublicKey, maintenanceIntervalMilliseconds: r.maintenanceIntervalMilliseconds)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: w.registration,
-            relaySenderID: w.relaySenderID, gatewayServiceName: w.gatewayServiceName, gatewayUID: w.gatewayPolicy.expectedUserID, teamID: g.teamID,
-            gatewayIdentifier: g.identifier, gatewayHashes: [g.codeDirectoryHash], leaseMilliseconds: w.leaseMilliseconds,
-            pollMilliseconds: w.pollMilliseconds, timeoutMilliseconds: w.timeoutMilliseconds, phonePush: w.phonePush)
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: w.relay.ownerID,
+            lifecycleEpoch: w.relay.lifecycleEpoch, relaySenderID: w.relaySenderID, pollMilliseconds: w.pollMilliseconds)
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: p.presence.ownerUID,
             appServiceName: p.endpoint.serviceName, teamID: a.teamID, appIdentifier: a.identifier,
             appHashes: [a.codeDirectoryHash], policy: p.presence.policy, pairing: p.pairing)

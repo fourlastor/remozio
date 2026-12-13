@@ -48,7 +48,7 @@ public struct AuthorityCommandStartupConfiguration: Sendable, CustomStringConver
         let parts = policyPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard MacServiceNamespace.validServiceName(serviceName),
               serviceName.utf8.count < remozio_frontend_service_name_capacity(),
-              ![service.serviceName, presence.endpoint.serviceName, presence.wake.gatewayServiceName].contains(serviceName),
+              ![service.serviceName, presence.endpoint.serviceName].contains(serviceName),
               policyPath.hasPrefix("/"), policyPath.utf8.count < Int(PATH_MAX), !parts.isEmpty,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),
               policyPath != presence.wake.request.keyRecordPath,

@@ -52,13 +52,9 @@ final class RuntimeRetainedConfigurationValuesTests: XCTestCase {
         XCTAssertEqual(try after.plan?.encoded, try before.plan?.encoded)
         XCTAssertEqual(after.jobsRegistered, before.jobsRegistered)
     }
-    func testRetainsPushWakeCommandRelayAndFrontendTunables() throws {
+    func testRetainsWakePollCommandRelayAndFrontendTunables() throws {
         let f = try Fixture(), original = f.f.plan.host.command
-        let push = try AuthorityPhonePushStartupConfiguration(projectID: "remozio-fixture", senderID: "123456789",
-            packageName: "dev.sebastiano.remozio.android", gatewayReceiptPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
-            maximumControls: 77, candidateLifetimeMilliseconds: 98765)
-        let wake = try changing(original.presence.wake.canonicalBytes, [0: .unsigned(2), 8: .unsigned(20000),
-            9: .unsigned(333), 10: .unsigned(1234), 11: .bytes(push.canonicalBytes)])
+        let wake = try changing(original.presence.wake.canonicalBytes, [5: .unsigned(333)])
         let presence = try changing(original.presence.canonicalBytes, [1: .bytes(wake), 7: .unsigned(123000),
             8: .unsigned(9000), 9: .unsigned(41000)])
         let command = try AuthorityCommandStartupConfiguration.decode(changing(original.canonicalBytes,
@@ -81,7 +77,7 @@ final class RuntimeRetainedConfigurationValuesTests: XCTestCase {
         XCTAssertEqual(bundle.command.canonicalBytes, command.canonicalBytes)
         XCTAssertEqual(bundle.transport.canonicalBytes, transport.canonicalBytes)
         XCTAssertEqual(bundle.frontendClient.canonicalBytes, frontend.canonicalBytes)
-        XCTAssertEqual(bundle.command.presence.wake.phonePush?.canonicalBytes, push.canonicalBytes)
+        XCTAssertEqual(bundle.command.presence.wake.pollMilliseconds, 333)
         XCTAssertNil(try f.f.machine.runtimeActivation(accountID: f.f.account.accountID).plan)
     }
     func testRetainsAnExistingHostAndRejectsConflictingCommandBytes() throws {

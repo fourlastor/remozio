@@ -99,15 +99,8 @@ public final class ApprovalRequestCoordinator {
     private var retainedBytes = 0
     private var deliveryBytes = 0
     private let wakePublication: RetainedWakePublication
-    private struct PhonePushMappingObservation {
-        let session: UUID
-        let trustRevision: UUID
-        let candidateOperation: Data
-        let activationOperation: Data
-        let queriedAt: AuthorityMoment
-        let validUntilMilliseconds: UInt64
-    }
-    private var phonePushMappingObservations: [Data: PhonePushMappingObservation] = [:]
+    /// The most wake deliveries the coordinator keeps at once. It was the old wake hint limit.
+    public static let maximumWakeDeliveryLimit = 1024
     private struct Entry {
         var state: ApprovalRequestState
         let contract: RequestContract
@@ -133,9 +126,9 @@ public final class ApprovalRequestCoordinator {
     public init(database: JournalDatabase, writer: AuditEpochWriter, clockEpoch: UUID,
                 maximumRequests: Int, maximumRetainedBytes: Int, requestLimits: CBORLimits, captureLimits: CBORLimits,
                 decisionLimits: CBORLimits, signingLimits: CBORLimits, auditLimits: CBORLimits,
-                maximumWakeDeliveries: Int = 1024) throws {
+                maximumWakeDeliveries: Int = ApprovalRequestCoordinator.maximumWakeDeliveryLimit) throws {
         guard (1...4096).contains(maximumRequests), (1...67_108_864).contains(maximumRetainedBytes),
-              (1...AuthorityWakeHints.maximumDeliveries).contains(maximumWakeDeliveries),
+              (1...Self.maximumWakeDeliveryLimit).contains(maximumWakeDeliveries),
               requestLimits.maxBytes <= maximumRetainedBytes else { throw ApprovalCoordinatorError.invalidConfiguration }
         let scope = try database.read { tx -> ApprovalTrustSnapshot in
             let trust = try tx.approvalTrustSnapshot()
@@ -532,7 +525,7 @@ public final class ApprovalRequestCoordinator {
             entry.activity?.close()
         }
         entries.removeAll(); expiryNotifications.removeAll(); retainedBytes = 0; deliveryBytes = 0
-        wakePublication.close(); phonePushMappingObservations.removeAll()
+        wakePublication.close()
     }
 
     /// Transfers the command once. Callers cannot reuse the command or its aliases after this call.
@@ -1026,10 +1019,7 @@ public final class ApprovalRequestCoordinator {
     /// Only the active publisher can acknowledge work. Replacement preserves original grant IDs and deadlines.
     func beginWakePublicationSession(_ id: UUID) throws { try running(); try wakePublication.beginSession(id) }
     func requireWakePublicationSession(_ id: UUID) throws { try running(); try wakePublication.requireSession(id) }
-    func endWakePublicationSession(_ id: UUID) {
-        wakePublication.endSession(id)
-        phonePushMappingObservations = phonePushMappingObservations.filter { $0.value.session != id }
-    }
+    func endWakePublicationSession(_ id: UUID) { wakePublication.endSession(id) }
 
     /// Reconcile queue ownership from current owner state, including terminal states whose capture was released.
     public func reconcileDelivery(requestID: Data, delivery: PendingRequestDelivery, routing: PresenceRouting,
@@ -1460,211 +1450,6 @@ public final class ApprovalRequestCoordinator {
     private func notifyCommandTerminal(_ entry: Entry, outcome: CommandTerminalOutcome) {
         guard let command = entry.command, let callerRequest = entry.callerRequest else { return }
         try? command.sendTerminalOutcome(outcome, request: callerRequest)
-    }
-
-    /// Root publisher state only. Private provider data cannot be projected onto an ordinary phone response.
-    func currentPhonePushRegistration(_ provider: AuthorityPhonePushRegistration, phoneID: Data, enrollmentEpoch: Data,
-                                      now: AuthorityMoment, wall: UInt64) throws -> GatewayCurrentTokenState? {
-        try running()
-        guard provider.policy.registration.macID == mac, provider.policy.registration.accountID == account else {
-            throw GatewayAuthorityError.wrongScope
-        }
-        try checkClock(now)
-        return try read { try provider.current(phoneID: phoneID, enrollmentEpoch: enrollmentEpoch, transaction: $0, now: now, wall: wall) }
-    }
-    func phonePushPublicationBarrier(_ provider: AuthorityPhonePushRegistration, after revision: UInt64,
-                                     now: AuthorityMoment) throws -> UInt64? {
-        try running(); try checkClock(now)
-        guard provider.policy.registration.macID == mac, provider.policy.registration.accountID == account else {
-            throw GatewayAuthorityError.wrongScope
-        }
-        return try read { try provider.publicationBarrier(after: revision, transaction: $0) }
-    }
-    func localPhonePushRevocation(_ provider: AuthorityPhonePushRegistration, revision: UInt64,
-                                 now: AuthorityMoment) throws -> GatewayAuthorityEnvelope? {
-        try checkClock(now)
-        return try read { try provider.localRevocation(at: revision, transaction: $0) }
-    }
-
-    func localPhonePushRevocation(_ provider: AuthorityPhonePushRegistration, phone: DeliveryRecipient,
-                                 now: AuthorityMoment) throws -> GatewayAuthorityEnvelope? {
-        try checkClock(now)
-        return try read { try provider.localRevocation(for: phone, transaction: $0) }
-    }
-
-    func phonePushGrantRetirement(_ provider: AuthorityPhonePushRegistration, after head: UInt64,
-                                  now: AuthorityMoment, wall: UInt64) throws -> GatewayGrantRetirement {
-        try running(); try checkClock(now)
-        guard head < UInt64.max else { return .none }
-        return try read { try provider.grantRetirement(at: head + 1, transaction: $0, wall: wall) }
-    }
-
-    func abandonPhonePushGrant(_ control: GatewayControlTombstone, provider: AuthorityPhonePushRegistration,
-                              now: AuthorityMoment, wall: UInt64) throws -> Data {
-        try running(); try checkClock(now)
-        if let signature = try read({ try $0.signedGatewayGrantAbandonment(control) }) { return signature }
-        // Commit the retirement and its continuity checkpoint before asking the signer for proof.
-        try write { try provider.stageAbandonment(control, transaction: $0, wall: wall) }
-        return try write { try provider.signAbandonment(control, transaction: $0, wall: wall) }
-    }
-
-    func prepareManagedPhoneRevocation(_ provider: AuthorityPhonePushRegistration, now: AuthorityMoment,
-                                       wall: UInt64) throws -> Bool {
-        try running(); try checkClock(now)
-        let registration = provider.policy.registration
-        let row = try read { tx in
-            try tx.approvalEnrollments().first { row in
-                guard row.gatewayRevocation?.registration == registration,
-                      row.gatewayRevocation?.progress != .applied else { return false }
-                return try tx.gatewayLocalRevocation(for: DeliveryRecipient(row), registration: registration) == nil
-            }
-        }
-        guard let row else { return false }
-        do {
-            return try write { try provider.prepareManagedRevocation(row, transaction: $0, now: now, wall: wall) != nil }
-        } catch GatewayAuthorityError.capacityExceeded {
-            try recordManagedPhoneRevocation(DeliveryRecipient(row), registration: registration, progress: .blocked)
-            return true
-        }
-    }
-
-    func recordManagedPhoneRevocation(_ phone: DeliveryRecipient, registration: GatewayRegistrationIdentity,
-                                      progress: GatewayRevocationProgress) throws {
-        try running()
-        let previous = try read { tx in
-            try tx.approvalEnrollments().first { DeliveryRecipient($0) == phone }?.gatewayRevocation
-        }
-        guard let previous, previous.registration == registration,
-              previous.progress != progress, previous.progress != .applied else { return }
-        try write { try $0.recordGatewayRevocation(phone, registration: registration, progress: progress) }
-    }
-
-    /// Automatic expiry/restart recovery retains pairing. A new candidate still requires provider possession proof.
-    func renewExpiredPhonePushRegistration(_ provider: AuthorityPhonePushRegistration, phoneID: Data, enrollmentEpoch: Data,
-                                          now: AuthorityMoment, wall: UInt64) throws -> GatewayCurrentTokenState? {
-        let current = try currentPhonePushRegistration(provider, phoneID: phoneID, enrollmentEpoch: enrollmentEpoch, now: now, wall: wall)
-        guard current?.needsRenewal == true else { return current }
-        return try write { try provider.renewExpired(phoneID: phoneID, enrollmentEpoch: enrollmentEpoch, transaction: $0, now: now, wall: wall) }
-    }
-
-    /// A repeated fresh observation validates history without generating another continuity write.
-    func acknowledgePhonePushHead(_ provider: AuthorityPhonePushRegistration, head: VerifiedGatewayHead,
-                                  expectedTrustRevision: UUID, now: AuthorityMoment) throws -> GatewayAcknowledgmentResult {
-        try running(); try checkClock(now)
-        guard head.receivedAt.epoch == now.epoch, head.receivedAt.milliseconds <= now.milliseconds,
-              now.milliseconds - head.receivedAt.milliseconds < 5000 else { throw GatewayHeadReplyError.expired }
-        let proposed = try read { try provider.acknowledge(head, expectedTrustRevision: expectedTrustRevision, transaction: $0, commit: false) }
-        guard proposed.disposition == .recorded else { return proposed }
-        return try write { try provider.acknowledge(head, expectedTrustRevision: expectedTrustRevision, transaction: $0, commit: true) }
-    }
-
-    func renewMissingPhonePushRegistration(_ provider: AuthorityPhonePushRegistration, observation: VerifiedGatewayMappingState,
-                                          expectedTrustRevision: UUID, now: AuthorityMoment, wall: UInt64) throws -> GatewayCurrentTokenState? {
-        try running(); try checkClock(now)
-        guard observation.receivedAt.epoch == now.epoch, observation.receivedAt.milliseconds <= now.milliseconds,
-              now.milliseconds - observation.receivedAt.milliseconds < 5000 else { throw GatewayMappingStateError.expired }
-        return try write { try provider.renewMissing(observation, expectedTrustRevision: expectedTrustRevision,
-            transaction: $0, now: now, wall: wall) }
-    }
-
-    /// Protected startup only. The hardware-bound provider validates Root before initializing its fixed identity.
-    func preparePhonePushRegistration(_ provider: AuthorityPhonePushRegistration, now: AuthorityMoment) throws {
-        try running()
-        guard provider.policy.registration.macID == mac, provider.policy.registration.accountID == account else {
-            throw GatewayAuthorityError.wrongScope
-        }
-        try checkClock(now)
-        try write { try provider.configure(transaction: $0) }
-    }
-
-    /// Accept only scoped evidence from the active publisher, while its protected lease remains live.
-    func recordPhonePushMapping(_ provider: AuthorityPhonePushRegistration, observation: VerifiedGatewayMappingState,
-                                session: UUID, expectedTrustRevision: UUID, validUntilMilliseconds: UInt64,
-                                now: AuthorityMoment, wall: UInt64) throws {
-        try requireWakePublicationSession(session); try checkClock(now)
-        guard observation.queriedAt.epoch == now.epoch, observation.receivedAt.epoch == now.epoch,
-              observation.queriedAt.milliseconds <= observation.receivedAt.milliseconds, observation.receivedAt.milliseconds <= now.milliseconds,
-              now.milliseconds - observation.queriedAt.milliseconds < 5000, now.milliseconds < observation.validUntilMilliseconds,
-              now.milliseconds < validUntilMilliseconds,
-              observation.scope.registration == provider.policy.registration else { throw GatewayMappingStateError.expired }
-        let retained = try read { tx in
-            guard try tx.approvalTrustSnapshot().revision == expectedTrustRevision else { throw EnrollmentJournalError.staleRevision }
-            return try provider.current(phoneID: observation.scope.phoneID, enrollmentEpoch: observation.scope.enrollmentEpoch,
-                transaction: tx, now: now, wall: wall)
-        }
-        let limits = try CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128)
-        guard let retained, observation.scope.matches(try GatewayTokenCandidate.decode(retained.candidate.canonicalPayload, limits: limits).binding) else {
-            throw GatewayAuthorityError.superseded
-        }
-        phonePushMappingObservations = phonePushMappingObservations.filter { $0.value.trustRevision == expectedTrustRevision }
-        guard let observed = observation.activation else {
-            phonePushMappingObservations.removeValue(forKey: observation.scope.phoneID); return
-        }
-        guard let activation = retained.activation, try observed.encode(limits: limits) == activation.canonicalPayload else {
-            throw GatewayAuthorityError.wrongScope
-        }
-        phonePushMappingObservations[observation.scope.phoneID] = .init(session: session, trustRevision: expectedTrustRevision,
-            candidateOperation: retained.candidate.operationID, activationOperation: activation.operationID,
-            queriedAt: observation.queriedAt, validUntilMilliseconds: min(validUntilMilliseconds, observation.validUntilMilliseconds))
-    }
-
-    private func observedPhonePushRecovery(_ response: PhonePushRecoveryFrame, binding: AuthorityPeerBinding,
-                                          provider: AuthorityPhonePushRegistration, now: AuthorityMoment, wall: UInt64) throws -> PhonePushRecoveryFrame {
-        let phone = binding.scope.phoneID
-        guard case .state(let correlation, let state) = response, state.phase == .proofCommitted else {
-            phonePushMappingObservations.removeValue(forKey: phone); return response
-        }
-        guard let observed = phonePushMappingObservations[phone] else { return response }
-        do { try wakePublication.requireSession(observed.session) }
-        catch { phonePushMappingObservations.removeValue(forKey: phone); return response }
-        guard observed.trustRevision == binding.revision, observed.candidateOperation == state.metadata.operationID,
-              observed.queriedAt.epoch == now.epoch, observed.queriedAt.milliseconds <= now.milliseconds,
-              now.milliseconds - observed.queriedAt.milliseconds < 5000, now.milliseconds < observed.validUntilMilliseconds,
-              let retained = try currentPhonePushRegistration(provider, phoneID: phone, enrollmentEpoch: binding.scope.enrollmentEpoch, now: now, wall: wall),
-              retained.candidate.operationID == observed.candidateOperation, retained.activation?.operationID == observed.activationOperation else {
-            phonePushMappingObservations.removeValue(forKey: phone); return response
-        }
-        return .state(correlationID: correlation, state: try .init(metadata: state.metadata, phase: .mappingObserved,
-            observationAgeMilliseconds: now.milliseconds - observed.queriedAt.milliseconds))
-    }
-
-    /// Read current retained registration before deciding whether a checkpointed mutation is required.
-    /// A lost proof reply never makes this path consume that proof again.
-    func phonePushRecovery(_ request: PhonePushRecoveryFrame, binding: AuthorityPeerBinding,
-                           provider: AuthorityPhonePushRegistration, now: AuthorityMoment, wall: UInt64,
-                           validateTransport: (JournalTransaction) throws -> Void) throws -> PhonePushRecoveryFrame {
-        try running()
-        guard binding.scope.macID == mac, binding.scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
-        guard case .resume = request else { throw AuthorityXPCError.invalidMessage }
-        _ = try request.encode(); try checkClock(now)
-        if let response = try read({ tx in
-            try validateTransport(tx)
-            return try provider.inspectRecovery(request, binding: binding, transaction: tx, now: now, wall: wall)
-        }) { return try observedPhonePushRecovery(response, binding: binding, provider: provider, now: now, wall: wall) }
-        let response = try write { tx in
-            try validateTransport(tx)
-            return try provider.processRecovery(request, binding: binding, transaction: tx, now: now, wall: wall)
-        }
-        return try observedPhonePushRecovery(response, binding: binding, provider: provider, now: now, wall: wall)
-    }
-
-    /// Fixed token registration operations share this owner's current binding and continuity writer.
-    /// No candidate result leaves the owner before durable commit. Callbacks cannot await or reenter it.
-    func phonePushRegistration(_ request: PhonePushRegistrationFrame, binding: AuthorityPeerBinding,
-                               provider: AuthorityPhonePushRegistration, now: AuthorityMoment, wall: UInt64,
-                               validateTransport: (JournalTransaction) throws -> Void) throws -> PhonePushRegistrationFrame {
-        try running()
-        guard binding.scope.macID == mac, binding.scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
-        switch request {
-        case .offer, .proof: break
-        default: throw AuthorityXPCError.invalidMessage
-        }
-        _ = try request.encode()
-        try checkClock(now)
-        return try write { tx in
-            try validateTransport(tx)
-            return try provider.process(request, binding: binding, transaction: tx, now: now, wall: wall)
-        }
     }
 
     /// Push relay token registration through this owner's binding and continuity writer.

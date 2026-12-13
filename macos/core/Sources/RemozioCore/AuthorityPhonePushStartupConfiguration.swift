@@ -42,9 +42,10 @@ public struct AuthorityPhonePushStartupConfiguration: Sendable, CustomStringConv
             signingLimits: CBORLimits(maxBytes: 8192, maxDepth: 8, maxItems: 128), maximumControls: maximumControls,
             candidateLifetimeMillis: candidateLifetimeMilliseconds, clockEpoch: clockEpoch)
     }
-    func registrationPolicy(_ registration: GatewayRegistrationIdentity) throws -> AuthorityPhonePushPolicy {
+    /// The gateway receipt key must differ from the Root key that signs the registration.
+    func requireDistinctReceiptKey(_ registration: GatewayRegistrationIdentity) throws {
         guard gatewayReceiptPublicKey != registration.rootPublicKey else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-        return try .init(registration: registration, projectID: projectID, senderID: senderID, packageName: packageName)
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 2048, maxDepth: 1, maxItems: 16) } }
 }
+

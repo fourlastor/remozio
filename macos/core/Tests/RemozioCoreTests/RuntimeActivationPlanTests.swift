@@ -16,7 +16,7 @@ final class RuntimeActivationPlanTests: XCTestCase {
         XCTAssertEqual(decoded.reference, try f.material.reference)
         XCTAssertEqual(decoded.authorityJob.bytes, p.authorityJob.bytes); XCTAssertEqual(decoded.transportJob.bytes, p.transportJob.bytes)
         XCTAssertEqual(decoded.host.jobPlacement, .systemAccount)
-        XCTAssertEqual(decoded.host.command.presence.wake.registration, f.material.gateway)
+        XCTAssertEqual(decoded.host.command.presence.wake.relay.ownerID, f.material.gateway.ownerID)
         XCTAssertEqual(decoded.transport.transport.identityPublicKeyInfo, f.material.transportPublicKeyInfo)
         XCTAssertNil(bytes.range(of: f.material.transportIdentity))
         XCTAssertEqual(String(reflecting: decoded), "RuntimeActivationPlan(redacted)")

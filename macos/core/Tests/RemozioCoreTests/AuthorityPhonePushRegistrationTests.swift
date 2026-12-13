@@ -27,7 +27,6 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         let binding: AuthorityPeerBinding
         let bindings: [AuthorityPeerBinding]
         let registration: GatewayRegistrationIdentity
-        let provider: AuthorityPhonePushRegistration
         let signs = PushSignCount()
         let limits: CBORLimits
         init(configureGateway: Bool = true, enrollmentCount: Int = 1, gatewayLedgerEnabled: Bool = true, checkpointed: Bool = true,
@@ -110,26 +109,11 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
                     maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits, decisionLimits: limits,
                     signingLimits: limits, auditLimits: limits)
             }
-            let key = key, signs = signs
-            provider = AuthorityPhonePushRegistration(policy: try .init(registration: registration, projectID: "project", senderID: "123", packageName: "dev.sebastiano.remozio.android"),
-                signing: { bytes in signs.increment(); return try key.signature(for: bytes).rawRepresentation })
         }
         deinit { owner.close(); try? db.close(); store.close(); try? FileManager.default.removeItem(at: root) }
         func offer(project: String = "project") throws -> PhonePushRegistrationFrame {
             try .offer(correlationID: pushID(50), offer: PhonePushTokenOffer(token: "synthetic-token", projectID: project, senderID: "123", packageName: "dev.sebastiano.remozio.android"))
         }
-        func exchange(_ frame: PhonePushRegistrationFrame, time: UInt64 = 100, binding: AuthorityPeerBinding? = nil,
-                      validate: (JournalTransaction) throws -> Void = { _ in }) throws -> PhonePushRegistrationFrame {
-            try owner.phonePushRegistration(frame, binding: binding ?? self.binding, provider: provider,
-                now: .init(epoch: clock, milliseconds: time), wall: 900 + time, validateTransport: validate)
-        }
-        func candidate(_ metadata: PhonePushRegistrationMetadata) throws -> GatewayTokenCandidate {
-            let envelope = try db.read { try $0.pendingGatewayControl(operationID: metadata.operationID, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-                registration: registration, registrationActive: true, expectedTrustRevision: binding.revision,
-                nowUnixMillis: 1000, now: .init(epoch: clock, milliseconds: 100)) }
-            return try GatewayTokenCandidate.decode(XCTUnwrap(envelope).canonicalPayload, limits: limits)
-        }
-        var head: UInt64 { get throws { try db.read { try $0.gatewayAuthorityHead(registration) } } }
         func assertCheckpoint() throws {
             let state = try store.read(); XCTAssertNil(state.pending)
             XCTAssertEqual(state.committed, try db.read { try CheckpointedJournal.checkpoint(transaction: $0, epoch: writer.epoch,
@@ -147,24 +131,6 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         guard case .prepared(let id, let metadata) = reply else { throw Failure.injected }
         XCTAssertEqual(id, pushID(50)); return metadata
     }
-    private func proof(_ candidate: GatewayTokenCandidate) -> PhonePushRegistrationFrame {
-        .proof(correlationID: pushID(51), proof: GatewayTokenProof(binding: candidate.binding))
-    }
-    private func observation(_ h: Harness, time: UInt64 = 120, present: Bool = false) throws -> VerifiedGatewayMappingState {
-        let now = AuthorityMoment(epoch: h.clock, milliseconds: time)
-        let state = try XCTUnwrap(h.owner.currentPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9), now: now, wall: 900 + time))
-        let candidate = try GatewayTokenCandidate.decode(state.candidate.canonicalPayload, limits: h.limits)
-        let scope = try GatewayMappingScope(registration: h.registration, binding: candidate.binding)
-        let key = P256.Signing.PrivateKey(), queryOwner = try GatewayMappingQueryOwner(scope: scope, gatewayPublicKey: key.publicKey.x963Representation, clockEpoch: h.clock)
-        let (_, nonce) = try GatewayMappingStateWire.query(queryOwner.query(now: now))
-        var fields = try scope.fields
-        fields[0] = .unsigned(2); fields[1] = .unsigned(5); fields[3] = .bytes(nonce); fields[8] = .unsigned(present ? 1 : 0)
-        fields[9] = .bytes(present ? try XCTUnwrap(state.activation).canonicalPayload : Data())
-        fields[10] = .bytes(present ? try XCTUnwrap(state.activation).signature : Data())
-        let payload = try DeterministicCBOR.encode(.map(fields), limits: GatewayMappingStateWire.replyLimits)
-        return try queryOwner.accept(GatewayMappingStateReply(canonicalPayload: payload,
-            signature: key.signature(for: GatewayMappingStateWire.signingInput(payload)).rawRepresentation), now: now)
-    }
     func testRelayRegistrationBindsTheTokenToTheInstallationRelaySenderID() throws {
         let h = try Harness()
         let endpoint = try PushRelayEndpoint("https://relay.example.com")
@@ -172,7 +138,9 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
             _ = try $0.setEndpoint(endpoint)
             try $0.recordInfo(endpoint: endpoint, projectID: "project", packageName: "dev.sebastiano.remozio.android")
         }
-        let provider = PushRelayRegistration(registration: h.registration, relaySenderID: pushID(77))
+        let provider = PushRelayRegistration(identity: try PushRelayBindingIdentity(ownerID: h.registration.ownerID,
+            macID: h.registration.macID, accountID: h.registration.accountID, relaySenderID: pushID(77),
+            lifecycleEpoch: h.registration.lifecycleEpoch))
         let metadata = try prepared(h.owner.pushRelayRegistration(h.offer(), binding: h.binding, provider: provider,
             now: .init(epoch: h.clock, milliseconds: 100), wall: 1000, validateTransport: { _ in }))
         XCTAssertEqual(metadata.relaySenderID, pushID(77), "The phone proves the installation's relay sender ID")
@@ -180,343 +148,98 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         XCTAssertEqual(metadata.macID, h.registration.macID)
     }
 
-    func testMissingMappingRepairRequiresFreshProofAndPreservesPairing() throws {
-        let h = try Harness(), old = try h.candidate(prepared(h.exchange(h.offer())))
-        _ = try h.exchange(proof(old), time: 110)
-        let missing = try observation(h), before = try h.store.read()
-        let state = try XCTUnwrap(h.owner.renewMissingPhonePushRegistration(h.provider, observation: missing,
-            expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 121), wall: 1021))
-        let renewed = try GatewayTokenCandidate.decode(state.candidate.canonicalPayload, limits: h.limits)
-        XCTAssertNil(state.activation); XCTAssertNotEqual(renewed.binding.candidateID, old.binding.candidateID)
-        XCTAssertNotEqual(renewed.binding.challenge, old.binding.challenge)
-        XCTAssertEqual(renewed.binding.enrollmentEpoch, old.binding.enrollmentEpoch)
-        XCTAssertEqual(renewed.binding.tokenDigest, old.binding.tokenDigest)
-        XCTAssertEqual(try h.store.read().committed.generation, before.committed.generation + 1)
-        let retained = try h.store.read()
-        XCTAssertThrowsError(try h.owner.renewMissingPhonePushRegistration(h.provider, observation: missing,
-            expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 122), wall: 1022))
-        XCTAssertEqual(try h.store.read(), retained)
-        XCTAssertThrowsError(try h.exchange(proof(old), time: 123))
-        _ = try h.exchange(proof(renewed), time: 124)
-        XCTAssertEqual(try h.head, 4); try h.assertCheckpoint()
-    }
-    func testPresentMappingAndUnconsumedCandidateCannotTriggerRepair() throws {
-        for committed in [false, true] {
-            let h = try Harness(), candidate = try h.candidate(prepared(h.exchange(h.offer())))
-            if committed { _ = try h.exchange(proof(candidate), time: 110) }
-            let current = try observation(h, present: committed), before = try h.store.read()
-            XCTAssertThrowsError(try h.owner.renewMissingPhonePushRegistration(h.provider, observation: current,
-                expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 121), wall: 1021))
-            XCTAssertEqual(try h.store.read(), before); XCTAssertFalse(h.owner.retired)
+    // MARK: Relay registration security
+
+    private func checkedRelay(_ h: Harness) throws -> PushRelayRegistration {
+        let endpoint = try PushRelayEndpoint("https://relay.example.com")
+        try h.owner.updatePushRelay {
+            _ = try $0.setEndpoint(endpoint)
+            try $0.recordInfo(endpoint: endpoint, projectID: "project", packageName: "dev.sebastiano.remozio.android")
         }
+        return unchecked(h)
     }
-    func testSupersededOrStaleTrustObservationCannotRepairAnotherCandidate() throws {
-        let h = try Harness(), candidate = try h.candidate(prepared(h.exchange(h.offer())))
-        _ = try h.exchange(proof(candidate), time: 110)
-        let missing = try observation(h)
-        _ = try h.exchange(h.offer(), time: 121)
-        let before = try h.store.read()
-        for revision in [h.binding.revision, UUID()] {
-            XCTAssertThrowsError(try h.owner.renewMissingPhonePushRegistration(h.provider, observation: missing,
-                expectedTrustRevision: revision, now: .init(epoch: h.clock, milliseconds: 122), wall: 1022))
-        }
-        XCTAssertEqual(try h.store.read(), before); XCTAssertEqual(try h.head, 3)
+    private func unchecked(_ h: Harness) -> PushRelayRegistration {
+        PushRelayRegistration(identity: try! PushRelayBindingIdentity(ownerID: h.registration.ownerID, macID: h.registration.macID,
+            accountID: h.registration.accountID, relaySenderID: pushID(77), lifecycleEpoch: h.registration.lifecycleEpoch))
     }
-    func testExpiredMappingObservationCannotChangeTheCheckpoint() throws {
-        let h = try Harness(), candidate = try h.candidate(prepared(h.exchange(h.offer())))
-        _ = try h.exchange(proof(candidate), time: 110)
-        let missing = try observation(h), before = try h.store.read()
-        XCTAssertThrowsError(try h.owner.renewMissingPhonePushRegistration(h.provider, observation: missing,
-            expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 5120), wall: 6020))
-        XCTAssertEqual(try h.store.read(), before); XCTAssertFalse(h.owner.retired)
+    private func send(_ h: Harness, _ provider: PushRelayRegistration, _ frame: PhonePushRegistrationFrame,
+                      binding: AuthorityPeerBinding? = nil, wall: UInt64 = 1000,
+                      validate: (JournalTransaction) throws -> Void = { _ in }) throws -> PhonePushRegistrationFrame {
+        try h.owner.pushRelayRegistration(frame, binding: binding ?? h.binding, provider: provider,
+            now: .init(epoch: h.clock, milliseconds: 100), wall: wall, validateTransport: validate)
     }
-    func testFreshHeadAcknowledgmentCommitsOnceAndRechecksTrust() throws {
-        let h = try Harness()
-        _ = try prepared(h.exchange(h.offer()))
-        let state = try XCTUnwrap(h.owner.currentPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9), now: .init(epoch: h.clock, milliseconds: 110), wall: 1010))
-        let key = P256.Signing.PrivateKey(), now = AuthorityMoment(epoch: h.clock, milliseconds: 110)
-        let queryOwner = try GatewayHeadQueryOwner(registration: h.registration, gatewayPublicKey: key.publicKey.x963Representation, clockEpoch: h.clock)
-        let directory = h.root.appendingPathComponent("gateway")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        for name in ["writer.lock", "gateway.sqlite"] {
-            let fd = Darwin.open(directory.appendingPathComponent(name).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            guard fd >= 0 else { throw Failure.injected }; Darwin.close(fd)
-        }
-        let gateway = try GatewayDatabase(lease: ProtectedGatewayLease(anchor: h.root.path, relativeDirectory: "gateway", serviceUID: getuid(), ancestorUID: getuid()),
-            identity: h.registration, payloadLimits: h.limits, signingLimits: h.limits, maximumOperations: 30,
-            maximumPendingPerEnrollment: 5, maximumLifetimeMillis: 1000, clockEpoch: h.clock, busyMilliseconds: 100, initialize: true)
-        defer { try? gateway.close() }
-        let r = h.registration
-        let trust = try GatewayCandidateTrust(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, gatewayID: r.gatewayID,
-            lifecycleEpoch: r.lifecycleEpoch, rootPublicKey: r.rootPublicKey, active: true, revision: UUID(), appliedControlRevision: 0,
-            enrollment: GatewayPhoneEnrollment(phoneID: pushID(5), epoch: pushID(9), tag: pushID(10, 32), active: true))
-        _ = try gateway.admitCandidate(canonicalPayload: state.candidate.canonicalPayload, signature: state.candidate.signature,
-            wireVersion: 1, registrationToken: "synthetic-token", trust: trust, nowUnixMillis: 1010, now: now)
-        let reply = try gateway.headReply(canonicalQuery: queryOwner.makeQuery(now: now)) { try key.signature(for: $0).rawRepresentation }
-        let verified = try queryOwner.accept(reply, now: now)
-        let before = try h.store.read()
-        let first = try h.owner.acknowledgePhonePushHead(h.provider, head: verified, expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 111))
-        XCTAssertEqual(first.disposition, .recorded)
-        XCTAssertEqual(first.acknowledged?.abandonedGrant, false)
-        XCTAssertEqual(try h.owner.phonePushGrantRetirement(h.provider, after: 0,
-            now: .init(epoch: h.clock, milliseconds: 111), wall: 3000), .none)
-        XCTAssertEqual(try h.store.read().committed.generation, before.committed.generation + 1)
-        let checkpoint = try h.store.read()
-        let duplicate = try h.owner.acknowledgePhonePushHead(h.provider, head: verified, expectedTrustRevision: h.binding.revision, now: .init(epoch: h.clock, milliseconds: 112))
-        XCTAssertEqual(duplicate.disposition, .alreadyRecorded); XCTAssertEqual(try h.store.read(), checkpoint)
-        XCTAssertThrowsError(try h.owner.acknowledgePhonePushHead(h.provider, head: verified, expectedTrustRevision: UUID(), now: .init(epoch: h.clock, milliseconds: 113)))
-        XCTAssertEqual(try h.store.read(), checkpoint); try h.assertCheckpoint()
+    private func outcome(_ reply: PhonePushRegistrationFrame) -> PhonePushRegistrationOutcome? {
+        if case .outcome(_, let outcome) = reply { return outcome }; return nil
+    }
+    private func stored(_ h: Harness) throws -> PushRelayPhone? { try h.owner.pushRelaySnapshot().phones.first }
+    private func storedCandidate(_ h: Harness) throws -> GatewayTokenCandidate {
+        try GatewayTokenCandidate.decode(XCTUnwrap(stored(h)).candidate, limits: CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128))
+    }
+    private func challengeSent(_ h: Harness) throws {
+        let phone = try XCTUnwrap(stored(h))
+        try h.owner.updatePushRelay { _ = try $0.advance(phoneID: phone.phoneID, candidate: phone.candidate, from: .register, to: .challenge) }
+    }
+    private func proof(_ binding: GatewayTokenBinding) -> PhonePushRegistrationFrame {
+        .proof(correlationID: pushID(51), proof: GatewayTokenProof(binding: binding))
     }
 
-    func testRetiredGrantSurvivesReopenBeforeTombstoneSigning() throws {
-        let h = try Harness(gatewaySetup: { tx, _, _, _, _, _ in
-            _ = try tx.installCodePolicy(.init(entries: [
-                AuthorityCodeEntry(role: .authority, teamID: "ABCDEFGHIJ", identifier: "dev.sebastiano.remozio.macos.authority",
-                    installedGeneration: 1, minimumGeneration: 1, codeDirectoryHash: Data(repeating: 3, count: 20), active: true)
-            ]), expectedRevision: nil)
-        })
-        let metadata = try prepared(h.exchange(h.offer()))
-        let now = AuthorityMoment(epoch: h.clock, milliseconds: 1200)
-        guard case .eligible(let control) = try h.owner.phonePushGrantRetirement(h.provider, after: 0, now: now, wall: 2100) else {
-            return XCTFail("Expected an expired grant at the next revision")
-        }
-        let signerUnavailable = AuthorityPhonePushRegistration(policy: h.provider.policy) { _ in throw Failure.injected }
-        XCTAssertThrowsError(try h.owner.abandonPhonePushGrant(control, provider: signerUnavailable, now: now, wall: 2100))
-        XCTAssertEqual(try h.db.read { try $0.storageSchemaVersion }, 18)
-        XCTAssertNil(try h.db.read { try $0.signedGatewayGrantAbandonment(control) })
-        XCTAssertEqual(try h.head, 1)
+    func testRelayOfferNeedsACheckedRelayAndItsFirebaseProject() throws {
+        let h = try Harness()
+        XCTAssertEqual(outcome(try send(h, unchecked(h), h.offer())), .unavailable, "No token is taken before Check confirms the relay")
+        let provider = try checkedRelay(h)
+        XCTAssertEqual(outcome(try send(h, provider, h.offer(project: "other-project"))), .incompatible)
+        let long = try PhonePushRegistrationFrame.offer(correlationID: pushID(50), offer: PhonePushTokenOffer(
+            token: String(repeating: "t", count: PushRelayFields.maximumTokenBytes + 1), projectID: "project", senderID: "123",
+            packageName: "dev.sebastiano.remozio.android"))
+        XCTAssertEqual(outcome(try send(h, provider, long)), .incompatible)
+        XCTAssertNil(try stored(h), "A refused offer stores no token")
         try h.assertCheckpoint()
-        h.owner.close(); try h.db.close(); h.store.close()
-
-        let epoch = UUID(), root = h.root.path, limits = h.limits, registration = h.registration, provider = h.provider
-        let storage = try AuthorityStorage(openJournal: {
-            try JournalDatabase(lease: ProtectedJournalLease(anchor: root, relativeDirectory: "store", owner: getuid()),
-                macID: registration.macID, accountID: registration.accountID, recordLimits: limits, descriptorLimits: limits,
-                decisionLimits: limits, maximumConsumptions: 30, busyMilliseconds: 100, initialize: false,
-                gatewayPolicy: GatewayAuthorityPolicy(payloadLimits: limits, signingLimits: limits, maximumControls: 30,
-                    candidateLifetimeMillis: 1000, clockEpoch: epoch))
-        }, openContinuity: { _ in
-            try ContinuityStore(lease: ProtectedContinuityLease(anchor: root, relativeDirectory: "continuity", owner: getuid()),
-                macID: registration.macID, accountID: registration.accountID, initialize: nil)
-        })
-        let journal = try AuthorityJournal(storage: storage)
-        defer { try? journal.close() }
-        try journal.prepareRequests(clockEpoch: epoch, maximumPayloadBytes: 4096)
-        XCTAssertEqual(try journal.read { try $0.storageSchemaVersion }, 18)
-        XCTAssertNil(try journal.read { try $0.signedGatewayGrantAbandonment(control) })
-        let restartedAt = AuthorityMoment(epoch: epoch, milliseconds: 10)
-        try journal.withRequests { owner in
-            XCTAssertEqual(try owner.phonePushGrantRetirement(provider, after: 0, now: restartedAt, wall: 1001), .eligible(control))
-            let state = try XCTUnwrap(owner.currentPhonePushRegistration(provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-                now: restartedAt, wall: 1001))
-            XCTAssertTrue(state.candidateExpired)
-            XCTAssertTrue(state.needsRenewal)
-            XCTAssertEqual(state.candidate.operationID, metadata.operationID)
-            let signature = try owner.abandonPhonePushGrant(control, provider: provider, now: restartedAt, wall: 1001)
-            XCTAssertEqual(try GatewayControlTombstone.authenticate(control.encode(), signature: signature, registration: registration), control)
-            XCTAssertEqual(try owner.abandonPhonePushGrant(control, provider: signerUnavailable, now: restartedAt, wall: 1001), signature)
-        }
-        XCTAssertNotNil(try journal.read { try $0.signedGatewayGrantAbandonment(control) })
     }
 
-    func testReopenedAuthorityRetainsPairingAndTheCommittedMappingBoundary() throws {
-        for committed in [false, true] {
-        let h = try Harness(), metadata = try prepared(h.exchange(h.offer())), original = try h.candidate(metadata)
-        if committed { _ = try h.exchange(proof(original), time: 101) }
-        let before = try h.db.read { try $0.approvalTrustSnapshot().revision }
-        h.owner.close(); try h.db.close(); h.store.close()
-        let epoch = UUID(), root = h.root.path, limits = h.limits, provider = h.provider
-        let storage = try AuthorityStorage(openJournal: {
-            try JournalDatabase(lease: ProtectedJournalLease(anchor: root, relativeDirectory: "store", owner: getuid()),
-                macID: pushID(1), accountID: pushID(2), recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                maximumConsumptions: 30, busyMilliseconds: 100, initialize: false,
-                gatewayPolicy: GatewayAuthorityPolicy(payloadLimits: limits, signingLimits: limits, maximumControls: 30,
-                    candidateLifetimeMillis: 1000, clockEpoch: epoch))
-        }, openContinuity: { _ in
-            try ContinuityStore(lease: ProtectedContinuityLease(anchor: root, relativeDirectory: "continuity", owner: getuid()),
-                macID: pushID(1), accountID: pushID(2), initialize: nil)
-        })
-        let journal = try AuthorityJournal(storage: storage)
-        defer { try? journal.close() }
-        try journal.prepareRequests(clockEpoch: epoch, maximumPayloadBytes: 4096)
-        try journal.withRequests { owner in
-            let stale = try XCTUnwrap(owner.currentPhonePushRegistration(provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-                now: .init(epoch: epoch, milliseconds: 10), wall: 1001))
-            XCTAssertTrue(stale.candidateExpired); XCTAssertEqual(stale.needsRenewal, !committed)
-            let current = try XCTUnwrap(owner.renewExpiredPhonePushRegistration(provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-                now: .init(epoch: epoch, milliseconds: 11), wall: 1002))
-            XCTAssertFalse(current.needsRenewal)
-            let renewed = try GatewayTokenCandidate.decode(current.candidate.canonicalPayload, limits: limits)
-            XCTAssertEqual(renewed.binding.enrollmentEpoch, original.binding.enrollmentEpoch)
-            XCTAssertEqual(renewed.binding.enrollmentTag, original.binding.enrollmentTag)
-            if committed {
-                XCTAssertNotNil(current.activation)
-                XCTAssertEqual(renewed.binding.challenge, original.binding.challenge)
-                XCTAssertEqual(renewed.binding.candidateID, original.binding.candidateID)
-            } else {
-                XCTAssertNil(current.activation)
-                XCTAssertNotEqual(renewed.binding.challenge, original.binding.challenge)
-                XCTAssertNotEqual(renewed.binding.candidateID, original.binding.candidateID)
-            }
-        }
-        XCTAssertEqual(try journal.read { try $0.approvalTrustSnapshot().revision }, before)
-        }
+    func testStaleBindingForeignScopeAndRejectedTransportStoreNothing() throws {
+        let h = try Harness(), provider = try checkedRelay(h)
+        let stale = try AuthorityPeerBinding(scope: h.binding.scope, transportPublicKey: h.binding.transportPublicKey, revision: UUID())
+        XCTAssertThrowsError(try send(h, provider, h.offer(), binding: stale), "A binding from an older trust revision is refused")
+        let scope = h.binding.scope
+        let foreign = try AuthorityPeerBinding(scope: ChannelScope(macID: pushID(99), accountID: scope.accountID, phoneID: scope.phoneID,
+            enrollmentEpoch: scope.enrollmentEpoch), transportPublicKey: h.binding.transportPublicKey, revision: h.binding.revision)
+        XCTAssertThrowsError(try send(h, provider, h.offer(), binding: foreign), "A binding for another Mac is refused")
+        XCTAssertThrowsError(try send(h, provider, h.offer(), validate: { _ in throw Failure.injected }),
+            "A Transport that fails validation cannot store a token")
+        XCTAssertNil(try stored(h))
+        try h.assertCheckpoint()
     }
-    func testCurrentTokenStateSeparatesAbsentCandidateProofAndExpiry() throws {
-        let h = try Harness()
-        func state(_ time: UInt64) throws -> GatewayCurrentTokenState? {
-            try h.owner.currentPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-                now: .init(epoch: h.clock, milliseconds: time), wall: 900 + time)
-        }
-        XCTAssertNil(try state(99))
-        let metadata = try prepared(h.exchange(h.offer()))
-        let pending = try XCTUnwrap(state(101))
-        XCTAssertFalse(pending.needsRenewal); XCTAssertNil(pending.activation)
-        XCTAssertEqual(pending.candidate.operationID, metadata.operationID)
-        XCTAssertEqual(String(describing: pending), "GatewayCurrentTokenState(redacted)")
-        _ = try h.exchange(proof(GatewayTokenCandidate.decode(pending.candidate.canonicalPayload, limits: h.limits)), time: 102)
-        let consumed = try XCTUnwrap(state(103))
-        XCTAssertNotNil(consumed.activation); XCTAssertFalse(consumed.needsRenewal)
-        let expired = try XCTUnwrap(state(1100))
-        XCTAssertTrue(expired.candidateExpired); XCTAssertFalse(expired.needsRenewal); XCTAssertNotNil(expired.activation)
-        XCTAssertEqual(expired.candidate.operationID, metadata.operationID)
-        let before = try h.store.read()
-        let retained = try XCTUnwrap(h.owner.renewExpiredPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-            now: .init(epoch: h.clock, milliseconds: 1101), wall: 2001))
-        XCTAssertEqual(retained.activation?.operationID, consumed.activation?.operationID)
-        XCTAssertEqual(try h.store.read(), before)
 
+    func testProofMustMatchTheStoredCandidateBeforeItExpires() throws {
+        let h = try Harness(enrollmentCount: 2), provider = try checkedRelay(h)
+        _ = try prepared(send(h, provider, h.offer()))
+        let candidate = try storedCandidate(h), good = candidate.binding
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "No proof is taken before the relay sent the challenge")
+        try challengeSent(h)
+        let forged = try GatewayTokenBinding(ownerID: good.ownerID, macID: good.macID, accountID: good.accountID,
+            relaySenderID: good.relaySenderID, lifecycleEpoch: good.lifecycleEpoch, phoneID: good.phoneID,
+            enrollmentEpoch: good.enrollmentEpoch, candidateID: good.candidateID, tokenDigest: good.tokenDigest,
+            challenge: Data(repeating: 0, count: 32), enrollmentTag: good.enrollmentTag)
+        XCTAssertThrowsError(try send(h, provider, proof(forged)), "A proof without the delivered challenge is refused")
+        XCTAssertThrowsError(try send(h, provider, proof(good), binding: h.bindings[1]), "Another phone cannot prove this candidate")
+        XCTAssertThrowsError(try send(h, provider, proof(good), wall: candidate.expiresAtUnixMillis), "An expired candidate is refused")
+        XCTAssertEqual(try stored(h)?.state, .challenge)
+        XCTAssertEqual(outcome(try send(h, provider, proof(good))), .proofCommitted)
+        XCTAssertEqual(try stored(h)?.state, .active)
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "A replayed proof does not activate the phone again")
+        XCTAssertEqual(try stored(h)?.state, .active)
+        try h.assertCheckpoint()
     }
-    func testExpiredRenewalRetainsEnrollmentAndRequiresAFreshProviderProof() throws {
-        let h = try Harness(), old = try prepared(h.exchange(h.offer())), oldCandidate = try h.candidate(old)
-        let before = try h.store.read()
-        let renewed = try XCTUnwrap(h.owner.renewExpiredPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-            now: .init(epoch: h.clock, milliseconds: 1101), wall: 2001))
-        XCTAssertFalse(renewed.needsRenewal); XCTAssertNil(renewed.activation)
-        let value = try GatewayTokenCandidate.decode(renewed.candidate.canonicalPayload, limits: h.limits)
-        XCTAssertNotEqual(value.binding.candidateID, oldCandidate.binding.candidateID)
-        XCTAssertNotEqual(value.binding.challenge, oldCandidate.binding.challenge)
-        XCTAssertEqual(value.binding.phoneID, oldCandidate.binding.phoneID)
-        XCTAssertEqual(value.binding.enrollmentEpoch, oldCandidate.binding.enrollmentEpoch)
-        XCTAssertEqual(value.binding.tokenDigest, oldCandidate.binding.tokenDigest)
-        XCTAssertEqual(value.binding.enrollmentTag, oldCandidate.binding.enrollmentTag)
-        XCTAssertEqual(try h.store.read().committed.generation, before.committed.generation + 1)
-        XCTAssertThrowsError(try h.exchange(proof(oldCandidate), time: 1102))
-        _ = try h.exchange(proof(value), time: 1103)
-        XCTAssertEqual(try h.head, 3)
-    }
-    func testLiveCandidateIsNotRenewedAndWrongEnrollmentCannotReadPrivateState() throws {
-        let h = try Harness(), metadata = try prepared(h.exchange(h.offer())), before = try h.store.read()
-        let current = try XCTUnwrap(h.owner.renewExpiredPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(9),
-            now: .init(epoch: h.clock, milliseconds: 101), wall: 1001))
-        XCTAssertEqual(current.candidate.operationID, metadata.operationID)
-        XCTAssertEqual(try h.store.read(), before)
-        XCTAssertThrowsError(try h.owner.currentPhonePushRegistration(h.provider, phoneID: pushID(5), enrollmentEpoch: pushID(99),
-            now: .init(epoch: h.clock, milliseconds: 102), wall: 1002))
-        XCTAssertEqual(try h.store.read(), before)
-        XCTAssertEqual(try h.head, 1)
-    }
-    func testProtectedStartupCheckpointFailureRetiresTheOwnerBeforeListenerStart() throws {
-        for finalize in [false, true] {
-            let h = try Harness(configureGateway: false), before = try h.store.read()
-            try h.failCheckpoint(finalize: finalize)
-            XCTAssertThrowsError(try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 100)))
-            XCTAssertTrue(h.owner.retired)
-            XCTAssertEqual(try h.store.read().committed, before.committed)
-            XCTAssertEqual(try h.store.read().pending != nil, finalize)
-            if finalize { XCTAssertEqual(try h.head, 0) } else { XCTAssertThrowsError(try h.head) }
-            XCTAssertThrowsError(try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 101)))
-        }
-    }
-    func testProtectedStartupRejectsADifferentAuthorityClockWithoutWriting() throws {
-        let h = try Harness(configureGateway: false), before = try h.store.read()
-        XCTAssertThrowsError(try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: UUID(), milliseconds: 100)))
-        XCTAssertEqual(try h.store.read(), before)
-        XCTAssertThrowsError(try h.head)
-    }
-    func testProtectedStartupConfiguresTheFixedIdentityThroughTheCheckpoint() throws {
-        let h = try Harness(configureGateway: false)
-        XCTAssertThrowsError(try h.head)
-        try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 100))
-        XCTAssertEqual(try h.head, 0)
-        let first = try h.store.read()
-        try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 101))
-        XCTAssertEqual(try h.head, 0)
-        XCTAssertGreaterThan(try h.store.read().committed.generation, first.committed.generation)
-        guard case .prepared = try h.exchange(h.offer(), time: 102) else { return XCTFail() }
-    }
-    func testProtectedStartupRejectsAReplacementIdentityAndKeepsTheOriginalOwnerUsable() throws {
-        let h = try Harness(), r = h.registration
-        let changed = try GatewayRegistrationIdentity(ownerID: pushID(99), macID: r.macID, accountID: r.accountID,
-            gatewayID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, rootPublicKey: r.rootPublicKey)
-        let provider = AuthorityPhonePushRegistration(policy: try .init(registration: changed, projectID: "project", senderID: "123", packageName: "dev.sebastiano.remozio.android"),
-            signing: { _ in throw Failure.injected })
-        XCTAssertThrowsError(try h.owner.preparePhonePushRegistration(provider, now: .init(epoch: h.clock, milliseconds: 100)))
-        XCTAssertEqual(try h.head, 0)
-        guard case .prepared = try h.exchange(h.offer(), time: 101) else { return XCTFail() }
-    }
-    func testProtectedStartupValidatesRootBeforeCreatingGatewayState() throws {
-        let h = try Harness(configureGateway: false)
-        let provider = AuthorityPhonePushRegistration(policy: h.provider.policy, signing: { _ in throw Failure.injected },
-            verifySelf: { _ in throw Failure.injected })
-        XCTAssertThrowsError(try h.owner.preparePhonePushRegistration(provider, now: .init(epoch: h.clock, milliseconds: 100)))
-        XCTAssertThrowsError(try h.head)
-        try h.owner.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 101))
-        XCTAssertEqual(try h.head, 0)
-    }
-    func testCandidateMetadataAndProofResultFollowCheckpointedCommits() throws {
-        let f = try Harness(); let before = try f.store.read()
-        let reply = try f.exchange(f.offer()), metadata = try prepared(reply)
-        let candidate = try f.candidate(metadata)
-        XCTAssertNil(try reply.encode().range(of: candidate.binding.challenge))
-        XCTAssertEqual(try f.head, 1); XCTAssertEqual(try f.store.read().committed.generation, before.committed.generation + 1)
-        try f.assertCheckpoint()
-        guard case .outcome(let id, let result) = try f.exchange(proof(candidate), time: 110) else { return XCTFail("Missing proof result") }
-        XCTAssertEqual(id, pushID(51)); XCTAssertEqual(result, .proofCommitted); XCTAssertNotEqual(result, .mappingConfirmed)
-        XCTAssertEqual(try f.head, 2); XCTAssertEqual(f.signs.value, 2); try f.assertCheckpoint()
-    }
-    func testIncompatibleProviderDoesNotCreateCandidateOrSign() throws {
-        let f = try Harness()
-        guard case .outcome(_, let result) = try f.exchange(f.offer(project: "other")) else { return XCTFail("Missing compatibility result") }
-        XCTAssertEqual(result, .incompatible); XCTAssertEqual(try f.head, 0); XCTAssertEqual(f.signs.value, 0)
-        try f.assertCheckpoint()
-    }
-    func testTransportRejectionAndStaleBindingCannotReachTheSigner() throws {
-        let f = try Harness(); let before = try f.store.read()
-        XCTAssertThrowsError(try f.exchange(f.offer(), validate: { _ in throw Failure.injected }))
-        let stale = try AuthorityPeerBinding(scope: f.binding.scope, transportPublicKey: f.binding.transportPublicKey, revision: UUID())
-        XCTAssertThrowsError(try f.exchange(f.offer(), binding: stale))
-        XCTAssertEqual(try f.store.read(), before); XCTAssertEqual(try f.head, 0); XCTAssertEqual(f.signs.value, 0)
-        _ = try prepared(f.exchange(f.offer(), time: 110)); try f.assertCheckpoint()
-    }
-    func testDuplicateProofCannotCreateAnotherActivationOrRetireHealthyStorage() throws {
-        let f = try Harness(); let candidate = try f.candidate(prepared(f.exchange(f.offer())))
-        _ = try f.exchange(proof(candidate), time: 110); let before = try f.store.read()
-        XCTAssertThrowsError(try f.exchange(proof(candidate), time: 120))
-        XCTAssertEqual(try f.head, 2); XCTAssertEqual(f.signs.value, 2); XCTAssertEqual(try f.store.read(), before)
-        _ = try prepared(f.exchange(f.offer(), time: 130)); XCTAssertEqual(try f.head, 3); try f.assertCheckpoint()
-    }
-    func testHostileResponseRolesNeverCreateControls() throws {
-        let f = try Harness(); let before = try f.store.read()
-        XCTAssertThrowsError(try f.exchange(.outcome(correlationID: pushID(50), outcome: .mappingConfirmed)))
-        XCTAssertEqual(try f.store.read(), before); XCTAssertEqual(try f.head, 0); XCTAssertEqual(f.signs.value, 0)
-    }
-    func testCheckpointFailureWithholdsMetadataAndProofOutcomes() throws {
-        for consume in [false, true] {
-            for finalize in [false, true] {
-                let f = try Harness()
-                let request: PhonePushRegistrationFrame
-                if consume { request = proof(try f.candidate(prepared(f.exchange(f.offer())))) }
-                else { request = try f.offer() }
-                let before = try f.store.read(), head = try f.head
-                try f.failCheckpoint(finalize: finalize)
-                XCTAssertThrowsError(try f.exchange(request, time: 110))
-                XCTAssertTrue(f.owner.retired)
-                XCTAssertEqual(try f.head, head + (finalize ? 1 : 0))
-                XCTAssertEqual(try f.store.read().committed, before.committed)
-                XCTAssertEqual(try f.store.read().pending != nil, finalize)
-                XCTAssertThrowsError(try f.exchange(request, time: 120))
-            }
-        }
+
+    func testCheckpointFailureWithholdsTheProofOutcome() throws {
+        let h = try Harness(), provider = try checkedRelay(h)
+        _ = try prepared(send(h, provider, h.offer()))
+        try challengeSent(h)
+        let good = try storedCandidate(h).binding
+        try h.failCheckpoint(finalize: false)
+        XCTAssertThrowsError(try send(h, provider, proof(good)), "No outcome is returned when the checkpoint fails")
+        XCTAssertThrowsError(try stored(h), "A failed checkpoint retires the owner")
+        let state = try h.db.read { try $0.withPushRelay { try $0?.phone(pushID(5)) }?.state }
+        XCTAssertEqual(state, .challenge, "The phone does not become a wake target without a checkpoint")
     }
 }

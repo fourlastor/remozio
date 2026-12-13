@@ -46,8 +46,9 @@ final class RuntimeConfigurationBundleTests: XCTestCase {
             XCTAssertEqual(value.command.presence.pairing?.transportPublicKey,
                 try material.reference.transportPublicKeyX963)
             XCTAssertEqual(value.command.presence.wake.request.authorityPublicKey, account.authorityPublicKey)
-            XCTAssertEqual(value.command.presence.wake.registration, material.gateway)
-            XCTAssertEqual(value.command.presence.wake.gatewayPolicy.expectedUserID, 20001)
+            XCTAssertEqual(value.command.presence.wake.relay.ownerID, material.gateway.ownerID)
+            XCTAssertEqual(value.command.presence.wake.relay.lifecycleEpoch, material.gateway.lifecycleEpoch)
+            XCTAssertEqual(value.command.presence.wake.relay.macID, account.macID)
             XCTAssertNil(value.transport.wake)
             XCTAssertEqual(value.elevationPolicy.canonicalBytes, account.policyBytes)
             XCTAssertEqual(value.command.presence.wake.request.service.journalDirectory,

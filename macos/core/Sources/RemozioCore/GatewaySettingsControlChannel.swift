@@ -202,3 +202,8 @@ actor GatewaySettingsControlChannel {
         return bytes
     }
 }
+
+@objc public protocol GatewaySettingsControlXPCProtocol {
+    func hello(reply: @escaping @Sendable (UInt64, Data?) -> Void)
+    func control(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void)
+}
