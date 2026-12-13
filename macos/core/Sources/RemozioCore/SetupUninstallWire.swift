@@ -116,6 +116,10 @@ struct SetupUninstallDiagnostics {
         logger.notice("uninstall_lane_status operation=\(operation.rawValue, privacy: .public) status_code=\(status.rawValue, privacy: .public)")
     }
 
+    static func recordClientBeginSend() {
+        logger.notice("uninstall_ui event=begin_send")
+    }
+
     static func recordEffect(_ effect: UninstallRemovalPlan.Effect, index: Int) {
         logger.notice("uninstall_lane_effect effect=\(effectName(effect), privacy: .public) effect_index=\(index, privacy: .public)")
     }

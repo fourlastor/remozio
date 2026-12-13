@@ -150,7 +150,7 @@ struct RenderSetupPreview {
             let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
                 savedTargets: name == "choices" ? nil : [0], rows: rows,
                 notice: notice, working: working, completed: name == "done", continuing: name != "choices",
-                canStart: !working, canCancel: working, canClose: !working, targets: .constant("0"),
+                canStart: !working, startBlockedReason: nil, canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))

@@ -335,6 +335,7 @@ actor MacSetupRecoveryChannel {
                             try requirePeer()
                         }
                         submission = submitting ?? submission
+                        if case .uninstall(.begin) = call { SetupUninstallDiagnostics.recordClientBeginSend() }
                         driver.send(call) { [weak self] value in
                             Task {
                                 guard let self else { Self.discardEndpoint(value); return }
