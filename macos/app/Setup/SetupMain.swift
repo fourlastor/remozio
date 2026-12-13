@@ -7,6 +7,9 @@ import RemozioCore
 struct SetupMain {
     // Exit 0 reports successful one-shot setup or actual orderly service closure.
     static func main() async {
+        if CommandLine.arguments.dropFirst().first == UninstallPOSIXAbsenceProbe.mode {
+            exit(UninstallPOSIXAbsenceProbe.exitCode(for: Array(CommandLine.arguments.dropFirst(2))))
+        }
         if Array(CommandLine.arguments.dropFirst()) == [UninstallFinalizerEntry.mode] {
             guard getuid() == 0, geteuid() == 0 else { fail("Setup finalizer requires the Root account.", code: EX_NOPERM) }
             do { try UninstallFinalizerEntry.run(); return }

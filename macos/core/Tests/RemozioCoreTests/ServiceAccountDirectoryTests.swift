@@ -60,6 +60,52 @@ final class ServiceAccountDirectoryTests: XCTestCase {
             XCTAssertEqual($0 as? ServiceAccountProvisioningError, .unavailable)
         }
     }
+
+    func testFreshPOSIXProbeChecksNameAndNumberForEachRecordKind() throws {
+        let claim = try claim()
+        let expected: [ServiceAccountPOSIXDirectory.Index] = [.name(claim.name), .number(claim.number)]
+        for (category, kind) in [("user", ServiceDirectoryKind.user), ("group", .group)] {
+            let arguments = [category, claim.name, String(claim.number)]
+            var observed: [ServiceAccountPOSIXDirectory.Index] = []
+            let absent = UninstallPOSIXAbsenceProbe.exitCode(for: arguments) { actual, index in
+                XCTAssertEqual(actual, kind)
+                observed.append(index)
+                return false
+            }
+            XCTAssertEqual(observed, expected)
+            XCTAssertNoThrow(try UninstallPOSIXAbsenceProbe.requireAbsence(.init(exitCode: absent, output: Data(), errorOutput: Data())))
+
+            for (present, check) in zip(expected, [UninstallDirectoryConflict.Check.posixName, .posixNumber]) {
+                let result = UninstallPOSIXAbsenceProbe.exitCode(for: arguments) { _, index in index == present }
+                XCTAssertThrowsError(try UninstallPOSIXAbsenceProbe.requireAbsence(.init(exitCode: result, output: Data(), errorOutput: Data()))) {
+                    XCTAssertEqual(SetupUninstallDiagnostics.errorFields($0),
+                        "error_type=UninstallDirectoryConflict error_case=" + check.rawValue)
+                }
+            }
+        }
+    }
+
+    func testFreshPOSIXProbeCannotReportAbsenceOnFailure() throws {
+        let claim = try claim()
+        let usage = UninstallPOSIXAbsenceProbe.exitCode(for: ["user", "ordinary-user", String(claim.number)]) { _, _ in
+            XCTFail("Invalid arguments reached the directory")
+            return false
+        }
+        let failure = UninstallPOSIXAbsenceProbe.exitCode(for: ["group", claim.name, String(claim.number)]) { _, _ in
+            throw ServiceAccountProvisioningError.unavailable
+        }
+        let invalidResults: [BoundedNativeCommand.Result] = [
+            .init(exitCode: usage, output: Data(), errorOutput: Data()),
+            .init(exitCode: failure, output: Data(), errorOutput: Data()),
+            .init(exitCode: 0, output: Data([1]), errorOutput: Data()),
+            .init(exitCode: 0, output: Data(), errorOutput: Data([1]))
+        ]
+        for result in invalidResults {
+            XCTAssertThrowsError(try UninstallPOSIXAbsenceProbe.requireAbsence(result)) {
+                XCTAssertEqual($0 as? ServiceAccountProvisioningError, .unavailable)
+            }
+        }
+    }
     func testNamesAloneCannotAdoptARecordAndAliasesCannotBroadenTheClaim() throws {
         let claim = try claim(), exact = record(claim)
         let records = [ServiceDirectoryRecord(number: claim.number, id: UUID(), names: [claim.name]),
