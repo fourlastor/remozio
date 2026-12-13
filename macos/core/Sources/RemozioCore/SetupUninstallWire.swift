@@ -162,6 +162,13 @@ struct SetupUninstallDiagnostics {
         if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
         if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
         if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        if let conflict = error as? UninstallDirectoryConflict {
+            switch conflict {
+            case .check(let check): return fields + " error_case=" + check.rawValue
+            case .indexes(let name, let number, let guid):
+                return fields + " error_case=directory_indexes name=\(name.rawValue) number=\(number.rawValue) guid=\(guid.rawValue)"
+            }
+        }
         if let provisioning = error as? ServiceAccountProvisioningError {
             let reason = switch provisioning {
             case .invalidPlan: "invalid_plan"
