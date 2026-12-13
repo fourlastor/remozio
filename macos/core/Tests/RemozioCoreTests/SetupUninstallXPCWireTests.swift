@@ -145,10 +145,14 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
     func testUninstallReplyBudgetCoversSlowStatusWithinTheSetupIdleLimit() throws {
         let deadlines = Mutex<[UInt64]>([])
-        let slots = try SetupConnectionSlots(maximumConnections: 3, timeoutMilliseconds: 5000, timer: { ms, _ in
-            deadlines.withLock { $0.append(ms) }
-            return {}
-        })
+        let slots = try SetupConnectionSlots(
+            maximumConnections: 3,
+            timeoutMilliseconds: SetupConnectionTiming.ordinaryTimeoutMilliseconds,
+            timer: { ms, _ in
+                deadlines.withLock { $0.append(ms) }
+                return {}
+            }
+        )
         try slots.start()
         defer { slots.close() }
         let id = try XCTUnwrap(slots.reserve())
@@ -157,10 +161,10 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
         let armed = deadlines.withLock { $0 }
         let idleLimit = try XCTUnwrap(armed.last)
-        XCTAssertEqual(armed, [5000, 125_000, 125_000])
+        XCTAssertEqual(armed, [30_000, 125_000, 125_000])
         XCTAssertGreaterThan(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(69))
         XCTAssertLessThan(MacSetupRecoveryLane.uninstall.replyTimeout, .milliseconds(Int64(idleLimit)))
-        XCTAssertEqual(MacSetupRecoveryLane.status.replyTimeout, .seconds(5))
+        XCTAssertEqual(MacSetupRecoveryLane.status.replyTimeout, .seconds(30))
         XCTAssertEqual(MacSetupRecoveryLane.recovery.replyTimeout, .seconds(5))
     }
 
