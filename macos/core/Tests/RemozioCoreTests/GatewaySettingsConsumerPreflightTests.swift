@@ -115,6 +115,9 @@ final class GatewaySettingsConsumerPreflightTests: XCTestCase, @unchecked Sendab
                 release: release(role: role), access: access, acquireActivity: { XCTFail(); throw JournalLeaseError.invalidated }))
             try await owner.close()
         }
+        let transport = try TransportConsumerMetadataFixture().bootstrap.host
+        XCTAssertThrowsError(try GatewaySettingsConsumerXPCListener.transportHost(host: transport, release: release(role: .transport),
+            verifyCurrent: { XCTFail("Dedicated process guard must precede scope access") }))
     }
     func testAccessUsesTheCurrentOwnerAndDoesNotConstructAProvider() async throws {
         let f = try GatewaySettingsConsumerControlFixture(), services = f.plan.pair.authority.material.runtime.services

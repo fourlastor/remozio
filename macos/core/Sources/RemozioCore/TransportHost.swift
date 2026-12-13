@@ -1,57 +1,9 @@
 import Foundation
 
-/// Fixed protected readers. Only the authenticated owner can turn a selection into a process-local permit.
-private struct TransportSettingsPublication: Sendable {
-    let scope: GatewaySettingsConsumerNativeScope
-    let bootstrap: TransportSettingsConsumerBootstrap
-    private var host: GatewaySettingsConsumerHostConfiguration { bootstrap.host }
-    private var paths: RuntimePreparationPaths { get throws { try .init(accountID: host.runtime.services.accountID) } }
-    func read(_ file: AdministrativeSetupPublication.File) throws -> Data {
-        try ProtectedServiceConfiguration.readPublic(path: paths.serviceDirectory + "/" + file.name)
-    }
-    func marker() throws -> Data? {
-        try ProtectedServiceConfiguration.readOptionalPublic(path: paths.serviceDirectory + "/" + AdministrativeSetupPublication.File.gatewayRuntimeCommit.name)
-    }
-    func fence() throws -> GatewayRuntimeSettingsFence? {
-        try GatewayRuntimeSettingsFenceReader.load(macID: host.runtime.services.macID,
-            accountID: host.runtime.services.accountID, verifyCurrent: scope.validate)
-    }
-    func selected(_ binding: GatewaySettingsConsumerBinding, _ fence: GatewayRuntimeSettingsFence) throws -> GatewaySettingsConsumerSelection {
-        try scope.validate(); try fence.validate(services: host.runtime.services)
-        guard try read(.transportConfiguration) == bootstrap.base.canonicalBytes else { throw GatewayPreparationError.changedScope }
-        guard let loaded = try GatewayRuntimeLoader.load(target: .transport, read: read, verifyCurrent: scope.validate, validate: {
-            try $0.validate(transport: bootstrap.base)
-            guard $0.material.runtime == host.runtime, $0.codePolicy == host.codePolicy else { throw GatewayPreparationError.changedScope }
-        }) else { throw GatewayPreparationError.incomplete }
-        let selection = try GatewaySettingsConsumerSelection.transport(binding: binding, fence: fence,
-            configuration: loaded.configuration, commit: loaded.commit)
-        guard try read(.gatewayRuntimeCommit) == loaded.commit.encoded,
-              try read(.transportGatewayRuntime) == selection.configuration else { throw GatewayPreparationError.changedScope }
-        try scope.validate(); return selection
-    }
-    func verifyAccepted(_ selection: GatewaySettingsConsumerSelection) throws {
-        try selection.verifyPublished(readFence: fence, readSelected: {
-            let current = try selected(selection.binding, selection.fence); return (current.configuration, current.commit)
-        }, verifyCurrent: scope.validate)
-    }
-    func initial(_ binding: GatewaySettingsConsumerBinding,
-                 report: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws -> GatewaySettingsConsumerOwner.InitialRuntime? {
-        let services = host.runtime.services
-        guard binding.role == .transport, binding.macID == services.macID, binding.accountID == services.accountID else {
-            throw GatewayPreparationError.changedScope
-        }
-        guard let initial = try TransportSettingsInitialPublication.load(bootstrap: bootstrap, readFence: fence,
-            readCommit: marker, read: read, verifyCurrent: scope.validate) else { return nil }
-        let verify: @Sendable () throws -> Void = {
-            try initial.verifyPublished(readFence: fence, readCommit: marker, read: read, verifyCurrent: scope.validate)
-        }
-        return try .init(runtime: GatewaySettingsTransportRuntime(initial: initial, verifyCurrent: verify, report: report), verifyCurrent: verify)
-    }
-}
-
-/// Starts settings control before direct routes. Optional wake work has a separate owner.
+/// The long-running Transport process. It starts its control listener and the push relay forwarder
+/// before direct routes, and runs the relay connector beside them.
 /// Fresh activation waits for Root restart recovery and update coordination.
-public final class GatewaySettingsTransportHost: Sendable {
+public final class TransportHost: Sendable {
     private let host: any OwnedSettingsConsumerHost
     private let retainedLifetime: RetainedSetupHealthLifetime?
 
@@ -63,7 +15,7 @@ public final class GatewaySettingsTransportHost: Sendable {
     public static func openForStartup(path: String,
         reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
         reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
-        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) async throws -> GatewaySettingsTransportHost? {
+        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) async throws -> TransportHost? {
         let processStarted = ContinuousClock.now
         let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path, allowRetainedSetup: true)
         do {
@@ -133,7 +85,7 @@ public final class GatewaySettingsTransportHost: Sendable {
 
     public static func open(path: String, reportDirect: @escaping @Sendable (DirectHostState) -> Void = { _ in },
                             reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void = { _ in },
-                            reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> GatewaySettingsTransportHost {
+                            reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> TransportHost {
         let (scope, release, bootstrap, mode) = try GatewaySettingsConsumerNativeScope.openTransport(path: path)
         if mode == .updateHealth {
             return .init(host: try MachineUpdateConsumerHealthHost.open(path: path, scope: scope, release: release))
@@ -146,24 +98,17 @@ public final class GatewaySettingsTransportHost: Sendable {
         release: SignedReleaseEvidence, bootstrap: TransportSettingsConsumerBootstrap,
         reportDirect: @escaping @Sendable (DirectHostState) -> Void,
         reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void,
-        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws -> GatewaySettingsTransportHost {
+        reportForwarding: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws -> TransportHost {
         var controlActivity: (any OwnedReleaseActivity)?
         do {
-            let configuration = bootstrap.host, services = configuration.runtime.services
-            let publication = TransportSettingsPublication(scope: scope, bootstrap: bootstrap)
-            let owner = try GatewaySettingsConsumerOwner(role: .transport, macID: services.macID, accountID: services.accountID,
-                operations: .init(verifyScope: scope.validate, readFence: {
-                    guard let fence = try publication.fence() else { throw GatewayPreparationError.incomplete }; return fence
-                }, loadSelected: publication.selected,
-                makeRuntime: { try GatewaySettingsTransportRuntime(selection: $0, permit: $1, report: reportForwarding) },
-                verifyAccepted: publication.verifyAccepted, makeInitialRuntime: { try publication.initial($0, report: reportForwarding) }))
-            let access = try GatewaySettingsConsumerAccess(owner: owner, services: services, verifyCurrent: scope.validate)
-            let listener = try GatewaySettingsConsumerXPCListener(consumerCode: configuration.consumerCode, setupCode: configuration.setupCode,
-                release: release, access: access, acquireActivity: scope.acquireActivity)
-            let recovery = try GatewaySettingsConsumerXPCListener.recovery(services: services,
-                codePolicy: configuration.codePolicy, release: release, access: access, acquireActivity: scope.acquireActivity)
+            let listener = try GatewaySettingsConsumerXPCListener.transportHost(host: bootstrap.host, release: release,
+                verifyCurrent: scope.validate)
             let activity = try scope.acquireActivity(); controlActivity = activity
-            let control = try GatewaySettingsConsumerHost(owner: owner, listener: listener, activity: activity, recoveryListener: recovery)
+            let transport = bootstrap.base.transport
+            let control = try TransportHostControl(listener: listener, activity: activity, makeForwarder: {
+                try .native(transport: transport, intervalMilliseconds: TransportPushRelayRuntime.idlePollMilliseconds,
+                    verifyCurrent: scope.validate, report: reportForwarding)
+            })
             let connector = try RelayConnectorRuntime.native(scope: scope, bootstrap: bootstrap, release: release)
             let host = try TransportSettingsConsumerHost(control: control, lifetime: scope, connector: connector, makeForeground: {
                 try TransportSettingsForegroundRuntime(bootstrap: bootstrap, verifyCurrent: scope.validate,

@@ -6,7 +6,6 @@ protocol OwnedTransportSettingsControl: Sendable {
     func poll() async throws
     func close() async throws
 }
-extension GatewaySettingsConsumerHost: OwnedTransportSettingsControl {}
 
 /// Closing prevents later connector startup. The host also joins any outstanding poll before releasing activity.
 protocol OwnedTransportRelayConnector: Sendable {
@@ -21,7 +20,7 @@ protocol OwnedTransportSettingsForeground: AnyObject, Sendable {
     func closeAndWait() async throws
 }
 
-/// Keeps direct service polling independent from the optional wake handshake and its settings controls.
+/// Keeps direct service polling independent from the control listener and the push relay forwarder.
 actor TransportSettingsConsumerHost {
     private final class Completion: Sendable { let done = Mutex(false) }
     private let control: any OwnedTransportSettingsControl

@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 
 /// Owns only push relay forwarding. Direct approval, pairing and relay services have separate owners.
-actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
+actor TransportPushRelayRuntime {
     private final class State: Sendable {
         struct Value {
             var retired = false
@@ -63,35 +63,21 @@ actor GatewaySettingsTransportRuntime: OwnedGatewaySettingsConsumerRuntime {
     private var started = false
     private var settled = false
 
-    init(selection: GatewaySettingsConsumerSelection, permit: GatewaySettingsConsumerPermit,
-         initialRetryMilliseconds: UInt64 = 1000, maximumRetryMilliseconds: UInt64 = 30000,
-         report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
-        guard selection.binding.role == .transport else { throw GatewayPreparationError.changedScope }
-        let role = try GatewayRuntimeExtension.decode(selection.configuration)
-        try selection.commit.validate(role)
-        guard role.target == .transport, let wake = role.wake else { throw GatewayPreparationError.changedScope }
-        try self.init(wake: wake, initialRetryMilliseconds: initialRetryMilliseconds,
-            maximumRetryMilliseconds: maximumRetryMilliseconds, verifyCurrent: {
-                try permit.requireValid(binding: selection.binding, fence: selection.fence,
-                    configuration: selection.configuration, commit: selection.commit)
-            }, report: report)
-    }
-    init(initial: TransportSettingsInitialPublication, verifyCurrent: @escaping @Sendable () throws -> Void,
-         initialRetryMilliseconds: UInt64 = 1000, maximumRetryMilliseconds: UInt64 = 30000,
-         report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
-        guard initial.configuration.target == .transport, let wake = initial.configuration.wake else { throw GatewayPreparationError.changedScope }
-        try self.init(wake: wake, initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
-            verifyCurrent: verifyCurrent, report: report)
-    }
-    private init(wake: TransportWakeStartupConfiguration, initialRetryMilliseconds: UInt64, maximumRetryMilliseconds: UInt64,
-                 verifyCurrent: @escaping @Sendable () throws -> Void,
-                 report: @escaping @Sendable (PushRelayForwardingStatus) -> Void) throws {
-        try self.init(intervalMilliseconds: wake.pollMilliseconds, initialRetryMilliseconds: initialRetryMilliseconds,
-            maximumRetryMilliseconds: maximumRetryMilliseconds, verifyCurrent: verifyCurrent, makeAttempt: { verify in
-                try wake.transport.requireNativeProcess()
-                try verify()
-                return try .native(transport: wake.transport, intervalMilliseconds: wake.pollMilliseconds)
-            }, report: report)
+    /// How long the forwarder waits between Root work fetches while Root has nothing to send. While Root has work it
+    /// fetches again after 50 ms. The value is fixed on purpose. Before the gateway was removed, it came from the gateway's
+    /// Transport wake configuration, and every setup wrote 1000 ms there. Transport's own configuration has no poll field,
+    /// and Transport cannot read Root's configuration, so adding one would need a new Transport configuration format
+    /// for a value that no install changes.
+    static let idlePollMilliseconds: UInt64 = 1000
+    /// Opens a fresh Root connection with Transport's own identity for each attempt.
+    static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64 = idlePollMilliseconds,
+                       verifyCurrent: @escaping @Sendable () throws -> Void,
+                       report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> TransportPushRelayRuntime {
+        try .init(intervalMilliseconds: intervalMilliseconds, verifyCurrent: verifyCurrent, makeAttempt: { verify in
+            try transport.requireNativeProcess()
+            try verify()
+            return try .native(transport: transport, intervalMilliseconds: intervalMilliseconds)
+        }, report: report)
     }
     /// Owned attempts exercise lifetime races. This constructor does not perform native admission.
     init(intervalMilliseconds: UInt64 = 1000, initialRetryMilliseconds: UInt64 = 1000,

@@ -44,7 +44,8 @@ struct InstalledAccountJobManifest: Sendable {
             role == .notificationGateway ? (settingsConsumerHostEnabled
                 ? paths.serviceDirectory + "/" + GatewaySettingsConsumerHostConfiguration.gatewayFileName : paths.gatewayConfiguration) : paths.transportConfiguration
         arguments = [executablePath, role == .authority ? "--command-configuration" :
-            settingsConsumerHostEnabled ? "--settings-host" : role == .notificationGateway ? "--configuration" : "--pairing-configuration", configurationPath]
+            role == .notificationGateway ? (settingsConsumerHostEnabled ? "--settings-host" : "--configuration") :
+            settingsConsumerHostEnabled ? "--host" : "--pairing-configuration", configurationPath]
         machServices = role == .authority ? Set([paths.authorityService, paths.commandService, paths.presenceService]
             + (gatewaySettingsControlEnabled ? [paths.gatewaySettingsControlService] : [])
             + (installedReadinessEnabled ? [try MachineUpdateAuthorityReadinessDeclaration.serviceName(accountID: accountID)] : [])

@@ -130,7 +130,7 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         let decoded = try RuntimeActivationPlan.decode(bytes), hosts = try XCTUnwrap(decoded.consumerHosts)
         XCTAssertEqual(try decoded.encoded, bytes); XCTAssertEqual(decoded.transport.settingsHost, hosts.transport)
         XCTAssertEqual(decoded.gatewaySettingsHost, hosts.gateway); XCTAssertTrue(decoded.host.gatewaySettingsControlEnabled)
-        XCTAssertEqual(decoded.transportJob.arguments[1], "--settings-host")
+        XCTAssertEqual(decoded.transportJob.arguments[1], "--host")
         let gateway = try hosts.job(.gateway); XCTAssertEqual(gateway.arguments[1], "--settings-host")
         XCTAssertEqual(gateway.configurationPath, try hosts.gateway.gatewayConfigurationPath)
         XCTAssertEqual(decoded.transportJob.configurationPath, try RuntimePreparationPaths(accountID: p.accountID).transportConfiguration)

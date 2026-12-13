@@ -16,7 +16,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
 
     func testUnboundTransportOpensOrdinaryWithoutLookingUpAuthority() async throws {
         let fixture = try RetainedSetupConsumerHostArchiveTests.Fixture()
-        let opened = try await GatewaySettingsTransportHost.routeStartup(host: fixture.f.host(.transport),
+        let opened = try await TransportHost.routeStartup(host: fixture.f.host(.transport),
             requireCurrent: { XCTFail("Unexpected retained verification") },
             read: { _, _, _ in XCTFail("Unexpected Authority lookup"); return (0, nil) },
             ordinary: { true }, health: { _ in XCTFail("Unexpected health owner"); return false })
@@ -24,7 +24,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
     }
 
     func testRegisteredRetainedTransportOpensOnlyOrdinary() async throws {
-        let opened = try await GatewaySettingsTransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
+        let opened = try await TransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
             read: { scope, challenge, _ in
                 try RetainedSetupTransportStartupProjection.ordinary.reply(scope: scope, challenge: challenge)
             }, ordinary: { true }, health: { _ in XCTFail("Unexpected health owner"); return false })
@@ -33,7 +33,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
 
     func testUnregisteredRetainedTransportOpensOnlyHealthWithTheSelectedPin() async throws {
         let selected = try digests()
-        let opened = try await GatewaySettingsTransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
+        let opened = try await TransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
             read: { scope, challenge, _ in
                 try RetainedSetupTransportStartupProjection.activationHealth(selected).reply(scope: scope, challenge: challenge)
             },
@@ -48,7 +48,7 @@ final class RetainedSetupInstalledStartupTests: XCTestCase {
 
     func testFailedRetainedLookupConstructsNeitherOwner() async throws {
         do {
-            _ = try await GatewaySettingsTransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
+            _ = try await TransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
                 read: { _, _, _ in (0, nil) },
                 ordinary: { XCTFail("Unexpected ordinary owner") }, health: { _ in XCTFail("Unexpected health owner") })
             XCTFail("Expected the invalid reply to retire startup")

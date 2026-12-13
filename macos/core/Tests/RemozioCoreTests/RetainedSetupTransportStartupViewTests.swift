@@ -67,7 +67,7 @@ final class RetainedSetupTransportStartupViewTests: XCTestCase {
 
     func testPendingPromotionWaitsAndRetiresWithoutConstructingAnOwner() async throws {
         var waits = 0
-        let opened: Bool? = try await GatewaySettingsTransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
+        let opened: Bool? = try await TransportHost.routeStartup(host: retainedHost(), requireCurrent: {},
             read: { scope, challenge, _ in try Projection.promotionPending.reply(scope: scope, challenge: challenge) },
             promotionPending: { waits += 1 },
             ordinary: { XCTFail("Pending promotion opened ordinary service"); return false },

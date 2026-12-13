@@ -90,6 +90,6 @@ final class TransportSettingsNativeHostTests: XCTestCase, @unchecked Sendable {
         let f = try TransportConsumerMetadataFixture(), files = try ServiceReleaseActivityFixture()
         let path = files.root.appendingPathComponent("transport-host.cbor"), bytes = f.bootstrap.base.canonicalBytes
         try bytes.write(to: path); try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path.path)
-        XCTAssertThrowsError(try GatewaySettingsTransportHost.open(path: path.path)); XCTAssertEqual(try Data(contentsOf: path), bytes)
+        XCTAssertThrowsError(try TransportHost.open(path: path.path)); XCTAssertEqual(try Data(contentsOf: path), bytes)
     }
 }

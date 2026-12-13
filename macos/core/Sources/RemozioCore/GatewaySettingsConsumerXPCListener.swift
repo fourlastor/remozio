@@ -19,6 +19,21 @@ private struct NativeGatewaySettingsConsumerEndpointBuilder: GatewaySettingsCons
     }
 }
 
+/// Builds Transport endpoints that answer only hello, for the setup controller running as root.
+struct TransportHostHelloEndpointBuilder: GatewaySettingsConsumerEndpointBuilding {
+    let setupCode: AuthorityCodeEntry
+    let binding: GatewaySettingsConsumerBinding
+    let requireNativeProcess: @Sendable () throws -> Void
+    let verifyCurrent: @Sendable () throws -> Void
+    func make(connection: NSXPCConnection, budget: AuthorityXPCWorkBudget,
+              onHandshake: @escaping @Sendable () -> Void,
+              onClose: @escaping @Sendable () -> Void) throws -> GatewaySettingsConsumerXPCEndpoint {
+        try .init(helloConnection: connection, setupCode: setupCode, binding: binding,
+            requireNativeProcess: requireNativeProcess, verifyCurrent: verifyCurrent, budget: budget,
+            onHandshake: onHandshake, onClose: onClose)
+    }
+}
+
 private final class NativeGatewaySettingsConsumerConnection: OwnedAuthorityConnection, @unchecked Sendable {
     let connection: NSXPCConnection
     let endpoint: GatewaySettingsConsumerXPCEndpoint
@@ -45,22 +60,49 @@ final class GatewaySettingsConsumerXPCListener: NSObject, NSXPCListenerDelegate,
     convenience init(consumerCode: AuthorityCodeEntry, setupCode: AuthorityCodeEntry,
                      release: SignedReleaseEvidence, access: GatewaySettingsConsumerAccess,
                      acquireActivity: @escaping @Sendable () throws -> any OwnedReleaseActivity) throws {
-        try access.requireNativeProcess()
-        try GatewaySettingsConsumerReleaseValidation.validate(release, role: access.binding.role, consumer: consumerCode, setup: setupCode)
+        try self.init(binding: access.binding, serviceUID: access.serviceUID, requireNativeProcess: access.requireNativeProcess,
+            verifyCurrent: access.verifyCurrent, consumerCode: consumerCode, setupCode: setupCode, release: release,
+            builder: NativeGatewaySettingsConsumerEndpointBuilder(setupCode: setupCode, access: access, acquireActivity: acquireActivity))
+    }
+
+    /// Transport's listener only answers setup's readiness hello. It admits the same setup peer and checks the same release and code.
+    static func transportHost(host: GatewaySettingsConsumerHostConfiguration, release: SignedReleaseEvidence,
+                              verifyCurrent: @escaping @Sendable () throws -> Void) throws -> GatewaySettingsConsumerXPCListener {
+        let services = host.runtime.services
+        guard host.role == .transport, let claim = services.claims.first(where: { $0.role == .transport }) else {
+            throw GatewayPreparationError.changedScope
+        }
+        let binding = try GatewaySettingsConsumerBinding(role: .transport, macID: services.macID, accountID: services.accountID)
+        let serviceUID = claim.number, ownerUID = services.ownerUID, setupCode = host.setupCode
+        let requireNativeProcess: @Sendable () throws -> Void = {
+            try DedicatedServiceAccount.requireCurrent(serviceUID: serviceUID, ownerUID: ownerUID)
+        }
+        return try .init(binding: binding, serviceUID: serviceUID, requireNativeProcess: requireNativeProcess,
+            verifyCurrent: verifyCurrent, consumerCode: host.consumerCode, setupCode: setupCode, release: release,
+            builder: TransportHostHelloEndpointBuilder(setupCode: setupCode, binding: binding,
+                requireNativeProcess: requireNativeProcess, verifyCurrent: verifyCurrent))
+    }
+
+    private convenience init(binding: GatewaySettingsConsumerBinding, serviceUID: UInt32,
+                             requireNativeProcess: @escaping @Sendable () throws -> Void,
+                             verifyCurrent: @escaping @Sendable () throws -> Void,
+                             consumerCode: AuthorityCodeEntry, setupCode: AuthorityCodeEntry, release: SignedReleaseEvidence,
+                             builder: any GatewaySettingsConsumerEndpointBuilding) throws {
+        try requireNativeProcess()
+        try GatewaySettingsConsumerReleaseValidation.validate(release, role: binding.role, consumer: consumerCode, setup: setupCode)
         let localPolicy = try XPCPeerPolicy(teamID: consumerCode.teamID, componentIdentifier: consumerCode.identifier,
-            approvedCodeDirectoryHashes: [consumerCode.codeDirectoryHash], expectedUserID: access.serviceUID)
+            approvedCodeDirectoryHashes: [consumerCode.codeDirectoryHash], expectedUserID: serviceUID)
         let setupPolicy = try XPCPeerPolicy(teamID: setupCode.teamID, componentIdentifier: setupCode.identifier,
             approvedCodeDirectoryHashes: [setupCode.codeDirectoryHash], expectedUserID: 0)
         let verify: @Sendable () throws -> Void = {
-            try access.requireNativeProcess()
+            try requireNativeProcess()
             try DynamicCodeValidation.validateSelf(requirement: localPolicy.requirement)
-            try access.verifyCurrent()
+            try verifyCurrent()
         }
         try verify()
-        let listener = NSXPCListener(machServiceName: try access.binding.role.serviceName(accountID: access.binding.accountID))
+        let listener = NSXPCListener(machServiceName: try binding.role.serviceName(accountID: binding.accountID))
         setupPolicy.configure(listener)
-        try self.init(listener: listener, builder: NativeGatewaySettingsConsumerEndpointBuilder(
-            setupCode: setupCode, access: access, acquireActivity: acquireActivity), verifyCurrent: verify)
+        try self.init(listener: listener, builder: builder, verifyCurrent: verify)
     }
 
     // Anonymous listeners and owned builders test lifecycle behavior without granting native peer admission.

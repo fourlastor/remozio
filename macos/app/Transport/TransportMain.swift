@@ -5,14 +5,14 @@ import RemozioCore
 @main
 struct TransportMain {
     static func main() async {
-        guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--settings-host"].contains(CommandLine.arguments[1]) else {
-            fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --settings-host PATH", code: EX_USAGE)
+        guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--host"].contains(CommandLine.arguments[1]) else {
+            fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --host PATH", code: EX_USAGE)
         }
         let termination: DaemonTermination
         do { termination = try DaemonTermination() }
         catch { fail("Transport could not install its termination handler.", code: EX_OSERR) }
-        if CommandLine.arguments[1] == "--settings-host" {
-            await settingsHost(path: CommandLine.arguments[2], termination: termination); return
+        if CommandLine.arguments[1] == "--host" {
+            await host(path: CommandLine.arguments[2], termination: termination); return
         }
         let configuration: ApprovalTransportConfiguration
         let relayPort: UInt16?
@@ -44,16 +44,16 @@ struct TransportMain {
         }
     }
 
-    private enum SettingsHostFailure: Error { case configuration }
+    private enum HostFailure: Error { case configuration }
 
-    private static func settingsHost(path: String, termination: DaemonTermination) async {
+    private static func host(path: String, termination: DaemonTermination) async {
         do {
             try await termination.run {
-                let selected: GatewaySettingsTransportHost?
+                let selected: TransportHost?
                 do {
                     selected = try await .openForStartup(path: path, reportDirect: report, reportRelay: reportRelay, reportForwarding: reportForwarding)
                 } catch is CancellationError { throw CancellationError() }
-                catch { throw SettingsHostFailure.configuration }
+                catch { throw HostFailure.configuration }
                 guard let host = selected else { return }
                 do {
                     try await host.start()
@@ -68,10 +68,10 @@ struct TransportMain {
                 }
                 try await host.close()
             }
-        } catch is CancellationError {} catch SettingsHostFailure.configuration {
-            fail("Transport control requires protected configuration, the dedicated account and the signed release.", code: EX_CONFIG)
+        } catch is CancellationError {} catch HostFailure.configuration {
+            fail("Transport requires protected configuration, the dedicated account and the signed release.", code: EX_CONFIG)
         } catch {
-            fail("Transport control is unavailable. Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL)
+            fail("Transport is unavailable. Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL)
         }
         exit(EX_OK)
     }
