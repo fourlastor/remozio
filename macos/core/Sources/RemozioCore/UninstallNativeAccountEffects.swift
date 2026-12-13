@@ -5,34 +5,34 @@ struct UninstallNativeAccountEffects {
     let plan: UninstallRemovalPlan
     let verify: () throws -> Void
 
-    func inspect(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallRemovalExecution.TargetState {
+    func inspect(_ effect: UninstallRemovalPlan.Effect, resuming: Bool = false) throws -> UninstallRemovalExecution.TargetState {
         try verify()
         switch effect {
         case .verifyServiceProcesses:
             try requireDedicatedProcessesAbsent()
             return .absent
         case .deleteUser(let account):
-            return try inspectAccount(account, kind: .user)
+            return try record(account, kind: .user, resuming: resuming).inspect()
         case .deleteGroup(let account):
-            return try inspectAccount(account, kind: .group)
+            return try record(account, kind: .group, resuming: resuming).inspect()
         default:
             throw UninstallDrainError.invalidRecord
         }
     }
 
-    func perform(_ effect: UninstallRemovalPlan.Effect) throws {
+    func perform(_ effect: UninstallRemovalPlan.Effect, resuming: Bool) throws {
         switch effect {
         case .deleteUser(let account):
-            try removeAccount(account, kind: .user)
+            try removeAccount(account, kind: .user, resuming: resuming)
         case .deleteGroup(let account):
-            try removeAccount(account, kind: .group)
+            try removeAccount(account, kind: .group, resuming: resuming)
         default:
             throw UninstallDrainError.invalidRecord
         }
     }
 
-    private func openAccount(_ account: UninstallPreview.DedicatedAccount) throws
-        -> (NativeServiceAccountDirectory, ServiceAccountClaim) {
+    private func record(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind, resuming: Bool) throws
+        -> UninstallServiceAccountRecord {
         try verify()
         guard plan.preview.dedicatedAccounts.contains(account),
               let owner = plan.preview.accounts.first(where: { $0.accountID == account.accountID }),
@@ -42,27 +42,17 @@ struct UninstallNativeAccountEffects {
         let claim = try ServiceAccountClaim(accountID: account.accountID, role: role, number: account.number,
             userID: account.userID, groupID: account.groupID)
         guard claim.name == account.name else { throw UninstallDrainError.invalidRecord }
-        return (try .init(accountID: account.accountID, ownerUID: owner.ownerUID), claim)
+        let directory = try NativeServiceAccountDirectory(accountID: account.accountID, ownerUID: owner.ownerUID)
+        return directory.uninstallRecord(claim, kind: kind,
+            wasPresent: kind == .user ? account.userPresent : account.groupPresent, resuming: resuming)
     }
 
-    private func inspectAccount(_ account: UninstallPreview.DedicatedAccount,
-                                kind: ServiceDirectoryKind) throws -> UninstallRemovalExecution.TargetState {
-        let (directory, claim) = try openAccount(account)
-        return try directory.removalState(claim, kind: kind, wasPresent: wasPresent(account, kind: kind))
-    }
-
-    private func removeAccount(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind) throws {
-        let (directory, claim) = try openAccount(account)
-        try directory.removeForUninstall(claim, kind: kind, wasPresent: wasPresent(account, kind: kind),
-            verifyForDeletion: {
-                try verify()
-                try requireDedicatedProcessesAbsent()
-                try UninstallRemovalPermission.requireFullDiskAccess()
-            })
-    }
-
-    private func wasPresent(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind) -> Bool {
-        kind == .user ? account.userPresent : account.groupPresent
+    private func removeAccount(_ account: UninstallPreview.DedicatedAccount, kind: ServiceDirectoryKind, resuming: Bool) throws {
+        try record(account, kind: kind, resuming: resuming).remove {
+            try verify()
+            try requireDedicatedProcessesAbsent()
+            try UninstallRemovalPermission.requireFullDiskAccess()
+        }
     }
 
     private func requireDedicatedProcessesAbsent() throws {

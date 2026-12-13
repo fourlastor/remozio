@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OpenDirectory
 import XCTest
 @testable import RemozioCore
 
@@ -55,6 +56,37 @@ final class ServiceAccountDirectoryTests: XCTestCase {
         }
         XCTAssertEqual(try ServiceDirectoryRecord.decode(numbers: ["1"], ids: [id], names: ["valid"]).description, "ServiceDirectoryRecord(redacted)")
     }
+
+    func testMissingAuthenticationAuthorityIsAcceptedOnlyOnRemovalResume() throws {
+        let missing = NSError(domain: kODErrorDomainFramework as String,
+            code: Int(kODErrorRecordAttributeNotFound.rawValue))
+        let absentReads: [() throws -> [Any]] = [{ throw missing }, { [] }]
+        for read in absentReads {
+            XCTAssertNoThrow(try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: true, read: read))
+            XCTAssertThrowsError(try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: false, read: read)) {
+                XCTAssertEqual($0 as? ServiceAccountProvisioningError, .conflictingRecord)
+            }
+        }
+    }
+
+    func testRemovalStillRejectsActiveMalformedOrUnreadableAuthenticationAuthority() throws {
+        let invalid: [[Any]] = [[";ShadowHash;"], [";DisabledUser;", ";ShadowHash;"], [""], [Data([1])]]
+        for resuming in [false, true] {
+            XCTAssertNoThrow(try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: resuming) { [";DisabledUser;"] })
+            for value in invalid {
+                XCTAssertThrowsError(try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: resuming) { value }) {
+                    XCTAssertEqual($0 as? ServiceAccountProvisioningError, .conflictingRecord)
+                }
+            }
+            for error in [NSError(domain: NSCocoaErrorDomain, code: Int(kODErrorRecordAttributeNotFound.rawValue)),
+                          NSError(domain: kODErrorDomainFramework as String, code: Int(kODErrorRecordPermissionError.rawValue))] {
+                XCTAssertThrowsError(try NativeServiceAccountDirectory.validateAuthenticationAuthority(resumingRemoval: resuming) { throw error }) {
+                    XCTAssertEqual($0 as? ServiceAccountProvisioningError, .unavailable)
+                }
+            }
+        }
+    }
+
     func testNativeReadOnlyIndexesAgreeForTheCurrentCallerAndPrimaryGroup() throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary account metadata") }
         let reader = try ServiceAccountDirectoryReader()
