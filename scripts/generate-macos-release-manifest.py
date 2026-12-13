@@ -74,7 +74,7 @@ def declarations(role):
     if role == 1:
         values.append({0: 'setup.portable', 1: [1, 2, 3, 4], 2: [], 3: {}})
     if role == 8:
-        values.append({0: 'setup.registered-uninstall-drain', 1: [1, 3], 2: [3], 3: {}})
+        values.append({0: 'setup.registered-uninstall-drain', 1: [4], 2: [4], 3: {}})
         for name, versions in [('setup.portable', [1, 2, 3, 4]), ('setup.shared-import-journal', [2]),
                                ('setup.shared-import-relay-plan', [1]), ('setup.shared-import-relay-provisioning', [1]),
                                ('setup.shared-import-access-application', [1]), ('setup.shared-import-dns', [1])]:

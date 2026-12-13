@@ -38,6 +38,10 @@ final class SignedReleaseInspectionTests: XCTestCase {
             XCTAssertEqual(setup.relativePath, AdministrativeSetupConfiguration.executablePath)
             XCTAssertEqual(setup.codeDirectoryHash, evidence.codeDirectoryHashes[.setupController])
             XCTAssertEqual(setup.formats.first { $0.name == "setup.service-config" }?.readers, [1])
+            let uninstall = try XCTUnwrap(setup.formats.first { $0.name == UninstallDrainRecord.formatName })
+            XCTAssertEqual(uninstall.readers, [UninstallDrainRecord.persistentVersion])
+            XCTAssertEqual(uninstall.writers, [UninstallDrainRecord.persistentVersion])
+            XCTAssertTrue(uninstall.migrations.isEmpty)
             let activationFormats = [SetupRetainedActivationContract.Progress.formatName,
                 SetupRetainedActivationContract.Request.formatName, SetupRetainedActivationContract.Result.formatName]
             for role: AuthorityCodeRole in [.app, .setupController] {

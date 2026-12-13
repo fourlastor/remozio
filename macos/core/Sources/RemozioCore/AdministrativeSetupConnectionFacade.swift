@@ -250,26 +250,17 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         routeUninstall(action, selectLane: selectLane, failure: SetupUninstallWire.failure, operation: operation, reply: reply)
     }
 
-    func uninstallOffer(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.makeOffer() }, selectLane: true, operation: .offer, reply: reply)
+    func uninstallBegin(_ authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        withUninstall({ try $0.begin(authorization: authorization) }, selectLane: false, operation: .begin, reply: reply)
     }
-    func uninstallBegin(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.begin(request, authorization: authorization) }, selectLane: false, reply: reply)
-    }
+
     func uninstallStatus(reply: @escaping @Sendable (Data) -> Void) {
         withUninstall({ try $0.status() }, selectLane: true, operation: .status, reply: reply)
     }
-    func uninstallRemovalScope(reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.removalScope() }, selectLane: false, reply: reply)
-    }
-    func uninstallCancel(_ authorization: Data?, reply: @escaping @Sendable (Data) -> Void) {
-        withUninstall({ try $0.cancel(authorization: authorization) }, selectLane: false, reply: reply)
-    }
 
-    func uninstallPrepareFinalizer(_ previewDigest: Data, authorization: Data,
-                                   reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
+    func uninstallAdvance(reply: @escaping @Sendable (Data, FileHandle?) -> Void) {
         routeUninstall({ lane -> (Data, UninstallFinalizerHandoff.Armed?) in
-            let armed = try lane.prepareFinalizer(previewDigest, authorization: authorization)
+            let armed = try lane.advance()
             let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .response)
             do {
                 let bytes = try SetupUninstallWire.finalizerProgress(armed.map { .ready($0.attempt) } ?? .pending)

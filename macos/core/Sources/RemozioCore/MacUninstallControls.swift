@@ -4,33 +4,21 @@ import Observation
 
 @MainActor @Observable
 public final class MacUninstallControls {
-    public struct Selection: Equatable, Sendable {
-        fileprivate let offer: SetupUninstallWire.Offer
-        fileprivate let expiresAt: ContinuousClock.Instant
-        public var preview: MacUninstallPreview { offer.preview }
+    public enum RemovalResult: Equatable, Sendable {
+        case completed(fullDiskAccessReset: Bool)
+        case unconfirmed
     }
-
-    public struct RemovalSelection: Equatable, Sendable {
-        fileprivate let scope: SetupUninstallWire.RemovalScope
-        public var preview: MacUninstallPreview { scope.preview }
-    }
-
-    public enum RemovalResult: Equatable, Sendable { case completed, unconfirmed }
 
     public private(set) var status: UninstallDrainStatus?
-    public private(set) var selection: Selection?
     public private(set) var failure: SetupUninstallReplyError?
     public private(set) var busy = false
     public private(set) var removing = false
-    public private(set) var removalSelection: RemovalSelection?
     public private(set) var removalResult: RemovalResult?
     @ObservationIgnored private var current: MacSetupRecoveryChannel?
-    private var ownsDrain = false
     @ObservationIgnored private var closed = false
     @ObservationIgnored private let openChannel: @MainActor () async throws -> MacSetupRecoveryChannel
     @ObservationIgnored private let makeAuthorization: @MainActor () throws -> SetupOperatorAuthorization
-    @ObservationIgnored private let finishRemoval: @MainActor (UUID, FileHandle) async throws -> Void
-    @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
+    @ObservationIgnored private let finishRemoval: @MainActor (UUID, FileHandle) async throws -> Bool
 
     public convenience init() {
         self.init(openChannel: { try await MacAccountSetupConnection.openRecoveryClient(lane: .uninstall) },
@@ -39,184 +27,117 @@ public final class MacUninstallControls {
 
     init(openChannel: @escaping @MainActor () async throws -> MacSetupRecoveryChannel,
          makeAuthorization: @escaping @MainActor () throws -> SetupOperatorAuthorization,
-         finishRemoval: @escaping @MainActor (UUID, FileHandle) async throws -> Void = { _, _ in
+         finishRemoval: @escaping @MainActor (UUID, FileHandle) async throws -> Bool = { _, _ in
              throw AdministrativeSetupChannelError.invalidMessage
-         }, now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }) {
+         }) {
         self.openChannel = openChannel
         self.makeAuthorization = makeAuthorization
         self.finishRemoval = finishRemoval
-        self.now = now
     }
 
-    public var canCancel: Bool {
-        !removing && (status == .admissionClosed || status == .activityQuiesced || status == .cancelOnly)
+    public var canStart: Bool {
+        !busy && !closed && failure == nil && (status == .inactive || status == .activityTimedOut)
     }
-
-    public var cancellationNeedsAuthorization: Bool { canCancel && (!ownsDrain || status == .cancelOnly) }
 
     public func refresh() async {
-        guard !busy, !closed else { return }
+        guard !busy, !closed, removalResult == nil else { return }
         busy = true
-        defer { busy = false }
         failure = nil
-        selection = nil
-        removalSelection = nil
-        let diagnostic = SetupUninstallDiagnostics(.status, stage: .client)
-        do {
-            try await readCurrentStatus()
-        } catch {
-            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
-            await disconnect()
-            status = nil
-            failure = Self.problem(error)
-        }
-    }
-
-    public func readPreview() async {
-        guard !busy, !closed, status == .inactive else { return }
-        busy = true
         defer { busy = false }
-        failure = nil
-        selection = nil
-        let diagnostic = SetupUninstallDiagnostics(.offer, stage: .client)
         do {
-            let offer = try await connection().uninstallOffer()
-            guard !closed else { return }
-            // Setup created the offer before replying, so it expires no later than this time.
-            selection = Selection(offer: offer, expiresAt: now() + SetupUninstallWire.offerLifetime)
-        } catch {
-            diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
-            await reconcile(error)
-        }
-    }
-
-    public func begin(_ confirmed: Selection) async {
-        guard !busy, !closed, status == .inactive, confirmed == selection, let current else { return }
-        busy = true
-        defer { busy = false }
-        selection = nil
-        failure = nil
-        guard now() < confirmed.expiresAt else {
-            await reconcile(SetupUninstallReplyError.offerExpired)
-            return
-        }
-        let grant: SetupOperatorAuthorization
-        do {
-            grant = try makeAuthorization()
-        } catch {
-            failure = Self.problem(error)
-            return
-        }
-        defer { grant.close() }
-        do {
-            try await grant.prepare()
-            try Task.checkCancellation()
-        } catch {
-            failure = Self.problem(error)
-            return
-        }
-        guard !closed else { return }
-        guard now() < confirmed.expiresAt else {
-            await reconcile(SetupUninstallReplyError.offerExpired)
-            return
-        }
-        do {
-            status = try await current.uninstallBegin(confirmed.offer.request, readAuthorization: grant.readForm)
-            ownsDrain = status == .admissionClosed || status == .activityQuiesced
-        } catch {
-            await reconcile(error)
-        }
-    }
-
-    public func cancel() async {
-        guard !busy, !closed, canCancel, let current else { return }
-        busy = true
-        defer { busy = false }
-        failure = nil
-        do {
-            if cancellationNeedsAuthorization {
-                let grant = try makeAuthorization()
-                defer { grant.close() }
-                try await grant.prepare()
-                try Task.checkCancellation()
-                guard !closed else { return }
-                status = try await current.uninstallCancel(readAuthorization: grant.readForm)
+            let channel = try await connection()
+            let observation = try await channel.uninstallStatus()
+            status = observation
+            if observation == .admissionClosed || observation == .activityQuiesced || observation == .removalCommitted {
+                try await finishOperation(on: channel)
             } else {
-                status = try await current.uninstallCancel(readAuthorization: nil)
+                await disconnect()
             }
-            if status == .inactive { ownsDrain = false; removalSelection = nil }
-        } catch {
-            await reconcile(error)
-        }
+        } catch { await report(error) }
     }
 
-    public func remove(_ confirmed: RemovalSelection) async {
-        guard !busy, !closed, removalSelection == confirmed, let current,
-              status == .activityQuiesced || status == .removalCommitted else { return }
+    public func uninstall() async {
+        guard canStart else { return }
         busy = true
-        removing = true
         failure = nil
         removalResult = nil
-        defer {
-            busy = false
-            removing = false
-            if closed { close() }
-        }
-        let grant: SetupOperatorAuthorization
+        defer { busy = false }
         do {
-            grant = try makeAuthorization()
-        } catch {
-            failure = Self.problem(error)
-            return
+            // Recheck the authenticated service before showing an authorization prompt.
+            let preflight = try await connection()
+            try await requireStartable(on: preflight)
+            await disconnect()
+            let channel = try await begin()
+            try await finishOperation(on: channel)
+        } catch { await report(error) }
+    }
+
+    private func requireStartable(on channel: MacSetupRecoveryChannel) async throws {
+        let observation = try await channel.uninstallStatus()
+        status = observation
+        guard observation == .inactive || observation == .activityTimedOut else {
+            throw SetupUninstallReplyError.alreadyStarted
         }
+    }
+
+    private func begin() async throws -> MacSetupRecoveryChannel {
+        try Task.checkCancellation()
+        guard !closed else { throw AdministrativeSetupChannelError.closed }
+        let grant = try makeAuthorization()
         defer { grant.close() }
-        do {
-            try await grant.prepare()
-            try Task.checkCancellation()
-        } catch {
-            failure = Self.problem(error)
-            return
-        }
-        guard !closed else { return }
-        removalSelection = nil
+        try await grant.prepare()
+        // The authorization prompt can stay open longer than the Setup connection's idle lifetime.
+        let channel = try await connection()
+        try await requireStartable(on: channel)
+        status = try await channel.uninstallBegin(readAuthorization: grant.readForm)
+        return channel
+    }
+
+    private func finishOperation(on channel: MacSetupRecoveryChannel) async throws {
+        removing = true
+        defer { removing = false; if closed { close() } }
         let deadline = ContinuousClock.now + .seconds(600)
-        do {
-            for _ in 0..<UninstallRemovalPlan.maximumEffects {
-                guard ContinuousClock.now < deadline else { throw AdministrativeSetupChannelError.timedOut }
-                if let finalizer = try await current.uninstallPrepareFinalizer(previewDigest: confirmed.scope.previewDigest,
-                    readAuthorization: grant.readForm) {
+        var remainingSteps = UninstallRemovalPlan.maximumEffects
+        while ContinuousClock.now < deadline, remainingSteps > 0 {
+            try Task.checkCancellation()
+            let observed = try await channel.uninstallStatus()
+            status = observed
+            switch observed {
+            case .admissionClosed, .retry:
+                try await Task.sleep(for: .seconds(1))
+            case .activityQuiesced, .removalCommitted:
+                remainingSteps -= 1
+                if let finalizer = try await channel.uninstallAdvance() {
                     status = .removalCommitted
                     defer { try? finalizer.endpoint.close() }
-                    let diagnostic = SetupUninstallDiagnostics(.prepareFinalizer, stage: .clientHandoff)
                     do {
-                        try await finishRemoval(finalizer.attempt, finalizer.endpoint)
-                        diagnostic.finishedStage()
-                        removalResult = .completed
-                    } catch {
-                        diagnostic.failed(error, reply: error as? SetupUninstallReplyError)
-                        removalResult = .unconfirmed
-                    }
+                        let reset = try await finishRemoval(finalizer.attempt, finalizer.endpoint)
+                        removalResult = .completed(fullDiskAccessReset: reset)
+                    } catch { removalResult = .unconfirmed }
                     await disconnect()
                     return
                 }
-                status = .removalCommitted
+            case .activityTimedOut:
+                throw SetupUninstallReplyError.activityTimedOut
+            case .inactive, .cancelOnly, .recoveryRequired:
+                throw SetupUninstallReplyError.uninstallRecoveryRequired
             }
-            throw AdministrativeSetupChannelError.timedOut
-        } catch {
-            await reconcile(error)
-            if status == nil || status == .recoveryRequired { removalResult = .unconfirmed }
         }
+        throw AdministrativeSetupChannelError.timedOut
     }
 
     public func close() {
         closed = true
-        selection = nil
-        removalSelection = nil
-        // The confirmation owns the live handoff even if its sheet disappears.
         guard !removing else { return }
         let previous = current
         current = nil
         Task { await previous?.close() }
+    }
+
+    public func reportCompletionAfterDismissal(_ report: (Bool) -> Void) {
+        guard closed, case let .completed(fullDiskAccessReset)? = removalResult else { return }
+        removalResult = nil
+        report(fullDiskAccessReset)
     }
 
     private func connection() async throws -> MacSetupRecoveryChannel {
@@ -234,53 +155,15 @@ public final class MacUninstallControls {
     private func disconnect() async {
         let previous = current
         current = nil
-        ownsDrain = false
         await previous?.close()
     }
 
-    private func reconcile(_ error: any Error) async {
+    private func report(_ error: any Error) async {
         failure = Self.problem(error)
-        status = nil
-        removalSelection = nil
         await disconnect()
-        guard !closed, !Task.isCancelled else { return }
-        do {
-            // A lost Begin reply can still leave a durable drain. Check on a fresh lane without repeating Begin.
-            try await readCurrentStatus()
-        } catch {
-            await disconnect()
-        }
     }
 
-    private func readCurrentStatus() async throws {
-        let reusedConnection = current != nil
-        var channel = try await connection()
-        let observation: UninstallDrainStatus
-        do {
-            observation = try await channel.uninstallStatus()
-        } catch AdministrativeSetupChannelError.closed where reusedConnection {
-            // A cached lane can close between two reads. Retry only the status read.
-            await disconnect()
-            channel = try await connection()
-            observation = try await channel.uninstallStatus()
-        }
-        var scope: SetupUninstallWire.RemovalScope?
-        if observation == .activityQuiesced || observation == .removalCommitted {
-            do {
-                scope = try await channel.uninstallRemovalScope()
-            } catch {
-                failure = Self.problem(error)
-                await disconnect()
-            }
-        }
-        guard !closed else { return }
-        removalSelection = scope.map(RemovalSelection.init)
-        removalResult = nil
-        if observation == .inactive { ownsDrain = false }
-        status = observation
-    }
-
-    private static func finishNativeRemoval(_ attempt: UUID, _ endpoint: FileHandle) async throws {
+    private static func finishNativeRemoval(_ attempt: UUID, _ endpoint: FileHandle) async throws -> Bool {
         let fd = fcntl(endpoint.fileDescriptor, F_DUPFD_CLOEXEC, 32)
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         let channel = try UninstallFinalizerChannel(taking: fd)
@@ -290,7 +173,7 @@ public final class MacUninstallControls {
             verifyInstalledApp: MacAccountSetupConnection.requireInstalledUninstallDriver)
         try UninstallFinalizerServiceManagement.unregisterSetup(deadline: deadline,
             verifyInstalledApp: MacAccountSetupConnection.requireInstalledUninstallDriver)
-        try await channel.waitForCompletion(attempt: attempt, until: deadline)
+        return try await channel.waitForCompletion(attempt: attempt, until: deadline)
     }
 
     private static func problem(_ error: any Error) -> SetupUninstallReplyError {

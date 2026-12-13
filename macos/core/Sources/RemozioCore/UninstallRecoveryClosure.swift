@@ -29,10 +29,12 @@ struct UninstallRecoveryClosure: Codable, Equatable {
 
     func finish(outer: ProtectedSetupDirectory, records: UninstallRecoveryJournal,
                  verify: () throws -> Void) throws {
+        let recordDirectory = UninstallPackageRecovery.recordDirectory
         guard UninstallRecoveryJournal.Record.isInstallationName(receipt.installation),
               receipt.installation == LowercaseHexadecimal.encode(scope.installation),
               authority.planDigest == receipt.planDigest, scope.planDigest == receipt.planDigest,
               scope.attempt == receipt.attempt,
+              records.directory.path == outer.path + "/" + recordDirectory,
               Set(entries.map(\.name)).count == entries.count else { throw UninstallDrainError.invalidRecord }
         let receiptRecord = UninstallRecoveryJournal.Record.receipt(receipt.installation)
         func verifyClosure() throws {
@@ -67,11 +69,26 @@ struct UninstallRecoveryClosure: Codable, Equatable {
             }
         }
         try requireReceipt()
-        try records.directory.withPrivateDirectory { fd in
+        let emptyDirectory = try records.directory.withPrivateDirectory { fd -> UninstallRecoveryFiles.Object? in
             guard let marker = try UninstallRecoveryFiles.named(fd, UninstallRecoveryJournal.Record.closing.name) else {
                 throw JournalLeaseError.identityChanged
             }
             try UninstallRecoveryFiles.remove(fd, UninstallRecoveryJournal.Record.closing.name, expected: marker, verify: verifyClosure)
+            // Until the closing marker is gone, recovery needs the receipt to prove custody was already removed.
+            guard let proof = try UninstallRecoveryFiles.named(fd, receiptRecord.name) else {
+                throw JournalLeaseError.identityChanged
+            }
+            try UninstallRecoveryFiles.remove(fd, receiptRecord.name, expected: proof) {
+                try verify()
+                try requireReceipt()
+            }
+            guard try UninstallFinalizerJobAbsence.readDirectory(fd).isEmpty else { return nil }
+            return try UninstallRecoveryFiles.held(fd)
+        }
+        if let emptyDirectory {
+            try outer.withSharedDirectory { fd in
+                try UninstallRecoveryFiles.remove(fd, recordDirectory, expected: emptyDirectory, verify: verify)
+            }
         }
     }
 

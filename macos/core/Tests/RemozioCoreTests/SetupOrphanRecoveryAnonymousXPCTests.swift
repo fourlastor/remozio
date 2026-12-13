@@ -217,9 +217,7 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
         XCTAssertEqual(Self.selectors(SetupRunAdmissionXPCProtocol.self), admission)
         let execution = admission.union(["setupRunResultWithReply:"])
         XCTAssertEqual(Self.selectors(SetupRunExecutionXPCProtocol.self), execution)
-        let uninstall: Set<String> = ["uninstallOfferWithReply:", "uninstallBegin:authorization:reply:",
-            "uninstallStatusWithReply:", "uninstallRemovalScopeWithReply:", "uninstallCancel:reply:",
-            "uninstallPrepareFinalizer:authorization:reply:"]
+        let uninstall: Set<String> = ["uninstallBegin:reply:", "uninstallStatusWithReply:", "uninstallAdvanceWithReply:"]
         XCTAssertEqual(Self.selectors(SetupUninstallXPCProtocol.self), uninstall)
         XCTAssertEqual(Self.selectors(AdministrativeSetupServiceXPCProtocol.self),
             expectedMain.union(recovery).union(activation).union(execution).union(uninstall))

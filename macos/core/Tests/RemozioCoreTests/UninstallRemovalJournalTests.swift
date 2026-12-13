@@ -181,13 +181,13 @@ final class UninstallRemovalJournalTests: XCTestCase {
                 if removalStarted { throw Fault.interrupted }
                 return oldPlan.preview
             })
-        let offer = try host.offerOwned(observe: { peer })
-        let session = try host.beginOwned(offer.request, offer: offer) {}
+
+        let session = try host.beginOwned(observe: { peer }) {}
         defer { session.close() }
-        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }) { XCTFail("Authorized before quiescence") })
+        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer }))
         XCTAssertEqual(try session.poll(), .activityQuiesced)
         XCTAssertEqual(try host.statusOwned(), .activityQuiesced)
-        let plan = try session.commitRemovalOwned(observe: { peer }) {}
+        let plan = try session.commitRemovalOwned(observe: { peer })
         removalStarted = true
         session.close()
         XCTAssertEqual(try host.statusOwned(), .removalCommitted)
@@ -195,7 +195,7 @@ final class UninstallRemovalJournalTests: XCTestCase {
         let recovered = try XCTUnwrap(host.resume())
         defer { recovered.close() }
         XCTAssertEqual(try recovered.poll(), .activityQuiesced)
-        XCTAssertEqual(try recovered.commitRemovalOwned(observe: { peer }) {}, plan)
+        XCTAssertEqual(try recovered.commitRemovalOwned(observe: { peer }), plan)
         XCTAssertThrowsError(try recovered.cancelOwned(observe: { peer }, authorizeRecovery: {}))
         XCTAssertThrowsError(try f.open().acquireAdmission())
     }
@@ -600,7 +600,14 @@ final class UninstallRemovalJournalTests: XCTestCase {
             }
             try requireByte(1)
             XCTAssertEqual(try retirement.inspect(), .exact)
-            try retirement.retire(verifying: {})
+            var beforeMoveCount = 0
+            try retirement.retire(beforeMove: {
+                beforeMoveCount += 1
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            }, verifying: {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+            })
+            XCTAssertEqual(beforeMoveCount, 1)
             XCTAssertEqual(try retirement.inspect(), .retired)
             XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
             let moved = URL(fileURLWithPath: destination.path).appendingPathComponent("Remozio.retired/observer")

@@ -776,6 +776,16 @@ public final class ApprovalRequestCoordinator {
         return notifications
     }
 
+    func retirePendingForUninstall(now: AuthorityMoment, receiptTimeMs: UInt64?) throws {
+        guard try releaseActivity?.isUninstalling(macID: mac) == true else { return }
+        let pending = entries.keys.filter { id in
+            entries[id]?.retained.map { $0.phase == .queued || $0.phase == .presented } == true
+        }.sorted { $0.lexicographicallyPrecedes($1) }
+        for id in pending {
+            _ = try retirePending(requestID: id, reason: .cancelled, now: now, receiptTimeMs: receiptTimeMs)
+        }
+    }
+
     /// A Mac-observed pending lifecycle change. A phone decline must use its signed decision instead.
     public func retirePending(requestID: Data, reason: PendingRequestRetirement, now: AuthorityMoment,
                               receiptTimeMs: UInt64?) throws -> ApprovalRequestState {
@@ -803,6 +813,7 @@ public final class ApprovalRequestCoordinator {
     /// The authenticated channel supplies phone and epoch. Incoming decision bytes never supply trusted enrollment or retained state.
     public func consume(canonicalDecision: Data, signature: Data, authenticatedPhoneID: Data, authenticatedEnrollmentEpoch: Data,
                         now: AuthorityMoment, receiptTimeMs: UInt64?) throws -> ConsumptionReceipt {
+        guard try releaseActivity?.isUninstalling(macID: mac) != true else { throw ApprovalCoordinatorError.notPending }
         try checkClock(now)
         let decision = try DecisionPayload.decode(canonicalDecision, limits: decisionLimits)
         guard decision.phoneID == authenticatedPhoneID else { throw ApprovalCoordinatorError.wrongPhone }

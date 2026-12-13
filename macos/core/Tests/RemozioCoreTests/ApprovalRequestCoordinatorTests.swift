@@ -135,6 +135,31 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         }
     }
 
+    func testAuthorizedUninstallCancelsPendingRequestsButKeepsOtherActivity() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), gate = try UpdateAdmissionTestFixture()
+        let requests = try owner(db, writer)
+        try requests.attachReleaseActivityBarrier(gate.activity.open())
+        let pending = try requests.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let otherWork = try gate.activity.open().acquireShared()
+        defer { otherWork.close() }
+        let preview = UninstallPreview(macID: id(1), installationID: id(2), inventoryRevision: id(3),
+            releaseDigest: id(4, 32), bundlePath: "/synthetic/Remozio.app",
+            bundleIdentity: .init(.init(device: 1, inode: 20)), protectedRootPath: "/synthetic",
+            applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
+        let host = try UninstallDrainCoordinator.openOwned(anchor: gate.activity.root.path, relativeDirectory: "Machine",
+            expected: gate.identity, capture: { preview })
+        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
+            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
+        let uninstall = try host.beginOwned(observe: { peer }) {}
+        defer { uninstall.close() }
+        try requests.retirePendingForUninstall(now: now(120), receiptTimeMs: nil)
+        XCTAssertEqual(try requests.state(requestID: pending.requestID).phase, .cancelled)
+        XCTAssertEqual(try uninstall.poll(), .waitingForActivity)
+        try otherWork.validate()
+        otherWork.close()
+        XCTAssertEqual(try uninstall.poll(), .activityQuiesced)
+    }
+
     func testUpdateDrainBlocksPublicAdapterCreationButPreservesNormalPendingExpiry() throws {
         for (kind, choice) in [(RequestKind.onePasswordAccess, ActionChoice.approveAccess),
                                (.onePasswordUnlock, .unlockVault), (.littleSnitch, .allowOnce)] {

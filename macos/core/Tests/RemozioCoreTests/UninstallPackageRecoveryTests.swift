@@ -179,32 +179,49 @@ final class UninstallPackageRecoveryTests: XCTestCase {
             committedFloor: authority.floor, installedGeneration: authority.floor), 7)
     }
 
-    func testClosureKeepsTheSiblingAndRecoversAfterRemovingRetainedMetadata() throws {
-        try withParent { path, outer in
-            let root = try ProtectedSetupDirectory(anchor: path.path, relativePath: UninstallFinalizerCustody.retainedName, owner: getuid())
-            let id = String(repeating: "1", count: 32), sibling = String(repeating: "2", count: 32)
-            let removed = try ProtectedSetupDirectory(anchor: root.path, relativePath: id, owner: getuid())
-            let other = try ProtectedSetupDirectory(anchor: root.path, relativePath: sibling, owner: getuid())
-            let closeRecords = try ProtectedSetupDirectory(anchor: path.path, relativePath: "RemozioRecoveryReceipts", owner: getuid())
-            let records = UninstallRecoveryJournal(directory: closeRecords, owner: getuid())
-            let leaf = URL(fileURLWithPath: removed.path).appendingPathComponent("known")
-            try Data("journal".utf8).write(to: leaf)
-            let object = try removed.withPrivateDirectory { try XCTUnwrap(UninstallRecoveryFiles.named($0, "known")) }
-            let scope = makeScope(root: object.identity, shortcut: nil)
-            let closure = try UninstallRecoveryClosure(receipt: .init(installation: id,
-                    planDigest: scope.planDigest, attempt: scope.attempt),
-                authority: .init(planDigest: scope.planDigest, teamID: "ABCDEFGHIJ", identifier: "setup", floor: 1),
-                scope: scope, parent: root.withPrivateDirectory(UninstallRecoveryFiles.held),
-                installation: removed.withPrivateDirectory(UninstallRecoveryFiles.held),
-                entries: [.init(name: "known", object: object, children: [])])
-            try records.publish(closure, as: .closing, verify: {})
-            XCTAssertThrowsError(try UninstallPackageRecovery.requireInstallAdmission(parent: outer, owner: getuid()))
-            try FileManager.default.removeItem(at: leaf)
-            try closure.finish(outer: outer, records: records, verify: {})
-            XCTAssertNil(try records.read(.closing, as: UninstallRecoveryClosure.self))
-            XCTAssertEqual(try records.read(.receipt(id), as: UninstallRecoveryClosure.Receipt.self), closure.receipt)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path))
-            try other.validate()
+    func testVerifiedClosureRemovesItsReceiptAndKeepsUnrelatedCustody() throws {
+        for custodyAlreadyRemoved in [false, true] {
+            try withParent { path, outer in
+                let root = try ProtectedSetupDirectory(anchor: path.path, relativePath: UninstallFinalizerCustody.retainedName, owner: getuid())
+                let id = String(repeating: "1", count: 32), sibling = String(repeating: "2", count: 32)
+                let removed = try ProtectedSetupDirectory(anchor: root.path, relativePath: id, owner: getuid())
+                let other = try ProtectedSetupDirectory(anchor: root.path, relativePath: sibling, owner: getuid())
+                let closeRecords = try ProtectedSetupDirectory(anchor: path.path,
+                    relativePath: UninstallPackageRecovery.recordDirectory, owner: getuid())
+                let records = UninstallRecoveryJournal(directory: closeRecords, owner: getuid())
+                let leaf = URL(fileURLWithPath: removed.path).appendingPathComponent("known")
+                try Data("journal".utf8).write(to: leaf)
+                let object = try removed.withPrivateDirectory { try XCTUnwrap(UninstallRecoveryFiles.named($0, "known")) }
+                let scope = makeScope(root: object.identity, shortcut: nil)
+                let closure = try UninstallRecoveryClosure(receipt: .init(installation: id,
+                        planDigest: scope.planDigest, attempt: scope.attempt),
+                    authority: .init(planDigest: scope.planDigest, teamID: "ABCDEFGHIJ", identifier: "setup", floor: 1),
+                    scope: scope, parent: root.withPrivateDirectory(UninstallRecoveryFiles.held),
+                    installation: removed.withPrivateDirectory(UninstallRecoveryFiles.held),
+                    entries: [.init(name: "known", object: object, children: [])])
+                try records.publish(closure, as: .closing, verify: {})
+                XCTAssertThrowsError(try UninstallPackageRecovery.requireInstallAdmission(parent: outer, owner: getuid()))
+                let otherReceipt = UninstallRecoveryClosure.Receipt(installation: sibling,
+                    planDigest: Data(repeating: 3, count: 32), attempt: UUID())
+                if custodyAlreadyRemoved {
+                    try records.publish(otherReceipt, as: .receipt(sibling), verify: {})
+                    try records.publish(closure.receipt, as: .receipt(id), verify: {})
+                    try FileManager.default.removeItem(atPath: removed.path)
+                } else {
+                    try FileManager.default.removeItem(at: leaf)
+                }
+
+                try closure.finish(outer: outer, records: records, verify: {})
+                try UninstallPackageRecovery.requireNoClosing(parent: outer, owner: getuid())
+                if custodyAlreadyRemoved {
+                    XCTAssertNil(try records.read(.receipt(id), as: UninstallRecoveryClosure.Receipt.self))
+                    XCTAssertEqual(try records.read(.receipt(sibling), as: UninstallRecoveryClosure.Receipt.self), otherReceipt)
+                } else {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: closeRecords.path))
+                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path))
+                try other.validate()
+            }
         }
     }
 

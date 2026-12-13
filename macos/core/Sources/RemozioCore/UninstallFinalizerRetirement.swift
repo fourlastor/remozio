@@ -14,10 +14,11 @@ struct UninstallFinalizerRetirement {
         try withDirectories { original, retained in try inspect(original: original, retained: retained) }
     }
 
-    func retire(verifying verify: () throws -> Void) throws {
+    func retire(beforeMove: () -> Void, verifying verify: () throws -> Void) throws {
         try withDirectories { original, retained in
             try verify()
             guard try inspect(original: original, retained: retained) == .exact else { throw UninstallDrainError.invalidRecord }
+            beforeMove()
             try verify()
             try source.validate(); try quarantine.validate()
             guard try inspect(original: original, retained: retained) == .exact else { throw UninstallDrainError.invalidRecord }

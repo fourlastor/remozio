@@ -4,7 +4,7 @@ import Foundation
 /// Package recovery can purge only quarantine produced by a completed, authorized retirement.
 enum UninstallPackageRecovery {
     private static let support = "/Library/Application Support"
-    private static let recordDirectory = "RemozioRecoveryReceipts"
+    static let recordDirectory = "RemozioRecoveryReceipts"
 
     static func withOuterFence<T>(_ use: (ProtectedSetupDirectory) throws -> T) throws -> T {
         let parent = try ProtectedSetupDirectory(anchor: "/", relativePath: String(support.dropFirst()),
@@ -168,9 +168,6 @@ enum UninstallPackageRecovery {
             try closure.finish(outer: parent, records: records, verify: verifyClosure)
         }
         try verifyClosure()
-        guard try records.read(.receipt(installation), as: UninstallRecoveryClosure.Receipt.self) == closure.receipt else {
-            throw UninstallDrainError.invalidRecord
-        }
         try requireNoClosing(parent: parent, owner: 0)
         if let remaining = try openOptional(parent: parent, name: UninstallFinalizerCustody.retainedName, owner: 0) {
             guard try remaining.withPrivateDirectory({ try UninstallRecoveryFiles.named($0, installation) }) == nil else {

@@ -76,6 +76,24 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
+    /// Reads the current uninstall decision under the same fence as Setup publication.
+    func isUninstalling(macID: Data) throws -> Bool {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            try validateLocked()
+            return try directory.withDirectory { parent in
+                try UninstallDrainJournal.withFence(parent: parent, owner: owner, mode: LOCK_SH, allowAbsent: true) {
+                    guard let record = try UninstallDrainJournal.read(anchor: directory.path, owner: owner) else {
+                        try UninstallDrainJournal.requireAbsent(parent: parent)
+                        return false
+                    }
+                    guard record.macID == macID else { throw UninstallDrainError.wrongInstallation }
+                    return true
+                }
+            }
+        }
+    }
+
     private func acquire(_ requested: Mode, uninstall: Bool = false, firstUpdateAdmission: Bool = false) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {

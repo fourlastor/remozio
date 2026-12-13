@@ -162,7 +162,7 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
             expected: f.identity, capture: { preview })
         let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
             incarnation: UUID(), consoleUID: 501, directoryID: UUID())
-        let offer = try drain.offerOwned(observe: { peer })
+
         var session: UninstallDrainCoordinator.Session?
         defer { session?.close() }
         let op = try h.operation(owner)
@@ -176,7 +176,7 @@ final class RuntimeAuditUpgradeOperationTests: XCTestCase {
                     checks += 1
                     // The third validation runs after the row write and before SQLite commits.
                     guard checks == 3 else { return }
-                    let started = try drain.beginOwned(offer.request, offer: offer) {}
+                    let started = try drain.beginOwned(observe: { peer }) {}
                     session = started
                     XCTAssertEqual(try started.poll(), .waitingForActivity)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: f.activity.directory

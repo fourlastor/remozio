@@ -8,7 +8,7 @@ final class UninstallFinalizerChannel: Sendable {
         case prepare(installation: Data, binding: UninstallFinalizerBinding)
         case ready(attempt: UUID, pid: pid_t)
         case serviceManagementCleared(attempt: UUID)
-        case completed(attempt: UUID)
+        case completed(attempt: UUID, fullDiskAccessReset: Bool)
 
         private static let limits = try! CBORLimits(maxBytes: 256, maxDepth: 1, maxItems: 9)
 
@@ -23,8 +23,8 @@ final class UninstallFinalizerChannel: Sendable {
                 fields = [0: .unsigned(2), 1: .bytes(ServiceAccountPlan.bytes(attempt)), 2: .unsigned(UInt64(pid))]
             case .serviceManagementCleared(let attempt):
                 fields = [0: .unsigned(3), 1: .bytes(ServiceAccountPlan.bytes(attempt))]
-            case .completed(let attempt):
-                fields = [0: .unsigned(4), 1: .bytes(ServiceAccountPlan.bytes(attempt))]
+            case let .completed(attempt, fullDiskAccessReset):
+                fields = [0: .unsigned(4), 1: .bytes(ServiceAccountPlan.bytes(attempt)), 2: .boolean(fullDiskAccessReset)]
             }
             return try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
         }
@@ -44,8 +44,10 @@ final class UninstallFinalizerChannel: Sendable {
                 guard fields.count == 2 else { throw UninstallDrainError.invalidRecord }
                 result = .serviceManagementCleared(attempt: uuid(id))
             case .unsigned(4):
-                guard fields.count == 2 else { throw UninstallDrainError.invalidRecord }
-                result = .completed(attempt: uuid(id))
+                guard fields.count == 3, case .boolean(let fullDiskAccessReset) = fields[2] else {
+                    throw UninstallDrainError.invalidRecord
+                }
+                result = .completed(attempt: uuid(id), fullDiskAccessReset: fullDiskAccessReset)
             default:
                 throw UninstallDrainError.invalidRecord
             }
@@ -104,15 +106,16 @@ final class UninstallFinalizerChannel: Sendable {
         return try Message.decode(payload)
     }
 
-    func waitForCompletion(attempt: UUID, until deadline: ContinuousClock.Instant) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+    func waitForCompletion(attempt: UUID, until deadline: ContinuousClock.Instant) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async { [self] in
                 do {
                     try send(.serviceManagementCleared(attempt: attempt), until: deadline)
-                    guard try receive(until: deadline) == .completed(attempt: attempt) else {
+                    guard case let .completed(completedAttempt, reset) = try receive(until: deadline),
+                          completedAttempt == attempt else {
                         throw UninstallFinalizerExecution.Failure.wrongAttempt
                     }
-                    continuation.resume()
+                    continuation.resume(returning: reset)
                 } catch {
                     continuation.resume(throwing: error)
                 }

@@ -276,6 +276,15 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, by_name)
 
+    def test_registered_uninstall_drain_is_declared_only_by_setup(self):
+        name = 'setup.registered-uninstall-drain'
+        for role, *_ in MANIFEST.COMPONENTS:
+            formats = {value[0]: value for value in MANIFEST.declarations(role)}
+            if role == 8:
+                self.assertEqual(formats[name], {0: name, 1: [4], 2: [4], 3: {}})
+            else:
+                self.assertNotIn(name, formats)
+
     def test_machine_update_activation_is_declared_only_by_the_authority_and_setup_controller(self):
         name = 'authority.machine-update-activation'
         for role, *_ in MANIFEST.COMPONENTS:

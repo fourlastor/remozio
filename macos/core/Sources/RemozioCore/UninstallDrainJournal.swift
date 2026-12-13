@@ -4,14 +4,15 @@ import Foundation
 import RemozioProtocol
 
 enum UninstallDrainError: Error, Equatable {
-    case invalidRecord, stalePreview, invalidOffer, offerExpired, wrongPeer, wrongInstallation, alreadyStarted
+    case invalidRecord, stalePreview, activityTimedOut, wrongPeer, wrongInstallation, alreadyStarted
     case authorizationRequired, removalCommitted
 }
 
 /// A protected commitment to the reviewed scope. This record never stores the caller's authorization.
 struct UninstallDrainRecord: Equatable, Sendable {
     static let formatName = "setup.registered-uninstall-drain"
-    static let persistentVersion: UInt64 = 3
+    static let persistentVersion: UInt64 = 4
+    private static let legacyActivityVersion: UInt64 = 5
 
     enum Phase: UInt64, Sendable {
         case admissionClosed = 0, activityQuiesced = 1
@@ -35,22 +36,22 @@ struct UninstallDrainRecord: Equatable, Sendable {
 
         fileprivate var formatVersion: UInt64 {
             switch self {
-            case .registered(let identity): identity.isHistorical ? 1 : UninstallDrainRecord.persistentVersion
-            case .legacyActivity: 2
+            case .registered: UninstallDrainRecord.persistentVersion
+            case .legacyActivity: UninstallDrainRecord.legacyActivityVersion
             }
         }
 
         fileprivate var canonicalIdentity: (volumeOrDevice: CBORValue, fileID: UInt64) {
             switch self {
             case .registered(let identity):
-                (identity.historicalDevice.map { .unsigned(UInt64($0)) } ?? .bytes(identity.volumeBytes), identity.fileID)
+                (.bytes(identity.volumeBytes), identity.fileID)
             case .legacyActivity(let identity): (.unsigned(UInt64(identity.device)), identity.inode)
             }
         }
 
         fileprivate var isValid: Bool {
             switch self {
-            case .registered(let identity): identity.isValid || identity.isHistorical
+            case .registered(let identity): identity.isValid
             case .legacyActivity(let identity): identity.inode > 0
             }
         }
@@ -114,7 +115,8 @@ struct UninstallDrainRecord: Equatable, Sendable {
 
     static func decode(_ bytes: Data) throws -> Self {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
-              Set(fields.keys) == Set(UInt64(0)...9), case .unsigned(let version) = fields[0], [1, 2, 3].contains(version),
+              Set(fields.keys) == Set(UInt64(0)...9), case .unsigned(let version) = fields[0],
+              version == persistentVersion || version == legacyActivityVersion,
               case .unsigned(let raw) = fields[1], let phase = Phase(rawValue: raw),
               case .bytes(let mac) = fields[2], case .bytes(let installation) = fields[3],
               case .bytes(let release) = fields[4], case .bytes(let preview) = fields[5],
@@ -127,9 +129,8 @@ struct UninstallDrainRecord: Equatable, Sendable {
         if version == persistentVersion, case .bytes(let volume) = fields[6],
            let identity = try? UpdateAdmissionLockIdentity(volumeBytes: volume, fileID: fileID) {
             boundary = .registered(identity)
-        } else if version != persistentVersion, case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice) {
-            boundary = version == 1 ? .registered(.init(historicalDevice: device, fileID: fileID)) :
-                .legacyActivity(.init(device: device, inode: fileID))
+        } else if version == legacyActivityVersion, case .unsigned(let rawDevice) = fields[6], let device = UInt32(exactly: rawDevice) {
+            boundary = .legacyActivity(.init(device: device, inode: fileID))
         } else { throw UninstallDrainError.invalidRecord }
         let record = Self(phase: phase, initiatingOwner: .init(uid: uid, directoryID: directoryID), macID: mac, installationID: installation, releaseDigest: release,
             previewDigest: preview, boundary: boundary)
@@ -167,17 +168,17 @@ struct UninstallDrainJournal {
         }
     }
 
-    private static func withFence(parent: Int32, owner: uid_t, mode: Int32, allowAbsent: Bool,
-                                  _ body: () throws -> Void) throws {
+    static func withFence<Value>(parent: Int32, owner: uid_t, mode: Int32, allowAbsent: Bool,
+                                 _ body: () throws -> Value) throws -> Value {
         let fd = openat(parent, fenceLockName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0, allowAbsent, errno == ENOENT {
-            try body()
+            let value = try body()
             var named = stat()
             guard fstatat(parent, fenceLockName, &named, AT_SYMLINK_NOFOLLOW) != 0 else {
                 throw UpdateAdmissionBarrierError.busy
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
-            return
+            return value
         }
         guard fd >= 0 else { throw JournalLeaseError.system(errno) }
         defer { _ = Darwin.close(fd) }
@@ -195,7 +196,10 @@ struct UninstallDrainJournal {
             if errno == EWOULDBLOCK { throw UpdateAdmissionBarrierError.busy }
             throw JournalLeaseError.system(errno)
         }
-        try verify(); try body(); try verify()
+        try verify()
+        let value = try body()
+        try verify()
+        return value
     }
 
     func withExclusiveFence(verifying verify: () throws -> Void, _ body: () throws -> Void) throws {
@@ -207,19 +211,21 @@ struct UninstallDrainJournal {
     }
 
     func read() throws -> UninstallDrainRecord? {
-        let initial = try read(.admissionClosed)
-        let finished = try read(.activityQuiesced)
+        try directory.withDirectory { _ in try Self.read(anchor: directory.path, owner: owner) }
+    }
+
+    static func read(anchor: String, owner: uid_t) throws -> UninstallDrainRecord? {
+        let initial = try read(.admissionClosed, anchor: anchor, owner: owner)
+        let finished = try read(.activityQuiesced, anchor: anchor, owner: owner)
         guard finished == nil || finished == initial?.recording(.activityQuiesced) else {
             throw UninstallDrainError.invalidRecord
         }
         return finished ?? initial
     }
 
-    private func read(_ phase: UninstallDrainRecord.Phase) throws -> UninstallDrainRecord? {
-        try directory.validate()
-        let bytes = try ProtectedServiceConfiguration.readOptionalPrivate(anchor: directory.path,
+    private static func read(_ phase: UninstallDrainRecord.Phase, anchor: String, owner: uid_t) throws -> UninstallDrainRecord? {
+        let bytes = try ProtectedServiceConfiguration.readOptionalPrivate(anchor: anchor,
             relativePath: phase.fileName, owner: owner)
-        try directory.validate()
         guard let bytes else { return nil }
         let record = try UninstallDrainRecord.decode(bytes)
         guard record.phase == phase else { throw UninstallDrainError.invalidRecord }
@@ -260,7 +266,10 @@ struct UninstallDrainJournal {
         case .admissionClosed:
             guard try read() == nil else { throw UninstallDrainError.alreadyStarted }
         case .activityQuiesced:
-            guard try read(.admissionClosed) == record.recording(.admissionClosed) else {
+            let initial = try directory.withDirectory { _ in
+                try Self.read(.admissionClosed, anchor: directory.path, owner: owner)
+            }
+            guard initial == record.recording(.admissionClosed) else {
                 throw UninstallDrainError.invalidRecord
             }
         }

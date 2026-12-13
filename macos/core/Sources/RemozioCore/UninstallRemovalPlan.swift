@@ -19,7 +19,8 @@ struct UninstallRemovalPlan: Equatable, Sendable {
     // Bump this when changing how a preview becomes the ordered removal effects.
     static let effectsVersion: UInt64 = 2
     static let maximumEffects = 2_048
-    static let maximumBytes = SetupUninstallWire.maximumPreviewBytes + 1_024
+    static let maximumPreviewBytes = 256 * 1024
+    static let maximumBytes = maximumPreviewBytes + 1_024
     private static let limits = try! CBORLimits(maxBytes: maximumBytes, maxDepth: 1, maxItems: 9)
 
     let drain: UninstallDrainRecord
@@ -67,7 +68,7 @@ struct UninstallRemovalPlan: Equatable, Sendable {
 
     var bytes: Data { get throws {
         let previewBytes = try UninstallDrainRecord.previewBytes(preview)
-        guard previewBytes.count <= SetupUninstallWire.maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
+        guard previewBytes.count <= Self.maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
         return try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(drain.bytes),
             2: .bytes(previewBytes), 3: .unsigned(Self.effectsVersion)]),
                                             limits: Self.limits)
@@ -79,7 +80,7 @@ struct UninstallRemovalPlan: Equatable, Sendable {
         guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits),
               Set(fields.keys) == [0, 1, 2, 3], fields[0] == .unsigned(1), fields[3] == .unsigned(effectsVersion),
               case .bytes(let record) = fields[1], case .bytes(let previewBytes) = fields[2],
-              previewBytes.count <= SetupUninstallWire.maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
+              previewBytes.count <= maximumPreviewBytes else { throw UninstallDrainError.invalidRecord }
         let preview = try JSONDecoder().decode(UninstallPreview.self, from: previewBytes)
         let result = try Self(drain: UninstallDrainRecord.decode(record), preview: preview)
         guard try result.bytes == bytes else { throw UninstallDrainError.invalidRecord }

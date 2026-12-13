@@ -8,7 +8,15 @@ struct RemozioApp: App {
     @State private var presence = PresenceControls()
     @State private var login = MacLoginItemControls()
     @State private var setup = MacSetupServiceControls()
-    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
+    @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
+
+    private var menuBarVisibility: Binding<Bool> {
+        Binding(get: { applicationDelegate.allowsPreferenceWrites && showMenuBarExtra }, set: { visible in
+            // SwiftUI can update the binding while removing the menu bar scene.
+            guard applicationDelegate.allowsPreferenceWrites else { return }
+            showMenuBarExtra = visible
+        })
+    }
 
     var body: some Scene {
         Window("Remozio", id: "main") {
@@ -18,7 +26,7 @@ struct RemozioApp: App {
         .defaultSize(width: 600, height: 440)
         .windowResizability(.contentMinSize)
 
-        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: $showMenuBarExtra) {
+        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: menuBarVisibility) {
             RemozioMenu(presence: presence)
                 .task { presence.start() }
         }
@@ -26,7 +34,7 @@ struct RemozioApp: App {
         Settings {
             Form {
                 Section {
-                    Toggle("Show Remozio in the menu bar", isOn: $showMenuBarExtra)
+                    Toggle("Show Remozio in the menu bar", isOn: menuBarVisibility)
                     Text("You can always open Remozio from the Dock or Applications.")
                         .foregroundStyle(.secondary)
                 }
@@ -35,7 +43,7 @@ struct RemozioApp: App {
                 CommandCallerSettingsForm()
                 AuditUpgradeSettingsSection()
                 PushRelaySettingsSection()
-                UninstallSettingsSection()
+                UninstallSettingsSection(applicationDelegate: applicationDelegate)
             }
             .formStyle(.grouped)
             .frame(minWidth: 440, idealWidth: 500, minHeight: 240)
@@ -44,26 +52,87 @@ struct RemozioApp: App {
 }
 
 private struct UninstallSettingsSection: View {
+    let applicationDelegate: RemozioApplicationDelegate
     @State private var showingUninstall = false
+    @State private var uninstallControls = MacUninstallControls()
+    @State private var settingsWindowNumber: Int?
+    @State private var completionMessage = String(localized: "Remozio was removed")
+    @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
+    @State private var preferencesDomain = Bundle.main.bundleIdentifier
+
+    private var removalCompleted: Bool {
+        if case .completed? = uninstallControls.removalResult { true } else { false }
+    }
 
     var body: some View {
         Section("Uninstall") {
-            Button("Uninstall Remozio…") { showingUninstall = true }
+            Button("Uninstall Remozio…") {
+                settingsWindowNumber = NSApp.keyWindow?.windowNumber
+                uninstallControls = MacUninstallControls()
+                showingUninstall = true
+            }
+            .disabled(removalCompleted)
         }
-        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
+        .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
+            UninstallSheet(controls: uninstallControls)
+        }
+        .onChange(of: removalCompleted) { _, completed in
+            guard completed else { return }
+            showingUninstall = false
+            presentUninstallCompletion()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
+            guard let window = event.object as? NSWindow, window.windowNumber == settingsWindowNumber else { return }
+            presentUninstallCompletion()
+        }
+    }
+
+    private func presentUninstallCompletion() {
+        Task { @MainActor in
+            let settingsWindow = settingsWindowNumber.flatMap { NSApp.window(withWindowNumber: $0) }
+            guard !showingUninstall, settingsWindow?.attachedSheet == nil else { return }
+            uninstallControls.close()
+            uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
+                let alert = NSAlert()
+                alert.messageText = completionMessage
+                if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
+                NSApp.activate()
+                alert.runModal()
+                applicationDelegate.terminateAfterUninstall(preferencesDomain: preferencesDomain)
+            }
+        }
     }
 }
 
 @MainActor
 final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
+    private enum Termination { case idle, closingRecovery, uninstallCompleted }
+
     let recovery = MacSetupRecoveryControls()
-    private var terminating = false
+    private var termination = Termination.idle
+
+    var allowsPreferenceWrites: Bool { termination != .uninstallCompleted }
+
+    func terminateAfterUninstall(preferencesDomain: String?) {
+        let replyPending = termination == .closingRecovery
+        termination = .uninstallCompleted
+        if let preferencesDomain {
+            UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
+        }
+        if replyPending {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !terminating else { return .terminateLater }
-        terminating = true
+        if termination == .uninstallCompleted { return .terminateNow }
+        guard termination == .idle else { return .terminateLater }
+        termination = .closingRecovery
         Task {
             await recovery.close()
+            guard termination == .closingRecovery else { return }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -195,7 +264,6 @@ private struct SetupOverview: View {
     let recovery: MacSetupRecoveryControls
     @State private var showingAuditUpgrade = false
     @State private var showingSetupRecovery = false
-    @State private var showingUninstall = false
     @State private var showingAccountSetup = {
         #if DEBUG
         CommandLine.arguments.contains("--preview-account-setup")
@@ -229,7 +297,6 @@ private struct SetupOverview: View {
                             Button("Set up command approvals…") { showingAccountSetup = true }
                             Button("Audit history setup…") { showingAuditUpgrade = true }
                             Button("Setup recovery…") { showingSetupRecovery = true }
-                            Button("Prepare to uninstall…") { showingUninstall = true }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,7 +345,6 @@ private struct SetupOverview: View {
         .sheet(isPresented: $showingAccountSetup) { OrdinarySetupSheet { AccountSetupSheet() } }
         .sheet(isPresented: $showingAuditUpgrade) { AuditUpgradeSheet() }
         .sheet(isPresented: $showingSetupRecovery) { SetupRecoverySheet(controls: recovery) }
-        .sheet(isPresented: $showingUninstall) { UninstallSheet() }
     }
 
     private var gatewayStatusBinding: AuthorityPresenceBinding? {
