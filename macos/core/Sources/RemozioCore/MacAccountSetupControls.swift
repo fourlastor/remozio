@@ -22,8 +22,10 @@ private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
             opened = channel
             diagnostic.begin(.handshake)
             try await channel.start()
+            diagnostic.succeededIfSlow()
             diagnostic.begin(.reply)
             let value = try await read(channel)
+            diagnostic.succeededIfSlow()
             await channel.close()
             return value
         } catch {

@@ -1,5 +1,9 @@
 import Foundation
 
+enum SetupConnectionTiming {
+    static let ordinaryTimeoutMilliseconds: UInt64 = 30_000
+}
+
 /// Setup listener connection accounting. Below a total of 3 it behaves exactly like the shared registry: every slot is
 /// normal and there is no status lane. From 3 up, one slot is the status lane and the rest are normal.
 /// A new connection holds a normal slot provisionally while undecided, so connections opened together are all accepted,

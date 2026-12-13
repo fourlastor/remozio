@@ -5,7 +5,7 @@ struct SetupProgressDiagnostics {
     enum Operation: String {
         case ordinaryRefresh = "ordinary_refresh"
         case accountRefresh = "account_refresh"
-        case enrollment, runtime, activation, listener
+        case enrollment, runtime, activation, status, listener
         case serviceAccounts = "service_accounts"
     }
 
@@ -43,6 +43,13 @@ struct SetupProgressDiagnostics {
         let elapsed = (now - phaseStarted.uptimeNanoseconds) / 1_000_000
         let total = (now - started.uptimeNanoseconds) / 1_000_000
         Self.logger.error("setup_progress_failed operation=\(operation.rawValue, privacy: .public) phase=\(phase.rawValue, privacy: .public) error_case=\(Self.errorCase(error), privacy: .public) cancelled=\(Task.isCancelled, privacy: .public) elapsed_ms=\(elapsed, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    func succeededIfSlow() {
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - phaseStarted.uptimeNanoseconds) / 1_000_000
+        // A successful reply above the former deadline provides evidence during a cold run.
+        guard elapsed >= 5_000 else { return }
+        Self.logger.notice("setup_progress_slow_reply operation=\(operation.rawValue, privacy: .public) phase=\(phase.rawValue, privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
     }
 
     static func slotExpired(_ mode: SetupConnectionSlots.Mode, timeoutMilliseconds: UInt64) {

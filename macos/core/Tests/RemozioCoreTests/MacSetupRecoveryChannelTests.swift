@@ -87,7 +87,7 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
         }
 
         func channel(_ lane: MacSetupRecoveryLane = .recovery, statusV3: Bool = false) -> MacSetupRecoveryChannel {
-            .init(lane: lane, driver: self, statusV3: statusV3, scheduleTimeout: { expire in
+            .init(lane: lane, driver: self, statusV3: statusV3, scheduleTimeout: { _, expire in
                 self.state.withLock { $0.expire = expire }
                 return nil
             })
@@ -114,12 +114,17 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
         await fails { _ = try await wrongLane.readSetupPhaseStatus() }
         XCTAssertTrue(driver.state.withLock { $0.calls }.isEmpty)
 
-        let status = MacSetupRecoveryChannel(lane: .status, driver: driver, supportsPhaseStatus: true)
+        let deadlines = Mutex<[Duration]>([])
+        let status = MacSetupRecoveryChannel(lane: .status, driver: driver, supportsPhaseStatus: true,
+            scheduleTimeout: { delay, _ in deadlines.withLock { $0.append(delay) }; return nil })
         let value = try await status.readSetupPhaseStatus()
         XCTAssertEqual(value, expected)
         await fails { _ = try await status.readSetupPhaseStatus() }
         XCTAssertEqual(driver.state.withLock { $0.calls }, ["status"])
         XCTAssertEqual(driver.state.withLock { $0.closeCount }, 1)
+        XCTAssertEqual(deadlines.withLock { $0 }, [.seconds(30)])
+        XCTAssertEqual(MacSetupRecoveryLane.recovery.replyTimeout, .seconds(5))
+        XCTAssertEqual(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(120))
     }
 
     func testStatusIsFirstCallOnSeparateConnection() async throws {

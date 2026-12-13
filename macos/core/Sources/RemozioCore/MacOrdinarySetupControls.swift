@@ -18,7 +18,7 @@ struct MacOrdinarySetupTransport: Sendable {
         let root = try XPCPeerPolicy(teamID: team, componentIdentifier: setup.identifier,
             approvedCodeDirectoryHashes: [hash], expectedUserID: 0)
         return try .init(serviceName: AdministrativeSetupConfiguration.serviceName, rootPolicy: root,
-            ownerUID: getuid(), setupRun: true)
+            ownerUID: getuid(), setupRun: true, timeoutMilliseconds: SetupConnectionTiming.ordinaryTimeoutMilliseconds)
     }
 
     func phase() async throws -> SetupPhaseStatus.Observation? {

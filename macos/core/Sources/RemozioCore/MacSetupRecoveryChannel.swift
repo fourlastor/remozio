@@ -5,7 +5,13 @@ import Security
 enum MacSetupRecoveryLane: Equatable, Sendable {
     case status, recovery, uninstall
 
-    var replyTimeout: Duration { self == .uninstall ? .seconds(120) : .seconds(5) }
+    var replyTimeout: Duration {
+        switch self {
+        case .status: .milliseconds(SetupConnectionTiming.ordinaryTimeoutMilliseconds)
+        case .recovery: .seconds(5)
+        case .uninstall: .seconds(120)
+        }
+    }
 }
 
 enum MacSetupUninstallCall: Sendable {
@@ -86,7 +92,7 @@ private final class NativeMacSetupRecoveryChannelDriver: MacSetupRecoveryChannel
 /// A checked Setup connection selects one lane for its lifetime.
 actor MacSetupRecoveryChannel {
     typealias Wire = SetupOrphanRecoveryWire
-    typealias ScheduleTimeout = @Sendable (@escaping @Sendable () async -> Void) -> Task<Void, Never>?
+    typealias ScheduleTimeout = @Sendable (Duration, @escaping @Sendable () async -> Void) -> Task<Void, Never>?
     private enum State { case new, opening, open, closed }
 
     private let lane: MacSetupRecoveryLane
@@ -118,13 +124,6 @@ actor MacSetupRecoveryChannel {
         self.init(lane: lane, driver: NativeMacSetupRecoveryChannelDriver(lane: lane, policy: policy),
             statusV3: SetupRetainedStatusV3Wire.supports(verifiedRelease),
             supportsPhaseStatus: SetupPhaseStatusWire.supports(verifiedRelease),
-            scheduleTimeout: { expire in
-                Task {
-                    do { try await Task.sleep(for: lane.replyTimeout) }
-                    catch { return }
-                    await expire()
-                }
-            },
             verifyAccount: {
                 guard getpid() == pid, getuid() == uid, geteuid() == uid else {
                     throw AdministrativeSetupChannelError.wrongAccount
@@ -138,9 +137,9 @@ actor MacSetupRecoveryChannel {
 
     init(lane: MacSetupRecoveryLane, driver: any MacSetupRecoveryChannelDriver, statusV3: Bool = false,
          supportsPhaseStatus: Bool = false,
-         scheduleTimeout: @escaping ScheduleTimeout = { expire in
+         scheduleTimeout: @escaping ScheduleTimeout = { delay, expire in
              Task {
-                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                 do { try await Task.sleep(for: delay) } catch { return }
                  await expire()
              }
          }, verifyAccount: @escaping @Sendable () throws -> Void = {}) {
@@ -161,11 +160,14 @@ actor MacSetupRecoveryChannel {
         let request = try SetupRetainedStatusWire.Request(requestID: AccountPreparationIntent.randomID())
         let versioned = SetupRetainedStatusV3Wire.Request(legacy: request)
         let bytes = try statusV3 ? versioned.bytes : request.bytes
+        let diagnostic = SetupProgressDiagnostics(.status, phase: .reply)
         guard case .progress(let data) = try await invoke(.status(bytes), opening: true), let data else {
             throw AdministrativeSetupChannelError.invalidMessage
         }
-        if statusV3 { return try SetupRetainedStatusV3Wire.decodeReply(data, matching: versioned) }
-        return try SetupRetainedStatusWire.decodeReply(data, matching: request)
+        let value = try statusV3 ? SetupRetainedStatusV3Wire.decodeReply(data, matching: versioned)
+            : SetupRetainedStatusWire.decodeReply(data, matching: request)
+        diagnostic.succeededIfSlow()
+        return value
     }
 
     func readSetupPhaseStatus() async throws -> SetupPhaseStatus.Observation? {
@@ -174,10 +176,13 @@ actor MacSetupRecoveryChannel {
         state = .opening
         defer { close() }
         let request = try SetupPhaseStatusWire.Request(requestID: AccountPreparationIntent.randomID())
+        let diagnostic = SetupProgressDiagnostics(.status, phase: .phaseStatus)
         guard case .progress(let data) = try await invoke(.status(request.bytes), opening: true), let data else {
             throw AdministrativeSetupChannelError.invalidMessage
         }
-        return try SetupPhaseStatusWire.decodeReply(data, matching: request)
+        let value = try SetupPhaseStatusWire.decodeReply(data, matching: request)
+        diagnostic.succeededIfSlow()
+        return value
     }
 
     func uninstallStatus() async throws -> UninstallDrainStatus {
@@ -324,7 +329,7 @@ actor MacSetupRecoveryChannel {
         let reply: SetupClientReply = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 pending = (id, continuation)
-                timer = scheduleTimeout { [weak self] in
+                timer = scheduleTimeout(lane.replyTimeout) { [weak self] in
                     await self?.expire(id, preserveConnection: submitting != nil)
                 }
                 guard lifetime.ifOpen({
