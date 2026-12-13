@@ -12,13 +12,31 @@ protocol MacAccountSetupDriver: Sendable {
     func prepareServiceAccounts(_ expected: SetupServiceAccountProgress) async throws -> SetupServiceAccountProgress
 }
 private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
-    func activationProgress() async throws -> SetupActivationProgress? {
-        let channel = try await MacAccountSetupConnection.open(activation: true)
+    private func readProgress<Value: Sendable>(_ operation: SetupProgressDiagnostics.Operation,
+        opening: () async throws -> AdministrativeSetupChannel,
+        read: (AdministrativeSetupChannel) async throws -> Value) async throws -> Value {
+        var diagnostic = SetupProgressDiagnostics(operation, phase: .open)
+        var opened: AdministrativeSetupChannel?
         do {
+            let channel = try await opening()
+            opened = channel
+            diagnostic.begin(.handshake)
             try await channel.start()
-            let value = try await channel.activationProgress()
-            await channel.close(); return value
-        } catch { await channel.close(); throw error }
+            diagnostic.begin(.reply)
+            let value = try await read(channel)
+            await channel.close()
+            return value
+        } catch {
+            diagnostic.failed(error)
+            await opened?.close()
+            throw error
+        }
+    }
+
+    func activationProgress() async throws -> SetupActivationProgress? {
+        try await readProgress(.activation, opening: { try await MacAccountSetupConnection.open(activation: true) }) {
+            try await $0.activationProgress()
+        }
     }
     func activateRuntime(_ expected: SetupActivationProgress) async throws -> SetupActivationProgress {
         let channel = try await MacAccountSetupConnection.open(activation: true)
@@ -34,12 +52,9 @@ private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
         } catch { await channel.close(); throw error }
     }
     func runtimeProgress() async throws -> SetupRuntimeProgress? {
-        let channel = try await MacAccountSetupConnection.open(runtime: true)
-        do {
-            try await channel.start()
-            let value = try await channel.runtimeProgress()
-            await channel.close(); return value
-        } catch { await channel.close(); throw error }
+        try await readProgress(.runtime, opening: { try await MacAccountSetupConnection.open(runtime: true) }) {
+            try await $0.runtimeProgress()
+        }
     }
     func prepareRuntime(_ expected: SetupRuntimeProgress, fileCustodyAccepted: Bool) async throws -> SetupRuntimeProgress {
         guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
@@ -56,13 +71,9 @@ private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
         } catch { await channel.close(); throw error }
     }
     func progress() async throws -> SetupAccountEnrollmentProgress? {
-        let channel = try await MacAccountSetupConnection.open(serviceAccounts: true)
-        do {
-            try await channel.start()
-            let result = try await channel.enrollmentProgress()
-            await channel.close()
-            return result
-        } catch { await channel.close(); throw error }
+        try await readProgress(.enrollment, opening: { try await MacAccountSetupConnection.open(serviceAccounts: true) }) {
+            try await $0.enrollmentProgress()
+        }
     }
     func prepare(_ request: AccountEnrollmentRequest) async throws -> SetupAccountEnrollmentProgress {
         let channel = try await MacAccountSetupConnection.open(serviceAccounts: true)
@@ -87,12 +98,9 @@ private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
         } catch { await channel.close(); throw error }
     }
     func serviceAccountsProgress() async throws -> SetupServiceAccountProgress? {
-        let channel = try await MacAccountSetupConnection.open(serviceAccounts: true)
-        do {
-            try await channel.start()
-            let value = try await channel.serviceAccountsProgress()
-            await channel.close(); return value
-        } catch { await channel.close(); throw error }
+        try await readProgress(.serviceAccounts, opening: { try await MacAccountSetupConnection.open(serviceAccounts: true) }) {
+            try await $0.serviceAccountsProgress()
+        }
     }
     func prepareServiceAccounts(_ expected: SetupServiceAccountProgress) async throws -> SetupServiceAccountProgress {
         let channel = try await MacAccountSetupConnection.open(serviceAccounts: true)
@@ -126,21 +134,31 @@ public final class MacAccountSetupControls {
         guard !working else { return }
         working = true; failed = false
         defer { working = false }
+        var diagnostic = SetupProgressDiagnostics(.accountRefresh, phase: .enrollment)
         do {
             let value = try await driver.progress()
             try Task.checkCancellation()
+            diagnostic.begin(.serviceAccounts)
             let serviceState = value?.storagePrepared == true ? try await driver.serviceAccountsProgress() : nil
+            diagnostic.begin(.serviceScope)
             try checkScope(serviceState, account: value)
             try Task.checkCancellation()
+            diagnostic.begin(.runtime)
             let runtimeState = serviceState?.complete == true ? try await driver.runtimeProgress() : nil
+            diagnostic.begin(.runtimeScope)
             try checkRuntime(runtimeState, services: serviceState)
             try Task.checkCancellation()
+            diagnostic.begin(.activation)
             let activationState = runtimeState?.configurationPublished == true ? try await driver.activationProgress() : nil
+            diagnostic.begin(.activationScope)
             try checkActivation(activationState, runtime: runtimeState)
             try Task.checkCancellation()
             progress = value; services = serviceState; runtime = runtimeState; activation = activationState; loaded = true
-        } catch is CancellationError { }
-        catch { loaded = false; failed = true }
+        } catch {
+            diagnostic.failed(error)
+            guard !(error is CancellationError) else { return }
+            loaded = false; failed = true
+        }
     }
     private func checkScope(_ services: SetupServiceAccountProgress?, account: SetupAccountEnrollmentProgress?) throws {
         guard let account, account.storagePrepared else {

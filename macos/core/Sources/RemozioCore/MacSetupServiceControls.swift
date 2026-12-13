@@ -194,7 +194,7 @@ enum MacSetupServiceStatus {
         }
     }
 }
-private enum SetupRegistrationError: Error { case wrongProcess, wrongRelease, unavailable }
+enum SetupRegistrationError: Error { case wrongProcess, wrongRelease, unavailable }
 
 /// Explicit setup registration only. It never registers approval services, grants access or prompts on startup.
 @MainActor @Observable

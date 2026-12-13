@@ -32,24 +32,28 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         let loseResult: Bool
         private var results: [SetupRunWire.Outcome]
         private var samples: [SetupPhaseStatus.Observation]
+        private var phaseFailure: (any Error)?
         private var retained: Readback?
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
-             completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false) {
+             completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
+             phaseFailure: (any Error)? = nil) {
             self.supported = supported
             self.failsCapabilityCheck = failsCapabilityCheck
             self.results = results
             self.samples = samples
             self.completion = completion
             self.loseResult = loseResult
+            self.phaseFailure = phaseFailure
         }
         func supportsRun() throws -> Bool {
             events.append("capability")
             if failsCapabilityCheck { throw Failure.lostReply }
             return supported
         }
-        func phase() -> SetupPhaseStatus.Observation? {
+        func phase() throws -> SetupPhaseStatus.Observation? {
             events.append("phase")
+            if let failure = phaseFailure { phaseFailure = nil; throw failure }
             return samples.count > 1 ? samples.removeFirst() : samples.first
         }
         func admit(_ request: AccountEnrollmentRequest, custodyAccepted: Bool) {
@@ -135,6 +139,27 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.mode, .unavailable)
         XCTAssertNil(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false))
+    }
+
+    func testPhaseStatusFailureStopsBeforeAccountProgressAndCanRetry() async {
+        let failures: [(any Error, MacOrdinarySetupControls.Notice?)] = [
+            (AdministrativeSetupChannelError.timedOut, .unavailable), (CancellationError(), nil),
+        ]
+        for (error, notice) in failures {
+            let driver = Driver(phaseFailure: error), model = controls(driver)
+            await model.refresh()
+            XCTAssertEqual(model.mode, .compound)
+            XCTAssertEqual(model.notice, notice)
+            XCTAssertFalse(model.progress.loaded)
+            XCTAssertFalse(model.canStart)
+            var events = await driver.recorded()
+            XCTAssertEqual(events, ["capability", "phase"])
+
+            await model.refresh()
+            XCTAssertTrue(model.canStart)
+            events = await driver.recorded()
+            XCTAssertEqual(events, ["capability", "phase", "capability", "phase", "protected"])
+        }
     }
 
     func testRefreshAndMissingCustodyNeverAuthorizeAndContinueIsExplicit() async throws {

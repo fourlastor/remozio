@@ -1,0 +1,81 @@
+import Foundation
+import OSLog
+
+struct SetupProgressDiagnostics {
+    enum Operation: String {
+        case ordinaryRefresh = "ordinary_refresh"
+        case accountRefresh = "account_refresh"
+        case enrollment, runtime, activation, listener
+        case serviceAccounts = "service_accounts"
+    }
+
+    enum Phase: String {
+        case capability, open, handshake, reply, enrollment, runtime, activation
+        case phaseStatus = "phase_status"
+        case waitForRun = "wait_for_run"
+        case serviceAccounts = "service_accounts"
+        case serviceScope = "service_scope"
+        case runtimeScope = "runtime_scope"
+        case activationScope = "activation_scope"
+        case reserveSlot = "reserve_slot"
+        case verifyPeer = "verify_peer"
+        case installConnection = "install_connection"
+    }
+
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "setup-progress")
+    private let operation: Operation
+    private let started = DispatchTime.now()
+    private var phaseStarted = DispatchTime.now()
+    private var phase: Phase
+
+    init(_ operation: Operation, phase: Phase) {
+        self.operation = operation
+        self.phase = phase
+    }
+
+    mutating func begin(_ phase: Phase) {
+        self.phase = phase
+        phaseStarted = .now()
+    }
+
+    func failed(_ error: any Error) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = (now - phaseStarted.uptimeNanoseconds) / 1_000_000
+        let total = (now - started.uptimeNanoseconds) / 1_000_000
+        Self.logger.error("setup_progress_failed operation=\(operation.rawValue, privacy: .public) phase=\(phase.rawValue, privacy: .public) error_case=\(Self.errorCase(error), privacy: .public) cancelled=\(Task.isCancelled, privacy: .public) elapsed_ms=\(elapsed, privacy: .public) total_ms=\(total, privacy: .public)")
+    }
+
+    static func slotExpired(_ mode: SetupConnectionSlots.Mode, timeoutMilliseconds: UInt64) {
+        let phase = switch mode {
+        case .undecided: "select_lane"
+        case .normal: "handshake"
+        case .statusOnly: "status_slot"
+        case .recoveryOnly: "recovery_handshake"
+        case .uninstallOnly: "uninstall_slot"
+        }
+        logger.error("setup_progress_failed operation=listener phase=\(phase, privacy: .public) error_case=slot_expired timeout_ms=\(timeoutMilliseconds, privacy: .public)")
+    }
+
+    static func errorCase(_ error: any Error) -> String {
+        switch error {
+        case is CancellationError: "cancelled"
+        case AdministrativeSetupChannelError.invalidConfiguration: "invalid_configuration"
+        case AdministrativeSetupChannelError.wrongAccount, AdministrativeSetupError.wrongAccount: "wrong_account"
+        case AdministrativeSetupChannelError.closed: "closed"
+        case AdministrativeSetupChannelError.busy: "busy"
+        case AdministrativeSetupChannelError.unsupportedVersion: "unsupported_version"
+        case AdministrativeSetupChannelError.invalidMessage: "invalid_message"
+        case AdministrativeSetupChannelError.timedOut: "timed_out"
+        case AdministrativeSetupError.unavailable, SetupRegistrationError.unavailable: "unavailable"
+        case AdministrativeSetupError.changedInstallation: "changed_installation"
+        case AdministrativeSetupError.staleProgress: "stale_progress"
+        case SetupRegistrationError.wrongProcess: "wrong_process"
+        case SetupRegistrationError.wrongRelease: "wrong_release"
+        case XPCPeerPolicyError.wrongPeer: "wrong_peer"
+        case XPCPeerPolicyError.wrongConnection: "wrong_connection"
+        case XPCPeerPolicyError.invalidRequirement: "invalid_requirement"
+        case XPCPeerPolicyError.invalidConfiguration, AdministrativeSetupError.invalidConfiguration: "invalid_configuration"
+        default: "unexpected"
+        }
+    }
+}

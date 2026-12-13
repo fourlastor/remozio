@@ -136,6 +136,9 @@ final class SetupConnectionSlots: @unchecked Sendable {
             guard let entry = entries[id], !entry.ready, generation == nil || entry.generation == generation else { return nil }
             return entries.removeValue(forKey: id)
         }
+        if let entry, generation != nil, entry.mode != .uninstallOnly {
+            SetupProgressDiagnostics.slotExpired(entry.mode, timeoutMilliseconds: timeoutMilliseconds)
+        }
         entry?.cancelDeadline?(); entry?.connection?.close()
     }
     func close() {

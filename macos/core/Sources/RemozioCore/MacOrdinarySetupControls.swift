@@ -185,15 +185,19 @@ public final class MacOrdinarySetupControls {
         guard !working else { return }
         working = true
         defer { working = false }
+        var diagnostic = SetupProgressDiagnostics(.ordinaryRefresh, phase: .capability)
         do {
             mode = try await driver.supportsRun() ? .compound : .legacy
             guard mode == .compound else { return }
             let previousNotice = notice
+            diagnostic.begin(.phaseStatus)
             observation = try await driver.phase()
             if observation?.state == .running {
                 notice = .running
                 while observation?.state == .running {
+                    diagnostic.begin(.waitForRun)
                     try await pause()
+                    diagnostic.begin(.phaseStatus)
                     observation = try await driver.phase()
                 }
             }
@@ -204,8 +208,9 @@ public final class MacOrdinarySetupControls {
             else if observation?.state == .incomplete { notice = .incomplete }
             else if previousNotice == .retained { notice = .retained }
             else { notice = nil }
-        } catch is CancellationError { }
-        catch {
+        } catch {
+            diagnostic.failed(error)
+            guard !(error is CancellationError) else { return }
             if mode == .checking { mode = .unavailable }
             notice = .unavailable
         }
