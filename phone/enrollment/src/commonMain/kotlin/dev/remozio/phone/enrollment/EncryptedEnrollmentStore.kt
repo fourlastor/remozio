@@ -15,7 +15,6 @@ class EnrollmentSnapshot internal constructor(
     val revision: ULong,
     entries: List<StoredPhoneEnrollment>,
     rePairReservations: List<RePairReservation> = emptyList(),
-    internal val usesRePairSchema: Boolean = false,
 ) {
     val entries: List<StoredPhoneEnrollment> = frozenList(entries)
     val rePairReservations: List<RePairReservation> = frozenList(rePairReservations)
@@ -256,9 +255,7 @@ class EncryptedEnrollmentStore private constructor(
     ): EnrollmentSnapshot {
         require(state.revision < ULong.MAX_VALUE)
         validate(rows, reservations, maximumRecords)
-        val usesRePairSchema = state.usesRePairSchema || reservations.isNotEmpty() ||
-            rows.any { it.rePair != null || it.successorRecordID != null }
-        val candidate = EnrollmentSnapshot(state.revision + 1u, rows, reservations, usesRePairSchema)
+        val candidate = EnrollmentSnapshot(state.revision + 1u, rows, reservations)
         val plaintext = encode(candidate, limits)
         val encrypted = try { cipher.encrypt(plaintext) } finally { plaintext.fill(0) }
         try { storage.replace(encrypted) }
@@ -271,6 +268,8 @@ class EncryptedEnrollmentStore private constructor(
     override fun close() { locked { if (!closed) { closed = true; storage.close() } } }
 
     companion object {
+        private const val ARCHIVE_SCHEMA = 3uL
+
         /** Caller retains storage on failure. Creation never resets an existing archive. */
         fun create(storage: EnrollmentStorage, cipher: EnrollmentCipher, maximumRecords: Int): EncryptedEnrollmentStore {
             val limits = limits(cipher, maximumRecords)
@@ -289,18 +288,16 @@ class EncryptedEnrollmentStore private constructor(
                 val encrypted = storage.read(cipher.maximumCiphertextBytes) ?: throw EnrollmentStoreUnavailable()
                 val plaintext = cipher.decrypt(encrypted)
                 val restored = try {
-                    val decoded = DeterministicCbor.decode(plaintext, limits)
-                    val schema = EnrollmentEncoding.uint((decoded as CborValue.Fields).values, 0u)
-                    require(schema in 1uL..3uL)
-                    val fields = EnrollmentEncoding.fields(decoded, if (schema == 3uL) 3 else 2)
+                    val fields = EnrollmentEncoding.fields(DeterministicCbor.decode(plaintext, limits), 3)
+                    require(EnrollmentEncoding.uint(fields, 0u) == ARCHIVE_SCHEMA)
                     val revision = EnrollmentEncoding.uint(fields, 1u)
                     val entries = (fields[2u] as? CborValue.ArrayValue)?.values ?: throw EnrollmentStoreUnavailable()
                     require(entries.size <= maximumRecords)
-                    val rows = entries.map { EnrollmentEncoding.decode(it, schema) }
-                    val reservations = if (schema != 3uL) emptyList() else
-                        (fields.getValue(3u) as CborValue.ArrayValue).values.map(EnrollmentEncoding::decodeReservation)
+                    val rows = entries.map(EnrollmentEncoding::decode)
+                    val reservations = (fields.getValue(3u) as CborValue.ArrayValue).values
+                        .map(EnrollmentEncoding::decodeReservation)
                     validate(rows, reservations, maximumRecords)
-                    EnrollmentSnapshot(revision, rows, reservations, schema == 3uL)
+                    EnrollmentSnapshot(revision, rows, reservations)
                 } finally { plaintext.fill(0) }
                 return EncryptedEnrollmentStore(storage, cipher, maximumRecords, restored)
             } catch (_: Exception) { throw EnrollmentStoreUnavailable() }
@@ -315,13 +312,12 @@ class EncryptedEnrollmentStore private constructor(
             return CborLimits(cipher.maximumPlaintextBytes, 8, records * 100 + 16)
         }
         private fun encode(state: EnrollmentSnapshot, limits: CborLimits): ByteArray {
-            val extended = state.usesRePairSchema
-            val schema = if (extended) 3uL else 2uL
-            val fields = mutableMapOf<ULong, CborValue>(
-                0uL to CborValue.Unsigned(schema), 1uL to CborValue.Unsigned(state.revision),
-                2uL to CborValue.ArrayValue(state.entries.map { EnrollmentEncoding.encode(it, schema) }),
+            val fields = mapOf(
+                0uL to CborValue.Unsigned(ARCHIVE_SCHEMA),
+                1uL to CborValue.Unsigned(state.revision),
+                2uL to CborValue.ArrayValue(state.entries.map(EnrollmentEncoding::encode)),
+                3uL to CborValue.ArrayValue(state.rePairReservations.map(EnrollmentEncoding::encodeReservation)),
             )
-            if (extended) fields[3u] = CborValue.ArrayValue(state.rePairReservations.map(EnrollmentEncoding::encodeReservation))
             return DeterministicCbor.encode(CborValue.Fields(fields), limits)
         }
 
