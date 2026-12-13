@@ -281,6 +281,14 @@ final class SetupUninstallXPCWireTests: XCTestCase {
             "error_type=AdministrativeSetupChannelError error_case=timed_out")
         XCTAssertEqual(SetupUninstallDiagnostics.errorFields(UninstallRemovalPermission.fullDiskAccessDenied),
             "error_type=UninstallRemovalPermission")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(ServiceAccountProvisioningError.conflictingRecord),
+            "error_type=ServiceAccountProvisioningError error_case=conflicting_record")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(ServiceAccountProvisioningError.unavailable),
+            "error_type=ServiceAccountProvisioningError error_case=unavailable")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(JournalLeaseError.identityChanged),
+            "error_type=JournalLeaseError error_case=identity_changed")
+        XCTAssertEqual(SetupUninstallDiagnostics.errorFields(JournalLeaseError.system(EIO)),
+            "error_type=JournalLeaseError error_case=system errno=\(EIO)")
     }
 
     func testLegacyActivityCannotSeeReopenWhileCancellationStillOwnsTheFence() throws {

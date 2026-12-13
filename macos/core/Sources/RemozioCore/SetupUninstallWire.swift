@@ -112,6 +112,32 @@ struct SetupUninstallDiagnostics {
         Self.logger.notice("uninstall_lane_phase operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(duration, privacy: .public)")
     }
 
+    static func recordStatus(_ status: UninstallDrainStatus, operation: Operation) {
+        logger.notice("uninstall_lane_status operation=\(operation.rawValue, privacy: .public) status_code=\(status.rawValue, privacy: .public)")
+    }
+
+    static func recordClientBeginSend() {
+        logger.notice("uninstall_ui event=begin_send")
+    }
+
+    static func recordEffect(_ effect: UninstallRemovalPlan.Effect, index: Int) {
+        logger.notice("uninstall_lane_effect effect=\(effectName(effect), privacy: .public) effect_index=\(index, privacy: .public)")
+    }
+
+    static func effectName(_ effect: UninstallRemovalPlan.Effect) -> String {
+        switch effect {
+        case .stopJob: "stop_job"
+        case .retireDomain: "retire_domain"
+        case .verifyServiceProcesses: "verify_service_processes"
+        case .deleteUser: "delete_user"
+        case .deleteGroup: "delete_group"
+        case .removePlist: "remove_plist"
+        case .forgetReceipt: "forget_receipt"
+        case .unregisterSetup: "unregister_setup"
+        case .removeProtectedFiles: "remove_protected_files"
+        }
+    }
+
     func failed(_ error: any Error, reply: SetupUninstallReplyError?, fallback: Bool = false) {
         let event = fallback ? "uninstall_lane_fallback" : "uninstall_lane_failed"
         let fields = Self.errorFields(error)
@@ -136,6 +162,32 @@ struct SetupUninstallDiagnostics {
         if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
         if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
         if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }
+        if let provisioning = error as? ServiceAccountProvisioningError {
+            let reason = switch provisioning {
+            case .invalidPlan: "invalid_plan"
+            case .conflictingRecord: "conflicting_record"
+            case .missingRecord: "missing_record"
+            case .changedScope: "changed_scope"
+            case .unavailable: "unavailable"
+            case .exhausted: "exhausted"
+            case .incomplete: "incomplete"
+            }
+            return fields + " error_case=" + reason
+        }
+        if let lease = error as? JournalLeaseError {
+            let reason = switch lease {
+            case .rootRequired: "root_required"
+            case .serviceIdentityRequired: "service_identity_required"
+            case .invalidPath: "invalid_path"
+            case .busy: "busy"
+            case .unsafeMetadata: "unsafe_metadata"
+            case .identityChanged: "identity_changed"
+            case .invalidated: "invalidated"
+            case .closed: "closed"
+            case .system(let code): "system errno=\(code)"
+            }
+            return fields + " error_case=" + reason
+        }
         if case .invalidResult(let code, let hasError)? = error as? UninstallNativeReceipts.QueryFailure {
             return fields + " exit_code=\(code) stderr_present=\(hasError)"
         }

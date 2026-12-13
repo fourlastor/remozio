@@ -1,5 +1,76 @@
+import AppKit
+import OSLog
 import RemozioCore
 import SwiftUI
+
+private enum UninstallUI {
+    static let log = Logger(subsystem: "dev.sebastiano.remozio", category: "uninstall-lane")
+    static let settingsButton = "uninstall.settings.open"
+    static let confirmButton = "uninstall.sheet.confirm"
+}
+
+struct UninstallSettingsSection: View {
+    private let makeControls: @MainActor () -> MacUninstallControls
+    private let terminate: @MainActor (String?) -> Void
+    @State private var showingUninstall = false
+    @State private var uninstallControls: MacUninstallControls
+    @State private var settingsWindowNumber: Int?
+    @State private var completionMessage = String(localized: "Remozio was removed")
+    @State private var fullDiskAccessWarning = String(localized: "If Remozio is still listed under Full Disk Access in System Settings, remove it.")
+    @State private var preferencesDomain = Bundle.main.bundleIdentifier
+
+    init(makeControls: @escaping @MainActor () -> MacUninstallControls = { MacUninstallControls() },
+         terminate: @escaping @MainActor (String?) -> Void) {
+        self.makeControls = makeControls
+        self.terminate = terminate
+        _uninstallControls = State(initialValue: makeControls())
+    }
+
+    private var removalCompleted: Bool {
+        if case .completed? = uninstallControls.removalResult { true } else { false }
+    }
+
+    var body: some View {
+        Section("Uninstall") {
+            Button("Uninstall Remozio…") {
+                UninstallUI.log.notice("uninstall_ui event=settings_open")
+                settingsWindowNumber = NSApp.keyWindow?.windowNumber
+                uninstallControls = makeControls()
+                showingUninstall = true
+            }
+            .accessibilityIdentifier(UninstallUI.settingsButton)
+            .disabled(removalCompleted)
+        }
+        .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
+            UninstallSheet(controls: uninstallControls)
+        }
+        .onChange(of: removalCompleted) { _, completed in
+            guard completed else { return }
+            showingUninstall = false
+            presentUninstallCompletion()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { event in
+            guard let window = event.object as? NSWindow, window.windowNumber == settingsWindowNumber else { return }
+            presentUninstallCompletion()
+        }
+    }
+
+    private func presentUninstallCompletion() {
+        Task { @MainActor in
+            let settingsWindow = settingsWindowNumber.flatMap { NSApp.window(withWindowNumber: $0) }
+            guard !showingUninstall, settingsWindow?.attachedSheet == nil else { return }
+            uninstallControls.close()
+            uninstallControls.reportCompletionAfterDismissal { fullDiskAccessReset in
+                let alert = NSAlert()
+                alert.messageText = completionMessage
+                if !fullDiskAccessReset { alert.informativeText = fullDiskAccessWarning }
+                NSApp.activate()
+                alert.runModal()
+                terminate(preferencesDomain)
+            }
+        }
+    }
+}
 
 struct UninstallSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -36,8 +107,10 @@ struct UninstallSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Uninstall", role: .destructive) {
+                    UninstallUI.log.notice("uninstall_ui event=sheet_confirm")
                     Task { await controls.uninstall() }
                 }
+                .accessibilityIdentifier(UninstallUI.confirmButton)
                 .disabled(!controls.canStart)
             }
             .disabled(controls.busy)
