@@ -21,6 +21,10 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
     public let canonicalBytes: Data
     public var description: String { "AdministrativeSetupConfiguration(redacted)" }
 
+    var installedConnectionTimeoutMilliseconds: UInt64 {
+        max(handshakeTimeoutMilliseconds, SetupConnectionTiming.ordinaryTimeoutMilliseconds)
+    }
+
     public init(machineDirectory: String, macID: Data, installationID: Data, releaseDigest: Data, codePolicy: AuthorityCodePolicy,
                 maximumConnections: Int = 8, handshakeTimeoutMilliseconds: UInt64 = 5000,
                 pairingPolicy: SetupPairingPolicy = .disabled) throws {
@@ -353,7 +357,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,
-                    handshakeTimeoutMilliseconds: configuration.handshakeTimeoutMilliseconds,
+                    handshakeTimeoutMilliseconds: configuration.installedConnectionTimeoutMilliseconds,
                     nativeRecoveryContext: NativeRecoveryContext(host: host, routing: routing), uninstallOwner: uninstall)
                 return AdministrativeSetupService(host: host, listener: listener, routing: routing, signal: signal, uninstallOwner: uninstall)
             })

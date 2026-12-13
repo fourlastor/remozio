@@ -47,6 +47,19 @@ final class AdministrativeSetupServiceTests: XCTestCase {
         XCTAssertFalse(configuration.description.contains("/Library"))
         XCTAssertFalse(configuration.description.contains("ABCDEFGHIJ"))
     }
+
+    func testInstalledConnectionDeadlineUsesAThirtySecondFloorForRetainedConfigurations() throws {
+        let retained = try configuration(release())
+        let old = try AdministrativeSetupConfiguration.decode(retained.canonicalBytes)
+        XCTAssertEqual(old.handshakeTimeoutMilliseconds, 5_000)
+        XCTAssertEqual(old.installedConnectionTimeoutMilliseconds, 30_000)
+        XCTAssertEqual(old.canonicalBytes, retained.canonicalBytes)
+
+        let extended = try AdministrativeSetupConfiguration(machineDirectory: old.machineDirectory, macID: old.macID,
+            installationID: old.installationID, releaseDigest: old.releaseDigest, codePolicy: old.codePolicy,
+            handshakeTimeoutMilliseconds: 45_000)
+        XCTAssertEqual(extended.installedConnectionTimeoutMilliseconds, 45_000)
+    }
     func testUnknownVersionExtraFieldsAndOversizedInputsAreRejected() throws {
         let config = try configuration(release())
         let limits = try CBORLimits(maxBytes: 20000, maxDepth: 2, maxItems: 32)
