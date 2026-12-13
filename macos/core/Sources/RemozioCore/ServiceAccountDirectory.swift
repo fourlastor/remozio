@@ -23,14 +23,50 @@ struct ServiceDirectoryRecord: Equatable, Sendable, CustomStringConvertible {
 }
 enum ServiceDirectoryState: Equatable { case absent, retained }
 
+enum UninstallDirectoryConflict: Error {
+    enum Check: String {
+        case directoryName = "directory_name"
+        case directoryNumber = "directory_number"
+        case directoryGUID = "directory_guid"
+        case posixName = "posix_name"
+        case posixNumber = "posix_number"
+        case authenticationAuthority = "authentication_authority"
+
+        func read<Value>(_ operation: () throws -> Value) throws -> Value {
+            do { return try operation() }
+            catch ServiceAccountProvisioningError.conflictingRecord { throw UninstallDirectoryConflict.check(self) }
+        }
+    }
+
+    enum Observation: String {
+        case absent, exact, conflict
+
+        init(_ rows: [ServiceDirectoryRecord], claim: ServiceAccountClaim, kind: ServiceDirectoryKind) {
+            if rows.isEmpty { self = .absent }
+            else if rows.count == 1, rows[0].matches(claim, kind: kind) { self = .exact }
+            else { self = .conflict }
+        }
+    }
+
+    case check(Check)
+    case indexes(name: Observation, number: Observation, guid: Observation)
+}
+
 // Every index must agree. Partial matches, aliases and duplicate records cannot authorize adoption or creation.
 enum ServiceDirectoryPreflight {
     static func evaluate(claim: ServiceAccountClaim, kind: ServiceDirectoryKind, byName: [ServiceDirectoryRecord],
-                         byNumber: [ServiceDirectoryRecord], byID: [ServiceDirectoryRecord]) throws -> ServiceDirectoryState {
+                         byNumber: [ServiceDirectoryRecord], byID: [ServiceDirectoryRecord],
+                         forUninstall: Bool = false) throws -> ServiceDirectoryState {
         let lists = [byName, byNumber, byID]
         if lists.allSatisfy(\.isEmpty) { return .absent }
         guard lists.allSatisfy({ $0.count == 1 && $0[0].matches(claim, kind: kind) }),
-              byName == byNumber, byName == byID else { throw ServiceAccountProvisioningError.conflictingRecord }
+              byName == byNumber, byName == byID else {
+            if forUninstall {
+                throw UninstallDirectoryConflict.indexes(name: .init(byName, claim: claim, kind: kind),
+                    number: .init(byNumber, claim: claim, kind: kind), guid: .init(byID, claim: claim, kind: kind))
+            }
+            throw ServiceAccountProvisioningError.conflictingRecord
+        }
         return .retained
     }
 }
@@ -67,8 +103,16 @@ final class ServiceAccountDirectoryReader {
         catch { throw ServiceAccountProvisioningError.unavailable }
     }
     func state(claim: ServiceAccountClaim, kind: ServiceDirectoryKind) throws -> ServiceDirectoryState {
-        try ServiceDirectoryPreflight.evaluate(claim: claim, kind: kind,
-            byName: lookup(kind: kind, index: .name(claim.name)), byNumber: lookup(kind: kind, index: .number(claim.number)),
-            byID: lookup(kind: kind, index: .id(kind == .user ? claim.userID : claim.groupID)))
+        try state(claim: claim, kind: kind, forUninstall: false)
+    }
+
+    func state(claim: ServiceAccountClaim, kind: ServiceDirectoryKind, forUninstall: Bool) throws -> ServiceDirectoryState {
+        func read(_ index: ServiceDirectoryIndex, _ check: UninstallDirectoryConflict.Check) throws -> [ServiceDirectoryRecord] {
+            if forUninstall { return try check.read { try lookup(kind: kind, index: index) } }
+            return try lookup(kind: kind, index: index)
+        }
+        return try ServiceDirectoryPreflight.evaluate(claim: claim, kind: kind,
+            byName: read(.name(claim.name), .directoryName), byNumber: read(.number(claim.number), .directoryNumber),
+            byID: read(.id(kind == .user ? claim.userID : claim.groupID), .directoryGUID), forUninstall: forUninstall)
     }
 }

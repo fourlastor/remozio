@@ -72,10 +72,14 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         try validateUser(claim, ownerUID: ownerUID)
     }
     func validateGroup(_ claim: ServiceAccountClaim) throws {
+        try validateGroup(claim, forUninstall: false)
+    }
+
+    private func validateGroup(_ claim: ServiceAccountClaim, forUninstall: Bool) throws {
         try requireClaim(claim)
         let attributes = [kODAttributeTypePrimaryGroupID, kODAttributeTypeGUID, kODAttributeTypeRecordName,
             kODAttributeTypeGroupMembership, kODAttributeTypeGroupMembers, kODAttributeTypeNestedGroups]
-        let values = try details(claim, kind: .group, attributes: attributes)
+        let values = try checkedRecord(claim, kind: .group, attributes: attributes, forUninstall: forUninstall).values
         guard (values[kODAttributeTypeGroupMembership] ?? []).isEmpty,
               (values[kODAttributeTypeGroupMembers] ?? []).isEmpty, (values[kODAttributeTypeNestedGroups] ?? []).isEmpty,
               let byNumber = try group(.number(claim.number)), let byName = try group(.name(claim.name)),
@@ -84,15 +88,15 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         }
     }
     func validateUser(_ claim: ServiceAccountClaim, ownerUID: UInt32) throws {
-        try validateUser(claim, ownerUID: ownerUID, resumingRemoval: false)
+        try validateUser(claim, ownerUID: ownerUID, uninstallResume: nil)
     }
 
-    private func validateUser(_ claim: ServiceAccountClaim, ownerUID: UInt32, resumingRemoval: Bool) throws {
+    private func validateUser(_ claim: ServiceAccountClaim, ownerUID: UInt32, uninstallResume: Bool?) throws {
         try requireClaim(claim)
         guard ownerUID == self.ownerUID, claim.number != ownerUID else { throw ServiceAccountProvisioningError.changedScope }
         let attributes = [kODAttributeTypeUniqueID, kODAttributeTypePrimaryGroupID, kODAttributeTypeGUID, kODAttributeTypeRecordName,
             kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, Self.hidden]
-        let (record, values) = try checkedRecord(claim, kind: .user, attributes: attributes)
+        let (record, values) = try checkedRecord(claim, kind: .user, attributes: attributes, forUninstall: uninstallResume != nil)
         guard values[kODAttributeTypePrimaryGroupID] == [String(claim.number)], values[kODAttributeTypeUserShell] == ["/usr/bin/false"],
               values[kODAttributeTypeNFSHomeDirectory] == ["/var/empty"], values[Self.hidden] == ["1"],
               let byNumber = try user(.number(claim.number)), let byName = try user(.name(claim.name)),
@@ -100,14 +104,20 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
               byNumber.name == claim.name, byNumber.shell == "/usr/bin/false" else {
             throw ServiceAccountProvisioningError.conflictingRecord
         }
-        try Self.validateAuthenticationAuthority(resumingRemoval: resumingRemoval) {
-            try record.values(forAttribute: kODAttributeTypeAuthenticationAuthority)
+        func checkAuthority() throws {
+            try Self.validateAuthenticationAuthority(resumingRemoval: uninstallResume ?? false) {
+                try record.values(forAttribute: kODAttributeTypeAuthenticationAuthority)
+            }
         }
+        if uninstallResume != nil { try UninstallDirectoryConflict.Check.authenticationAuthority.read(checkAuthority) }
+        else { try checkAuthority() }
         let account = try DedicatedServiceAccount.resolve(uid: claim.number)
         try account.validate(ownerUID: ownerUID)
         guard account.gid == claim.number else { throw ServiceAccountProvisioningError.conflictingRecord }
         try DedicatedServiceAccount.rejectAdministrators(uid: claim.number)
-        guard try reader.state(claim: claim, kind: .user) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
+        guard try reader.state(claim: claim, kind: .user, forUninstall: uninstallResume != nil) == .retained else {
+            throw ServiceAccountProvisioningError.conflictingRecord
+        }
     }
 
     static func validateAuthenticationAuthority(resumingRemoval: Bool, read: () throws -> [Any]) throws {
@@ -129,29 +139,27 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         let numeric = kind == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID
         return .init(wasPresent: wasPresent, readState: {
             try self.requireClaim(claim)
-            return try self.reader.state(claim: claim, kind: kind)
+            return try self.reader.state(claim: claim, kind: kind, forUninstall: true)
         }, verifyAbsent: {
             switch kind {
             case .user:
-                guard try self.user(.name(claim.name)) == nil, try self.user(.number(claim.number)) == nil else {
-                    throw ServiceAccountProvisioningError.conflictingRecord
-                }
+                guard try self.user(.name(claim.name)) == nil else { throw UninstallDirectoryConflict.check(.posixName) }
+                guard try self.user(.number(claim.number)) == nil else { throw UninstallDirectoryConflict.check(.posixNumber) }
             case .group:
-                guard try self.group(.name(claim.name)) == nil, try self.group(.number(claim.number)) == nil else {
-                    throw ServiceAccountProvisioningError.conflictingRecord
-                }
+                guard try self.group(.name(claim.name)) == nil else { throw UninstallDirectoryConflict.check(.posixName) }
+                guard try self.group(.number(claim.number)) == nil else { throw UninstallDirectoryConflict.check(.posixNumber) }
             }
         }, verifyRetained: {
             switch kind {
             case .user:
-                try self.validateUser(claim, ownerUID: self.ownerUID, resumingRemoval: resuming)
+                try self.validateUser(claim, ownerUID: self.ownerUID, uninstallResume: resuming)
             case .group:
-                try self.validateGroup(claim)
+                try self.validateGroup(claim, forUninstall: true)
                 try self.requireNoPrimaryGroupUsers(claim)
             }
         }, deleteRetained: {
             let record = try self.checkedRecord(claim, kind: kind,
-                attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName]).record
+                attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName], forUninstall: true).record
             // Preserve a native denial for the removal worker.
             try record.delete()
         })
@@ -167,14 +175,12 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         }
     }
 
-    private func details(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws -> [String: [String]] {
-        try checkedRecord(claim, kind: kind, attributes: attributes).values
-    }
-
-    private func checkedRecord(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String]) throws
+    private func checkedRecord(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, attributes: [String], forUninstall: Bool) throws
         -> (record: ODRecord, values: [String: [String]]) {
         // Read authentication policy only after all public indexes match this retained record claim.
-        guard try reader.state(claim: claim, kind: kind) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
+        guard try reader.state(claim: claim, kind: kind, forUninstall: forUninstall) == .retained else {
+            throw ServiceAccountProvisioningError.conflictingRecord
+        }
         let record: ODRecord
         let values: [String: [String]]
         do {

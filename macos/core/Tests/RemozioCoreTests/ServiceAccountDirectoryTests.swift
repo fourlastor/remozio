@@ -27,6 +27,39 @@ final class ServiceAccountDirectoryTests: XCTestCase {
             XCTAssertEqual(try ServiceDirectoryPreflight.evaluate(claim: claim, kind: kind, byName: [row], byNumber: [row], byID: [row]), .retained)
         }
     }
+
+    func testUninstallReportsDirectoryIndexDisagreementWithoutRecordValues() throws {
+        let claim = try claim()
+        let exact = record(claim)
+        let foreign = ServiceDirectoryRecord(number: claim.number, id: UUID(), names: ["private-fixture-name"])
+        XCTAssertThrowsError(try ServiceDirectoryPreflight.evaluate(claim: claim, kind: .user,
+            byName: [], byNumber: [foreign], byID: [exact], forUninstall: true)) {
+            XCTAssertEqual(SetupUninstallDiagnostics.errorFields($0),
+                "error_type=UninstallDirectoryConflict error_case=directory_indexes name=absent number=conflict guid=exact")
+            XCTAssertEqual(SetupUninstallReplyError($0), .unavailable)
+        }
+        XCTAssertEqual(try ServiceDirectoryPreflight.evaluate(claim: claim, kind: .user,
+            byName: [], byNumber: [], byID: [], forUninstall: true), .absent)
+        XCTAssertEqual(try ServiceDirectoryPreflight.evaluate(claim: claim, kind: .user,
+            byName: [exact], byNumber: [exact], byID: [exact], forUninstall: true), .retained)
+    }
+
+    func testUninstallDirectoryDiagnosticsUseFixedCheckCodes() {
+        let checks: [(UninstallDirectoryConflict.Check, String)] = [
+            (.directoryName, "directory_name"), (.directoryNumber, "directory_number"), (.directoryGUID, "directory_guid"),
+            (.posixName, "posix_name"), (.posixNumber, "posix_number"), (.authenticationAuthority, "authentication_authority")
+        ]
+        for (check, expectedCode) in checks {
+            XCTAssertThrowsError(try check.read { throw ServiceAccountProvisioningError.conflictingRecord }) {
+                XCTAssertEqual(SetupUninstallDiagnostics.errorFields($0),
+                    "error_type=UninstallDirectoryConflict error_case=" + expectedCode)
+                XCTAssertEqual(SetupUninstallReplyError($0), .unavailable)
+            }
+        }
+        XCTAssertThrowsError(try UninstallDirectoryConflict.Check.directoryName.read { throw ServiceAccountProvisioningError.unavailable }) {
+            XCTAssertEqual($0 as? ServiceAccountProvisioningError, .unavailable)
+        }
+    }
     func testNamesAloneCannotAdoptARecordAndAliasesCannotBroadenTheClaim() throws {
         let claim = try claim(), exact = record(claim)
         let records = [ServiceDirectoryRecord(number: claim.number, id: UUID(), names: [claim.name]),
