@@ -84,19 +84,24 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         }
     }
     func validateUser(_ claim: ServiceAccountClaim, ownerUID: UInt32) throws {
+        try validateUser(claim, ownerUID: ownerUID, resumingRemoval: false)
+    }
+
+    private func validateUser(_ claim: ServiceAccountClaim, ownerUID: UInt32, resumingRemoval: Bool) throws {
         try requireClaim(claim)
         guard ownerUID == self.ownerUID, claim.number != ownerUID else { throw ServiceAccountProvisioningError.changedScope }
         let attributes = [kODAttributeTypeUniqueID, kODAttributeTypePrimaryGroupID, kODAttributeTypeGUID, kODAttributeTypeRecordName,
-            kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, kODAttributeTypeAuthenticationAuthority, Self.hidden]
-        let values = try details(claim, kind: .user, attributes: attributes)
+            kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, Self.hidden]
+        let (record, values) = try checkedRecord(claim, kind: .user, attributes: attributes)
         guard values[kODAttributeTypePrimaryGroupID] == [String(claim.number)], values[kODAttributeTypeUserShell] == ["/usr/bin/false"],
               values[kODAttributeTypeNFSHomeDirectory] == ["/var/empty"], values[Self.hidden] == ["1"],
-              let authorities = values[kODAttributeTypeAuthenticationAuthority], authorities.count == 1,
-              authorities[0].hasPrefix(";DisabledUser;"),
               let byNumber = try user(.number(claim.number)), let byName = try user(.name(claim.name)),
               byNumber == byName, byNumber.number == claim.number, byNumber.group == claim.number,
               byNumber.name == claim.name, byNumber.shell == "/usr/bin/false" else {
             throw ServiceAccountProvisioningError.conflictingRecord
+        }
+        try Self.validateAuthenticationAuthority(resumingRemoval: resumingRemoval) {
+            try record.values(forAttribute: kODAttributeTypeAuthenticationAuthority)
         }
         let account = try DedicatedServiceAccount.resolve(uid: claim.number)
         try account.validate(ownerUID: ownerUID)
@@ -104,47 +109,52 @@ final class NativeServiceAccountDirectory: ServiceAccountDirectoryAccess {
         try DedicatedServiceAccount.rejectAdministrators(uid: claim.number)
         guard try reader.state(claim: claim, kind: .user) == .retained else { throw ServiceAccountProvisioningError.conflictingRecord }
     }
-    func removalState(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind,
-                      wasPresent: Bool) throws -> UninstallRemovalExecution.TargetState {
-        try requireClaim(claim)
-        if try reader.state(claim: claim, kind: kind) == .absent {
+
+    static func validateAuthenticationAuthority(resumingRemoval: Bool, read: () throws -> [Any]) throws {
+        let values: [Any]
+        do { values = try read() }
+        catch let error as NSError where error.domain == kODErrorDomainFramework as String &&
+            error.code == Int(kODErrorRecordAttributeNotFound.rawValue) {
+            values = []
+        } catch { throw ServiceAccountProvisioningError.unavailable }
+
+        // A retry can find the retained user with no authority values after an incomplete deletion.
+        if resumingRemoval, values.isEmpty { return }
+        guard let authorities = values as? [String], authorities.count == 1,
+              authorities[0].hasPrefix(";DisabledUser;") else { throw ServiceAccountProvisioningError.conflictingRecord }
+    }
+
+    func uninstallRecord(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind,
+                         wasPresent: Bool, resuming: Bool) -> UninstallServiceAccountRecord {
+        let numeric = kind == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID
+        return .init(wasPresent: wasPresent, readState: {
+            try self.requireClaim(claim)
+            return try self.reader.state(claim: claim, kind: kind)
+        }, verifyAbsent: {
             switch kind {
             case .user:
-                guard try user(.name(claim.name)) == nil, try user(.number(claim.number)) == nil else {
+                guard try self.user(.name(claim.name)) == nil, try self.user(.number(claim.number)) == nil else {
                     throw ServiceAccountProvisioningError.conflictingRecord
                 }
             case .group:
-                guard try group(.name(claim.name)) == nil, try group(.number(claim.number)) == nil else {
+                guard try self.group(.name(claim.name)) == nil, try self.group(.number(claim.number)) == nil else {
                     throw ServiceAccountProvisioningError.conflictingRecord
                 }
             }
-            return .absent
-        }
-        guard wasPresent else { throw ServiceAccountProvisioningError.conflictingRecord }
-        switch kind {
-        case .user:
-            try validateUser(claim, ownerUID: ownerUID)
-        case .group:
-            try validateGroup(claim)
-            try requireNoPrimaryGroupUsers(claim)
-        }
-        return .exact
-    }
-
-    /// The caller rechecks its live scope, permission and process absence at the deletion boundary.
-    func removeForUninstall(_ claim: ServiceAccountClaim, kind: ServiceDirectoryKind, wasPresent: Bool,
-                            verifyForDeletion: () throws -> Void) throws {
-        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
-        let numeric = kind == .user ? kODAttributeTypeUniqueID : kODAttributeTypePrimaryGroupID
-        try verifyForDeletion()
-        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .exact else { return }
-        let record = try checkedRecord(claim, kind: kind,
-            attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName]).record
-        // Keep the native error so the removal worker can distinguish a denied delete from a lost reply.
-        try record.delete()
-        guard try removalState(claim, kind: kind, wasPresent: wasPresent) == .absent else {
-            throw ServiceAccountProvisioningError.conflictingRecord
-        }
+        }, verifyRetained: {
+            switch kind {
+            case .user:
+                try self.validateUser(claim, ownerUID: self.ownerUID, resumingRemoval: resuming)
+            case .group:
+                try self.validateGroup(claim)
+                try self.requireNoPrimaryGroupUsers(claim)
+            }
+        }, deleteRetained: {
+            let record = try self.checkedRecord(claim, kind: kind,
+                attributes: [numeric, kODAttributeTypeGUID, kODAttributeTypeRecordName]).record
+            // Preserve a native denial for the removal worker.
+            try record.delete()
+        })
     }
 
     private func requireNoPrimaryGroupUsers(_ claim: ServiceAccountClaim) throws {

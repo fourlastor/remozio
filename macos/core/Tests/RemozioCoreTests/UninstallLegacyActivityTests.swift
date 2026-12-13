@@ -206,11 +206,11 @@ final class UninstallLegacyActivityTests: XCTestCase {
         var stages: [SetupUninstallDiagnostics.Stage] = []
         let worker = UninstallRemovalExecution(journal: journal, verify: {}, requirePermission: {
             XCTFail("An absent receipt must not request permission for a mutation")
-        }, inspect: { effect in
+        }, inspect: { effect, _ in
             XCTAssertEqual(effect, .forgetReceipt(receipt))
             return try UninstallNativeReceipts.classifyQuery(.init(exitCode: 1, output: Data(), errorOutput: Data()),
                 identifier: receipt)
-        }, perform: { _ in
+        }, perform: { _, _ in
             XCTFail("An absent receipt must not be forgotten")
         })
         XCTAssertEqual(try worker.advance(retained) { stages.append($0) }, .advanced(1))

@@ -17,7 +17,7 @@ struct UninstallNativeRemovalPreparation {
         domains = .init(accounts: accounts, consoleUID: consoleUID)
     }
 
-    func inspect(_ effect: UninstallRemovalPlan.Effect) throws -> UninstallRemovalExecution.TargetState {
+    func inspect(_ effect: UninstallRemovalPlan.Effect, resuming: Bool) throws -> UninstallRemovalExecution.TargetState {
         switch effect {
         case .stopJob, .removePlist:
             return try jobs.inspect(effect)
@@ -27,7 +27,7 @@ struct UninstallNativeRemovalPreparation {
             try jobs.requireRootAccountProcessesAbsent()
             return try accounts.inspect(effect)
         case .deleteUser, .deleteGroup:
-            return try accounts.inspect(effect)
+            return try accounts.inspect(effect, resuming: resuming)
         case .forgetReceipt(let identifier):
             return try receipts.inspect(identifier)
         case .unregisterSetup, .removeProtectedFiles:
@@ -35,14 +35,14 @@ struct UninstallNativeRemovalPreparation {
         }
     }
 
-    func perform(_ effect: UninstallRemovalPlan.Effect) throws {
+    func perform(_ effect: UninstallRemovalPlan.Effect, resuming: Bool) throws {
         switch effect {
         case .stopJob, .removePlist:
             try jobs.perform(effect)
         case .retireDomain(let account):
             try domains.retire(account)
         case .deleteUser, .deleteGroup:
-            try accounts.perform(effect)
+            try accounts.perform(effect, resuming: resuming)
         case .forgetReceipt(let identifier):
             try receipts.forget(identifier)
         case .verifyServiceProcesses, .unregisterSetup, .removeProtectedFiles:
