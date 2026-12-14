@@ -7,6 +7,7 @@ struct PushRelaySettingsSection: View {
     @State private var reply: PushRelayControlReply?
     @State private var url = ""
     @State private var failed = false
+    @State private var notSetUp = false
     @State private var working = false
 
     var body: some View {
@@ -15,16 +16,19 @@ struct PushRelaySettingsSection: View {
                 .foregroundStyle(.secondary)
             TextField("Relay address", text: $url, prompt: Text("https://relay.example.com"))
                 .textContentType(.URL)
-                .disabled(working)
+                .disabled(working || notSetUp)
             HStack {
                 Button("Save") { send(.set(url)) }
-                    .disabled(working || url.isEmpty || url == reply?.endpoint)
+                    .disabled(working || notSetUp || url.isEmpty || url == reply?.endpoint)
                 Button("Check") { send(.check) }
                     .disabled(working || reply?.endpoint == nil)
                 Button("Remove") { send(.clear) }
                     .disabled(working || reply?.endpoint == nil)
             }
-            if failed {
+            if notSetUp {
+                Text("Set up command approvals on this Mac before you add a push relay.")
+                    .foregroundStyle(.secondary)
+            } else if failed {
                 Text("Remozio could not reach its background service. Try again in a moment.")
                     .foregroundStyle(.red)
             } else if let reply {
@@ -53,8 +57,10 @@ struct PushRelaySettingsSection: View {
             defer { working = false }
             do {
                 let next = try await PushRelaySettingsClient.forCurrentAccount().call(request)
-                reply = next; failed = false
+                reply = next; failed = false; notSetUp = false
                 if next.status != .invalidURL { url = next.endpoint ?? "" }
+            } catch PushRelaySettingsClientError.notSetUp {
+                reply = nil; failed = false; notSetUp = true
             } catch { failed = true }
         }
     }
