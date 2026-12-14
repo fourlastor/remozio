@@ -337,7 +337,10 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 PairingPhase.CLOSING -> R.string.pairing_setup_closing
                 else -> if (state.mayHaveSavedSetup) R.string.pairing_setup_incomplete else R.string.pairing_setup_failed
             }
-            if (state.biometricNotEnrolled) BiometricEnrollmentHint()
+            // The readiness is read again on every resume, so the guidance changes once the user enrolls a biometric.
+            if (state.biometricNotEnrolled && biometric == PairingBiometricReadiness.NOT_ENROLLED) BiometricEnrollmentHint()
+            else if (state.biometricNotEnrolled) Text(stringResource(R.string.pairing_setup_biometric_ready),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
@@ -378,7 +381,10 @@ private fun BiometricEnrollmentHint() {
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     OutlinedButton(onClick = {
         try { context.startActivity(biometricEnrollmentIntent()) }
-        catch (_: android.content.ActivityNotFoundException) { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
+        catch (_: android.content.ActivityNotFoundException) {
+            try { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
+            catch (_: android.content.ActivityNotFoundException) { }
+        }
     }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_biometric_settings)) }
 }
 
