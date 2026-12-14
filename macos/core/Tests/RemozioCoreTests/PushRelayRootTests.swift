@@ -111,6 +111,17 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(batch.items[0], 200, #"{"result":"ok","project_id":"p","package":"dev.example.app"}"#))
     }
 
+    func testMissingSettingsConfigurationMeansSetupHasNotRun() {
+        XCTAssertEqual(PushRelaySettingsClient.configurationLoadFailure(JournalLeaseError.system(ENOENT)) as? PushRelaySettingsClientError,
+            .notSetUp)
+        for error: any Error in [JournalLeaseError.system(EACCES), JournalLeaseError.identityChanged, JournalLeaseError.system(EIO),
+                                 AuthorityPresenceError.invalidConfiguration] {
+            XCTAssertNil(PushRelaySettingsClient.configurationLoadFailure(error) as? PushRelaySettingsClientError)
+        }
+        XCTAssertEqual([PushRelayControlRequest.read, .set("https://secret.example.com"), .clear, .check].map(\.diagnosticName),
+            ["read", "set", "clear", "check"])
+    }
+
     func testSettingsDiagnosticsDistinguishConfigurationConnectionAndReplyFailures() {
         XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(ENOENT)), .configurationMissing)
         XCTAssertEqual(PushRelaySettingsDiagnostic.configurationFailure(JournalLeaseError.system(EACCES)), .configurationAccessDenied)

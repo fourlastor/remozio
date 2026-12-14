@@ -482,7 +482,11 @@
     <string name="pairing_setup_complete">This Mac is paired. Open it from Your Macs to see its requests.</string>
     <string name="pairing_setup_incomplete">Could not confirm pairing or finish cleanup. Return to Your Macs to check the saved state. Keep incomplete setup records.</string>
     <string name="pairing_setup_biometric_missing">Pairing needs a fingerprint or face unlock on this phone. Set one up in Android settings, then come back and pair again.</string>
+    <string name="pairing_setup_biometric_ready">A fingerprint or face unlock is set up now. Close this sheet and pair again.</string>
     <string name="pairing_setup_biometric_settings">Open biometric settings</string>
+    <string name="pairing_setup_notifications">Allow notifications so that new requests from this Mac reach you.</string>
+    <string name="notification_warning_requests">Notifications are off. New requests will not alert you.</string>
+    <string name="notification_warning_turn_on">Turn on notifications</string>
     <string name="pairing_setup_failed">Could not connect or verify this Mac. Check the invitation and LAN connection, then close this sheet and try again.</string>
     <string name="pairing_setup_protection_unavailable">Could not protect the comparison window. Close it and try again.</string>
     <string name="pairing_setup_expired">This setup expired. Close this sheet and check Your Macs before starting another setup.</string>
