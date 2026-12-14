@@ -72,8 +72,12 @@ struct SetupUninstallDiagnostics {
         case openCoordinator = "open_coordinator"
         case readDrain = "read_drain"
         case operatorIdentity = "operator_identity"
+        case authorization
         case fullDiskAccess = "full_disk_access"
         case operatorRecheck = "operator_recheck"
+        case acquireAdmission = "acquire_admission"
+        case validateDrain = "validate_drain"
+        case publishDrain = "publish_drain"
         case fallbackHost = "fallback_host"
         case fallbackOperator = "fallback_operator"
         case fallbackFence = "fallback_fence"

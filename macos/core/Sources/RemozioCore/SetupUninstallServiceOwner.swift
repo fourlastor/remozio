@@ -70,10 +70,13 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         }
     }
 
-    func begin(authorization: Data, invocation: XPCInvocationGuard) throws -> UninstallDrainStatus {
+    func begin(authorization: Data, invocation: XPCInvocationGuard,
+               willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> UninstallDrainStatus {
         try lock.withLock {
             guard session == nil else { throw UninstallDrainError.alreadyStarted }
-            session = try checkedCoordinator().begin(authorization: authorization, invocation: invocation)
+            willStage(.verifyHost)
+            let coordinator = try checkedCoordinator { willStage(.openCoordinator) }
+            session = try coordinator.begin(authorization: authorization, invocation: invocation, willStage: willStage)
             timedOut = false
             needsRecovery = false
             drainDeadline = nil
@@ -264,15 +267,24 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func begin(authorization: Data) throws -> Data {
-        try lock.withLock {
-            guard !closed else { throw JournalLeaseError.closed }
-            guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                throw SetupAdministratorAuthorizationError.invalidExternalForm
+        var diagnostic = SetupUninstallDiagnostics(.begin, stage: .connectionLock)
+        do {
+            return try lock.withLock {
+                guard !closed else { throw JournalLeaseError.closed }
+                guard authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
+                    throw SetupAdministratorAuthorizationError.invalidExternalForm
+                }
+                diagnostic.begin(.ownerLock)
+                let status = try owner.begin(authorization: authorization, invocation: invocation) { diagnostic.begin($0) }
+                diagnostic.begin(.response)
+                let reply = try SetupUninstallWire.status(status)
+                SetupUninstallDiagnostics.recordStatus(status, operation: .begin)
+                diagnostic.finishedStage()
+                return reply
             }
-            let status = try owner.begin(authorization: authorization, invocation: invocation)
-            let reply = try SetupUninstallWire.status(status)
-            SetupUninstallDiagnostics.recordStatus(status, operation: .begin)
-            return reply
+        } catch {
+            diagnostic.failed(error, reply: SetupUninstallReplyError(error))
+            throw error
         }
     }
 
