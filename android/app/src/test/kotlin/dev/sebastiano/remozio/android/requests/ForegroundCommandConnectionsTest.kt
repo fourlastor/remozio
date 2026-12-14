@@ -8,6 +8,7 @@ import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import dev.sebastiano.remozio.android.R
 import org.junit.Test
 import kotlin.test.*
 
@@ -43,6 +44,51 @@ class ForegroundCommandConnectionsTest {
         state.first { it is ForegroundCommandState.Ready } as ForegroundCommandState.Ready
     }
     private suspend fun waitUntil(predicate: () -> Boolean) = withTimeout(5000) { while (!predicate()) yield() }
+
+    @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterFiveSeconds() = runBlocking<Unit> {
+        var attempts = 0; var fail = true; var now = 0L
+        val first = owner(1) { attempts++; now += 2_000; if (fail) error("Synthetic network failure"); Wire() }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { attempts >= 2 }
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            assertTrue(attempts >= 4, "retry is offered only after 5 s of failed automatic attempts")
+            fail = false
+            waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            waitUntil { runtime.manualRetry.value.isEmpty() }
+        } finally { running.cancelAndJoin() }
+        assertTrue(runtime.manualRetry.value.isEmpty())
+        first.connection!!.close()
+    }
+
+    @Test fun closedTransportReconnectsWithoutATap() = runBlocking<Unit> {
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready(); waitUntil { wires.size == 1 }
+            wires[0].ended.complete(Unit)
+            waitUntil { wires.size == 2 && first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            assertTrue(runtime.manualRetry.value.isEmpty())
+        } finally { running.cancelAndJoin() }
+        first.connection!!.close()
+    }
+
+    @Test fun reconnectBackoffDoublesToFifteenSeconds() {
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L), (1..6).map(::commandReconnectDelayMillis))
+    }
+
+    @Test fun disconnectedPeerReadsAsConnectingUntilRetryIsOffered() {
+        assertEquals(R.string.commands_connecting, commandConnectionLabel(CommandConnectionState.DISCONNECTED, offerRetry = false))
+        assertEquals(R.string.commands_disconnected, commandConnectionLabel(CommandConnectionState.DISCONNECTED, offerRetry = true))
+        assertFalse(showsCommandReconnect(CommandConnectionState.DISCONNECTED, offerRetry = false, limited = false))
+        assertTrue(showsCommandReconnect(CommandConnectionState.DISCONNECTED, offerRetry = true, limited = false))
+        assertTrue(showsCommandReconnect(CommandConnectionState.CONNECTED, offerRetry = false, limited = true))
+        assertTrue(showsCommandReconnect(CommandConnectionState.CLOSED, offerRetry = false, limited = false))
+    }
 
     @Test fun allPeersRunAndRefreshKeepsHealthyTransports() = runBlocking<Unit> {
         val wires = mutableListOf<Wire>()

@@ -409,7 +409,6 @@
     <string name="command_action_uncertain">Delivery is uncertain. The host may have received your decision.</string>
     <string name="commands_open">View requests</string>
     <string name="commands_back">Back</string>
-    <string name="commands_presence_unknown">Current host presence is unknown.</string>
     <string name="commands_connecting">Connecting…</string>
     <string name="commands_connected">Connected to the paired host</string>
     <string name="commands_disconnected">Disconnected. Retained requests may have changed on the host.</string>

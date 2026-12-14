@@ -29,6 +29,7 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
     onRepair: (CborValue.Bytes) -> Unit) {
     val runtime = (LocalContext.current.applicationContext as RemozioApplication).foregroundCommands
     val runtimeState by runtime.state.collectAsState()
+    val manualRetry by runtime.manualRetry.collectAsState()
     val selectedOwner = (runtimeState as? ForegroundCommandState.Ready)?.owners?.singleOrNull { it.recordID == mac.recordID }
     val owner = selectedOwner?.connection
     val failure = when (runtimeState) {
@@ -43,21 +44,15 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onBack) { Text(stringResource(R.string.commands_back)) }
         Text(mac.label, style = MaterialTheme.typography.headlineLarge, modifier = Modifier.semantics { heading() })
-        Text(stringResource(R.string.commands_presence_unknown))
         owner?.let { connection ->
             val state by connection.connectionState.collectAsState()
             val limited by connection.capacityLimited.collectAsState()
             if (limited) Text(stringResource(R.string.commands_capacity))
-            Text(stringResource(when (state) {
-                CommandConnectionState.CONNECTING -> R.string.commands_connecting
-                CommandConnectionState.CONNECTED -> R.string.commands_connected
-                CommandConnectionState.DISCONNECTED -> R.string.commands_disconnected
-                CommandConnectionState.CLOSED -> R.string.commands_enrollment_unavailable
-                CommandConnectionState.RECOVERY_REQUIRED -> R.string.commands_certificate_recovery
-            }))
+            val offerRetry = mac.recordID in manualRetry
+            Text(stringResource(commandConnectionLabel(state, offerRetry)))
             if (state == CommandConnectionState.RECOVERY_REQUIRED) {
                 TextButton(onClick = { onRepair(mac.recordID) }) { Text(stringResource(R.string.commands_pair_again)) }
-            } else if (limited || state == CommandConnectionState.DISCONNECTED || state == CommandConnectionState.CLOSED) {
+            } else if (showsCommandReconnect(state, offerRetry, limited)) {
                 TextButton(onClick = { runtime.reconnect(connection) }) { Text(stringResource(R.string.commands_reconnect)) }
             }
         } ?: run { if (failure == null) CircularProgressIndicator() }
