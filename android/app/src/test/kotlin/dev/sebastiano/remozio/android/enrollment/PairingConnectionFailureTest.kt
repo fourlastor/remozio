@@ -31,6 +31,30 @@ class PairingConnectionFailureTest {
         assertTrue(incomplete.mayHaveSavedSetup)
     }
 
+    @Test fun missingBiometricReplacesTheNetworkMessageOnlyForFailedAttempts() {
+        val ordinary = connecting.connectionFailed(refusal, isRePair = false, cleanupSucceeded = true, biometricNotEnrolled = true)
+        assertEquals(PairingPhase.FAILED, ordinary.phase)
+        assertTrue(ordinary.biometricNotEnrolled)
+
+        val rePair = connecting.connectionFailed(refusal, isRePair = true, cleanupSucceeded = true, biometricNotEnrolled = true)
+        assertEquals(PairingPhase.RE_PAIR_FAILED, rePair.phase)
+        assertTrue(rePair.biometricNotEnrolled)
+
+        val expired = connecting.connectionFailed(PairingDeadlineExpired(), isRePair = false, cleanupSucceeded = true, biometricNotEnrolled = true)
+        assertEquals(PairingPhase.EXPIRED, expired.phase)
+        assertFalse(expired.biometricNotEnrolled)
+
+        assertFalse(connecting.connectionFailed(refusal, isRePair = false, cleanupSucceeded = true).biometricNotEnrolled)
+    }
+
+    @Test fun biometricReadinessDistinguishesMissingEnrollment() {
+        assertEquals(PairingBiometricReadiness.READY, pairingBiometricReadiness(android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS))
+        assertEquals(PairingBiometricReadiness.NOT_ENROLLED,
+            pairingBiometricReadiness(android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED))
+        assertEquals(PairingBiometricReadiness.UNAVAILABLE,
+            pairingBiometricReadiness(android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE))
+    }
+
     @Test fun routeDeadlineUsesOrdinaryConnectionFailure() = runTest {
         val failure = assertFailsWith<IOException> {
             awaitPairingRoute { withTimeout(1) { awaitCancellation() } }

@@ -28,19 +28,23 @@ internal data class PairingScreenState(
     val signer: AndroidPairingBiometrics? = null,
     val mayHaveSavedSetup: Boolean = false,
     val recoveryRecordID: CborValue.Bytes? = null,
+    /** The attempt failed because the phone has no strong biometric enrolled. */
+    val biometricNotEnrolled: Boolean = false,
 )
 
 internal fun PairingScreenState.connectionFailed(
     failure: Exception,
     isRePair: Boolean,
     cleanupSucceeded: Boolean,
+    biometricNotEnrolled: Boolean = false,
 ): PairingScreenState {
     val phase = when (failure) {
         is RePairAlreadyPending -> PairingPhase.RECOVERY_PENDING
         is PairingDeadlineExpired -> PairingPhase.EXPIRED
         else -> if (isRePair && cleanupSucceeded) PairingPhase.RE_PAIR_FAILED else PairingPhase.FAILED
     }
-    return copy(phase = phase, mayHaveSavedSetup = !cleanupSucceeded)
+    val missingBiometric = biometricNotEnrolled && (phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED)
+    return copy(phase = phase, mayHaveSavedSetup = !cleanupSucceeded, biometricNotEnrolled = missingBiometric)
 }
 
 /** Retains one setup owner across rotation. Activity and biometric prompts are never retained here. */
@@ -124,11 +128,14 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                 if ((app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     Log.w("RemozioPairing", "Connection failed at ${owner.connectStage.name}")
                 }
+                val missingBiometric = owner.connectStage == PairingConnectStage.BIOMETRIC_KEY &&
+                    app.pairingBiometricReadiness() == PairingBiometricReadiness.NOT_ENROLLED
                 val result = app.retirePairing(owner).await()
                 if (attempt === owner) {
                     if (result.isSuccess) attempt = null
                     mutable.value = mutable.value.connectionFailed(
                         failure, isRePair = rePairSuffix != null, cleanupSucceeded = result.isSuccess,
+                        biometricNotEnrolled = missingBiometric,
                     )
                 }
             }
