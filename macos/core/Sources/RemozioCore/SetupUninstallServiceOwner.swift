@@ -208,7 +208,12 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 if session == nil { session = try checkedCoordinator().resume() }
                 guard let session else { worker = nil; return false }
                 try verifyHost()
-                let progress = try session.poll()
+                let progress: UninstallDrainCoordinator.Session.Progress
+                do {
+                    let diagnostic = SetupUninstallDiagnostics(.drain, stage: .sessionPoll)
+                    defer { diagnostic.finishedStage() }
+                    progress = try session.poll()
+                }
                 retriedIO = false
                 if progress == .waitingForActivity {
                     if .now >= deadline {
@@ -287,10 +292,11 @@ final class SetupUninstallConnection: SetupUninstallLane {
     }
 
     func status() throws -> Data {
-        var diagnostic = SetupUninstallDiagnostics(.status, stage: .connection)
+        var diagnostic = SetupUninstallDiagnostics(.status, stage: .connectionLock)
         do {
             return try lock.withLock {
                 guard !closed else { throw JournalLeaseError.closed }
+                diagnostic.begin(.ownerLock)
                 let status = try owner.status(invocation: invocation, diagnostic: &diagnostic)
                 diagnostic.begin(.response)
                 let reply = try SetupUninstallWire.status(status)

@@ -54,12 +54,15 @@ public enum SetupUninstallReplyError: UInt64, Error {
 
 struct SetupUninstallDiagnostics {
     enum Operation: String {
-        case begin, status
+        case begin, status, drain
         case prepareFinalizer = "prepare_finalizer"
     }
 
     enum Stage: String {
         case connection, console, preview, response, client
+        case connectionLock = "connection_lock"
+        case ownerLock = "owner_lock"
+        case sessionPoll = "session_poll"
         case routePeer = "route_peer"
         case routeOwner = "route_owner"
         case routeLane = "route_lane"

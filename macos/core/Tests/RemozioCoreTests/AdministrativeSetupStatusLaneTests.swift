@@ -800,6 +800,27 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         XCTAssertEqual(deadlines.withLock { $0 }, [5000])
     }
 
+    func testRearmingUninstallSlotRejectsStaleTimeouts() throws {
+        let callbacks = Mutex<[@Sendable () -> Void]>([])
+        let slots = try SetupConnectionSlots(maximumConnections: 3, timeoutMilliseconds: 30_000, timer: { _, fire in
+            callbacks.withLock { $0.append(fire) }
+            return {}
+        })
+        try slots.start()
+        defer { slots.close() }
+        let id = try XCTUnwrap(slots.reserve())
+        XCTAssertTrue(slots.select(.uninstallOnly, id: id))
+        slots.touch(id)
+
+        let armed = callbacks.withLock { $0 }
+        XCTAssertEqual(armed.count, 3)
+        for stale in armed.dropLast() { stale() }
+        XCTAssertEqual(slots.mode(id), .uninstallOnly)
+        let expire = try XCTUnwrap(armed.last)
+        expire()
+        XCTAssertNil(slots.mode(id))
+    }
+
     func testRecoveryHelloSelectsOneEndpointAndForeignSelectorsPreserveIt() throws {
         let h = Harness(), hello = Reply<UInt64>()
         h.facade.recoveryHello(reply: hello.callback)
