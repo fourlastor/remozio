@@ -388,9 +388,11 @@ private fun PairingNotificationPrompt() {
     var refresh by remember { mutableIntStateOf(0) }
     val access = dev.sebastiano.remozio.android.push.rememberNotificationAccess(refresh)
     val request = dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest { refresh++ }
+    // The automatic request never opens a settings page by itself when Android will not show the dialog.
+    val automatic = dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest(openSettingsWhenBlocked = false) { refresh++ }
     var asked by rememberSaveable { mutableStateOf(false) }
     val missing = access == dev.sebastiano.remozio.android.push.NotificationAccess.PERMISSION_REQUIRED
-    LaunchedEffect(missing) { if (missing && !asked) { asked = true; request() } }
+    LaunchedEffect(missing) { if (missing && !asked) { asked = true; automatic() } }
     if (missing) {
         Text(stringResource(R.string.pairing_setup_notifications))
         OutlinedButton(onClick = request, modifier = Modifier.fillMaxWidth()) {

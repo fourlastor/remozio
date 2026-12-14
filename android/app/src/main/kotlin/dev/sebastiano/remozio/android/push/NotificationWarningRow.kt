@@ -64,14 +64,17 @@ internal fun rememberNotificationAccess(refresh: Int = 0): NotificationAccess? {
     return access
 }
 
-/** Asks for the runtime permission, or opens the app notification settings when Android will not show the dialog. */
+/**
+ * Asks for the runtime permission. When Android will not show the dialog, [openSettingsWhenBlocked] opens the app
+ * notification settings instead; automatic requests pass false so that no settings page opens without a tap.
+ */
 @Composable
-internal fun rememberNotificationPermissionRequest(onResult: () -> Unit): () -> Unit {
+internal fun rememberNotificationPermissionRequest(openSettingsWhenBlocked: Boolean = true, onResult: () -> Unit): () -> Unit {
     val context = LocalContext.current
     val backend = remember(context.applicationContext) { AndroidNotificationSetup(context) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val rationale = context.activity()?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
-        if (notificationPermissionNeedsSettings(granted, rationale)) {
+        if (openSettingsWhenBlocked && notificationPermissionNeedsSettings(granted, rationale)) {
             try { context.startActivity(backend.settingsIntent(channel = false)) } catch (_: RuntimeException) { }
         }
         onResult()
@@ -79,7 +82,9 @@ internal fun rememberNotificationPermissionRequest(onResult: () -> Unit): () -> 
     return {
         try { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
         catch (_: RuntimeException) {
-            try { context.startActivity(backend.settingsIntent(channel = false)) } catch (_: RuntimeException) { }
+            if (openSettingsWhenBlocked) {
+                try { context.startActivity(backend.settingsIntent(channel = false)) } catch (_: RuntimeException) { }
+            }
         }
     }
 }
