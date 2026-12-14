@@ -97,6 +97,16 @@ final class RuntimeJobStopSession {
                 observed = try observe()
             }
         }
+        return try removalProgress(observed)
+    }
+
+    /// Keep watching the same registration and process witnesses after a removal request.
+    func observeRemoval() throws -> Progress {
+        guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
+        return try removalProgress(observe())
+    }
+
+    private func removalProgress(_ observed: Observation) throws -> Progress {
         guard observed == .absent else { return .removingRegistration }
         var allExited = true
         for witness in witnesses { if try !witness.hasExited() { allExited = false } }

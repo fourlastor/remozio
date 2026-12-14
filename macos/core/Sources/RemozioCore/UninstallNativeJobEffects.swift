@@ -52,8 +52,11 @@ final class UninstallNativeJobEffects {
         switch effect {
         case .stopJob(let expected):
             if let job = try journalManifest(expected) {
-                guard try GatewayJournalSetupJobRegistration.stopForUninstall(job, verifyCurrent: verifyMutation)
-                else { throw JournalLeaseError.busy }
+                try Self.waitForStop(request: {
+                    try GatewayJournalSetupJobRegistration.stopForUninstall(job, verifyCurrent: verifyMutation)
+                }, observe: {
+                    try inspect(effect) == .absent
+                })
                 return
             }
             let (manifest, loaded) = try observeJob(expected)
@@ -70,12 +73,26 @@ final class UninstallNativeJobEffects {
                     })
                 stops[expected.label] = stop
             }
-            guard try stop.poll() == .registrationRemoved else { throw JournalLeaseError.busy }
+            try Self.waitForStop(request: { try stop.poll() == .registrationRemoved },
+                observe: { try stop.observeRemoval() == .registrationRemoved })
         case .removePlist(let expected):
             try removePlist(expected)
         default:
             throw UninstallDrainError.invalidRecord
         }
+    }
+
+    /// Issue one removal request, then observe settlement within the same uninstall effect.
+    static func waitForStop(request: () throws -> Bool, observe: () throws -> Bool,
+                            now: () -> ContinuousClock.Instant = { .now }, pause: () -> Void = { _ = usleep(100_000) }) throws {
+        if try request() { return }
+        let deadline = now() + .seconds(5)
+        while now() < deadline {
+            pause()
+            guard now() < deadline else { break }
+            if try observe() { return }
+        }
+        throw JournalLeaseError.busy
     }
 
     /// Detects a stopped Root account-job executable that survived the launchd registration.
