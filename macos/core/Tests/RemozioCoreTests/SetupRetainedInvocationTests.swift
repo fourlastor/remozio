@@ -584,7 +584,7 @@ final class SetupRetainedInvocationTests: XCTestCase {
         try MachineUpdateReplacementTests.withRetainedMaterialWriterFixture { f in
             let owner = try owner(f); defer { try? owner.close() }; let (binding, policy) = try values(f)
             weak var weakContext: SetupRetainedInvocationContext?, weakGuard: XPCInvocationGuard?, weakObject: ContextExportedProbe?
-            let handled = expectation(description: "The invalidation handler completed")
+            let handled = expectation(description: "The invocation closed during invalidation")
             try autoreleasepool {
                 let connection = NSXPCConnection(machServiceName: "dev.sebastiano.remozio.test-" + UUID().uuidString)
                 let invocation = try Invocation.openOwned(owner: owner, binding: binding, policy: policy, verifyRights: {})
@@ -602,6 +602,11 @@ final class SetupRetainedInvocationTests: XCTestCase {
                 connection.resume(); connection.invalidate()
                 wait(for: [handled], timeout: 3); try invocation.close()
             }
+            // The callback can fulfill its expectation before XPC releases the handler and its captures.
+            let released = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                weakContext == nil && weakGuard == nil && weakObject == nil
+            }, object: nil)
+            wait(for: [released], timeout: 3)
             XCTAssertNil(weakContext); XCTAssertNil(weakGuard); XCTAssertNil(weakObject)
             try owner.verifyCurrent()
         }
