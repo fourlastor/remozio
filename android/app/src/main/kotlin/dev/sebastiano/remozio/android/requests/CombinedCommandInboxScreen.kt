@@ -25,7 +25,9 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
     onRepair: (CborValue.Bytes) -> Unit) {
     val runtime = (LocalContext.current.applicationContext as RemozioApplication).foregroundCommands
     val state by runtime.state.collectAsStateWithLifecycle()
-    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, renderInspection = false, onReconnect = runtime::reconnect, onRepair = onRepair)
+    val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
+    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, renderInspection = false, onReconnect = runtime::reconnect,
+        onRepair = onRepair, manualRetry = manualRetry)
 }
 
 /** Filters and selection belong to the display. All foreground connection jobs remain app-owned. */
@@ -33,7 +35,7 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
 internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: () -> Unit, onRetry: () -> Unit,
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() }, renderInspection: Boolean = true,
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
-    onRepair: ((CborValue.Bytes) -> Unit)? = null) {
+    onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet()) {
     val owners = (state as? ForegroundCommandState.Ready)?.owners.orEmpty()
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     val route by navigation.state.collectAsStateWithLifecycle()
@@ -97,7 +99,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                         item { Text(stringResource(R.string.commands_connections), style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier.padding(top = 12.dp).semantics { heading() }) }
                         items(visibleOwners, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
-                            CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair)
+                            CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry)
                         }
                     }
                 }
@@ -109,7 +111,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
 
 @Composable
 private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, onRetry: () -> Unit,
-    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?) {
+    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, offerRetry: Boolean) {
     val connection = owner.connection
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(commandMacLabel(owner, owners), style = MaterialTheme.typography.titleMedium)
@@ -120,22 +122,27 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
         } else {
             val state by connection.connectionState.collectAsStateWithLifecycle()
             val limited by connection.capacityLimited.collectAsStateWithLifecycle()
-            Text(stringResource(when (state) {
-                CommandConnectionState.CONNECTING -> R.string.commands_connecting
-                CommandConnectionState.CONNECTED -> R.string.commands_connected
-                CommandConnectionState.DISCONNECTED -> R.string.commands_disconnected
-                CommandConnectionState.CLOSED -> R.string.commands_enrollment_unavailable
-                CommandConnectionState.RECOVERY_REQUIRED -> R.string.commands_certificate_recovery
-            }))
+            Text(stringResource(commandConnectionLabel(state, offerRetry)))
             if (limited) Text(stringResource(R.string.commands_capacity))
             if (state == CommandConnectionState.RECOVERY_REQUIRED) {
                 if (onRepair != null) TextButton(onClick = { onRepair(owner.recordID) }) {
                     Text(stringResource(R.string.commands_pair_again))
                 }
-            } else if (state == CommandConnectionState.DISCONNECTED || state == CommandConnectionState.CLOSED || limited) {
+            } else if (showsCommandReconnect(state, offerRetry, limited)) {
                 TextButton(onClick = { onReconnect(connection) }) { Text(stringResource(R.string.commands_reconnect)) }
             }
         }
-        Text(stringResource(R.string.commands_presence_unknown), style = MaterialTheme.typography.bodySmall)
     }
 }
+
+/** Between automatic attempts a peer reads as connecting. "Disconnected" appears with the manual retry. */
+internal fun commandConnectionLabel(state: CommandConnectionState, offerRetry: Boolean): Int = when (state) {
+    CommandConnectionState.CONNECTING -> R.string.commands_connecting
+    CommandConnectionState.CONNECTED -> R.string.commands_connected
+    CommandConnectionState.DISCONNECTED -> if (offerRetry) R.string.commands_disconnected else R.string.commands_connecting
+    CommandConnectionState.CLOSED -> R.string.commands_enrollment_unavailable
+    CommandConnectionState.RECOVERY_REQUIRED -> R.string.commands_certificate_recovery
+}
+
+internal fun showsCommandReconnect(state: CommandConnectionState, offerRetry: Boolean, limited: Boolean): Boolean =
+    limited || state == CommandConnectionState.CLOSED || (state == CommandConnectionState.DISCONNECTED && offerRetry)

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,14 +24,37 @@ internal sealed interface ForegroundCommandState {
     class Ready(val owners: List<StoredCommandOwner>) : ForegroundCommandState
 }
 
-/** Navigation shares these jobs. A replacement foreground host waits for the previous host's cleanup. */
-internal class ForegroundCommandConnections(private val acquireActive: suspend () -> List<StoredCommandOwner>) {
+/** Delay before automatic attempt [failures] + 1 for one peer. Doubles from 1 s up to 15 s. */
+internal fun commandReconnectDelayMillis(failures: Int): Long = (1000L shl (failures - 1).coerceIn(0, 4)).coerceAtMost(15_000L)
+
+/** A manual retry is offered only after automatic attempts failed for this long. */
+internal const val COMMAND_MANUAL_RETRY_AFTER_MILLIS = 5_000L
+
+/**
+ * Navigation shares these jobs. A replacement foreground host waits for the previous host's cleanup.
+ * While foreground, a peer whose transport fails or closes reconnects by itself with a short backoff.
+ * Reconnecting never resends a decision: decisions are sent only by explicit user actions.
+ */
+internal class ForegroundCommandConnections(
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val reconnectDelayMillis: (Int) -> Long = ::commandReconnectDelayMillis,
+    private val acquireActive: suspend () -> List<StoredCommandOwner>,
+) {
     private class Running(val connection: CommandConnection, val job: Job)
     private val running = Mutex()
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val reconnects = mutableSetOf<CommandConnection>()
     private val mutableState = MutableStateFlow<ForegroundCommandState>(ForegroundCommandState.Stopped)
     val state = mutableState.asStateFlow()
+    private val mutableManualRetry = MutableStateFlow<Set<CborValue.Bytes>>(emptySet())
+    /** Peers whose automatic attempts have failed for [COMMAND_MANUAL_RETRY_AFTER_MILLIS] or more. */
+    val manualRetry = mutableManualRetry.asStateFlow()
+    private fun manualRetry(recordID: CborValue.Bytes, offered: Boolean) {
+        synchronized(mutableManualRetry) {
+            val current = mutableManualRetry.value
+            mutableManualRetry.value = if (offered) current + recordID else current - recordID
+        }
+    }
 
     /** Also retries completed connections. Healthy peers keep their current transport and requests. */
     fun refresh() { changes.trySend(Unit) }
@@ -76,9 +100,8 @@ internal class ForegroundCommandConnections(private val acquireActive: suspend (
                         val retained = peers[owner.recordID]
                         if (retained?.job?.isCompleted == false) return@forEach
                         peers[owner.recordID] = Running(connection, launch {
-                            try { connection.run() }
-                            catch (cancelled: CancellationException) { throw cancelled }
-                            catch (_: Exception) { /* Connection state exposes this peer's failure. */ }
+                            try { runWithReconnects(owner.recordID, connection) }
+                            finally { manualRetry(owner.recordID, false) }
                         })
                     }
                     currentCoroutineContext().ensureActive()
@@ -86,8 +109,39 @@ internal class ForegroundCommandConnections(private val acquireActive: suspend (
                 }
             } finally {
                 withContext(NonCancellable) { retire(peers.values.toList()) }
+                mutableManualRetry.value = emptySet()
                 mutableState.value = ForegroundCommandState.Stopped
             }
+        }
+    }
+
+    /** Runs one peer until its incarnation closes or needs recovery. Connection state exposes each failure. */
+    private suspend fun runWithReconnects(recordID: CborValue.Bytes, connection: CommandConnection) {
+        var failures = 0
+        var failingSince: Long? = null
+        while (true) {
+            var connected = false
+            supervisorScope {
+                val watcher = launch {
+                    connection.connectionState.collect {
+                        if (it == CommandConnectionState.CONNECTED) { connected = true; manualRetry(recordID, false) }
+                    }
+                }
+                try { connection.run() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { }
+                finally { watcher.cancel() }
+            }
+            when (connection.connectionState.value) {
+                CommandConnectionState.CLOSED, CommandConnectionState.RECOVERY_REQUIRED -> return
+                else -> Unit
+            }
+            if (connected) { failures = 0; failingSince = null }
+            val now = clock()
+            val since = failingSince ?: now.also { failingSince = it }
+            if (now - since >= COMMAND_MANUAL_RETRY_AFTER_MILLIS) manualRetry(recordID, true)
+            failures++
+            delay(reconnectDelayMillis(failures))
         }
     }
 }

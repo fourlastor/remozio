@@ -118,7 +118,7 @@ class RemozioApplication : Application() {
             } }, enrollmentAccess,
         )
     }
-    internal val foregroundCommands by lazy { ForegroundCommandConnections(commands::acquireActive) }
+    internal val foregroundCommands by lazy { ForegroundCommandConnections(acquireActive = commands::acquireActive) }
     internal val routingWorkSettings by lazy { RoutingWorkSettings(this) }
     internal val routing by lazy {
         StoredRoutingConnections(
