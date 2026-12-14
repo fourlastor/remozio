@@ -210,8 +210,18 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     val availability = if (usesV2) v2Availability else v1Availability
     val hasInvitation = usesV2 || (legacyInputEnabled && input.isNotBlank())
     val recovery = state.recoveryRecordID != null
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var biometric by remember { mutableStateOf(context.pairingBiometricReadiness()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) { biometric = context.pairingBiometricReadiness() }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val canConnect = hasInvitation && (!recovery || rePairInput) &&
-        (!rePairInput || availability == RePairAvailability.ELIGIBLE)
+        (!rePairInput || availability == RePairAvailability.ELIGIBLE) &&
+        biometric != PairingBiometricReadiness.NOT_ENROLLED
 
     fun connect() {
         if (!canConnect) return
@@ -301,6 +311,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 }, label = { Text(stringResource(R.string.pairing_setup_invitation)) },
                     modifier = Modifier.fillMaxWidth(), maxLines = 5)
             }
+            if (biometric == PairingBiometricReadiness.NOT_ENROLLED) BiometricEnrollmentHint()
             if (denied) Text(stringResource(R.string.pairing_setup_lan_denied), color = MaterialTheme.colorScheme.error)
             when (availability) {
                 RePairAvailability.PENDING -> Text(stringResource(R.string.pairing_repair_pending))
@@ -325,7 +336,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 PairingPhase.CLOSING -> R.string.pairing_setup_closing
                 else -> if (state.mayHaveSavedSetup) R.string.pairing_setup_incomplete else R.string.pairing_setup_failed
             }
-            Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (state.biometricNotEnrolled) BiometricEnrollmentHint()
+            else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
                 Text(stringResource(R.string.pairing_repair_new_pairing_guidance))
             }
@@ -355,4 +367,15 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             Text(stringResource(if (state.phase == PairingPhase.COMPLETE) R.string.pairing_setup_done else R.string.pairing_biometric_cancel))
         }
     }
+}
+
+@Composable
+private fun BiometricEnrollmentHint() {
+    val context = LocalContext.current
+    Text(stringResource(R.string.pairing_setup_biometric_missing), color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    OutlinedButton(onClick = {
+        try { context.startActivity(biometricEnrollmentIntent()) }
+        catch (_: android.content.ActivityNotFoundException) { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
+    }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_biometric_settings)) }
 }
