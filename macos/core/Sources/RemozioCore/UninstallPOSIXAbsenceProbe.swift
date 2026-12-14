@@ -18,7 +18,7 @@ public enum UninstallPOSIXAbsenceProbe {
         }
         let category = kind == .user ? "user" : "group"
         let result = try BoundedNativeCommand.run(executable: executable,
-            arguments: [mode, category, claim.name, String(claim.number)], timeoutMilliseconds: 3_000, maximumOutputBytes: 512)
+            arguments: [mode, category, claim.name, String(claim.number)], maximumOutputBytes: 512)
         try requireAbsence(result)
     }
 
