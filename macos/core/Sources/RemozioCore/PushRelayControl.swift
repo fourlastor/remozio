@@ -30,6 +30,11 @@ enum PushRelaySettingsDiagnostic: String {
         Self.logger.error("push_relay_settings_failed reason=\(rawValue, privacy: .public)")
     }
 
+    /// Root's time for one settings call, from arrival to reply. The app gives up after its configured timeout.
+    static func recordRootDuration(milliseconds: UInt64, request: String) {
+        logger.notice("push_relay_settings_root request=\(request, privacy: .public) elapsed_ms=\(milliseconds, privacy: .public)")
+    }
+
     static func recordUnconfiguredEndpoint() {
         logger.notice("push_relay_settings_startup reason=authority_endpoint_not_configured")
     }
@@ -74,6 +79,16 @@ public enum PushRelayControlRequest: Sendable, Equatable {
         case .check: fields[1] = .unsigned(3)
         }
         return try DeterministicCBOR.encode(.map(fields), limits: PushRelayControlReply.limits)
+    }
+
+    /// The operation's name for logs. It never includes the URL.
+    var diagnosticName: String {
+        switch self {
+        case .read: "read"
+        case .set: "set"
+        case .clear: "clear"
+        case .check: "check"
+        }
     }
 
     public static func decode(_ bytes: Data) throws -> PushRelayControlRequest {
@@ -183,6 +198,12 @@ final class PushRelayControlEndpoint: @unchecked Sendable {
 
     func pushRelayControl(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
         var diagnostic = PushRelaySettingsDiagnostic.authorityCallerRejected
+        let started = DispatchTime.now().uptimeNanoseconds
+        var requestName = "unknown"
+        defer {
+            PushRelaySettingsDiagnostic.recordRootDuration(
+                milliseconds: (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000, request: requestName)
+        }
         do {
             try verify()
             diagnostic = .authorityBusy
@@ -190,6 +211,7 @@ final class PushRelayControlEndpoint: @unchecked Sendable {
             defer { lock.withLock { busy = false } }
             diagnostic = .authorityRequestInvalid
             let request = try PushRelayControlRequest.decode(payload)
+            requestName = request.diagnosticName
             diagnostic = .authorityControlFailed
             reply(try relay.control(request).encode())
         } catch {
@@ -199,7 +221,8 @@ final class PushRelayControlEndpoint: @unchecked Sendable {
     }
 }
 
-public enum PushRelaySettingsClientError: Error, Equatable { case unavailable, timedOut }
+/// `notSetUp` means this Mac has no presence configuration yet. Command approval setup writes it.
+public enum PushRelaySettingsClientError: Error, Equatable { case unavailable, timedOut, notSetUp }
 
 /// The app's client for the relay settings call. It opens a short connection for each call.
 public struct PushRelaySettingsClient: Sendable {
@@ -211,10 +234,14 @@ public struct PushRelaySettingsClient: Sendable {
         let file = AdministrativeSetupPublication.File.presenceClient(ownerUID: getuid()).name
         do {
             return try PushRelaySettingsClient(configuration: .load(path: RuntimePreparationPaths.sharedDirectory + "/" + file))
-        } catch {
-            PushRelaySettingsDiagnostic.configurationFailure(error).record()
-            throw error
-        }
+        } catch { throw configurationLoadFailure(error) }
+    }
+
+    /// Records why the configuration could not be loaded. A missing file means setup has not run, which the app shows as a step to take.
+    static func configurationLoadFailure(_ error: any Error) -> any Error {
+        let diagnostic = PushRelaySettingsDiagnostic.configurationFailure(error)
+        diagnostic.record()
+        return diagnostic == .configurationMissing ? PushRelaySettingsClientError.notSetUp : error
     }
 
     public func call(_ request: PushRelayControlRequest) async throws -> PushRelayControlReply {
