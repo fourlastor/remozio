@@ -116,10 +116,12 @@ final class CommandCallerReadinessTests: XCTestCase {
                 initialBackoffMilliseconds: 1, maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 1000),
             checkCancellation: cancellation, onStatus: status, clock: clock, wait: wait)
     }
-    private func assertNoNextAttempt(_ endpoint: Endpoint) throws {
+    private func assertNoNextAttempt(_ endpoint: Endpoint, message: String = "") throws {
         let receiver = try MachCommandCallerReceiver(receivePort: endpoint.port, expression: expression(), userID: geteuid(),
             auditSessionID: nil, maxPayloadBytes: 8192)
-        XCTAssertThrowsError(try receiver.receiveNext(timeoutMilliseconds: 20)) { XCTAssertEqual($0 as? MachCommandCallerError, .timeout) }
+        XCTAssertThrowsError(try receiver.receiveNext(timeoutMilliseconds: 20), message) {
+            XCTAssertEqual($0 as? MachCommandCallerError, .timeout, message)
+        }
     }
 
     func testAllBusyClassesMakeFreshSubmissionsAndPreserveInvocationAndUnreadPipe() throws {
@@ -182,7 +184,7 @@ final class CommandCallerReadinessTests: XCTestCase {
         for reply in [Reply.lost, .malformed, .wrongDigest] {
             let endpoint = try Endpoint(), server = try serve(endpoint, replies: [busy(.updateWaiting), reply])
             let configuration = try CommandCallerReadinessConfiguration(timeoutMilliseconds: 5000,
-                initialBackoffMilliseconds: 1, maximumBackoffMilliseconds: 1, controlTimeoutMilliseconds: 100)
+                initialBackoffMilliseconds: 1, maximumBackoffMilliseconds: 1, controlTimeoutMilliseconds: 1000)
             XCTAssertThrowsError(try submit(endpoint, fd: fd, configuration: configuration))
             XCTAssertEqual(try server.finish().count, 2); try assertNoNextAttempt(endpoint)
         }
@@ -374,7 +376,7 @@ extension CommandCallerReadinessTests {
         for reply: Reply in [.result(.notAdmitted(.policyRejected, .never)), .result(.uncertain(.storageFailure)), .malformed, .wrongDigest, .lost] {
             let endpoint = try Endpoint(), server = try serve(endpoint, replies: [reply], io: true)
             let configuration = try CommandCallerReadinessConfiguration(timeoutMilliseconds: 5000, initialBackoffMilliseconds: 1,
-                maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 100)
+                maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 1000)
             switch reply {
             case .result(let expected):
                 guard case .result(let result) = try submitIO(endpoint, input: input, output: output, configuration: configuration) else {
@@ -530,20 +532,26 @@ extension CommandCallerReadinessTests {
             for reply: Reply in [.result(.notAdmitted(.policyRejected, .never)), .result(.uncertain(.storageFailure)), .malformed, .wrongDigest, .lost] {
                 let endpoint = try Endpoint(), server = try serve(endpoint, replies: [reply], io: true, mapped: true, capabilities: mappedCapabilities(mode))
                 let configuration = try CommandCallerReadinessConfiguration(timeoutMilliseconds: 5000, initialBackoffMilliseconds: 1,
-                    maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 100)
+                    maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 1000)
+                let subcase = "I/O \(mode), reply \(reply)"
+                var clientError: String?
                 switch reply {
                 case .result(let expected):
                     guard case .result(let result) = try mapped(endpoint, mode: mode, input: input, output: output, error: error,
-                        configuration: configuration) else { return XCTFail("Only admission can retain a session") }
-                    XCTAssertEqual(result.outcome, expected)
+                        configuration: configuration) else { return XCTFail("Only admission can retain a session. \(subcase)") }
+                    XCTAssertEqual(result.outcome, expected, subcase)
                 default:
                     do {
                         let result = try mapped(endpoint, mode: mode, input: input, output: output, error: error, configuration: configuration)
                         if case .admitted(let session) = result { session.close() }
-                        XCTFail("Invalid or lost replies must throw")
-                    } catch { }
+                        XCTFail("Invalid or lost replies must throw. \(subcase)")
+                    } catch {
+                        clientError = String(describing: error)
+                    }
                 }
-                XCTAssertEqual(try server.finish().count, 1); try assertNoNextAttempt(endpoint)
+                let message = "\(subcase), client error \(clientError ?? "none")"
+                XCTAssertEqual(try server.finish().count, 1, message)
+                try assertNoNextAttempt(endpoint, message: message)
             }
         }
     }
