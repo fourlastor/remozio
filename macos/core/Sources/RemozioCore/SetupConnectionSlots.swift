@@ -2,6 +2,8 @@ import Foundation
 
 enum SetupConnectionTiming {
     static let ordinaryTimeoutMilliseconds: UInt64 = 30_000
+    static let uninstallReplyTimeoutMilliseconds: UInt64 = 150_000
+    static let uninstallIdleTimeoutMilliseconds = uninstallReplyTimeoutMilliseconds + 5_000
 }
 
 /// Setup listener connection accounting. Below a total of 3 it behaves exactly like the shared registry: every slot is
@@ -58,7 +60,8 @@ final class SetupConnectionSlots: @unchecked Sendable {
         guard var entry = entries[id] else { return }
         entry.cancelDeadline?(); entry.generation += 1
         let generation = entry.generation
-        let deadline = entry.mode == .uninstallOnly ? max(timeoutMilliseconds, 125_000) : timeoutMilliseconds
+        let deadline = entry.mode == .uninstallOnly ? SetupConnectionTiming.uninstallIdleTimeoutMilliseconds
+            : timeoutMilliseconds
         entry.cancelDeadline = timer(deadline) { [weak self] in self?.expire(id, generation: generation) }
         entries[id] = entry
     }

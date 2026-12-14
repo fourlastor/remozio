@@ -161,9 +161,10 @@ final class SetupUninstallXPCWireTests: XCTestCase {
 
         let armed = deadlines.withLock { $0 }
         let idleLimit = try XCTUnwrap(armed.last)
-        XCTAssertEqual(armed, [30_000, 125_000, 125_000])
-        XCTAssertGreaterThan(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(69))
-        XCTAssertLessThan(MacSetupRecoveryLane.uninstall.replyTimeout, .milliseconds(Int64(idleLimit)))
+        XCTAssertEqual(armed, [30_000, 155_000, 155_000])
+        // The signed VM returned activityQuiesced after 122 seconds in #1226.
+        XCTAssertGreaterThan(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(122))
+        XCTAssertEqual(.milliseconds(Int64(idleLimit)) - MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(5))
         XCTAssertEqual(MacSetupRecoveryLane.status.replyTimeout, .seconds(30))
         XCTAssertEqual(MacSetupRecoveryLane.recovery.replyTimeout, .seconds(5))
     }
