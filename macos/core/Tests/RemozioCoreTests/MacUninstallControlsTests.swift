@@ -80,6 +80,22 @@ final class MacUninstallControlsTests: XCTestCase {
         XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status", "advance", "status", "advance"])
     }
 
+    @MainActor func testUninstallRetriesBusyStatusAndAdvancesWhenActivityQuiesces() async throws {
+        let pair = try UninstallFinalizerChannel.pair()
+        let attempt = UUID()
+        let (controls, events) = harness(
+            status: try [.inactive, .inactive, .inactive, .retry, .activityQuiesced].map(SetupUninstallWire.status),
+            advances: [.uninstallFinalizer(try SetupUninstallWire.finalizerProgress(.ready(attempt)), pair.driver.handle)])
+        defer { controls.close() }
+
+        await controls.refresh()
+        await controls.uninstall()
+
+        XCTAssertEqual(controls.removalResult, .completed(fullDiskAccessReset: true))
+        XCTAssertNil(controls.failure)
+        XCTAssertEqual(events.all, ["status", "status", "authorize", "status", "export", "begin", "status", "status", "advance"])
+    }
+
     @MainActor func testClosingBothIdleChannelsStillBeginsUninstallOnce() async throws {
         let events = Events()
         let inactive = try SetupUninstallWire.status(.inactive)
