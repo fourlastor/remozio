@@ -59,7 +59,9 @@ final class SetupConnectionSlots: @unchecked Sendable {
         entry.cancelDeadline?(); entry.generation += 1
         let generation = entry.generation
         let deadline = entry.mode == .uninstallOnly ? max(timeoutMilliseconds, 125_000) : timeoutMilliseconds
-        entry.cancelDeadline = timer(deadline) { [weak self] in self?.expire(id, generation: generation) }
+        entry.cancelDeadline = timer(deadline) { [weak self] in
+            self?.expire(id, armedDeadline: (generation, deadline))
+        }
         entries[id] = entry
     }
     /// A new connection is undecided with the unchanged handshake deadline, on a normal slot when one is free.
@@ -134,14 +136,15 @@ final class SetupConnectionSlots: @unchecked Sendable {
         let entry = lock.withLock { entries.removeValue(forKey: id) }
         entry?.cancelDeadline?(); entry?.connection?.close()
     }
-    func expire(_ id: UUID) { expire(id, generation: nil) }
-    private func expire(_ id: UUID, generation: Int?) {
+    func expire(_ id: UUID) { expire(id, armedDeadline: nil) }
+    private func expire(_ id: UUID, armedDeadline: (generation: Int, milliseconds: UInt64)?) {
+        let generation = armedDeadline?.generation
         let entry = lock.withLock { () -> Entry? in
             guard let entry = entries[id], !entry.ready, generation == nil || entry.generation == generation else { return nil }
             return entries.removeValue(forKey: id)
         }
-        if let entry, generation != nil, entry.mode != .uninstallOnly {
-            SetupProgressDiagnostics.slotExpired(entry.mode, timeoutMilliseconds: timeoutMilliseconds)
+        if let entry, let armedDeadline {
+            SetupProgressDiagnostics.slotExpired(entry.mode, timeoutMilliseconds: armedDeadline.milliseconds)
         }
         entry?.cancelDeadline?(); entry?.connection?.close()
     }
