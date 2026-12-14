@@ -27,7 +27,8 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
     val state by runtime.state.collectAsStateWithLifecycle()
     val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
     CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, renderInspection = false, onReconnect = runtime::reconnect,
-        onRepair = onRepair, manualRetry = manualRetry)
+        onRepair = onRepair, manualRetry = manualRetry,
+        notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
 }
 
 /** Filters and selection belong to the display. All foreground connection jobs remain app-owned. */
@@ -35,7 +36,8 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
 internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: () -> Unit, onRetry: () -> Unit,
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() }, renderInspection: Boolean = true,
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
-    onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet()) {
+    onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
+    notificationWarning: @Composable () -> Unit = {}) {
     val owners = (state as? ForegroundCommandState.Ready)?.owners.orEmpty()
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     val route by navigation.state.collectAsStateWithLifecycle()
@@ -54,6 +56,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
         Column(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(stringResource(R.string.nav_requests), style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.semantics { heading() })
+            notificationWarning()
             if (owners.size > 1) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item { FilterChip(selected = filter == null, onClick = { filter = null },
                     label = { Text(stringResource(R.string.commands_all_hosts)) }) }

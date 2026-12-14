@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -338,6 +339,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             }
             if (state.biometricNotEnrolled) BiometricEnrollmentHint()
             else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
                 Text(stringResource(R.string.pairing_repair_new_pairing_guidance))
             }
@@ -378,4 +380,23 @@ private fun BiometricEnrollmentHint() {
         try { context.startActivity(biometricEnrollmentIntent()) }
         catch (_: android.content.ActivityNotFoundException) { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
     }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_biometric_settings)) }
+}
+
+/** The last pairing step asks for the notification permission in context, once, while it is missing. */
+@Composable
+private fun PairingNotificationPrompt() {
+    var refresh by remember { mutableIntStateOf(0) }
+    val access = dev.sebastiano.remozio.android.push.rememberNotificationAccess(refresh)
+    val request = dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest { refresh++ }
+    // The automatic request never opens a settings page by itself when Android will not show the dialog.
+    val automatic = dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest(openSettingsWhenBlocked = false) { refresh++ }
+    var asked by rememberSaveable { mutableStateOf(false) }
+    val missing = access == dev.sebastiano.remozio.android.push.NotificationAccess.PERMISSION_REQUIRED
+    LaunchedEffect(missing) { if (missing && !asked) { asked = true; automatic() } }
+    if (missing) {
+        Text(stringResource(R.string.pairing_setup_notifications))
+        OutlinedButton(onClick = request, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.notification_warning_turn_on))
+        }
+    }
 }
