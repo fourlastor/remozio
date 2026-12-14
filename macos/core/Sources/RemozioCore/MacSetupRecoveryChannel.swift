@@ -9,7 +9,7 @@ enum MacSetupRecoveryLane: Equatable, Sendable {
         switch self {
         case .status: .milliseconds(SetupConnectionTiming.ordinaryTimeoutMilliseconds)
         case .recovery: .seconds(5)
-        case .uninstall: .seconds(120)
+        case .uninstall: .milliseconds(SetupConnectionTiming.uninstallReplyTimeoutMilliseconds)
         }
     }
 }

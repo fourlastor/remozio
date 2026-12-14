@@ -124,7 +124,7 @@ final class MacSetupRecoveryChannelTests: XCTestCase {
         XCTAssertEqual(driver.state.withLock { $0.closeCount }, 1)
         XCTAssertEqual(deadlines.withLock { $0 }, [.seconds(30)])
         XCTAssertEqual(MacSetupRecoveryLane.recovery.replyTimeout, .seconds(5))
-        XCTAssertEqual(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(120))
+        XCTAssertEqual(MacSetupRecoveryLane.uninstall.replyTimeout, .seconds(150))
     }
 
     func testStatusIsFirstCallOnSeparateConnection() async throws {
