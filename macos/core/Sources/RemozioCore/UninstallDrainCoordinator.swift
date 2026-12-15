@@ -208,12 +208,14 @@ final class UninstallDrainCoordinator {
         } catch { return .readFailure(error) }
     }
 
-    func begin(authorization: Data, invocation: XPCInvocationGuard) throws -> Session {
+    func begin(authorization: Data, invocation: XPCInvocationGuard,
+               willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Session {
         guard journal.owner == 0 else { throw JournalLeaseError.rootRequired }
+        willStage(.console)
         let console = try SetupRunConsole(changed: {})
         return try begin(observe: { try Self.caller(invocation: invocation, console: console) }, authorize: {
             try SetupAdministratorAuthorization.validate(externalForm: authorization, invocation: invocation)
-        })
+        }, willStage: willStage)
     }
 
     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
@@ -267,35 +269,53 @@ final class UninstallDrainCoordinator {
         return try begin(observe: observe, authorize: authorize)
     }
 
-    private func begin(observe: () throws -> Caller, authorize: () throws -> Void) throws -> Session {
+    private func begin(observe: () throws -> Caller, authorize: () throws -> Void,
+                       willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Session {
+        willStage(.operatorIdentity)
         let peer = try observe()
         try peer.requireConsoleUser()
+        willStage(.readDrain)
         guard try journal.read() == nil else { throw UninstallDrainError.alreadyStarted }
         guard try removalJournal.plan() == nil else { throw UninstallDrainError.invalidRecord }
         if case .legacy(let legacy) = admission { try legacy.validate() }
+        willStage(.fullDiskAccess)
         try requireRemovalPermission()
+        willStage(.authorization)
         try authorize()
+        willStage(.operatorRecheck)
         guard try observe() == peer else { throw UninstallDrainError.wrongPeer }
+        willStage(.preview)
         let preview = try capture()
         let record = try UninstallDrainRecord(phase: .admissionClosed, preview: preview, boundary: boundary,
             initiatingOwner: peer.owner)
         func commit(_ drain: Drain, validateActivity: () throws -> Void) throws -> Session {
             func verify() throws {
+                willStage(.validateDrain)
                 try validateActivity()
                 try drain.validate(in: placement)
+                willStage(.preview)
                 guard try capture() == preview else { throw UninstallDrainError.stalePreview }
+                willStage(.operatorRecheck)
                 guard try observe() == peer else { throw UninstallDrainError.wrongPeer }
+                willStage(.validateDrain)
                 try drain.validate(in: placement)
                 try validateActivity()
+                willStage(.publishDrain)
             }
+            willStage(.publishDrain)
             try withUninstallFence(verifying: verify) {
                 guard try journal.read() == nil, try removalJournal.plan() == nil else {
                     throw UninstallDrainError.alreadyStarted
                 }
-                try journal.append(record, verifying: verify, beforePublication: requireRemovalPermission)
+                try journal.append(record, verifying: verify, beforePublication: {
+                    willStage(.fullDiskAccess)
+                    try requireRemovalPermission()
+                    willStage(.publishDrain)
+                })
             }
             return Session(coordinator: self, initial: record, drain: drain, initiatingCaller: peer)
         }
+        willStage(.acquireAdmission)
         switch admission {
         case .registered(let registered, let identity):
             return try commit(.registered(registered.beginUninstallDrain(), identity), validateActivity: {})
