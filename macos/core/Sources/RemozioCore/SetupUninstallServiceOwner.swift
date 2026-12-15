@@ -77,7 +77,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         try lock.withLock {
             guard session == nil else { throw UninstallDrainError.alreadyStarted }
             willStage(.verifyHost)
-            let coordinator = try checkedCoordinator { willStage(.openCoordinator) }
+            let coordinator = try checkedCoordinator(uninstallOperation: .begin) { willStage(.openCoordinator) }
             session = try coordinator.begin(authorization: authorization, invocation: invocation, willStage: willStage)
             timedOut = false
             needsRecovery = false
@@ -225,9 +225,9 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             let deadline = drainDeadline ?? ContinuousClock.now + maximumWait
             drainDeadline = deadline
             do {
-                if session == nil { session = try checkedCoordinator().resume() }
+                if session == nil { session = try checkedCoordinator(uninstallOperation: .drain).resume() }
                 guard let session else { worker = nil; return false }
-                try verifyHost(nil)
+                try verifyHost(.drain)
                 let progress: UninstallDrainCoordinator.Session.Progress
                 do {
                     let diagnostic = SetupUninstallDiagnostics(.drain, stage: .sessionPoll)
