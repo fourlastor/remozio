@@ -17,6 +17,22 @@ final class SetupUninstallHostProof {
         retained = (scope, tree)
     }
 
+    func tryReuse(scope: () throws -> Scope?, verify: (Scope) throws -> Void) throws -> Bool {
+        guard hasEvidence else { return false }
+        do {
+            guard let scope = try scope() else {
+                clear()
+                return false
+            }
+            try verify(scope)
+            return true
+        } catch {
+            clear()
+            guard UninstallDrainStatus.readFailure(error) == .retry else { throw error }
+            return false
+        }
+    }
+
     func revalidate(scope: Scope?, snapshot: () throws -> Snapshot, verifyExecutable: () throws -> Void) throws {
         try clearingOnFailure {
             guard let retained, scope == retained.scope, try snapshot() == retained.tree else {

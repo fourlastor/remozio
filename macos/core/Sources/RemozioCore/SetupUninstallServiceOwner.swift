@@ -107,8 +107,9 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             var snapshot: SetupUninstallHostProof.Snapshot?
             _ = try checkedCoordinator(verifying: {
                 if quiescenceHeld, let session, let proveHost {
-                    let scope = try proof.hasEvidence ? session.hostProofScope(invocation: invocation) : nil
-                    snapshot = try proveHost(.prepareFinalizer, proof, scope)
+                    let reused = try proof.tryReuse(scope: { try session.hostProofScope(invocation: invocation) },
+                        verify: { scope in _ = try proveHost(.prepareFinalizer, proof, scope) })
+                    if !reused { snapshot = try proveHost(.prepareFinalizer, proof, nil) }
                 } else {
                     proof.clear()
                     try verifyHost(.prepareFinalizer)
@@ -134,22 +135,18 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     func status(invocation: XPCInvocationGuard, proof: SetupUninstallHostProof,
                 diagnostic: inout SetupUninstallDiagnostics) throws -> UninstallDrainStatus {
         try withStatusLock {
-            let provenCoordinator: UninstallDrainCoordinator?
-            if !closed, proof.hasEvidence, let proveHost, let session, let coordinator, quiescenceHeld {
-                diagnostic.begin(.verifyHost)
-                let scope = try session.hostProofScope(invocation: invocation)
-                _ = try proveHost(.status, proof, scope)
-                provenCoordinator = coordinator
-            } else {
-                proof.clear()
-                provenCoordinator = nil
-            }
             do {
-                if provenCoordinator == nil { diagnostic.begin(.verifyHost) }
-                let coordinator = try provenCoordinator ?? checkedCoordinator(uninstallOperation: .status) {
-                    diagnostic.begin(.openCoordinator)
+                diagnostic.begin(.verifyHost)
+                let current: UninstallDrainCoordinator
+                if !closed, let proveHost, let session, let coordinator, quiescenceHeld,
+                   try proof.tryReuse(scope: { try session.hostProofScope(invocation: invocation) },
+                                      verify: { scope in _ = try proveHost(.status, proof, scope) }) {
+                    current = coordinator
+                } else {
+                    proof.clear()
+                    current = try checkedCoordinator(uninstallOperation: .status) { diagnostic.begin(.openCoordinator) }
                 }
-                let status = statusLocked(try coordinator.status(invocation: invocation) { diagnostic.begin($0) })
+                let status = statusLocked(try current.status(invocation: invocation) { diagnostic.begin($0) })
                 if status != .removalCommitted { proof.clear() }
                 return status
             } catch let error where error is XPCPeerPolicyError || error is UninstallRemovalPermission ||

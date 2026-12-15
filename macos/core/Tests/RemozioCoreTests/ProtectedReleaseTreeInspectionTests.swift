@@ -104,6 +104,25 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             XCTAssertFalse(proof.hasEvidence)
         }
     }
+
+    func testUninstallProofFallsBackWhenScopeIsUnavailableOrItsReadIsInterrupted() throws {
+        let scope = try uninstallScope()
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            let scopeReads: [() throws -> SetupUninstallHostProof.Scope?] = [
+                { nil }, { throw JournalLeaseError.busy }, { throw JournalLeaseError.system(EINTR) },
+            ]
+            for read in scopeReads {
+                proof.retain(snapshot, scope: scope)
+                XCTAssertFalse(try proof.tryReuse(scope: read, verify: { _ in XCTFail("Reused an unavailable scope") }))
+                XCTAssertFalse(proof.hasEvidence)
+            }
+            proof.retain(snapshot, scope: scope)
+            XCTAssertFalse(try proof.tryReuse(scope: { scope }, verify: { _ in throw JournalLeaseError.system(EINTR) }))
+            XCTAssertFalse(proof.hasEvidence)
+        }
+    }
     func testRuntimeHostCheckRejectsInPlaceChangeToNestedFile() throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
         let account = try AccountPreparationFixture()
