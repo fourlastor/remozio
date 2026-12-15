@@ -93,10 +93,18 @@ public enum PackageBootstrap {
         case profilePinsRecheck = "profile_pins_recheck"
     }
 
-    private static func atStage<Value>(_ stage: FailureStage, onFailure: (FailureStage) -> Void,
+    private static func atStage<Value>(_ stage: FailureStage, onFailure: (FailureStage) -> Void, tracePreview: Bool = false,
         _ body: () throws -> Value) throws -> Value {
-        do { return try body() }
+        do { return try tracePreviewPhase(stage, enabled: tracePreview, body) }
         catch { onFailure(stage); throw error }
+    }
+
+    private static func tracePreviewPhase<Value>(_ stage: FailureStage, enabled: Bool,
+                                                 _ body: () throws -> Value) rethrows -> Value {
+        guard enabled else { return try body() }
+        let started = DispatchTime.now()
+        defer { SetupUninstallDiagnostics.recordPreviewPhase(stage, started: started) }
+        return try body()
     }
 
     private static var sharedPath: String {
@@ -174,9 +182,16 @@ public enum PackageBootstrap {
     public static func previewUninstall(_ profile: PackageBootstrapProfile,
         onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)? = nil,
         onFailure: (FailureStage) -> Void = { _ in }) throws -> UninstallPreview {
+        try previewUninstall(profile, tracePreview: false, onTreeFailure: onTreeFailure, onFailure: onFailure)
+    }
+
+    static func previewUninstall(_ profile: PackageBootstrapProfile, tracePreview: Bool,
+        onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)? = nil,
+        onFailure: (FailureStage) -> Void = { _ in }) throws -> UninstallPreview {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
-        return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: nil, onFailure: onFailure) { shared, release, placement in
-            try atStage(.uninstallPreview, onFailure: onFailure) {
+        return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: nil,
+                                 tracePreview: tracePreview, onFailure: onFailure) { shared, release, placement in
+            try atStage(.uninstallPreview, onFailure: onFailure, tracePreview: tracePreview) {
                 guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
                     machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else {
                     throw UninstallPreviewError.unsupportedScope
@@ -218,7 +233,8 @@ public enum PackageBootstrap {
 
     private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
         onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)?,
-        onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, onFailure: (FailureStage) -> Void,
+        onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, tracePreview: Bool = false,
+        onFailure: (FailureStage) -> Void,
         body: (ProtectedSetupDirectory, SignedReleaseEvidence, ReleaseDestinationLease) throws -> T) throws -> T {
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
         let placement = try atStage(.destinationLease, onFailure: onFailure) {
@@ -226,21 +242,23 @@ public enum PackageBootstrap {
         }
         defer { placement.close() }
         func inspectTree(_ stage: FailureStage) throws {
-            var detail: InstalledTreeFailure?
-            do {
-                _ = try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
-                    onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) })
-            } catch {
-                if let onTreeFailure, let detail { onTreeFailure(stage, detail) }
-                else { onFailure(stage) }
-                throw error
+            try tracePreviewPhase(stage, enabled: tracePreview) {
+                var detail: InstalledTreeFailure?
+                do {
+                    _ = try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
+                        onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) })
+                } catch {
+                    if let onTreeFailure, let detail { onTreeFailure(stage, detail) }
+                    else { onFailure(stage) }
+                    throw error
+                }
             }
         }
         try inspectTree(.installedTree)
         func inspectRelease() throws -> SignedReleaseEvidence {
             try SignedReleaseInspection.inspect(bundle, teamID: profile.teamID, appIdentifier: "dev.sebastiano.remozio.macos")
         }
-        let release = try atStage(.signedRelease, onFailure: onFailure, inspectRelease)
+        let release = try atStage(.signedRelease, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         try atStage(.profilePins, onFailure: onFailure) { try profile.validate(release) }
         let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
             try ProtectedSetupDirectory(anchor: "/", relativePath: String(sharedPath.dropFirst()), owner: 0,
@@ -251,7 +269,7 @@ public enum PackageBootstrap {
         try atStage(.sharedDirectoryRecheck, onFailure: onFailure) { try shared.validate() }
         try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
         try inspectTree(.installedTreeRecheck)
-        let rechecked = try atStage(.signedReleaseRecheck, onFailure: onFailure, inspectRelease)
+        let rechecked = try atStage(.signedReleaseRecheck, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(rechecked) }
         return value
     }

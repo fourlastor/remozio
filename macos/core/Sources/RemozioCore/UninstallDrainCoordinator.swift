@@ -124,7 +124,7 @@ final class UninstallDrainCoordinator {
                     throw UninstallDrainError.wrongInstallation
                 }
                 try verifyBoundary()
-                let preview = try PackageBootstrap.previewUninstall(profile)
+                let preview = try PackageBootstrap.previewUninstall(profile, tracePreview: true)
                 guard preview.macID == configuration.macID, preview.installationID == configuration.installationID,
                       preview.releaseDigest == configuration.releaseDigest,
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes

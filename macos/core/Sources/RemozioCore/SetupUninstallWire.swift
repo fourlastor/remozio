@@ -127,6 +127,11 @@ struct SetupUninstallDiagnostics {
         logger.notice("uninstall_lane_status operation=\(operation.rawValue, privacy: .public) status_code=\(status.rawValue, privacy: .public)")
     }
 
+    static func recordPreviewPhase(_ stage: PackageBootstrap.FailureStage, started: DispatchTime) {
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+        logger.notice("uninstall_preview_phase stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
+    }
+
     static func recordClientBeginSend() {
         logger.notice("uninstall_ui event=begin_send")
     }
