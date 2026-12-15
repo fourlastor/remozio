@@ -574,11 +574,29 @@ final class UninstallDrainCoordinator {
             state = .cancelled
         }
 
-        func prepareFinalizer(invocation: XPCInvocationGuard, policy: AuthorityCodePolicy, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
+        private let hostProofSession = UUID()
+
+        func hostProofScope(invocation: XPCInvocationGuard) throws -> SetupUninstallHostProof.Scope? {
+            try lock.withLock {
+                guard case .holding(let hold) = state else { return nil }
+                try hold.validate(in: coordinator.placement)
+                guard let plan = try coordinator.verifiedRemovalPlan(initial) else { return nil }
+                let console = try SetupRunConsole(changed: {})
+                let caller = try UninstallDrainCoordinator.caller(invocation: invocation, console: console)
+                guard caller.owner == initial.initiatingOwner, initiatingCaller == nil || initiatingCaller == caller else {
+                    throw UninstallDrainError.wrongPeer
+                }
+                return .init(session: hostProofSession, caller: caller, plan: plan)
+            }
+        }
+
+        func prepareFinalizer(invocation: XPCInvocationGuard, policy: AuthorityCodePolicy,
+                              beforeArm: () throws -> Void, willStage: (SetupUninstallDiagnostics.Stage) -> Void)
             throws -> UninstallFinalizerHandoff.Armed? {
             let progress = try advanceRemovalPreparation(invocation: invocation,
                 policy: policy, willStage: willStage)
             guard progress == .readyForFinalizer else { return nil }
+            try beforeArm()
             willStage(.finalizerArm)
             let console = try SetupRunConsole(changed: {})
             return try lock.withLock {

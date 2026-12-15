@@ -29,9 +29,11 @@ enum ProtectedReleaseTreeInspection {
         fileprivate struct Entry: Equatable {
             let info: stat
             let attributes: Set<String>
+            let linkTarget: [CChar]?
 
             static func == (lhs: Self, rhs: Self) -> Bool {
-                Walker.firstDifference(lhs.info, rhs.info) == nil && lhs.attributes == rhs.attributes
+                Walker.firstDifference(lhs.info, rhs.info) == nil && lhs.attributes == rhs.attributes &&
+                    lhs.linkTarget == rhs.linkTarget
             }
         }
 
@@ -210,7 +212,15 @@ enum ProtectedReleaseTreeInspection {
                         try requireStable(child, held, at: .descriptorOpen, object: .file)
                         let attributes = try validateCopied(linkFD, held, context: .copiedObject, at: .descent, object: .file)
                         try requireStable(held, status(linkFD, at: .descent, object: .file), at: .descent, object: .file)
-                        if let childPath { snapshotEntries[childPath] = .init(info: held, attributes: attributes) }
+                        if let childPath {
+                            var target = [CChar](repeating: 0, count: Int(PATH_MAX))
+                            let count = readlinkat(fd, name, &target, target.count)
+                            guard count > 0, count < target.count else {
+                                throw failure(.descent, .type, .file, JournalLeaseError.identityChanged)
+                            }
+                            snapshotEntries[childPath] = .init(info: held, attributes: attributes,
+                                linkTarget: Array(target.prefix(count)))
+                        }
                         counts.links += 1
                     } else {
                         guard type == S_IFDIR || type == S_IFREG else {
@@ -247,7 +257,7 @@ enum ProtectedReleaseTreeInspection {
                     throw failure(.descent, .xattrNames, object, JournalLeaseError.identityChanged)
                 }
                 try requireStable(held, status(fd, at: .descent, object: object), at: .descent, object: object)
-                snapshotEntries[snapshotPath] = .init(info: held, attributes: attributes)
+                snapshotEntries[snapshotPath] = .init(info: held, attributes: attributes, linkTarget: nil)
             }
         }
 
