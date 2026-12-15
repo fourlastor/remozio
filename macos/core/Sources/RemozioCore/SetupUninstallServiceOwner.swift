@@ -8,7 +8,8 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let openCoordinator: () throws -> UninstallDrainCoordinator
     private let requireFenceAbsent: () throws -> Void
-    private let verifyHost: @Sendable () throws -> Void
+    typealias VerifyHost = @Sendable (SetupUninstallDiagnostics.Operation?) throws -> Void
+    private let verifyHost: VerifyHost
     private let admissionReopened: @Sendable () -> Void
     private let removalPolicy: AuthorityCodePolicy?
     private var coordinator: UninstallDrainCoordinator?
@@ -22,7 +23,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     private let maximumWait: Duration = .seconds(60)
     private var closed = false
 
-    convenience init(configuration: AdministrativeSetupConfiguration, verifyHost: @escaping @Sendable () throws -> Void,
+    convenience init(configuration: AdministrativeSetupConfiguration, verifyHost: @escaping VerifyHost,
                      admissionReopened: @escaping @Sendable () -> Void) {
         self.init(openCoordinator: { try UninstallDrainCoordinator.open(configuration: configuration) },
             requireFenceAbsent: {
@@ -33,7 +34,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
 
     private init(openCoordinator: @escaping () throws -> UninstallDrainCoordinator,
                  requireFenceAbsent: @escaping () throws -> Void,
-                 verifyHost: @escaping @Sendable () throws -> Void,
+                 verifyHost: @escaping VerifyHost,
                  admissionReopened: @escaping @Sendable () -> Void, removalPolicy: AuthorityCodePolicy? = nil) {
         self.openCoordinator = openCoordinator; self.requireFenceAbsent = requireFenceAbsent
         self.verifyHost = verifyHost; self.admissionReopened = admissionReopened; self.removalPolicy = removalPolicy
@@ -43,12 +44,13 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     static func openOwned(coordinator: UninstallDrainCoordinator) throws -> SetupUninstallServiceOwner {
         try RuntimeMaintenanceOwnedControl.require()
         return .init(openCoordinator: { coordinator }, requireFenceAbsent: { throw UpdateAdmissionBarrierError.busy },
-            verifyHost: {}, admissionReopened: {})
+            verifyHost: { _ in }, admissionReopened: {})
     }
 
-    private func checkedCoordinator(willOpen: () -> Void = {}) throws -> UninstallDrainCoordinator {
+    private func checkedCoordinator(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil,
+                                    willOpen: () -> Void = {}) throws -> UninstallDrainCoordinator {
         guard !closed else { throw JournalLeaseError.closed }
-        try verifyHost()
+        try verifyHost(uninstallOperation)
         if let coordinator { return coordinator }
         willOpen()
         let opened = try openCoordinator()
@@ -90,7 +92,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         try lock.withLock {
             willStage(.verifyHost)
             guard let removalPolicy else { throw AdministrativeSetupError.unavailable }
-            _ = try checkedCoordinator { willStage(.openCoordinator) }
+            _ = try checkedCoordinator(uninstallOperation: .prepareFinalizer) { willStage(.openCoordinator) }
             willStage(.finalizerQuiescence)
             if timedOut { throw UninstallDrainError.activityTimedOut }
             guard !needsRecovery else { throw PackageBootstrapError.uninstallRecoveryRequired }
@@ -104,7 +106,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
         try withStatusLock {
             do {
                 diagnostic.begin(.verifyHost)
-                let coordinator = try checkedCoordinator { diagnostic.begin(.openCoordinator) }
+                let coordinator = try checkedCoordinator(uninstallOperation: .status) { diagnostic.begin(.openCoordinator) }
                 return statusLocked(try coordinator.status(invocation: invocation) { diagnostic.begin($0) })
             } catch let error where error is XPCPeerPolicyError || error is UninstallRemovalPermission ||
                 (error as? UninstallDrainError) == .wrongPeer {
@@ -115,7 +117,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 // Refuse an unreadable scope even when registration cannot be reconstructed at startup.
                 guard !closed else { throw JournalLeaseError.closed }
                 diagnostic.begin(.fallbackHost)
-                try verifyHost()
+                try verifyHost(.status)
                 diagnostic.begin(.fallbackOperator)
                 try UninstallDrainCoordinator.requireOperator(invocation)
                 do {
@@ -225,7 +227,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
             do {
                 if session == nil { session = try checkedCoordinator().resume() }
                 guard let session else { worker = nil; return false }
-                try verifyHost()
+                try verifyHost(nil)
                 let progress: UninstallDrainCoordinator.Session.Progress
                 do {
                     let diagnostic = SetupUninstallDiagnostics(.drain, stage: .sessionPoll)

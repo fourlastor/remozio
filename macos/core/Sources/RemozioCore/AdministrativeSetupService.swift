@@ -177,17 +177,23 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             self.activity = activity; self.release = release; self.nativeMode = nativeMode
             shutdown = .init(placement: placement, processLease: processLease)
         }
-        func validateStartup() throws { _ = try checkedStartup() }
+        func validateStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws {
+            _ = try checkedStartup(uninstallOperation: uninstallOperation)
+        }
         // Before an owner exists these checks and the first store read have no activity token, as on main.
         // A concurrent release change can refuse startup; the lifecycle then retires for a fresh process.
-        private func checkedStartup() throws -> SignedReleaseEvidence {
-            try validateProtectedPlacement()
-            return try inspectSignedStartup()
+        private func checkedStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws -> SignedReleaseEvidence {
+            var diagnostic = uninstallOperation.map { SetupUninstallDiagnostics($0, stage: .hostConfiguration) }
+            defer { diagnostic?.finishedStage() }
+            try validateProtectedPlacement { diagnostic?.begin(.hostTreeWalk) }
+            diagnostic?.begin(.hostSignedRelease)
+            return try inspectSignedStartup { diagnostic?.begin(.hostExecutable) }
         }
-        private func inspectSignedStartup() throws -> SignedReleaseEvidence {
+        private func inspectSignedStartup(beforeExecutable: () -> Void = {}) throws -> SignedReleaseEvidence {
             let app = configuration.codePolicy.entries.first { $0.role == .app }!
             let current = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
             try configuration.validate(release: current)
+            beforeExecutable()
             try validateRunningExecutable()
             return current
         }
@@ -195,8 +201,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             try validateProtectedPlacement()
             try validateRunningExecutable()
         }
-        private func validateProtectedPlacement() throws {
+        private func validateProtectedPlacement(beforeTreeWalk: () -> Void = {}) throws {
             try validateSetupConfiguration()
+            beforeTreeWalk()
             _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
         }
         private func validateSetupConfiguration() throws {
@@ -352,7 +359,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             }, makePending: { host in
                 let routing = AdministrativeSetupLifecycle.Routing(validateStartup: { try host.shutdown.validateRecoveryCustody() })
                 let signal = Signal()
-                let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { try host.validateStartup() },
+                let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { operation in
+                    try host.validateStartup(uninstallOperation: operation)
+                },
                     admissionReopened: { signal.notify() })
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
