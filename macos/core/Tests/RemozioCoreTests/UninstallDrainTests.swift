@@ -214,6 +214,61 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(try session.poll(), .activityQuiesced)
     }
 
+    func testStatusRetriesWhileTheDrainPollHoldsTheOwnerLock() throws {
+        let f = try UpdateAdmissionTestFixture()
+        let peer = caller()
+        let expected = preview()
+        let holdNextCapture = Mutex(false)
+        let pollEntered = DispatchSemaphore(value: 0)
+        let releasePoll = DispatchSemaphore(value: 0)
+        let pollFinished = DispatchSemaphore(value: 0)
+        let statusFinished = DispatchSemaphore(value: 0)
+        let host = try coordinator(f) {
+            let hold = holdNextCapture.withLock { flag in
+                defer { flag = false }
+                return flag
+            }
+            if hold {
+                pollEntered.signal()
+                XCTAssertEqual(releasePoll.wait(timeout: .now() + 10), .success)
+            }
+            return expected
+        }
+        let shared = try f.activity.open().acquireShared()
+        defer { shared.close() }
+        do { _ = try host.beginOwned(observe: { peer }) {} }
+        let service = try SetupUninstallServiceOwner.openOwned(coordinator: host)
+        defer { service.close() }
+        XCTAssertTrue(try service.drainOnceOwned())
+
+        holdNextCapture.withLock { $0 = true }
+        DispatchQueue.global().async {
+            defer { pollFinished.signal() }
+            do {
+                let waiting = try service.drainOnceOwned()
+                XCTAssertTrue(waiting)
+            } catch {
+                XCTFail("Drain poll failed: \(error)")
+            }
+        }
+        XCTAssertEqual(pollEntered.wait(timeout: .now() + 5), .success)
+        DispatchQueue.global().async {
+            defer { statusFinished.signal() }
+            do {
+                let status = try service.statusOwned()
+                XCTAssertEqual(status, .retry)
+            } catch {
+                XCTFail("Status read failed: \(error)")
+            }
+        }
+        XCTAssertEqual(statusFinished.wait(timeout: .now() + 5), .success)
+        releasePoll.signal()
+        XCTAssertEqual(pollFinished.wait(timeout: .now() + 5), .success)
+        shared.close()
+        XCTAssertFalse(try service.drainOnceOwned())
+        XCTAssertEqual(try service.statusOwned(), .activityQuiesced)
+    }
+
     func testIsolatedIOReportsRecoveryAndTheSameWorkerCanFinish() throws {
         let f = try UpdateAdmissionTestFixture(), peer = caller()
         var readFails = false

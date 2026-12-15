@@ -101,7 +101,7 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
     }
 
     func status(invocation: XPCInvocationGuard, diagnostic: inout SetupUninstallDiagnostics) throws -> UninstallDrainStatus {
-        try lock.withLock {
+        try withStatusLock {
             do {
                 diagnostic.begin(.verifyHost)
                 let coordinator = try checkedCoordinator { diagnostic.begin(.openCoordinator) }
@@ -125,6 +125,10 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
                 } catch UpdateAdmissionBarrierError.busy { return readFailure }
                 catch { return .readFailure(error) }
             }
+        } busy: {
+            diagnostic.begin(.operatorIdentity)
+            try UninstallDrainCoordinator.requireOperator(invocation)
+            return .retry
         }
     }
 
@@ -144,7 +148,18 @@ final class SetupUninstallServiceOwner: @unchecked Sendable {
 
     func statusOwned() throws -> UninstallDrainStatus {
         try RuntimeMaintenanceOwnedControl.require()
-        return try lock.withLock { statusLocked(try checkedCoordinator().statusOwned()) }
+        return try withStatusLock {
+            statusLocked(try checkedCoordinator().statusOwned())
+        } busy: {
+            .retry
+        }
+    }
+
+    private func withStatusLock(_ read: () throws -> UninstallDrainStatus,
+                                busy: () throws -> UninstallDrainStatus) rethrows -> UninstallDrainStatus {
+        guard lock.try() else { return try busy() }
+        defer { lock.unlock() }
+        return try read()
     }
 
     func cancelOwned(observe: () throws -> UninstallDrainCoordinator.Caller, authorizeRecovery: () throws -> Void) throws {
