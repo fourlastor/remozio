@@ -28,6 +28,82 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             XCTAssertEqual(value.links, 1); XCTAssertEqual(value.bytes, 7)
         }
     }
+
+    private func uninstallScope(session: UUID = UUID(), incarnation: UUID = UUID(), auditSession: au_asid_t = 9,
+                                revision: UInt8 = 3) throws -> SetupUninstallHostProof.Scope {
+        let caller = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: auditSession),
+            incarnation: incarnation, consoleUID: 501, directoryID: UUID(uuid: (1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)))
+        let preview = UninstallPreview(macID: Data(repeating: 1, count: 16),
+            installationID: Data(repeating: 2, count: 16), inventoryRevision: Data(repeating: revision, count: 16),
+            releaseDigest: Data(repeating: 4, count: 32), bundlePath: MachineBootstrap.bundlePath,
+            bundleIdentity: .init(.init(device: 1, inode: 20)), protectedRootPath: "/synthetic/remozio",
+            applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
+        let drain = try UninstallDrainRecord(phase: .activityQuiesced, preview: preview,
+            boundary: .legacyActivity(.init(device: 1, inode: 2)), initiatingOwner: caller.owner)
+        return .init(session: session, caller: caller, plan: try UninstallRemovalPlan(drain: drain, preview: preview))
+    }
+
+    func testUninstallProofRejectsAChangedFileOnTheSameConnection() throws {
+        let scope = try uninstallScope()
+        try fixture { copy, lease in
+            let proof = SetupUninstallHostProof()
+            func snapshot() throws -> SetupUninstallHostProof.Snapshot {
+                try lease.snapshotInstalledApplication(name: "Fixture.app")
+            }
+            proof.retain(try snapshot(), scope: scope)
+            var liveChecks = 0
+            func verify() throws {
+                try proof.revalidate(scope: scope, snapshot: snapshot, verifyExecutable: { liveChecks += 1 })
+            }
+            try verify()
+            let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data("def".utf8))
+            XCTAssertThrowsError(try verify()) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertFalse(proof.hasEvidence)
+            XCTAssertEqual(liveChecks, 1)
+            XCTAssertThrowsError(try verify())
+        }
+    }
+
+    func testUninstallProofRequiresTheSameConnectionAuditSessionAndPlan() throws {
+        let scope = try uninstallScope()
+        let changedScopes = try [
+            uninstallScope(incarnation: scope.caller.incarnation),
+            uninstallScope(session: scope.session),
+            uninstallScope(session: scope.session, incarnation: scope.caller.incarnation, auditSession: 10),
+            uninstallScope(session: scope.session, incarnation: scope.caller.incarnation, revision: 6),
+        ]
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            for changed in changedScopes {
+                proof.retain(snapshot, scope: scope)
+                XCTAssertThrowsError(try proof.revalidate(scope: changed, snapshot: {
+                    XCTFail("Read the tree for a different scope")
+                    return snapshot
+                }, verifyExecutable: {}))
+                XCTAssertFalse(proof.hasEvidence)
+            }
+        }
+    }
+
+    func testUninstallProofClearsOnAConfigurationChangeOrFailedEffect() throws {
+        let scope = try uninstallScope()
+        try fixture { _, lease in
+            let proof = SetupUninstallHostProof()
+            let snapshot = try lease.snapshotInstalledApplication(name: "Fixture.app")
+            proof.retain(snapshot, scope: scope)
+            XCTAssertThrowsError(try proof.clearingOnFailure { throw AdministrativeSetupServiceError.changedConfiguration })
+            XCTAssertFalse(proof.hasEvidence)
+            proof.retain(snapshot, scope: scope)
+            try proof.revalidate(scope: scope, snapshot: { snapshot }, verifyExecutable: {})
+            XCTAssertThrowsError(try proof.clearingOnFailure { throw UninstallRemovalExecution.Failure.effectNotVerified })
+            XCTAssertFalse(proof.hasEvidence)
+        }
+    }
     func testRuntimeHostCheckRejectsInPlaceChangeToNestedFile() throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
         let account = try AccountPreparationFixture()

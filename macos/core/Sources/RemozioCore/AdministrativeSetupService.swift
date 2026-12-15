@@ -180,6 +180,32 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         func validateStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws {
             _ = try checkedStartup(uninstallOperation: uninstallOperation)
         }
+
+        func proveUninstallHost(_ operation: SetupUninstallDiagnostics.Operation, proof: SetupUninstallHostProof,
+                                scope: SetupUninstallHostProof.Scope?) throws -> SetupUninstallHostProof.Snapshot? {
+            var diagnostic = SetupUninstallDiagnostics(operation, stage: .hostConfiguration)
+            defer { diagnostic.finishedStage() }
+            try validateSetupConfiguration()
+            diagnostic.begin(.hostTreeWalk)
+            func snapshot() throws -> SetupUninstallHostProof.Snapshot {
+                try placement.snapshotInstalledApplication(name: bundle.lastPathComponent)
+            }
+            if proof.hasEvidence {
+                try proof.revalidate(scope: scope, snapshot: snapshot, verifyExecutable: {
+                    diagnostic.begin(.hostExecutable)
+                    try validateRunningExecutable()
+                })
+                return nil
+            }
+            let before = try snapshot()
+            diagnostic.begin(.hostSignedRelease)
+            _ = try inspectSignedStartup { diagnostic.begin(.hostExecutable) }
+            diagnostic.begin(.hostConfiguration)
+            try validateSetupConfiguration()
+            diagnostic.begin(.hostTreeWalk)
+            guard try snapshot() == before else { throw JournalLeaseError.identityChanged }
+            return before
+        }
         // Before an owner exists these checks and the first store read have no activity token, as on main.
         // A concurrent release change can refuse startup; the lifecycle then retires for a fresh process.
         private func checkedStartup(uninstallOperation: SetupUninstallDiagnostics.Operation? = nil) throws -> SignedReleaseEvidence {
@@ -361,8 +387,9 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 let signal = Signal()
                 let uninstall = SetupUninstallServiceOwner(configuration: configuration, verifyHost: { operation in
                     try host.validateStartup(uninstallOperation: operation)
-                },
-                    admissionReopened: { signal.notify() })
+                }, proveHost: { operation, proof, scope in
+                    try host.proveUninstallHost(operation, proof: proof, scope: scope)
+                }, admissionReopened: { signal.notify() })
                 let listener = try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
                     teamID: app.teamID, appIdentifier: app.identifier, appHashes: [app.codeDirectoryHash], routing: routing,
                     validateStartup: { try host.validateStartup() }, maximumConnections: configuration.maximumConnections,
