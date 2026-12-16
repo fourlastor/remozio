@@ -252,28 +252,46 @@ final class SetupRestartRecoveryEndpointTests: XCTestCase, @unchecked Sendable {
             let gate = AsyncStream<Void>.makeStream()
             let entered = RestartRecoveryTestSignal(), checked = RestartRecoveryTestSignal()
             let deadline = RestartRecoveryTestTiming.deadline()
-            defer { gate.continuation.finish(); first.abandon() }
+            defer { first.abandon() }
             let original = Task {
                 try await RuntimeMaintenanceRestartRestorationTests.restore(f, first, beforeCustody: {
                     entered.signal()
                     for await _ in gate.stream { break }
                 })
             }
-            guard await entered.wait(until: deadline) else { return XCTFail("Actual restoration did not start") }
-            first.abandon()
-            let c = Context(f); c.onHost = { checked.signal() }
+            let c = Context(f)
             defer { c.onHost = nil }
-            let endpoint = try c.endpoint(); defer { endpoint.close() }
-            _ = try c.start(endpoint, .releaseIdleSlot)
-            guard await checked.wait(until: deadline) else { return XCTFail("Release did not claim the record") }
-            XCTAssertEqual(try c.progress(endpoint), .pending)
-            XCTAssertEqual(f.retained.owner.retainedInvocationStatusV2(authenticatedPeer: f.retained.binding.peer,
-                currentOwner: f.retained.binding.authorityOwner).restart?.task, .running)
-            f.retained.assertHeld()
-            gate.continuation.yield(()); gate.continuation.finish()
-            await endpoint.waitForWork(); _ = await original.result
-            XCTAssertEqual(try c.progress(endpoint), .released)
-            XCTAssertTrue(f.driver.metrics.actions.withLock { $0.isEmpty }); try Self.available(f)
+            var endpoint: SetupRestartRecoveryEndpoint?
+            // The fixture closes the store when this body returns, so every exit waits for the actual restoration.
+            func settle() async {
+                gate.continuation.finish()
+                _ = await original.result
+                if let endpoint { await endpoint.waitForWork(); endpoint.close() }
+            }
+            do {
+                guard await entered.wait(until: deadline) else {
+                    await settle(); return XCTFail("Actual restoration did not start")
+                }
+                first.abandon()
+                c.onHost = { checked.signal() }
+                let opened = try c.endpoint(); endpoint = opened
+                _ = try c.start(opened, .releaseIdleSlot)
+                guard await checked.wait(until: deadline) else {
+                    await settle(); return XCTFail("Release did not claim the record")
+                }
+                XCTAssertEqual(try c.progress(opened), .pending)
+                XCTAssertEqual(f.retained.owner.retainedInvocationStatusV2(authenticatedPeer: f.retained.binding.peer,
+                    currentOwner: f.retained.binding.authorityOwner).restart?.task, .running)
+                f.retained.assertHeld()
+                gate.continuation.yield(()); gate.continuation.finish()
+                await opened.waitForWork(); _ = await original.result
+                XCTAssertEqual(try c.progress(opened), .released)
+                XCTAssertTrue(f.driver.metrics.actions.withLock { $0.isEmpty }); try Self.available(f)
+                opened.close()
+            } catch {
+                await settle()
+                throw error
+            }
         }
     }
     func testActualRestorationRightsLossAlwaysMapsToAuthorizationFailure() throws {
