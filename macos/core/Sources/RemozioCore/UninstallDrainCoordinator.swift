@@ -51,6 +51,7 @@ final class UninstallDrainCoordinator {
     private let capture: () throws -> UninstallPreview
     private let requireRemovalPermission: () throws -> Void
     private let verifyInstalledScope: (UninstallDrainRecord) throws -> Void
+    private let releaseReuse: PackageBootstrap.SignedReleaseReuse?
 
     private enum Admission {
         case registered(UpdateActivationAdmission, UpdateAdmissionLockIdentity)
@@ -69,10 +70,12 @@ final class UninstallDrainCoordinator {
     private init(journal: UninstallDrainJournal, placement: ReleaseDestinationLease,
                  admission: Admission, requireRemovalPermission: @escaping () throws -> Void,
                  verifyInstalledScope: @escaping (UninstallDrainRecord) throws -> Void,
-                 capture: @escaping () throws -> UninstallPreview) {
+                 capture: @escaping () throws -> UninstallPreview,
+                 releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil) {
         self.journal = journal; self.placement = placement
         self.admission = admission; self.requireRemovalPermission = requireRemovalPermission
         self.verifyInstalledScope = verifyInstalledScope; self.capture = capture
+        self.releaseReuse = releaseReuse
     }
 
     static func open(configuration: AdministrativeSetupConfiguration) throws -> Self {
@@ -88,6 +91,7 @@ final class UninstallDrainCoordinator {
         let directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
             owner: 0, createIfMissing: false)
         let placement = try ReleaseDestinationLease.acquire(path: path)
+        let releaseReuse = PackageBootstrap.SignedReleaseReuse()
         func registration() throws -> UpdateAdmissionLockIdentity? {
             try readRegistration(placement: placement, macID: configuration.macID,
                 installationID: configuration.installationID, releaseDigest: configuration.releaseDigest) {
@@ -124,14 +128,14 @@ final class UninstallDrainCoordinator {
                     throw UninstallDrainError.wrongInstallation
                 }
                 try verifyBoundary()
-                let preview = try PackageBootstrap.previewUninstall(profile, tracePreview: true)
+                let preview = try PackageBootstrap.previewUninstall(profile, tracePreview: true, releaseReuse: releaseReuse)
                 guard preview.macID == configuration.macID, preview.installationID == configuration.installationID,
                       preview.releaseDigest == configuration.releaseDigest,
                       try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
                         == current.canonicalBytes else { throw UninstallDrainError.wrongInstallation }
                 try verifyBoundary()
                 return preview
-            })
+            }, releaseReuse: releaseReuse)
     }
 
     private static func readRegistration(placement: ReleaseDestinationLease, macID: Data, installationID: Data,
@@ -271,6 +275,13 @@ final class UninstallDrainCoordinator {
 
     private func begin(observe: () throws -> Caller, authorize: () throws -> Void,
                        willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Session {
+        // The drain loop repeats the preview; only its first capture in this call checks the signature (#1236).
+        guard let releaseReuse else { return try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
+        return try releaseReuse.scoped { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
+    }
+
+    private func beginScoped(observe: () throws -> Caller, authorize: () throws -> Void,
+                             willStage: (SetupUninstallDiagnostics.Stage) -> Void) throws -> Session {
         willStage(.operatorIdentity)
         let peer = try observe()
         try peer.requireConsoleUser()
