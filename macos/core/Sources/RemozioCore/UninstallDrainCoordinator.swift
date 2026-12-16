@@ -170,7 +170,7 @@ final class UninstallDrainCoordinator {
         willStage(.operatorIdentity)
         let peer = try Self.caller(invocation: invocation, console: console)
         willStage(.readDrain)
-        let status = readStatus()
+        let status = readStatusReusingRelease()
         if status == .inactive {
             willStage(.fullDiskAccess)
             try requireRemovalPermission()
@@ -183,9 +183,15 @@ final class UninstallDrainCoordinator {
     func statusOwned() throws -> UninstallDrainStatus {
         try RuntimeMaintenanceOwnedControl.require()
         guard journal.owner == getuid() else { throw UninstallDrainError.wrongPeer }
-        let current = readStatus()
+        let current = readStatusReusingRelease()
         if current == .inactive { try requireRemovalPermission() }
         return current
+    }
+
+    /// Status polls run about once a second during the drain. They reuse the signed-release evidence (#1239).
+    private func readStatusReusingRelease() -> UninstallDrainStatus {
+        guard let releaseReuse else { return readStatus() }
+        return releaseReuse.scoped(fresh: false) { readStatus() }
     }
 
     private func readStatus() -> UninstallDrainStatus {
@@ -276,8 +282,9 @@ final class UninstallDrainCoordinator {
     private func begin(observe: () throws -> Caller, authorize: () throws -> Void,
                        willStage: (SetupUninstallDiagnostics.Stage) -> Void = { _ in }) throws -> Session {
         // The drain loop repeats the preview; only its first capture in this call checks the signature (#1236).
+        // The evidence stays for the status polls that follow (#1239).
         guard let releaseReuse else { return try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
-        return try releaseReuse.scoped { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
+        return try releaseReuse.scoped(fresh: true) { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
     }
 
     private func beginScoped(observe: () throws -> Caller, authorize: () throws -> Void,

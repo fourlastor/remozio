@@ -18,12 +18,12 @@ final class SignedReleaseReuseTests: XCTestCase {
         return counts
     }
 
-    func testEvidenceIsReusedOnlyInsideTheScopeForTheSameBundleAndTree() throws {
-        let reuse = PackageBootstrap.SignedReleaseReuse()
+    func testEvidenceIsReusedOnlyInsideAScopeForTheSameBundleAndTree() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
         let release = try evidence()
         reuse.store(release, bundle: bundle, tree: tree())
-        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "outside a scope nothing is held")
-        try reuse.scoped {
+        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "outside a scope nothing is stored")
+        try reuse.scoped(fresh: true) {
             XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()))
             reuse.store(release, bundle: bundle, tree: tree())
             XCTAssertEqual(reuse.evidence(bundle: bundle, tree: tree())?.manifest, release.manifest)
@@ -31,17 +31,45 @@ final class SignedReleaseReuseTests: XCTestCase {
             XCTAssertNil(reuse.evidence(bundle: .init(device: 2, inode: 42), tree: tree()))
             XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree(files: 4)))
         }
-        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "closing the scope drops the evidence")
+        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "a closed scope gives nothing")
     }
 
-    func testAThrowingScopeStillDropsTheEvidence() throws {
-        struct Stop: Error {}
-        let reuse = PackageBootstrap.SignedReleaseReuse()
+    func testStatusScopesKeepTheEvidenceAndAFreshScopeDropsIt() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
         let release = try evidence()
-        XCTAssertThrowsError(try reuse.scoped {
-            reuse.store(release, bundle: bundle, tree: tree())
-            throw Stop()
-        })
-        try reuse.scoped { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: true) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+    }
+
+    func testEvidenceExpiresAfterTheMaximumAge() throws {
+        var clock: UInt64 = 1_000
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { clock })
+        let release = try evidence()
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        clock += PackageBootstrap.SignedReleaseReuse.maximumAge
+        reuse.scoped(fresh: false) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        clock += 1
+        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        clock = 1_000
+        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "expired evidence is dropped") }
+    }
+
+    func testAClockThatGoesBackDropsTheEvidence() throws {
+        var clock: UInt64 = 1_000
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { clock })
+        let release = try evidence()
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        clock = 999
+        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+    }
+
+    func testAThrowingFreshScopeStillDropsEarlierEvidence() throws {
+        struct Stop: Error {}
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let release = try evidence()
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        XCTAssertThrowsError(try reuse.scoped(fresh: true) { throw Stop() })
+        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
     }
 }
