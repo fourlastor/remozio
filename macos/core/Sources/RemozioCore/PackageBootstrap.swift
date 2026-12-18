@@ -220,29 +220,42 @@ public enum PackageBootstrap {
         }
     }
 
-    /// Lets one uninstall `begin` check the signed release once. Inside an open scope, a later preview reuses the
-    /// evidence only while the bundle directory keeps its device and inode and the protected tree walk returns the
-    /// same counts. Outside a scope, every preview checks the signature twice, as before.
+    /// Lets uninstall `begin` and the `status` polls that follow it check the signed release once. Inside an open
+    /// scope, a preview reuses the evidence only while the bundle directory keeps its device and inode, the protected
+    /// tree walk returns the same counts, and the full check is at most `maximumAge` old. Outside a scope, every
+    /// preview checks the signature twice, as before.
     final class SignedReleaseReuse: @unchecked Sendable {
+        static let maximumAge: UInt64 = 300 * 1_000_000_000
+        private let now: () -> UInt64
         private let lock = NSLock()
         private var open = false
-        private var held: (bundle: PreparationFileIdentity, tree: ReleaseCopyCounts, release: SignedReleaseEvidence)?
+        private var held: (bundle: PreparationFileIdentity, tree: ReleaseCopyCounts, release: SignedReleaseEvidence,
+                           checkedAt: UInt64)?
 
-        func scoped<T>(_ body: () throws -> T) rethrows -> T {
-            lock.withLock { open = true; held = nil }
-            defer { lock.withLock { open = false; held = nil } }
+        /// The default clock keeps counting while the Mac sleeps.
+        init(now: @escaping () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) { self.now = now }
+
+        /// `fresh` drops held evidence first, so the scope's first preview checks the signature again.
+        func scoped<T>(fresh: Bool, _ body: () throws -> T) rethrows -> T {
+            lock.withLock { open = true; if fresh { held = nil } }
+            defer { lock.withLock { open = false } }
             return try body()
         }
 
         func evidence(bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) -> SignedReleaseEvidence? {
             lock.withLock {
                 guard open, let held, held.bundle == bundle, held.tree == tree else { return nil }
+                let current = now()
+                guard current >= held.checkedAt, current - held.checkedAt <= Self.maximumAge else {
+                    self.held = nil
+                    return nil
+                }
                 return held.release
             }
         }
 
         func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) {
-            lock.withLock { if open { held = (bundle, tree, release) } }
+            lock.withLock { if open { held = (bundle, tree, release, now()) } }
         }
     }
 
