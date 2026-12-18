@@ -407,6 +407,11 @@ final class UninstallDrainCoordinator {
         try releaseReuse.scoped(fresh: false, caller: .drainPoll) { try verifyForDrainProgress(record) }
     }
 
+    private func reusingReleaseForPublication(_ body: () throws -> Void) throws {
+        guard let releaseReuse else { return try body() }
+        try releaseReuse.scoped(fresh: true, caller: .drainPublish, body)
+    }
+
     private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
         if try verifiedRemovalPlan(record) == nil { try requireCurrent(record) }
     }
@@ -746,8 +751,12 @@ final class UninstallDrainCoordinator {
                     try hold.validate(in: coordinator.placement)
                     try coordinator.verifyForDrainProgress(initial)
                 }
-                try coordinator.withUninstallFence(verifying: verify) {
-                    try coordinator.journal.append(finished, verifying: verify)
+                // Publication calls verify several times. A fresh scope checks the signature in full once, as begin does,
+                // and the later verifies in the same publication reuse that evidence (#1239).
+                try coordinator.reusingReleaseForPublication {
+                    try coordinator.withUninstallFence(verifying: verify) {
+                        try coordinator.journal.append(finished, verifying: verify)
+                    }
                 }
                 return .activityQuiesced
             }

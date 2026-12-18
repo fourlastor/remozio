@@ -236,7 +236,7 @@ public enum PackageBootstrap {
         /// The default clock keeps counting while the Mac sleeps.
         init(now: @escaping () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) { self.now = now }
 
-        enum Caller: String { case begin, status, drainPoll = "drain_poll" }
+        enum Caller: String { case begin, status, drainPoll = "drain_poll", drainPublish = "drain_publish" }
         enum Miss: String { case noScope = "no_scope", empty, bundle, tree, expired }
 
         /// `fresh` drops held evidence first, so the scope's first preview checks the signature again.

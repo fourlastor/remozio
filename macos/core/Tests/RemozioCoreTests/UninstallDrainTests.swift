@@ -181,7 +181,7 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
         work.close()
         XCTAssertEqual(try session.poll(), .activityQuiesced)
-        XCTAssertGreaterThan(fullChecks, 1, "publishing the quiesced record checks in full")
+        XCTAssertEqual(fullChecks, 2, "publishing the quiesced record checks in full once, then reuses that evidence")
     }
 
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
