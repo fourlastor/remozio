@@ -301,12 +301,12 @@ public final class AdministrativeSetupService: @unchecked Sendable {
                 importedGatewayOperation: nativeMode == .native
                     ? .native(machineDirectory: configuration.machineDirectory, macID: configuration.macID) : nil,
                 makeRuntimeHostCheck: makeRuntimeFileHostCheck,
-                runtimeFilePreparation: .init(prepare: { machine, account, expected, accepted, verify, boundary in
+                runtimeFilePreparation: .init(prepare: { machine, account, expected, accepted, timings, verify, boundary in
                     let enabled = try GatewaySettingsNativeSupport.serviceActivityEnabled(reference: expected.reference, mode: nativeMode)
                     return try RuntimePublicationController.prepare(machine: machine, account: account, expected: expected,
                         fileCustodyAccepted: accepted, serviceActivityEnabled: enabled, selectAuditDelivery: { reference in
                             try RuntimeAuditDeliverySupport.selectedVersion(reference: reference, release: release, policy: configuration.codePolicy)
-                        }, verifyBoundary: boundary, verifyCurrent: verify)
+                        }, timings: timings, verifyBoundary: boundary, verifyCurrent: verify)
                 }))
 
         }
