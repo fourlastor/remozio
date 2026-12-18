@@ -72,4 +72,29 @@ final class SignedReleaseReuseTests: XCTestCase {
         XCTAssertThrowsError(try reuse.scoped(fresh: true) { throw Stop() })
         reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
     }
+
+    func testAnOuterScopeKeepsReusingAfterAnOverlappingInnerScopeExits() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let release = try evidence()
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false) {
+            reuse.scoped(fresh: false) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree()), "the outer scope is still open")
+            reuse.store(release, bundle: bundle, tree: tree(files: 5))
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree(files: 5)), "the outer scope still stores")
+        }
+        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree(files: 5)), "no scope is open")
+    }
+
+    func testScopesOverlappingOnOtherThreadsDoNotCloseTheDrainScope() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let release = try evidence()
+        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false) {
+            DispatchQueue.concurrentPerform(iterations: 64) { _ in
+                reuse.scoped(fresh: false) { _ = reuse.evidence(bundle: bundle, tree: tree()) }
+            }
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree()))
+        }
+    }
 }

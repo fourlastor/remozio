@@ -228,7 +228,8 @@ public enum PackageBootstrap {
         static let maximumAge: UInt64 = 300 * 1_000_000_000
         private let now: () -> UInt64
         private let lock = NSLock()
-        private var open = false
+        /// Status polls can open and close scopes on other threads while a drain poll's scope is still open.
+        private var openScopes = 0
         private var held: (bundle: PreparationFileIdentity, tree: ReleaseCopyCounts, release: SignedReleaseEvidence,
                            checkedAt: UInt64)?
 
@@ -237,14 +238,14 @@ public enum PackageBootstrap {
 
         /// `fresh` drops held evidence first, so the scope's first preview checks the signature again.
         func scoped<T>(fresh: Bool, _ body: () throws -> T) rethrows -> T {
-            lock.withLock { open = true; if fresh { held = nil } }
-            defer { lock.withLock { open = false } }
+            lock.withLock { openScopes += 1; if fresh { held = nil } }
+            defer { lock.withLock { openScopes -= 1 } }
             return try body()
         }
 
         func evidence(bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) -> SignedReleaseEvidence? {
             lock.withLock {
-                guard open, let held, held.bundle == bundle, held.tree == tree else { return nil }
+                guard openScopes > 0, let held, held.bundle == bundle, held.tree == tree else { return nil }
                 let current = now()
                 guard current >= held.checkedAt, current - held.checkedAt <= Self.maximumAge else {
                     self.held = nil
@@ -255,7 +256,7 @@ public enum PackageBootstrap {
         }
 
         func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) {
-            lock.withLock { if open { held = (bundle, tree, release, now()) } }
+            lock.withLock { if openScopes > 0 { held = (bundle, tree, release, now()) } }
         }
     }
 
