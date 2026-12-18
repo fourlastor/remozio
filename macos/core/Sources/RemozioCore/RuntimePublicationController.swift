@@ -78,10 +78,11 @@ enum RuntimePublicationController {
                                 }
                             }, verifyAuthority: { services in
                                 let authority = try AccountPreparationController.authorityDirectory(accountID: account.accountID)
-                                try verifyBoundary()
+                                try verifyRelay()
                                 _ = try AuthorityKeyProvisioning.restoreOrCreate(directoryPath: authority + "/Key", macID: account.macID,
-                                    accountID: account.accountID, expectedPublicKey: services.authorityPublicKey)
-                                try verifyBoundary()
+                                    accountID: account.accountID, expectedPublicKey: services.authorityPublicKey,
+                                    verifyPublication: verifyBoundary)
+                                try verifyRelay()
                             }, restoreMaterial: { services, reference, verify in
                                 try timings.measure(.material) {
                                     try RuntimeMaterialPreparation.prepareFileIdentity(account: account, services: services, expected: reference,
