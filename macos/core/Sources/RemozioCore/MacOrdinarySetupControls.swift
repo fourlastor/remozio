@@ -127,6 +127,7 @@ public final class MacOrdinarySetupControls {
     @ObservationIgnored private let pause: @Sendable () async throws -> Void
     private var observation: SetupPhaseStatus.Observation?
     private var cancellationRequested = false
+    private var runCompleted = false
 
     public convenience init() { self.init(driver: NativeMacOrdinarySetupDriver(), progress: .init()) }
     init(driver: any MacOrdinarySetupDriver, progress: MacAccountSetupControls,
@@ -137,7 +138,7 @@ public final class MacOrdinarySetupControls {
     }
 
     public var canClose: Bool { !working }
-    public var completed: Bool { progress.loaded && progress.activation?.jobsRegistered == true }
+    public var completed: Bool { runCompleted || (progress.loaded && progress.activation?.jobsRegistered == true) }
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
     }
@@ -160,7 +161,7 @@ public final class MacOrdinarySetupControls {
         let observed = observation.flatMap { Phase(rawValue: $0.phase.rawValue) }
         return Phase.allCases.map { phase in
             let state: State
-            if durable[Int(phase.rawValue) - 1] {
+            if runCompleted || durable[Int(phase.rawValue) - 1] {
                 state = .done
             } else if phase == observed {
                 switch observation?.state {
@@ -202,6 +203,7 @@ public final class MacOrdinarySetupControls {
                 }
             }
             await progress.refresh()
+            if progress.loaded { runCompleted = false }
             if completed { notice = nil }
             else if !progress.loaded { notice = .unavailable }
             else if observation?.state == .failed || previousNotice == .interrupted { notice = .interrupted }
@@ -233,9 +235,11 @@ public final class MacOrdinarySetupControls {
             canCancel = false
             await driver.close()
             try Task.checkCancellation()
-            await progress.refresh()
+            if outcome != .completed { await progress.refresh() }
             switch outcome {
-            case .completed: notice = completed ? nil : .interrupted
+            case .completed:
+                runCompleted = true
+                notice = nil
             case .incomplete: notice = completed ? nil : .incomplete
             case .failed, .revoked, .running: notice = completed ? nil : .interrupted
             case .retainedUnsupported: notice = .retained
@@ -269,6 +273,7 @@ public final class MacOrdinarySetupControls {
                 try await driver.cancel()
             }
             let outcome = try await driver.result()
+            if outcome == .completed { return outcome }
             if let phase = try? await driver.phase() { observation = phase }
             if outcome != .running { return outcome }
             try await pause()
