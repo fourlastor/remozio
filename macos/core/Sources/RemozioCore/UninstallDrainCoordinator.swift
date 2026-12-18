@@ -398,6 +398,11 @@ final class UninstallDrainCoordinator {
         .init(directory: journal.directory, owner: journal.owner)
     }
 
+    private func verifyForDrainProgressReusingRelease(_ record: UninstallDrainRecord) throws {
+        guard let releaseReuse else { return try verifyForDrainProgress(record) }
+        try releaseReuse.scoped(fresh: false) { try verifyForDrainProgress(record) }
+    }
+
     private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
         if try verifiedRemovalPlan(record) == nil { try requireCurrent(record) }
     }
@@ -722,7 +727,9 @@ final class UninstallDrainCoordinator {
                 switch state {
                 case .draining(let drain):
                     try drain.validate(in: coordinator.placement)
-                    try coordinator.verifyForDrainProgress(initial)
+                    // The worker polls every few seconds while activity drains; reuse the signed release (#1239).
+                    // Publishing the quiesced record below still checks the signature in full.
+                    try coordinator.verifyForDrainProgressReusingRelease(initial)
                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
                     state = .holding(lease)
                     hold = lease
