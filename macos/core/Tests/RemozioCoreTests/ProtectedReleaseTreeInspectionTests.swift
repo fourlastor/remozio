@@ -29,6 +29,34 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         }
     }
 
+    func testRemovalCommitReuseRequiresAnUnchangedSnapshot() throws {
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let originalCounts = try lease.inspectInstalledApplication(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .counts(originalCounts))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .counts(originalCounts)))
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+
+                let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+                defer { try? handle.close() }
+                try handle.write(contentsOf: Data("def".utf8))
+                XCTAssertEqual(try lease.inspectInstalledApplication(name: name), originalCounts)
+                let changed = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(changed)))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+            }
+        }
+    }
+
     private func uninstallScope(session: UUID = UUID(), incarnation: UUID = UUID(), auditSession: au_asid_t = 9,
                                 revision: UInt8 = 3) throws -> SetupUninstallHostProof.Scope {
         let caller = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: auditSession),

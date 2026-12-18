@@ -218,6 +218,16 @@ public enum AdministrativeSetupPublication {
                         retainedActivation: RetainedActivationMetadata? = nil,
                         verify: () throws -> Void = {}, verifyBoundary: () throws -> Void = {},
                         didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+        try publish(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation,
+            verifyAt: { _ in try verify() }, verifyBoundary: verifyBoundary, didStage: didStage)
+    }
+
+    enum VerificationPoint { case preflight, retainedReadback, publication }
+
+    static func publish(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
+                        retainedActivation: RetainedActivationMetadata? = nil,
+                        verifyAt: (VerificationPoint) throws -> Void, verifyBoundary: () throws -> Void = {},
+                        didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= file.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
         try file.validate()
@@ -225,7 +235,7 @@ public enum AdministrativeSetupPublication {
         let name = file.name, fileOwner = file.fileOwner(processOwner: owner)
         let group = retainedActivation?.group ?? file.groupID
         let publish: (Int32) throws -> AdministrativeSetupPublicationResult = { parent in
-            try verify()
+            try verifyAt(.preflight)
             var existing = stat()
             if fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
                 try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
@@ -234,7 +244,7 @@ public enum AdministrativeSetupPublication {
                     group: group, retainedActivation: retainedActivation)
                 guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
                 try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
-                try verify(); try directory.validate(); try verifyBoundary()
+                try verifyAt(.retainedReadback); try directory.validate(); try verifyBoundary()
                 return .retained
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
@@ -284,7 +294,7 @@ public enum AdministrativeSetupPublication {
             try retainedActivation?.validate(staged, mode: file.mode)
             try ProtectedStorageMetadata.validate(fd, staged, directory: false, privateObject: file.mode == 0o600,
                 owner: fileOwner, ancestorOwner: owner)
-            try directory.validate(); try didStage(.staged); try verify(); try directory.validate()
+            try directory.validate(); try didStage(.staged); try verifyAt(.publication); try directory.validate()
             try verifyBoundary(); try directory.validate()
             try validateNamedFile(fd: fd, parent: parent, name: staging, bytes: bytes, owner: fileOwner, mode: file.mode,
                 group: group, retainedActivation: retainedActivation)
@@ -295,7 +305,7 @@ public enum AdministrativeSetupPublication {
             try didStage(.published)
             guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
             try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
-            try verify(); try directory.validate(); try verifyBoundary()
+            try verifyAt(.publication); try directory.validate(); try verifyBoundary()
             return .created
         }
         if file.requiresSharedDirectory { return try directory.withSharedDirectory(publish) }

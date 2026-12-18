@@ -220,24 +220,31 @@ public enum PackageBootstrap {
         }
     }
 
-    /// Lets uninstall `begin` and the `status` polls that follow it check the signed release once. Inside an open
-    /// scope, a preview reuses the evidence only while the bundle directory keeps its device and inode, the protected
-    /// tree walk returns the same counts, and the full check is at most `maximumAge` old. Outside a scope, every
-    /// preview checks the signature twice, as before.
+    /// Holds signed evidence for previews inside a scope. Removal plan checks require an exact tree snapshot.
     final class SignedReleaseReuse: @unchecked Sendable {
         static let maximumAge: UInt64 = 300 * 1_000_000_000
         private let now: () -> UInt64
         private let lock = NSLock()
+        let requiresSnapshot: Bool
         /// Status polls can open and close scopes on other threads while a drain poll's scope is still open.
         private var openScopes = 0
-        private var held: (bundle: PreparationFileIdentity, tree: ReleaseCopyCounts, release: SignedReleaseEvidence,
-                           checkedAt: UInt64)?
+        private var held: (bundle: PreparationFileIdentity, tree: Tree, release: SignedReleaseEvidence, checkedAt: UInt64)?
 
         /// The default clock keeps counting while the Mac sleeps.
-        init(now: @escaping () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) { self.now = now }
+        init(requiresSnapshot: Bool = false, now: @escaping () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) {
+            self.requiresSnapshot = requiresSnapshot
+            self.now = now
+        }
 
-        enum Caller: String { case begin, status, drainPoll = "drain_poll", drainPublish = "drain_publish" }
+        enum Caller: String {
+            case begin, status, drainPoll = "drain_poll", drainPublish = "drain_publish"
+            case commitRemoval = "commit_removal"
+        }
         enum Miss: String { case noScope = "no_scope", empty, bundle, tree, expired }
+        enum Tree: Equatable {
+            case counts(ReleaseCopyCounts)
+            case snapshot(ProtectedReleaseTreeInspection.Snapshot)
+        }
 
         /// `fresh` drops held evidence first, so the scope's first preview checks the signature again.
         func scoped<T>(fresh: Bool, caller: Caller, _ body: () throws -> T) rethrows -> T {
@@ -254,12 +261,18 @@ public enum PackageBootstrap {
             lock.withLock { held = nil }
         }
 
-        func evidence(bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) -> SignedReleaseEvidence? {
+        func evidence(bundle: PreparationFileIdentity, tree: Tree) -> SignedReleaseEvidence? {
             let result: (SignedReleaseEvidence?, Miss?, Int) = lock.withLock {
                 guard openScopes > 0 else { return (nil, .noScope, openScopes) }
                 guard let held else { return (nil, .empty, openScopes) }
-                guard held.bundle == bundle else { return (nil, .bundle, openScopes) }
-                guard held.tree == tree else { return (nil, .tree, openScopes) }
+                guard held.bundle == bundle else {
+                    if requiresSnapshot { self.held = nil }
+                    return (nil, .bundle, openScopes)
+                }
+                guard held.tree == tree else {
+                    if requiresSnapshot { self.held = nil }
+                    return (nil, .tree, openScopes)
+                }
                 let current = now()
                 guard current >= held.checkedAt, current - held.checkedAt <= Self.maximumAge else {
                     self.held = nil
@@ -271,9 +284,10 @@ public enum PackageBootstrap {
             return result.0
         }
 
-        func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) {
+        func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: Tree) {
             let stored = lock.withLock {
                 guard openScopes > 0 else { return false }
+                if requiresSnapshot, case .counts = tree { return false }
                 held = (bundle, tree, release, now())
                 return true
             }
@@ -303,12 +317,16 @@ public enum PackageBootstrap {
             try ReleaseDestinationLease.acquire(path: bundle.deletingLastPathComponent().path)
         }
         defer { placement.close() }
-        func inspectTree(_ stage: FailureStage) throws -> ReleaseCopyCounts {
+        func inspectTree(_ stage: FailureStage) throws -> SignedReleaseReuse.Tree {
             try tracePreviewPhase(stage, enabled: tracePreview) {
+                if releaseReuse?.requiresSnapshot == true,
+                   let snapshot = try? placement.snapshotInstalledApplication(name: bundle.lastPathComponent) {
+                    return .snapshot(snapshot)
+                }
                 var detail: InstalledTreeFailure?
                 do {
-                    return try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
-                        onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) })
+                    return .counts(try placement.inspectInstalledApplicationWithRootCTimeRetry(name: bundle.lastPathComponent,
+                        onFailure: { detail = $0 }, onRetry: { onTreeRetry?(stage, $0, $1) }))
                 } catch {
                     if let onTreeFailure, let detail { onTreeFailure(stage, detail) }
                     else { onFailure(stage) }
@@ -323,7 +341,8 @@ public enum PackageBootstrap {
         func bundleIdentity() throws -> PreparationFileIdentity {
             try placement.preparationCopyIdentity(name: bundle.lastPathComponent)
         }
-        let reused = try releaseReuse.flatMap { try $0.evidence(bundle: bundleIdentity(), tree: tree) }
+        let initialIdentity = try releaseReuse == nil ? nil : bundleIdentity()
+        let reused = initialIdentity.flatMap { releaseReuse?.evidence(bundle: $0, tree: tree) }
         let release = try reused ?? atStage(.signedRelease, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         try atStage(.profilePins, onFailure: onFailure) { try profile.validate(release) }
         let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
@@ -335,15 +354,27 @@ public enum PackageBootstrap {
         try atStage(.sharedDirectoryRecheck, onFailure: onFailure) { try shared.validate() }
         try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
         let rechecked = try inspectTree(.installedTreeRecheck)
-        if let reused, let releaseReuse, try releaseReuse.evidence(bundle: bundleIdentity(), tree: rechecked) != nil {
-            // The same root-owned tree was signature-checked earlier in this scope; only the tree walk repeats.
-            try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(reused) }
-            return value
-        }
         let identity = try releaseReuse == nil ? nil : bundleIdentity()
+        if let reused, let releaseReuse, let identity {
+            let confirmed = releaseReuse.evidence(bundle: identity, tree: rechecked) != nil
+            if releaseReuse.requiresSnapshot, initialIdentity != identity || tree != rechecked {
+                throw UninstallPreviewError.unstable
+            }
+            if confirmed {
+                try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(reused) }
+                return value
+            }
+        }
         let signed = try atStage(.signedReleaseRecheck, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(signed) }
-        if let releaseReuse, let identity { releaseReuse.store(signed, bundle: identity, tree: rechecked) }
+        if let releaseReuse, let identity {
+            if !releaseReuse.requiresSnapshot {
+                releaseReuse.store(signed, bundle: identity, tree: rechecked)
+            } else if case .snapshot = tree, tree == rechecked, initialIdentity == identity,
+                      try inspectTree(.installedTreeRecheck) == tree, try bundleIdentity() == identity {
+                releaseReuse.store(signed, bundle: identity, tree: tree)
+            }
+        }
         return value
     }
     // Ordinary-owner fixtures inspect real private state. They do not establish package authorization or signatures.

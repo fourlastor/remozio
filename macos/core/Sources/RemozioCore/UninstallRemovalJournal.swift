@@ -34,8 +34,14 @@ struct UninstallRemovalJournal {
     }
 
     func retain(_ plan: UninstallRemovalPlan, verify: () throws -> Void) throws {
+        try retain(plan, verify: verify, verifyPreflight: verify)
+    }
+
+    func retain(_ plan: UninstallRemovalPlan, verify: () throws -> Void, verifyPreflight: () throws -> Void) throws {
         _ = try AdministrativeSetupPublication.publish(plan.bytes, file: .uninstallRemovalPlan,
-            directory: directory, owner: owner, verify: verify)
+            directory: directory, owner: owner, verifyAt: { point in
+                if case .preflight = point { try verifyPreflight() } else { try verify() }
+            })
         guard try self.plan() == plan else { throw UninstallDrainError.invalidRecord }
     }
 

@@ -203,8 +203,33 @@ struct UninstallDrainJournal {
     }
 
     func withExclusiveFence(verifying verify: () throws -> Void, _ body: () throws -> Void) throws {
+        try withExclusiveFence(verifyAt: { _ in try verify() }, body)
+    }
+
+    func withExclusiveFence(verifying verify: () throws -> Void, verifyingRetained verifyRetained: () throws -> Void,
+                            _ body: () throws -> Void) throws {
+        try withExclusiveFence(verifyAt: { point in
+            switch point {
+            case .preflight:
+                let exists = try directory.withDirectory { parent in
+                    var info = stat()
+                    if fstatat(parent, Self.fenceLockName, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+                    guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
+                    return false
+                }
+                if exists { try verifyRetained() } else { try verify() }
+            case .retainedReadback:
+                try verifyRetained()
+            case .publication:
+                try verify()
+            }
+        }, body)
+    }
+
+    private func withExclusiveFence(verifyAt: (AdministrativeSetupPublication.VerificationPoint) throws -> Void,
+                                    _ body: () throws -> Void) throws {
         _ = try AdministrativeSetupPublication.publish(Self.fenceBytes, file: .uninstallFenceLock,
-            directory: directory, owner: owner, verify: verify)
+            directory: directory, owner: owner, verifyAt: verifyAt)
         try directory.withDirectory { parent in
             try Self.withFence(parent: parent, owner: owner, mode: LOCK_EX, allowAbsent: false, body)
         }
