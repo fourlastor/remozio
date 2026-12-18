@@ -154,6 +154,36 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
     }
 
+    func testWaitingDrainPollsReuseTheSignedReleaseFromBegin() throws {
+        // The capture stands in for previewUninstall: it checks the signature only when the reuse lookup misses.
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+        let bundle = PreparationFileIdentity(device: 1, inode: 20)
+        var tree = ReleaseCopyCounts()
+        tree.entries = 4; tree.files = 3
+        var fullChecks = 0
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, releaseReuse: reuse, capture: {
+                if reuse.evidence(bundle: bundle, tree: tree) == nil {
+                    fullChecks += 1
+                    reuse.store(release, bundle: bundle, tree: tree)
+                }
+                return self.preview()
+            })
+        let work = try f.activity.open().acquireShared()
+        let session = try host.beginOwned(observe: { peer }) {}
+        XCTAssertEqual(fullChecks, 1, "begin checks the signature once")
+        for _ in 0..<3 { XCTAssertEqual(try session.poll(), .waitingForActivity) }
+        XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
+        work.close()
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertGreaterThan(fullChecks, 1, "publishing the quiesced record checks in full")
+    }
+
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let work = try f.activity.open().acquireShared()
