@@ -9,14 +9,15 @@ Only the independent `stop` signal can be used from another thread.
 flowchart TD
     Start[Transfer registered receive right] --> Before[Read current protected policy and prune]
     Before --> Wait[Bounded receive and actual sender authentication]
-    Wait --> After[Read protected policy again and prune]
+    Wait -->|Timeout| Before
+    Wait -->|Received or rejected| After[Read protected policy again and prune]
     After --> Kind{Received carrier}
     Kind -->|Hello| Hello[Consume hello and retain negotiated session]
     Kind -->|Input| Input[Recheck actual sender under current policy]
     Input --> Handler[Transfer original input to synchronous handler]
     Handler --> Assembly[Reload policy and assemble exact capture]
     Assembly --> Gates[Separate replay, target policy, resources, and admission gates]
-    Kind -->|Empty or rejected| Before
+    Kind -->|Rejected| Before
     Hello --> Before
     Handler --> Before
     Failure[Policy failure or stop] --> Retire[Close sessions and release receive right]
@@ -33,6 +34,7 @@ It accepts no public arbitrary requirement or peer-provided role metadata.
 An internal fixture seam uses disposable ports and explicit test policies.
 
 Every receive turn reloads policy before waiting and after receipt or rejection.
+A turn that times out delivers nothing, so it does not read policy again. The next turn reads it before waiting.
 The second read prevents a cached pre-wait policy from admitting a hello after a changed role.
 Assembly reads policy again before routing the submission to its retained session.
 A failed read stops the host and clears its sessions. It does not reuse a cached snapshot.

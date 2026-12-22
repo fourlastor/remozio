@@ -4420,6 +4420,35 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         host.close()
     }
 
+    func testHostIdleTurnReadsPolicyOnceAndRejectedTrafficReadsItTwice() throws {
+        let endpoint = try Endpoint(), current = try registryContext()
+        var reads = 0
+        let host = try host(endpoint, context: { reads += 1; return current })
+        defer { host.close() }
+        for turn in 1...3 {
+            XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
+            XCTAssertEqual(reads, turn)
+        }
+        try endpoint.send(Data([1]))
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.malformed))
+        XCTAssertEqual(reads, 5)
+    }
+
+    func testHostStopsBeforeItsNextWaitWhenPolicyFailsDuringAnIdleWait() throws {
+        let port = WorkerPort(), failed = Mutex(false), waits = Mutex(0)
+        let host = try Self.workerHost(port: port, context: registryContext(), policyRead: {
+            if failed.withLock({ $0 }) { throw CommandSessionRegistryError.invalidCodePolicy }
+        }, observeTimeout: { _ in waits.withLock { $0 += 1 }; failed.withLock { $0 = true } })
+        let destination = port.value.withLock { $0 }
+        defer { host.close(); _ = mach_port_deallocate(mach_task_self_, destination) }
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandSessionRegistryError, .invalidCodePolicy)
+        }
+        XCTAssertEqual(waits.withLock { $0 }, 1)
+        XCTAssertFalse(receiveRightPresent(destination))
+    }
+
     func testHostReloadsAfterReceiptAndClosesImportedReplyWhenPolicyReadFails() throws {
         enum Failure: Error { case policy }
         let endpoint = try Endpoint(), reply = try Endpoint(), baseline = try sendReferences(reply.port)

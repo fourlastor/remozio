@@ -286,8 +286,9 @@ public final class CommandReceiveHost {
             }
             return .rejected(capacity ? .capacity : .malformed)
         } catch let error as MachCommandCallerError {
-            // Even rejected traffic and empty queues must observe a changed or unreadable policy.
-            _ = try currentContext()
+            // Rejected traffic must observe a changed or unreadable policy at once. A timeout delivered nothing, and
+            // the next turn reads the policy before it waits, so an idle turn reads it only once (#1200).
+            if error == .timeout { try stop.check() } else { _ = try currentContext() }
             switch error {
             case .timeout: return .idle
             case .malformed, .version: return .rejected(.malformed)
