@@ -132,6 +132,18 @@ struct SetupUninstallDiagnostics {
         logger.notice("uninstall_preview_phase stage=\(stage.rawValue, privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
     }
 
+    static func recordReleaseReuseScope(_ caller: String, opened: Bool, fresh: Bool, openScopes: Int) {
+        logger.notice("uninstall_release_reuse event=\(opened ? "scope_open" : "scope_close", privacy: .public) caller=\(caller, privacy: .public) fresh=\(fresh, privacy: .public) open_scopes=\(openScopes, privacy: .public)")
+    }
+
+    static func recordReleaseReuseLookup(miss: String?, openScopes: Int) {
+        logger.notice("uninstall_release_reuse event=lookup result=\(miss == nil ? "hit" : "miss", privacy: .public) reason=\(miss ?? "none", privacy: .public) open_scopes=\(openScopes, privacy: .public)")
+    }
+
+    static func recordReleaseReuseStore(stored: Bool) {
+        logger.notice("uninstall_release_reuse event=store stored=\(stored, privacy: .public)")
+    }
+
     static func recordClientBeginSend() {
         logger.notice("uninstall_ui event=begin_send")
     }

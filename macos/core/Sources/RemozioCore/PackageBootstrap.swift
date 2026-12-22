@@ -228,34 +228,56 @@ public enum PackageBootstrap {
         static let maximumAge: UInt64 = 300 * 1_000_000_000
         private let now: () -> UInt64
         private let lock = NSLock()
-        private var open = false
+        /// Status polls can open and close scopes on other threads while a drain poll's scope is still open.
+        private var openScopes = 0
         private var held: (bundle: PreparationFileIdentity, tree: ReleaseCopyCounts, release: SignedReleaseEvidence,
                            checkedAt: UInt64)?
 
         /// The default clock keeps counting while the Mac sleeps.
         init(now: @escaping () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) { self.now = now }
 
+        enum Caller: String { case begin, status, drainPoll = "drain_poll", drainPublish = "drain_publish" }
+        enum Miss: String { case noScope = "no_scope", empty, bundle, tree, expired }
+
         /// `fresh` drops held evidence first, so the scope's first preview checks the signature again.
-        func scoped<T>(fresh: Bool, _ body: () throws -> T) rethrows -> T {
-            lock.withLock { open = true; if fresh { held = nil } }
-            defer { lock.withLock { open = false } }
+        func scoped<T>(fresh: Bool, caller: Caller, _ body: () throws -> T) rethrows -> T {
+            let open = lock.withLock { openScopes += 1; if fresh { held = nil }; return openScopes }
+            SetupUninstallDiagnostics.recordReleaseReuseScope(caller.rawValue, opened: true, fresh: fresh, openScopes: open)
+            defer {
+                let open = lock.withLock { openScopes -= 1; return openScopes }
+                SetupUninstallDiagnostics.recordReleaseReuseScope(caller.rawValue, opened: false, fresh: fresh, openScopes: open)
+            }
             return try body()
         }
 
+        func discardEvidence() {
+            lock.withLock { held = nil }
+        }
+
         func evidence(bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) -> SignedReleaseEvidence? {
-            lock.withLock {
-                guard open, let held, held.bundle == bundle, held.tree == tree else { return nil }
+            let result: (SignedReleaseEvidence?, Miss?, Int) = lock.withLock {
+                guard openScopes > 0 else { return (nil, .noScope, openScopes) }
+                guard let held else { return (nil, .empty, openScopes) }
+                guard held.bundle == bundle else { return (nil, .bundle, openScopes) }
+                guard held.tree == tree else { return (nil, .tree, openScopes) }
                 let current = now()
                 guard current >= held.checkedAt, current - held.checkedAt <= Self.maximumAge else {
                     self.held = nil
-                    return nil
+                    return (nil, .expired, openScopes)
                 }
-                return held.release
+                return (held.release, nil, openScopes)
             }
+            SetupUninstallDiagnostics.recordReleaseReuseLookup(miss: result.1?.rawValue, openScopes: result.2)
+            return result.0
         }
 
         func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) {
-            lock.withLock { if open { held = (bundle, tree, release, now()) } }
+            let stored = lock.withLock {
+                guard openScopes > 0 else { return false }
+                held = (bundle, tree, release, now())
+                return true
+            }
+            SetupUninstallDiagnostics.recordReleaseReuseStore(stored: stored)
         }
     }
 

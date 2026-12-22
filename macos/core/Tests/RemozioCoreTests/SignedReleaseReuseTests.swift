@@ -23,7 +23,7 @@ final class SignedReleaseReuseTests: XCTestCase {
         let release = try evidence()
         reuse.store(release, bundle: bundle, tree: tree())
         XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "outside a scope nothing is stored")
-        try reuse.scoped(fresh: true) {
+        try reuse.scoped(fresh: true, caller: .begin) {
             XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()))
             reuse.store(release, bundle: bundle, tree: tree())
             XCTAssertEqual(reuse.evidence(bundle: bundle, tree: tree())?.manifest, release.manifest)
@@ -37,39 +37,64 @@ final class SignedReleaseReuseTests: XCTestCase {
     func testStatusScopesKeepTheEvidenceAndAFreshScopeDropsIt() throws {
         let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
         let release = try evidence()
-        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
-        reuse.scoped(fresh: false) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
-        reuse.scoped(fresh: true) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: true, caller: .begin) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
     }
 
     func testEvidenceExpiresAfterTheMaximumAge() throws {
         var clock: UInt64 = 1_000
         let reuse = PackageBootstrap.SignedReleaseReuse(now: { clock })
         let release = try evidence()
-        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
         clock += PackageBootstrap.SignedReleaseReuse.maximumAge
-        reuse.scoped(fresh: false) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
         clock += 1
-        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
         clock = 1_000
-        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "expired evidence is dropped") }
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree()), "expired evidence is dropped") }
     }
 
     func testAClockThatGoesBackDropsTheEvidence() throws {
         var clock: UInt64 = 1_000
         let reuse = PackageBootstrap.SignedReleaseReuse(now: { clock })
         let release = try evidence()
-        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
         clock = 999
-        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
     }
 
     func testAThrowingFreshScopeStillDropsEarlierEvidence() throws {
         struct Stop: Error {}
         let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
         let release = try evidence()
-        reuse.scoped(fresh: true) { reuse.store(release, bundle: bundle, tree: tree()) }
-        XCTAssertThrowsError(try reuse.scoped(fresh: true) { throw Stop() })
-        reuse.scoped(fresh: false) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
+        XCTAssertThrowsError(try reuse.scoped(fresh: true, caller: .begin) { throw Stop() })
+        reuse.scoped(fresh: false, caller: .status) { XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree())) }
+    }
+
+    func testAnOuterScopeKeepsReusingAfterAnOverlappingInnerScopeExits() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let release = try evidence()
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false, caller: .status) {
+            reuse.scoped(fresh: false, caller: .status) { XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree())) }
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree()), "the outer scope is still open")
+            reuse.store(release, bundle: bundle, tree: tree(files: 5))
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree(files: 5)), "the outer scope still stores")
+        }
+        XCTAssertNil(reuse.evidence(bundle: bundle, tree: tree(files: 5)), "no scope is open")
+    }
+
+    func testScopesOverlappingOnOtherThreadsDoNotCloseTheDrainScope() throws {
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let release = try evidence()
+        reuse.scoped(fresh: true, caller: .begin) { reuse.store(release, bundle: bundle, tree: tree()) }
+        reuse.scoped(fresh: false, caller: .status) {
+            DispatchQueue.concurrentPerform(iterations: 64) { _ in
+                reuse.scoped(fresh: false, caller: .status) { _ = reuse.evidence(bundle: bundle, tree: tree()) }
+            }
+            XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: tree()))
+        }
     }
 }

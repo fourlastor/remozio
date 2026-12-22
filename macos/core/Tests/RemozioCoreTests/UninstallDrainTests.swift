@@ -154,6 +154,63 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath(f, .admissionClosed).path))
     }
 
+    func testWaitingDrainPollsReuseTheSignedReleaseFromBegin() throws {
+        // The capture stands in for previewUninstall: it checks the signature only when the reuse lookup misses.
+        let reuse = PackageBootstrap.SignedReleaseReuse(now: { 0 })
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+        let bundle = PreparationFileIdentity(device: 1, inode: 20)
+        var tree = ReleaseCopyCounts()
+        tree.entries = 4; tree.files = 3
+        var fullChecks = 0
+        var publishingQuiescence = false
+        var checksBeforeFenceLock: [Bool] = []
+        var appendChecks: [Bool] = []
+        var stagedAppendChecks: [Bool] = []
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        defer { directory.close() }
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, releaseReuse: reuse, capture: {
+                let needsFullCheck = reuse.evidence(bundle: bundle, tree: tree) == nil
+                if needsFullCheck {
+                    fullChecks += 1
+                    reuse.store(release, bundle: bundle, tree: tree)
+                }
+                if publishingQuiescence {
+                    // The coordinator takes the exclusive fence lock after verifying the fence and before appending.
+                    do {
+                        try directory.withDirectory { parent in
+                            try UninstallDrainJournal.withFence(parent: parent, owner: getuid(), mode: LOCK_SH,
+                                allowAbsent: false) {}
+                        }
+                        checksBeforeFenceLock.append(needsFullCheck)
+                    } catch UpdateAdmissionBarrierError.busy {
+                        appendChecks.append(needsFullCheck)
+                        let files = try FileManager.default.contentsOfDirectory(atPath: f.activity.directory.path)
+                        if files.contains(where: { $0.hasPrefix(".remozio-setup-") }) {
+                            stagedAppendChecks.append(needsFullCheck)
+                        }
+                    }
+                }
+                return self.preview()
+            })
+        let work = try f.activity.open().acquireShared()
+        let session = try host.beginOwned(observe: { peer }) {}
+        XCTAssertEqual(fullChecks, 1, "begin checks the signature once")
+        for _ in 0..<3 { XCTAssertEqual(try session.poll(), .waitingForActivity) }
+        XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
+        work.close()
+        publishingQuiescence = true
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+        XCTAssertEqual(checksBeforeFenceLock, [false, true, false], "the poll and retained fence readback reuse evidence")
+        XCTAssertEqual(appendChecks, [false, false, true, false, false], "append checks the signature in full once")
+        XCTAssertEqual(stagedAppendChecks, [true], "the full check happens while the record is still staged")
+    }
+
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
         let f = try UpdateAdmissionTestFixture(), host = try coordinator(f) { self.preview() }, peer = caller()
         let work = try f.activity.open().acquireShared()

@@ -191,7 +191,7 @@ final class UninstallDrainCoordinator {
     /// Status polls run about once a second during the drain. They reuse the signed-release evidence (#1239).
     private func readStatusReusingRelease() -> UninstallDrainStatus {
         guard let releaseReuse else { return readStatus() }
-        return releaseReuse.scoped(fresh: false) { readStatus() }
+        return releaseReuse.scoped(fresh: false, caller: .status) { readStatus() }
     }
 
     private func readStatus() -> UninstallDrainStatus {
@@ -231,6 +231,7 @@ final class UninstallDrainCoordinator {
     // Ordinary-owner tests can drive consent checks but cannot mint a native caller or use the installed store.
     static func openOwned(anchor: String, relativeDirectory: String, expected: UpdateAdmissionLockIdentity,
                           requireRemovalPermission: @escaping () throws -> Void = {},
+                          releaseReuse: PackageBootstrap.SignedReleaseReuse? = nil,
                           capture: @escaping () throws -> UninstallPreview) throws -> Self {
         try RuntimeMaintenanceOwnedControl.require()
         let owner = getuid()
@@ -243,7 +244,7 @@ final class UninstallDrainCoordinator {
             admission: .registered(admission, expected), requireRemovalPermission: requireRemovalPermission,
             verifyInstalledScope: { record in
                 guard record.boundary == .registered(expected) else { throw UninstallDrainError.wrongInstallation }
-            }, capture: capture)
+            }, capture: capture, releaseReuse: releaseReuse)
     }
 
     static func openLegacyOwned(anchor: String, relativeDirectory: String, macID: Data, installationID: Data,
@@ -284,7 +285,7 @@ final class UninstallDrainCoordinator {
         // The drain loop repeats the preview; only its first capture in this call checks the signature (#1236).
         // The evidence stays for the status polls that follow (#1239).
         guard let releaseReuse else { return try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
-        return try releaseReuse.scoped(fresh: true) { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
+        return try releaseReuse.scoped(fresh: true, caller: .begin) { try beginScoped(observe: observe, authorize: authorize, willStage: willStage) }
     }
 
     private func beginScoped(observe: () throws -> Caller, authorize: () throws -> Void,
@@ -396,6 +397,19 @@ final class UninstallDrainCoordinator {
 
     private var removalJournal: UninstallRemovalJournal {
         .init(directory: journal.directory, owner: journal.owner)
+    }
+
+    private func verifyForDrainProgressReusingRelease(_ record: UninstallDrainRecord) throws {
+        guard let releaseReuse else {
+            SetupUninstallDiagnostics.recordReleaseReuseLookup(miss: "not_configured", openScopes: 0)
+            return try verifyForDrainProgress(record)
+        }
+        try releaseReuse.scoped(fresh: false, caller: .drainPoll) { try verifyForDrainProgress(record) }
+    }
+
+    private func reusingReleaseForPublication(_ body: () throws -> Void) throws {
+        guard let releaseReuse else { return try body() }
+        try releaseReuse.scoped(fresh: true, caller: .drainPublish, body)
     }
 
     private func verifyForDrainProgress(_ record: UninstallDrainRecord) throws {
@@ -722,7 +736,8 @@ final class UninstallDrainCoordinator {
                 switch state {
                 case .draining(let drain):
                     try drain.validate(in: coordinator.placement)
-                    try coordinator.verifyForDrainProgress(initial)
+                    // Reuse signed evidence while activity drains (#1239).
+                    try coordinator.verifyForDrainProgressReusingRelease(initial)
                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
                     state = .holding(lease)
                     hold = lease
@@ -735,8 +750,13 @@ final class UninstallDrainCoordinator {
                     try hold.validate(in: coordinator.placement)
                     try coordinator.verifyForDrainProgress(initial)
                 }
-                try coordinator.withUninstallFence(verifying: verify) {
-                    try coordinator.journal.append(finished, verifying: verify)
+                try coordinator.reusingReleaseForPublication {
+                    try coordinator.withUninstallFence(verifying: verify) {
+                        try coordinator.journal.append(finished, verifying: verify, beforePublication: {
+                            // Check the signature in full after staging the record and before publishing it.
+                            coordinator.releaseReuse?.discardEvidence()
+                        })
+                    }
                 }
                 return .activityQuiesced
             }
