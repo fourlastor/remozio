@@ -11,6 +11,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         try SetupRunTimings.$current.withValue(timings) {
             SetupRunTimings.measure(.fullHost) {}
             timings.advance(to: .phase(.startServices))
+            SetupRunTimings.measure(.releaseInspection) {}
             SetupRunTimings.measure(.launchdWait) {}
             XCTAssertThrowsError(try SetupRunTimings.measure(.lightHost) { throw Failure.expected })
             timings.advance(to: .afterPhase(.startServices))
@@ -20,6 +21,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         XCTAssertEqual(samples.map { $0.span.label }, ["after_phase_0", "phase_4", "after_phase_4"])
         XCTAssertEqual(samples.map { $0.count(.fullHost) }, [1, 0, 1])
         XCTAssertEqual(samples.map { $0.count(.lightHost) }, [0, 1, 0])
+        XCTAssertEqual(samples.map { $0.count(.releaseInspection) }, [0, 1, 0])
         XCTAssertEqual(samples.map { $0.count(.launchdWait) }, [0, 1, 0])
     }
 

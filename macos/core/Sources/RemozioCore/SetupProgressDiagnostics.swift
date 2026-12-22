@@ -114,7 +114,7 @@ final class SetupRunTimings: @unchecked Sendable {
         }
     }
 
-    enum Operation { case fullHost, lightHost, launchdWait }
+    enum Operation { case fullHost, lightHost, releaseInspection, launchdWait }
 
     struct Sample {
         let span: Span
@@ -168,7 +168,7 @@ final class SetupRunTimings: @unchecked Sendable {
 
     func report() {
         for sample in samples() {
-            Self.logger.notice("setup_runtime_cost span=\(sample.span.label, privacy: .public) elapsed_ms=\(sample.nanoseconds / 1_000_000, privacy: .public) full_calls=\(sample.count(.fullHost), privacy: .public) full_ms=\(sample.milliseconds(.fullHost), privacy: .public) light_calls=\(sample.count(.lightHost), privacy: .public) light_ms=\(sample.milliseconds(.lightHost), privacy: .public) launchd_calls=\(sample.count(.launchdWait), privacy: .public) launchd_ms=\(sample.milliseconds(.launchdWait), privacy: .public)")
+            Self.logger.notice("setup_runtime_cost span=\(sample.span.label, privacy: .public) elapsed_ms=\(sample.nanoseconds / 1_000_000, privacy: .public) full_calls=\(sample.count(.fullHost), privacy: .public) full_ms=\(sample.milliseconds(.fullHost), privacy: .public) light_calls=\(sample.count(.lightHost), privacy: .public) light_ms=\(sample.milliseconds(.lightHost), privacy: .public) release_calls=\(sample.count(.releaseInspection), privacy: .public) release_ms=\(sample.milliseconds(.releaseInspection), privacy: .public) launchd_calls=\(sample.count(.launchdWait), privacy: .public) launchd_ms=\(sample.milliseconds(.launchdWait), privacy: .public)")
         }
     }
 }

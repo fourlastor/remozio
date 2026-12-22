@@ -3405,8 +3405,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     guard let app = try account.initialAuthority.codePolicy.entries.first(where: { $0.role == .app && $0.active }) else {
                         throw AdministrativeSetupError.changedInstallation
                     }
-                    selectedRelease = try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
-                        teamID: app.teamID, appIdentifier: app.identifier)
+                    selectedRelease = try SetupRunTimings.measure(.releaseInspection) {
+                        try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
+                            teamID: app.teamID, appIdentifier: app.identifier)
+                    }
                 } else { selectedRelease = nil }
                 let plan = try state.plan ?? RuntimeActivationPlan(account: account, initialization: initial,
                     runtime: runtime, inventory: inventory, gatewaySettingsRelease: selectedRelease, importIntent: imported, relayPlan: relayPlan)
