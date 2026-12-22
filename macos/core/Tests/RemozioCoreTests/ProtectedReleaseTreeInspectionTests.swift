@@ -29,11 +29,15 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         }
     }
 
-    func testRemovalCommitReuseRequiresAnUnchangedSnapshot() throws {
+    private func signedReleaseEvidence() throws -> SignedReleaseEvidence {
         let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
             relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
-        let release = try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+        return try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
             codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+    }
+
+    func testRemovalCommitReuseRequiresAnUnchangedSnapshot() throws {
+        let release = try signedReleaseEvidence()
         try fixture { copy, lease in
             let name = copy.lastPathComponent
             let bundle = try lease.preparationCopyIdentity(name: name)
@@ -53,6 +57,34 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
                 let changed = try lease.snapshotInstalledApplication(name: name)
                 XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(changed)))
                 XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+            }
+        }
+    }
+
+    func testRemovalCommitRechecksSignatureAfterRootAttributeChange() throws {
+        let release = try signedReleaseEvidence()
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                let reused = try XCTUnwrap(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+                try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+                let after = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNotEqual(original, after)
+                XCTAssertTrue(original.matchesExceptForRootAttributes(after))
+
+                var inspected = 0
+                let checked = reuse.recheck(reused, original: (bundle, .snapshot(original)),
+                    current: (bundle, .snapshot(after))) {
+                    inspected += 1
+                    return release
+                }
+                XCTAssertEqual(inspected, 1)
+                XCTAssertTrue(checked.fresh)
+                XCTAssertEqual(checked.release.manifest, release.manifest)
             }
         }
     }

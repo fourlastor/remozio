@@ -284,6 +284,17 @@ public enum PackageBootstrap {
             return result.0
         }
 
+        func recheck(_ reused: SignedReleaseEvidence,
+                     original: (bundle: PreparationFileIdentity, tree: Tree),
+                     current: (bundle: PreparationFileIdentity, tree: Tree),
+                     inspect: () throws -> SignedReleaseEvidence) rethrows -> (release: SignedReleaseEvidence, fresh: Bool) {
+            let confirmed = evidence(bundle: current.bundle, tree: current.tree) != nil
+            if confirmed, original.bundle == current.bundle, original.tree == current.tree {
+                return (reused, false)
+            }
+            return (try inspect(), true)
+        }
+
         func store(_ release: SignedReleaseEvidence, bundle: PreparationFileIdentity, tree: Tree) {
             let stored = lock.withLock {
                 guard openScopes > 0 else { return false }
@@ -355,24 +366,23 @@ public enum PackageBootstrap {
         try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
         let rechecked = try inspectTree(.installedTreeRecheck)
         let identity = try releaseReuse == nil ? nil : bundleIdentity()
-        if let reused, let releaseReuse, let identity {
-            let confirmed = releaseReuse.evidence(bundle: identity, tree: rechecked) != nil
-            if releaseReuse.requiresSnapshot, initialIdentity != identity || tree != rechecked {
-                throw UninstallPreviewError.unstable
-            }
-            if confirmed {
-                try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(reused) }
-                return value
-            }
+        func recheckSignature() throws -> SignedReleaseEvidence {
+            try atStage(.signedReleaseRecheck, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         }
-        let signed = try atStage(.signedReleaseRecheck, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
-        try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(signed) }
-        if let releaseReuse, let identity {
+        let checked: (release: SignedReleaseEvidence, fresh: Bool)
+        if let reused, let releaseReuse, let initialIdentity, let identity {
+            checked = try releaseReuse.recheck(reused, original: (initialIdentity, tree), current: (identity, rechecked),
+                inspect: recheckSignature)
+        } else {
+            checked = (try recheckSignature(), true)
+        }
+        try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(checked.release) }
+        if checked.fresh, let releaseReuse, let identity {
             if !releaseReuse.requiresSnapshot {
-                releaseReuse.store(signed, bundle: identity, tree: rechecked)
+                releaseReuse.store(checked.release, bundle: identity, tree: rechecked)
             } else if case .snapshot = tree, tree == rechecked, initialIdentity == identity,
                       try inspectTree(.installedTreeRecheck) == tree, try bundleIdentity() == identity {
-                releaseReuse.store(signed, bundle: identity, tree: tree)
+                releaseReuse.store(checked.release, bundle: identity, tree: tree)
             }
         }
         return value
