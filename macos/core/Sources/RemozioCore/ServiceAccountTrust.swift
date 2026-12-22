@@ -8,8 +8,9 @@ final class ServiceAccountTrust: @unchecked Sendable {
     enum Failure: Error { case lost }
     /// The longest time from an account change to the moment the service stops trusting the account.
     static let maximumNanoseconds: UInt64 = 5_000_000_000
-    /// Trust ends before the maximum, which leaves time for the expiry timer to run and the host to begin closing.
-    static let lifetimeNanoseconds: UInt64 = 4_500_000_000
+    /// Trust ends before the maximum. The rest is for macOS to show a group change, which took up to 0.73 s in a VM,
+    /// for the expiry timer to run, and for the host to begin closing.
+    static let lifetimeNanoseconds: UInt64 = 4_000_000_000
     static let intervalNanoseconds: UInt64 = 2_000_000_000
 
     private let lock = NSLock()
