@@ -29,6 +29,66 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         }
     }
 
+    private func signedReleaseEvidence() throws -> SignedReleaseEvidence {
+        let app = try ReleaseComponent(role: .app, identifier: "dev.remozio.app", generation: 1,
+            relativePath: "Contents/MacOS/App", codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])
+        return try SignedReleaseEvidence(manifest: .init(release: "0.1.0", build: "1", components: [app], dependencies: []),
+            codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
+    }
+
+    func testRemovalCommitReuseRequiresAnUnchangedSnapshot() throws {
+        let release = try signedReleaseEvidence()
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let originalCounts = try lease.inspectInstalledApplication(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .counts(originalCounts))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .counts(originalCounts)))
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                XCTAssertNotNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+
+                let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+                defer { try? handle.close() }
+                try handle.write(contentsOf: Data("def".utf8))
+                XCTAssertEqual(try lease.inspectInstalledApplication(name: name), originalCounts)
+                let changed = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(changed)))
+                XCTAssertNil(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+            }
+        }
+    }
+
+    func testRemovalCommitRechecksSignatureAfterRootAttributeChange() throws {
+        let release = try signedReleaseEvidence()
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            let bundle = try lease.preparationCopyIdentity(name: name)
+            let original = try lease.snapshotInstalledApplication(name: name)
+            let reuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
+            try reuse.scoped(fresh: true, caller: .commitRemoval) {
+                reuse.store(release, bundle: bundle, tree: .snapshot(original))
+                let reused = try XCTUnwrap(reuse.evidence(bundle: bundle, tree: .snapshot(original)))
+                try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+                let after = try lease.snapshotInstalledApplication(name: name)
+                XCTAssertNotEqual(original, after)
+                XCTAssertTrue(original.matchesExceptForRootAttributes(after))
+
+                var inspected = 0
+                let checked = reuse.recheck(reused, original: (bundle, .snapshot(original)),
+                    current: (bundle, .snapshot(after))) {
+                    inspected += 1
+                    return release
+                }
+                XCTAssertEqual(inspected, 1)
+                XCTAssertTrue(checked.fresh)
+                XCTAssertEqual(checked.release.manifest, release.manifest)
+            }
+        }
+    }
+
     private func uninstallScope(session: UUID = UUID(), incarnation: UUID = UUID(), auditSession: au_asid_t = 9,
                                 revision: UInt8 = 3) throws -> SetupUninstallHostProof.Scope {
         let caller = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: auditSession),

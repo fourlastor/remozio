@@ -175,10 +175,10 @@ final class UninstallDrainTests: XCTestCase {
         defer { directory.close() }
         let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
             expected: f.identity, releaseReuse: reuse, capture: {
-                let needsFullCheck = reuse.evidence(bundle: bundle, tree: tree) == nil
+                let needsFullCheck = reuse.evidence(bundle: bundle, tree: .counts(tree)) == nil
                 if needsFullCheck {
                     fullChecks += 1
-                    reuse.store(release, bundle: bundle, tree: tree)
+                    reuse.store(release, bundle: bundle, tree: .counts(tree))
                 }
                 if publishingQuiescence {
                     // The coordinator takes the exclusive fence lock after verifying the fence and before appending.
@@ -209,6 +209,59 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(checksBeforeFenceLock, [false, true, false], "the poll and retained fence readback reuse evidence")
         XCTAssertEqual(appendChecks, [false, false, true, false, false], "append checks the signature in full once")
         XCTAssertEqual(stagedAppendChecks, [true], "the full check happens while the record is still staged")
+    }
+
+    func testFirstRemovalCommitUsesLocalProofOnlyForReadChecks() throws {
+        enum Check { case seed, read, full }
+        for retainFence in [true, false] {
+            let f = try UpdateAdmissionTestFixture(), peer = caller()
+            var checks: [Check] = []
+            var recording = false
+            var failPublication = false
+            var scopes: [PackageBootstrap.SignedReleaseReuse] = []
+            let expected: [Check] = retainFence
+                ? [.seed, .read, .read, .full, .read, .full]
+                : [.seed, .full, .full, .full, .full, .read, .full]
+            let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+                expected: f.identity, captureWithReuse: { reuse in
+                    if recording {
+                        if let reuse {
+                            XCTAssertTrue(reuse.requiresSnapshot)
+                            if scopes.last === reuse { checks.append(.read) }
+                            else { checks.append(.seed); scopes.append(reuse) }
+                        } else {
+                            checks.append(.full)
+                            if failPublication, checks.count == expected.count { throw Fault.denied }
+                        }
+                    }
+                    return self.preview()
+                }, capture: { self.preview() })
+            let session = try host.beginOwned(observe: { peer }) {}
+            defer { session.close() }
+            XCTAssertEqual(try session.poll(), .activityQuiesced)
+            let fence = f.activity.directory.appendingPathComponent(UninstallDrainJournal.fenceLockName)
+            let planPath = f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName)
+            if !retainFence { try FileManager.default.removeItem(at: fence) }
+
+            recording = true
+            failPublication = retainFence
+            if failPublication {
+                XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer })) {
+                    XCTAssertEqual($0 as? Fault, .denied)
+                }
+                XCTAssertEqual(checks, expected)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: planPath.path))
+                checks.removeAll()
+                failPublication = false
+            }
+
+            let plan = try session.commitRemovalOwned(observe: { peer })
+            XCTAssertEqual(checks, expected)
+            XCTAssertEqual(scopes.count, retainFence ? 2 : 1)
+            checks.removeAll()
+            XCTAssertEqual(try session.commitRemovalOwned(observe: { peer }), plan)
+            XCTAssertTrue(checks.isEmpty)
+        }
     }
 
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {

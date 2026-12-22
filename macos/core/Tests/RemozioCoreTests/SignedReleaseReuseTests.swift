@@ -12,10 +12,10 @@ final class SignedReleaseReuseTests: XCTestCase {
             codeDirectoryHashes: [.app: Data(repeating: 7, count: 20)])
     }
 
-    private func tree(files: Int = 3) -> ReleaseCopyCounts {
+    private func tree(files: Int = 3) -> PackageBootstrap.SignedReleaseReuse.Tree {
         var counts = ReleaseCopyCounts()
         counts.entries = files + 1; counts.files = files; counts.bytes = UInt64(files) * 100
-        return counts
+        return .counts(counts)
     }
 
     func testEvidenceIsReusedOnlyInsideAScopeForTheSameBundleAndTree() throws {
