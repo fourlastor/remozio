@@ -97,9 +97,10 @@ final class AccountPreparationFixture {
             })
     }
     func resume(_ machine: PreparationIntentStore, _ expected: AccountPreparationIntent,
-                verify: () throws -> Void = {}, provision: ((AccountPreparationIntent) throws -> Data)? = nil,
+                verify: () throws -> Void = {}, verifyBoundary: (() throws -> Void)? = nil, provision: ((AccountPreparationIntent) throws -> Data)? = nil,
                 stage: (AccountPreparationController.Stage) throws -> Void = { _ in }) throws -> AccountPreparationIntent {
         try AccountPreparationController.resume(machine: machine, expected: expected, verifyCurrent: verify,
+            verifyBoundary: { if let verifyBoundary { try verifyBoundary() } else { try verify() } },
             provisionKey: provision ?? { _ in self.key }, beginInitialization: { try self.beginStores(machine, $0) },
             resumeInitialization: { try self.resumeStores(machine, $0) }, didStage: stage)
     }

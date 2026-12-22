@@ -141,7 +141,7 @@ enum MachineUpdateStableServiceAccountPreparation {
                 let actual = try snapshot()
                 let plan = try makePlan(actual.preparation, actual.reservedNumbers)
                 try verify(); return plan
-            }, verifyCurrent: verify, didStage: { stage in try didStage(stage); try verify() })
+            }, verifyCurrent: verify, verifyBoundary: verify, didStage: { stage in try didStage(stage); try verify() })
         let final = try snapshot()
         guard final.state.complete else { throw ServiceAccountProvisioningError.incomplete }
         return final.state

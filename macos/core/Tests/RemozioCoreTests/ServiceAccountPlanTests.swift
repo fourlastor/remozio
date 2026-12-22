@@ -240,7 +240,7 @@ final class ServiceAccountPlanTests: XCTestCase {
                         makePlan: (() throws -> ServiceAccountPlan)? = nil,
                         stage: (ServiceAccountPreparation.Stage) throws -> Void = { _ in }) throws -> ServiceAccountPlan {
         try ServiceAccountPreparation.resume(account: account, storage: storage, directory: directory,
-            makePlan: makePlan ?? { value }, verifyCurrent: verify, didStage: stage)
+            makePlan: makePlan ?? { value }, verifyCurrent: verify, verifyBoundary: verify, didStage: stage)
     }
     func testControllerRetainsClaimsBeforeDirectoryWritesAndNeverRepeatsCompletedCreation() throws {
         try storageFixture { _, account, _, storage in
