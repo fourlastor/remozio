@@ -374,7 +374,7 @@ private struct Probe {
         defer { _ = mach_port_deallocate(mach_task_self_, port) }
         let host = try CommandReceiveHost(takingReceiveRight: port, macID: mac, accountID: account, userID: geteuid(),
             auditSessionID: nil, maximumSessions: 4, maximumPayloadBytes: 16384, receiveWaitMilliseconds: 10,
-            capabilities: .mappedTerminalCurrentJobExecution, context: { _ in
+            capabilities: .mappedTerminalCurrentJobExecution, context: { _, _ in
                 guard let token = try journal.read({ try $0.codePolicy()?.roleRevisions[.commandFrontend] }) else {
                     throw Failure.assertion("frontend revision")
                 }

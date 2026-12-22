@@ -10,10 +10,15 @@ enum AuthoritySelfValidation {
 
     /// Startup validation before history reconciliation can expose the ordinary journal reader.
     static func validate(transaction: JournalTransaction) throws {
+        try DynamicCodeValidation.validateSelf(requirement: requirement(transaction: transaction))
+    }
+
+    /// The requirement that the current policy sets for this authority. Reading it does not check the running code.
+    static func requirement(transaction: JournalTransaction) throws -> String {
         guard let entry = try transaction.codePolicy()?.policy.entries.first(where: { $0.role == .authority }) else {
             throw AuthoritySelfValidationError.unconfigured
         }
-        try DynamicCodeValidation.validateSelf(requirement: requirement(for: entry))
+        return try requirement(for: entry)
     }
 
     static func requirement(for entry: AuthorityCodeEntry) throws -> String {

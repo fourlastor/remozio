@@ -7,10 +7,10 @@ Only the independent `stop` signal can be used from another thread.
 
 ```mermaid
 flowchart TD
-    Start[Transfer registered receive right] --> Before[Read current protected policy and prune]
+    Start[Transfer registered receive right] --> Before[Read current protected policy, reuse a recent self-check, and prune]
     Before --> Wait[Bounded receive and actual sender authentication]
     Wait -->|Timeout| Before
-    Wait -->|Received or rejected| After[Read protected policy again and prune]
+    Wait -->|Received or rejected| After[Read protected policy again, check the running code, and prune]
     After --> Kind{Received carrier}
     Kind -->|Hello| Hello[Consume hello and retain negotiated session]
     Kind -->|Input| Input[Recheck actual sender under current policy]
@@ -28,7 +28,7 @@ flowchart TD
 ## Protected policy
 
 Product construction takes an existing `AuthorityJournal` and the configured local scope.
-Each policy read requires UID zero, validates the current running authority role, and checks journal scope.
+Each policy read requires UID zero, requires a valid running authority role, and checks journal scope.
 The host then derives the frontend requirement from the protected role, code hash, and security floor.
 It accepts no public arbitrary requirement or peer-provided role metadata.
 An internal fixture seam uses disposable ports and explicit test policies.
@@ -39,6 +39,14 @@ The second read prevents a cached pre-wait policy from admitting a hello after a
 Assembly reads policy again before routing the submission to its retained session.
 A failed read stops the host and clears its sessions. It does not reuse a cached snapshot.
 A frontend update that changes its role revision retires old sessions; a fresh hello can negotiate a new one.
+
+The check of the running authority code is separate from the policy read. Only the read before a wait can reuse the last
+successful check of the same host. The requirement text must be identical, and that check must have started less than
+5 seconds ago. The clock keeps counting while the Mac sleeps, so the first turn after a longer sleep checks again.
+Every other read runs the full check: at startup, after a received or rejected message, before assembly, and before admission.
+A reused result therefore never accepts a message. A failed check is never remembered, and it stops the host.
+If the running code becomes invalid while the policy stays the same, an idle host stops at its first turn after the
+5 seconds. Until then it can only wait on its queue.
 
 Idle turns prune exited or changed callers. Rejected traffic also drives pruning, so it cannot starve maintenance.
 `receiveWaitMilliseconds` and `replyTimeoutMilliseconds` are checked configuration, each from 1 to 60,000 milliseconds.
