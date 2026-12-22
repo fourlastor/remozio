@@ -82,6 +82,17 @@ class PlanTests(unittest.TestCase):
                             replace="mac-build-v1-mac-")
         self.assertEqual([item["id"] for item in doomed], [1, 2])
 
+    def test_require_kept_prunes_only_families_whose_kept_key_is_on_main(self):
+        old = entry(1, mac("mac", IDENTITY_A, "1"), "01:00:00")
+        saved = entry(2, mac("mac", IDENTITY_B, "2"), "02:00:00")
+        failed_old = entry(3, mac("interop", IDENTITY_A, "3"), "01:00:00")
+        failed_newer = entry(4, mac("interop", IDENTITY_A, "4"), "02:00:00")
+        failed_key = mac("interop", IDENTITY_B, "5")
+        pull = entry(5, failed_key, "03:00:00", ref="refs/pull/600/merge")
+        doomed = PRUNE.plan([old, saved, failed_old, failed_newer, pull], keep={saved["key"], failed_key},
+                            require_kept=True)
+        self.assertEqual([item["id"] for item in doomed], [1])
+
 
 class RunTests(unittest.TestCase):
     def setUp(self):
