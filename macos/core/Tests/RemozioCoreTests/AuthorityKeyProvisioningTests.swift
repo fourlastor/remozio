@@ -35,7 +35,8 @@ final class AuthorityKeyProvisioningTests: XCTestCase {
             XCTAssertEqual(try retained.encode(), try chosen.encode()); first.close()
             let second = try open(root); defer { second.close() }
             let restored = try second.restoreOrCreate(macID: mac, accountID: account, expectedPublicKey: chosen.publicKey,
-                create: { created += 1; return try self.record() }, verify: { _ in })
+                create: { created += 1; return try self.record() }, verify: { _ in },
+                verifyPublication: { XCTFail("Reading the retained key does not publish a record") })
             XCTAssertEqual(try restored.encode(), try chosen.encode()); XCTAssertEqual(created, 1)
             XCTAssertFalse(FileManager.default.fileExists(atPath: state.appendingPathComponent(AuthorityKeyProvisioningStorage.pendingName).path))
             let attrs = try FileManager.default.attributesOfItem(atPath: state.appendingPathComponent(AuthorityKeyProvisioningStorage.recordName).path)
@@ -43,7 +44,7 @@ final class AuthorityKeyProvisioningTests: XCTestCase {
         }
     }
     func testInterruptedPreparedRecordRecoversWithoutCreatingAnotherKey() throws {
-        try fixture { root, _ in
+        try fixture { root, state in
             let chosen = try record(); var created = 0
             let first = try open(root)
             XCTAssertThrowsError(try first.restoreOrCreate(macID: mac, accountID: account,
@@ -52,9 +53,13 @@ final class AuthorityKeyProvisioningTests: XCTestCase {
                 }))
             first.close()
             let second = try open(root); defer { second.close() }
+            let publishedPath = state.appendingPathComponent(AuthorityKeyProvisioningStorage.recordName).path
+            var publicationChecks: [Bool] = []
             let recovered = try second.restoreOrCreate(macID: mac, accountID: account, expectedPublicKey: chosen.publicKey,
-                create: { created += 1; return try self.record() }, verify: { _ in })
+                create: { created += 1; return try self.record() }, verify: { _ in },
+                verifyPublication: { publicationChecks.append(FileManager.default.fileExists(atPath: publishedPath)) })
             XCTAssertEqual(try recovered.encode(), try chosen.encode()); XCTAssertEqual(created, 1)
+            XCTAssertEqual(publicationChecks, [false, true])
         }
     }
     func testInterruptedPublishedRecordRecoversWithoutCreatingAnotherKey() throws {

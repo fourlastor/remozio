@@ -167,10 +167,18 @@ enum RuntimeMaterialPreparation {
         return try withoutActuallyEscaping(verifyCurrent) { verify in
         try services.validate(account: account); try verify()
         let authority = try AccountPreparationController.authorityDirectory(accountID: account.accountID)
-        try verifyBoundary()
-        let directory = try ProtectedSetupDirectory.createOrOpen(path: (authority as NSString).deletingLastPathComponent + "/Runtime")
+        let path = (authority as NSString).deletingLastPathComponent + "/Runtime"
+        let directory: ProtectedSetupDirectory
+        if expected == nil {
+            try verifyBoundary()
+            directory = try ProtectedSetupDirectory.createOrOpen(path: path)
+        } else {
+            directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
+                owner: 0, createIfMissing: false)
+        }
         defer { directory.close() }
-        try verifyBoundary()
+        if expected == nil { try verifyBoundary() }
+        else { try verify() }
         return try restoreOrCreate(directory: directory, owner: 0, account: account, services: services,
             expected: expected, selectAuditDelivery: selectAuditDelivery, verifyCurrent: verify, verifyBoundary: verifyBoundary, verifyMaterial: { material in
                 guard (material.serviceActivity != nil) == serviceActivityEnabled else { throw RuntimePreparationError.conflictingMaterial }
