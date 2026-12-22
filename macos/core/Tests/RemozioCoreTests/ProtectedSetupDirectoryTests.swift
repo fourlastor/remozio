@@ -207,6 +207,17 @@ final class ProtectedSetupDirectoryTests: XCTestCase {
             let retry = try open(root); defer { retry.close() }; XCTAssertTrue(retry.created); try retry.validate()
         }
     }
+
+    func testFailedPublicationCheckLeavesNoDirectory() throws {
+        try fixture { root in
+            XCTAssertThrowsError(try ProtectedSetupDirectory(anchor: root.path, relativePath: "state", owner: getuid(),
+                beforePublication: { throw Fault.interrupted })) {
+                XCTAssertEqual($0 as? Fault, .interrupted)
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+        }
+    }
+
     func testPublishedInterruptionReopensTheSameDirectory() throws {
         try fixture { root in
             XCTAssertThrowsError(try open(root) { if $0 == .published { throw Fault.interrupted } })

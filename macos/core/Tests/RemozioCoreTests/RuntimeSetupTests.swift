@@ -155,13 +155,11 @@ final class RuntimeSetupTests: XCTestCase {
         func publishDirectory(_ relativePath: String, visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
             let before = fullChecks.count
             return try ProtectedSetupDirectory(anchor: root.path, relativePath: relativePath, owner: getuid(),
-                visibility: visibility, didStage: { stage in
-                    if case .prepared = stage {
-                        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path))
-                        try full()
-                    } else {
-                        XCTAssertEqual(fullChecks.count, before + 1)
-                    }
+                visibility: visibility, beforePublication: {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path))
+                    try full()
+                }, didStage: { stage in
+                    if case .published = stage { XCTAssertEqual(fullChecks.count, before + 1) }
                 })
         }
         try full()
@@ -220,6 +218,26 @@ final class RuntimeSetupTests: XCTestCase {
         XCTAssertNil(fullChecks.dropFirst(7).first?.reference)
         XCTAssertEqual(fullChecks.last?.reference, state.reference)
         XCTAssertEqual(fullChecks.last?.configurationPublished, false)
+    }
+
+    func testRuntimeMaterialReplayRequiresFullCheckBeforeSynchronizing() throws {
+        let fixture = try fixture()
+        let now = Date()
+        let material = try RuntimeMaterialPreparation.restoreOrCreate(directory: fixture.directory, owner: getuid(),
+            account: fixture.account, services: fixture.plan, expected: nil, verifyCurrent: {}, make: {
+                try .create(services: fixture.plan, notValidBefore: now.addingTimeInterval(-60),
+                    notValidAfter: now.addingTimeInterval(600))
+            })
+        let reference = try material.reference
+        let cases: [(RuntimeMaterialPreparation.PublicationChecks, Int)] = [(.runtimePreparation, 1), (.confirmedRuntimeReadback, 0)]
+        for (checks, expectedFullChecks) in cases {
+            var fullChecks = 0
+            let retained = try RuntimeMaterialPreparation.restoreOrCreate(directory: fixture.directory, owner: getuid(),
+                account: fixture.account, services: fixture.plan, expected: reference, verifyCurrent: {},
+                verifyBoundary: { fullChecks += 1 }, publicationChecks: checks, make: { throw Interrupted.injected })
+            XCTAssertEqual(try retained.reference, reference)
+            XCTAssertEqual(fullChecks, expectedFullChecks)
+        }
     }
 
     private func fixture(pairingPolicy: SetupPairingPolicy = .disabled) throws -> Fixture {
