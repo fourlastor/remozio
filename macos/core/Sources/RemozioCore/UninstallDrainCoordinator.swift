@@ -736,8 +736,7 @@ final class UninstallDrainCoordinator {
                 switch state {
                 case .draining(let drain):
                     try drain.validate(in: coordinator.placement)
-                    // The worker polls every few seconds while activity drains; reuse the signed release (#1239).
-                    // Publishing the quiesced record below still checks the signature in full.
+                    // Reuse signed evidence while activity drains (#1239).
                     try coordinator.verifyForDrainProgressReusingRelease(initial)
                     guard let lease = try drain.acquireQuiescence() else { return .waitingForActivity }
                     state = .holding(lease)
@@ -751,11 +750,12 @@ final class UninstallDrainCoordinator {
                     try hold.validate(in: coordinator.placement)
                     try coordinator.verifyForDrainProgress(initial)
                 }
-                // Publication calls verify several times. A fresh scope checks the signature in full once, as begin does,
-                // and the later verifies in the same publication reuse that evidence (#1239).
                 try coordinator.reusingReleaseForPublication {
                     try coordinator.withUninstallFence(verifying: verify) {
-                        try coordinator.journal.append(finished, verifying: verify)
+                        try coordinator.journal.append(finished, verifying: verify, beforePublication: {
+                            // Check the signature in full after staging the record and before publishing it.
+                            coordinator.releaseReuse?.discardEvidence()
+                        })
                     }
                 }
                 return .activityQuiesced

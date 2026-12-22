@@ -165,12 +165,36 @@ final class UninstallDrainTests: XCTestCase {
         var tree = ReleaseCopyCounts()
         tree.entries = 4; tree.files = 3
         var fullChecks = 0
+        var publishingQuiescence = false
+        var checksBeforeFenceLock: [Bool] = []
+        var appendChecks: [Bool] = []
+        var stagedAppendChecks: [Bool] = []
         let f = try UpdateAdmissionTestFixture(), peer = caller()
+        let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        defer { directory.close() }
         let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
             expected: f.identity, releaseReuse: reuse, capture: {
-                if reuse.evidence(bundle: bundle, tree: tree) == nil {
+                let needsFullCheck = reuse.evidence(bundle: bundle, tree: tree) == nil
+                if needsFullCheck {
                     fullChecks += 1
                     reuse.store(release, bundle: bundle, tree: tree)
+                }
+                if publishingQuiescence {
+                    // The coordinator takes the exclusive fence lock after verifying the fence and before appending.
+                    do {
+                        try directory.withDirectory { parent in
+                            try UninstallDrainJournal.withFence(parent: parent, owner: getuid(), mode: LOCK_SH,
+                                allowAbsent: false) {}
+                        }
+                        checksBeforeFenceLock.append(needsFullCheck)
+                    } catch UpdateAdmissionBarrierError.busy {
+                        appendChecks.append(needsFullCheck)
+                        let files = try FileManager.default.contentsOfDirectory(atPath: f.activity.directory.path)
+                        if files.contains(where: { $0.hasPrefix(".remozio-setup-") }) {
+                            stagedAppendChecks.append(needsFullCheck)
+                        }
+                    }
                 }
                 return self.preview()
             })
@@ -180,8 +204,11 @@ final class UninstallDrainTests: XCTestCase {
         for _ in 0..<3 { XCTAssertEqual(try session.poll(), .waitingForActivity) }
         XCTAssertEqual(fullChecks, 1, "waiting drain polls reuse the evidence from begin")
         work.close()
+        publishingQuiescence = true
         XCTAssertEqual(try session.poll(), .activityQuiesced)
-        XCTAssertEqual(fullChecks, 2, "publishing the quiesced record checks in full once, then reuses that evidence")
+        XCTAssertEqual(checksBeforeFenceLock, [false, true, false], "the poll and retained fence readback reuse evidence")
+        XCTAssertEqual(appendChecks, [false, false, true, false, false], "append checks the signature in full once")
+        XCTAssertEqual(stagedAppendChecks, [true], "the full check happens while the record is still staged")
     }
 
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {

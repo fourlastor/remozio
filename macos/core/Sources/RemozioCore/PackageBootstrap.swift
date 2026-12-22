@@ -250,6 +250,10 @@ public enum PackageBootstrap {
             return try body()
         }
 
+        func discardEvidence() {
+            lock.withLock { held = nil }
+        }
+
         func evidence(bundle: PreparationFileIdentity, tree: ReleaseCopyCounts) -> SignedReleaseEvidence? {
             let result: (SignedReleaseEvidence?, Miss?, Int) = lock.withLock {
                 guard openScopes > 0 else { return (nil, .noScope, openScopes) }
