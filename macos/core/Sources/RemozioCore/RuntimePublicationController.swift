@@ -48,6 +48,7 @@ enum RuntimePublicationController {
                         expected: RuntimePreparationState, fileCustodyAccepted: Bool,
                         serviceActivityEnabled: Bool = false,
                         selectAuditDelivery: @escaping (RuntimeMaterialReference?) throws -> UInt64? = { _ in nil },
+                        timings: SetupRuntimePreparationTimings = .init(),
                         verifyBoundary: () throws -> Void = {},
                         verifyCurrent: () throws -> Void) throws -> RuntimePreparationState {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -68,8 +69,13 @@ enum RuntimePublicationController {
                         return try prepare(machine: machine, account: account, expected: expected, importIntent: imported,
                             relayPlan: relayPlan, verifyCurrent: verifyRelay, verifyBoundary: verifyBoundary,
                             verifyServices: { services in
-                                let directory = try NativeServiceAccountDirectory(accountID: account.accountID, ownerUID: account.ownerUID)
-                                for claim in services.claims { try directory.validateGroup(claim); try directory.validateUser(claim, ownerUID: account.ownerUID) }
+                                try timings.measure(.serviceAccounts) {
+                                    let directory = try NativeServiceAccountDirectory(accountID: account.accountID, ownerUID: account.ownerUID)
+                                    for claim in services.claims {
+                                        try directory.validateGroup(claim)
+                                        try directory.validateUser(claim, ownerUID: account.ownerUID)
+                                    }
+                                }
                             }, verifyAuthority: { services in
                                 let authority = try AccountPreparationController.authorityDirectory(accountID: account.accountID)
                                 try verifyBoundary()
@@ -77,13 +83,17 @@ enum RuntimePublicationController {
                                     accountID: account.accountID, expectedPublicKey: services.authorityPublicKey)
                                 try verifyBoundary()
                             }, restoreMaterial: { services, reference, verify in
-                                try RuntimeMaterialPreparation.prepareFileIdentity(account: account, services: services, expected: reference,
-                                    fileCustodyAccepted: fileCustodyAccepted, serviceActivityEnabled: serviceActivityEnabled,
-                                    selectAuditDelivery: selectAuditDelivery, verifyBoundary: verifyBoundary, verifyCurrent: verify)
+                                try timings.measure(.material) {
+                                    try RuntimeMaterialPreparation.prepareFileIdentity(account: account, services: services, expected: reference,
+                                        fileCustodyAccepted: fileCustodyAccepted, serviceActivityEnabled: serviceActivityEnabled,
+                                        selectAuditDelivery: selectAuditDelivery, verifyBoundary: verifyBoundary, verifyCurrent: verify)
+                                }
                             }, verifyActivity: { activity in
                                 try RuntimeMaterialPreparation.validateServiceActivity(account: account, activity: activity, verifyCurrent: current)
                             }, publish: { bundle, material, verify in
-                                try publishNative(bundle: bundle, material: material, verifyCurrent: verify, verifyBoundary: verifyBoundary)
+                                try timings.measure(.publication) {
+                                    try publishNative(bundle: bundle, material: material, verifyCurrent: verify, verifyBoundary: verifyBoundary)
+                                }
                             }, validatePublishedImport: { bundle, material, verify in
                                 try RuntimePublishedArtifactValidation.validate(bundle: bundle, material: material, verifyCurrent: verify,
                                     retainedColdDisable: expected.configurationPublished && imported?.phase != .retained ? {

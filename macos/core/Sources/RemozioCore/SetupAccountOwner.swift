@@ -63,7 +63,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let makeRuntimeHostCheck: (() -> RuntimeHostCheck)?
     struct RuntimeFilePreparation {
         let prepare: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool,
-            () throws -> Void, () throws -> Void) throws -> RuntimePreparationState
+            SetupRuntimePreparationTimings, () throws -> Void, () throws -> Void) throws -> RuntimePreparationState
     }
     private let runtimeFilePreparation: RuntimeFilePreparation?
     private let activationOperations: RuntimeActivationOperations
@@ -1834,23 +1834,30 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func resumeRuntime(callerUID: uid_t, expected: SetupRuntimeProgress, fileCustodyAccepted: Bool,
         run: SetupRunStepScope? = nil) throws -> SetupRuntimeProgress {
         try withMachine(admission: run?.token) { machine in
-            try run?.verify()
+            let timings = SetupRuntimePreparationTimings()
+            defer { timings.report() }
+            func verifyRun() throws {
+                if let run { try timings.measure(.run, run.verify) }
+            }
+            try verifyRun()
             try requireSetupRunInventory(run, machine: machine)
             guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
             let host = run?.host.verify ?? makeRuntimeHostCheck?()
-            func verifyBoundary() throws {
-                try run?.verify()
-                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: host.map { check in { try check($0, .boundary) } })
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try verifyRun()
+                let hostStage: SetupRuntimePreparationTimings.Stage = kind.isCurrent ? .currentHost : .boundaryHost
+                _ = try timings.measure(.enrollment) {
+                    try verifyEnrollment(account, callerUID: callerUID, machine: machine,
+                        runtimeHostCheck: host.map { check in { inventory in
+                            try timings.measure(hostStage) { try check(inventory, kind) }
+                        } })
+                }
             }
-            func verifyCurrent() throws {
-                try run?.verify()
-                try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: host.map { check in { try check($0, .current) } })
-            }
+            func verifyBoundary() throws { try verify(.boundary) }
+            func verifyCurrent() throws { try verify(.current) }
             try verifyBoundary()
             let services = try machine.serviceAccountPlan(accountID: account.accountID)
             let state = try machine.runtimePreparation(accountID: account.accountID)
@@ -1859,7 +1866,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
             }
             let result: RuntimePreparationState
             if let runtimeFilePreparation {
-                result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, verifyCurrent, verifyBoundary)
+                result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, timings,
+                    verifyCurrent, verifyBoundary)
             } else {
                 result = try prepareRuntime(machine, account, state, fileCustodyAccepted, verifyCurrent)
             }

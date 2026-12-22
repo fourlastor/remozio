@@ -86,3 +86,36 @@ struct SetupProgressDiagnostics {
         }
     }
 }
+
+/// One runtime preparation operation. The owner calls it synchronously under its lock.
+final class SetupRuntimePreparationTimings {
+    enum Stage: String, CaseIterable {
+        case run = "run_validation"
+        case enrollment = "enrollment_validation"
+        case currentHost = "current_host"
+        case boundaryHost = "boundary_host"
+        case serviceAccounts = "service_account_validation"
+        case material = "runtime_material"
+        case publication = "file_publication"
+    }
+
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "setup-run")
+    private var stages: [Stage: (count: Int, nanoseconds: UInt64)] = [:]
+
+    func measure<T>(_ stage: Stage, _ work: () throws -> T) rethrows -> T {
+        let started = DispatchTime.now()
+        defer {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
+            stages[stage, default: (0, 0)].count += 1
+            stages[stage, default: (0, 0)].nanoseconds += elapsed
+        }
+        return try work()
+    }
+
+    func report() {
+        for stage in Stage.allCases {
+            guard let timing = stages[stage] else { continue }
+            Self.logger.notice("setup_runtime_cost stage=\(stage.rawValue, privacy: .public) calls=\(timing.count, privacy: .public) elapsed_ms=\(timing.nanoseconds / 1_000_000, privacy: .public)")
+        }
+    }
+}

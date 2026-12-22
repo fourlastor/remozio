@@ -196,6 +196,21 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertEqual(events, ["capability", "phase", "phase", "protected"])
     }
 
+    func testCompletedRunAllowsDismissalWithoutAnotherProgressRead() async throws {
+        let driver = Driver(results: [.completed]), model = controls(driver)
+        await model.refresh()
+        try await model.start(request(), custodyAccepted: true)
+
+        XCTAssertTrue(model.completed)
+        XCTAssertEqual(model.rows.map(\.state), [.done, .done, .done, .done])
+        XCTAssertTrue(model.canClose)
+        XCTAssertFalse(model.canCancel)
+        XCTAssertFalse(model.canStart)
+        XCTAssertNil(model.notice)
+        let events = await driver.recorded()
+        XCTAssertEqual(events, ["capability", "phase", "protected", "authorize", "result", "close"])
+    }
+
     func testProtectedReadbackWinsOverFailedOrLostRunReply() async throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
         let readback = try Readback()
