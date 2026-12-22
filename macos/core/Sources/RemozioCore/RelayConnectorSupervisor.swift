@@ -52,11 +52,12 @@ actor RelayConnectorSupervisor {
     }
     static func native(scope: GatewaySettingsConsumerNativeScope, reference: RelayRunCredentialReference,
                        options: Options = .standard,
-                       verifyCurrent: @escaping @Sendable () throws -> Void = {}) throws -> RelayConnectorSupervisor {
-        let readiness = try RelayConnectorReadiness()
+                       verifyCurrent: @escaping @Sendable () throws -> Void = {},
+                       verifyPolling: (@Sendable () throws -> Void)? = nil) throws -> RelayConnectorSupervisor {
+        let readiness = try RelayConnectorReadiness(), verifyPolling = verifyPolling ?? verifyCurrent
         return RelayConnectorSupervisor(options: options, operations: .init(start: { event in
             try RelayConnectorProcess.startNative(scope: scope, reference: reference, verifyCurrent: verifyCurrent, event: event)
-        }, probe: { try await readiness.probe($0) }, validateCurrent: { try scope.validate(); try verifyCurrent() }))
+        }, probe: { try await readiness.probe($0) }, validateCurrent: { try scope.validatePolling(); try verifyPolling() }))
     }
     deinit {
         let probe = probe, retry = retry, pending = cleanup, process = current

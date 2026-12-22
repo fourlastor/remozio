@@ -8,12 +8,13 @@ struct RelayConnectorStartupReference: Equatable, Sendable {
     private init(reference: RelayRunCredentialReference, bytes: Data) { self.reference = reference; self.bytes = bytes }
 
     static func loadNative(scope: GatewaySettingsConsumerNativeScope,
-                           bootstrap: TransportSettingsConsumerBootstrap) throws -> Self? {
+                           bootstrap: TransportSettingsConsumerBootstrap, polling: Bool = false) throws -> Self? {
         guard scope.configuration == bootstrap.host else { throw RuntimePreparationError.changedScope }
         let path = try RuntimePreparationPaths(accountID: bootstrap.host.runtime.services.accountID).serviceDirectory
             + "/" + AdministrativeSetupPublication.File.transportRelayReference.name
         return try load(runtime: bootstrap.host.runtime, relayPort: bootstrap.base.relayPort,
-            read: { try ProtectedServiceConfiguration.readOptionalPublic(path: path) }, verifyCurrent: { try scope.validate() })
+            read: { try ProtectedServiceConfiguration.readOptionalPublic(path: path) },
+            verifyCurrent: { try polling ? scope.validatePolling() : scope.validate() })
     }
     /// Checks declared codecs only. Native signature and activity admission remain separate prerequisites.
     static func validateReleaseFormats(_ components: [ReleaseComponent]) throws {
@@ -27,11 +28,12 @@ struct RelayConnectorStartupReference: Equatable, Sendable {
                               options: RelayConnectorSupervisor.Options = .standard) throws -> RelayConnectorSupervisor {
         try validateNative(scope: scope, bootstrap: bootstrap)
         return try RelayConnectorSupervisor.native(scope: scope, reference: reference, options: options,
-            verifyCurrent: { try self.validateNative(scope: scope, bootstrap: bootstrap) })
+            verifyCurrent: { try self.validateNative(scope: scope, bootstrap: bootstrap) },
+            verifyPolling: { try self.validateNative(scope: scope, bootstrap: bootstrap, polling: true) })
     }
     private func validateNative(scope: GatewaySettingsConsumerNativeScope,
-                                bootstrap: TransportSettingsConsumerBootstrap) throws {
-        guard try Self.loadNative(scope: scope, bootstrap: bootstrap) == self else { throw RuntimePreparationError.changedScope }
+                                bootstrap: TransportSettingsConsumerBootstrap, polling: Bool = false) throws {
+        guard try Self.loadNative(scope: scope, bootstrap: bootstrap, polling: polling) == self else { throw RuntimePreparationError.changedScope }
     }
     // Same-owner fixtures check metadata and recovery, not Root publication or native service admission.
     static func load(runtime: RuntimeMaterialReference, relayPort: UInt16?, read: () throws -> Data?,
