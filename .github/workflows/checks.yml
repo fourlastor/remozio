@@ -245,9 +245,10 @@ jobs:
       - name: Save validated Mac compiler outputs
         id: build-cache-save
         timeout-minutes: 5
-        # Only main writes. A 3.5 GB entry per pull request evicted main's entry from the 10 GB budget.
+        # Only main writes. A 3.5 GB entry per pull request evicted main's entry from the 10 GB budget. The nightly run
+        # writes too: a new runner image changes the identity, and until a main run saves, every run builds cold.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -348,7 +349,7 @@ jobs:
         timeout-minutes: 5
         # Only main writes, as for the Mac build cache.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -538,7 +539,7 @@ jobs:
       - name: Save validated interoperability compiler outputs
         id: build-cache-save
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -751,8 +752,10 @@ jobs:
     # Each main push saves new Mac outputs, and Gradle downloads when build files change. Two generations exceed the
     # 10 GB budget, so GitHub evicted entries, sometimes the Gradle ones that keep services.gradle.org out of a run.
     # This keeps the newest entry of each family plus every key this run saved, and deletes only main's entries.
+    # The nightly run saves Mac outputs only when it restored none. It prunes a family only when its own key is on
+    # main (--require-kept), so a failed save deletes nothing.
     needs: [linux-protocol, mac, mac-experiments, mac-interop, ios, kotlin, android]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -778,5 +781,6 @@ jobs:
             ${{ needs.android.outputs.gradle-key }}
         run: |
           set -- --repository "$GITHUB_REPOSITORY"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then set -- "$@" --require-kept; fi
           for key in $KEEP_KEYS; do set -- "$@" --keep "$key"; done
           python3 scripts/prune-ci-caches.py "$@"

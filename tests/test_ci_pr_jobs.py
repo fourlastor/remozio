@@ -15,6 +15,7 @@ SPEC = importlib.util.spec_from_file_location('ci_pr_jobs', ROOT / 'scripts/ci-p
 JOBS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(JOBS)
 WORKFLOW = ROOT / '.github/workflows/checks.yml'
+MAIN_OR_NIGHTLY = "(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
 KOTLIN = {'linux', 'mac_interop', 'ios', 'kotlin', 'android'}
 SHARED_SWIFT = {'linux', 'mac', 'mac_experiments', 'mac_core', 'mac_interop'}
 
@@ -178,7 +179,7 @@ class JobSelectionTests(unittest.TestCase):
 
 
     def job_steps(self, text, job):
-        body = re.search(rf'^  {job}:\n((?:(?:    .*)?\n)+?)(?=^  [a-z-]+:\n)', text, re.MULTILINE).group(1)
+        body = re.search(rf'^  {job}:\n((?:(?:    .*)?\n)+?)(?=^  [a-z-]+:\n|\Z)', text, re.MULTILINE).group(1)
         return body, re.split(r'^      - ', body, flags=re.MULTILINE)
 
     def test_gradle_downloads_save_on_main_even_after_a_failure_but_only_after_resolution_succeeded(self):
@@ -212,7 +213,8 @@ class JobSelectionTests(unittest.TestCase):
         for name, body in jobs:
             if name in writers:
                 with self.subTest(job=name):
-                    self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", body)
+                    self.assertIn({'cache-prepare': "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                                   'cache-cleanup': MAIN_OR_NIGHTLY}[name], body)
                     self.assertNotRegex(body, r'gradlew|check\.sh|xcodebuild|swift (build|test)')
 
     def test_cache_prepare_deletes_mac_generations_before_the_mac_jobs_run(self):
@@ -227,7 +229,8 @@ class JobSelectionTests(unittest.TestCase):
         self.assertIn('for scope in mac experiments interop', delete)
         self.assertIn('--replace "mac-build-v1-$scope-"', delete)
         self.assertNotIn('--keep', delete)
-        condition = ("        if: >-\n          github.event_name == 'push' && github.ref == 'refs/heads/main' &&\n"
+        # Pull requests and manual runs never save. The nightly run does, since a new runner image changes the identity.
+        condition = (f"        if: >-\n          {MAIN_OR_NIGHTLY} &&\n"
                      "          steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'\n")
         for job in ('mac', 'mac-experiments', 'mac-interop'):
             with self.subTest(job=job):
@@ -243,6 +246,13 @@ class JobSelectionTests(unittest.TestCase):
                 report = steps[save + 1]
                 self.assertIn("if: always() && steps.build-cache-save.outcome == 'failure'", report)
                 self.assertIn('main may have no cache', report)
+
+    def test_the_nightly_run_prunes_only_families_whose_entry_it_has_on_main(self):
+        body, _ = self.job_steps(WORKFLOW.read_text(), 'cache-cleanup')
+        self.assertIn(f'    if: ${{{{ !cancelled() && {MAIN_OR_NIGHTLY} }}}}\n', body)
+        self.assertIn('if [ "$GITHUB_EVENT_NAME" = schedule ]; then set -- "$@" --require-kept; fi\n', body)
+        for job in ('mac', 'mac-experiments', 'mac-interop'):
+            self.assertIn(f'${{{{ needs.{job}.outputs.build-key }}}}', body)
 
     def test_only_pull_request_runs_cancel_an_older_run_of_their_group(self):
         text = WORKFLOW.read_text()
