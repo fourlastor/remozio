@@ -320,18 +320,18 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
 
     /// Reads current protected state with a short writer. The caller cannot carry the writer across an await.
     private func withProtectedMachine<T>(_ operation: (PreparationIntentStore, SignedReleaseEvidence) throws -> T) throws -> T {
+        try withProtectedMachineAccess { try $0.withMachine(operation) }
+    }
+    private func withProtectedMachineAccess<T>(_ body: (AuthorityProtectedMachineAccess) throws -> T) throws -> T {
         let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        try validateRuntime(); try activity.validate()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        let current = try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.command.macID)
-        do {
-            try validateRuntime(); try activity.validate()
-            let result = try operation(current, release)
-            try current.close(); try validateRuntime(); try activity.validate()
-            return result
-        } catch { try? current.close(); throw error }
+        return try body(.init(validate: { try self.validateRuntime(); try activity.validate() }, inspect: {
+            let app = self.configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
+            let release = try SignedReleaseInspection.inspect(self.bundle, teamID: app.teamID, appIdentifier: app.identifier)
+            try self.configuration.validateRelease(release, bundlePath: self.bundle.path)
+            return release
+        }, open: {
+            try PreparationIntentStore.open(directoryPath: self.configuration.machineDirectory, macID: self.configuration.command.macID)
+        }))
     }
     func makeCloseMarker(binding: AuthorityMaintenanceBinding, gate: UpdateAdmissionLockIdentity,
         account: RuntimeMaintenanceWindowRecord.Account) throws -> AuthorityMaintenanceCloseMarker {
@@ -563,28 +563,32 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         validateAccount: @Sendable (JournalTransaction) throws -> Void,
         _ body: (LiveUpdateSchedulingCandidate) throws -> Value) throws -> Value {
         try withoutActuallyEscaping(validateAccount) { validator in
-            try withProtectedMachine { store, release in
-                try selection.requireCurrent(plan: store.runtimeActivation(accountID: configuration.command.accountID).plan,
-                    configuration: configuration, release: release, bundlePath: bundle.path)
-                guard let selected = try store.updateCandidate(), selected.selected else { throw UpdateSchedulingJournalError.notOffered }
-                let destination = try ReleaseDestinationLease.acquire(path: selected.preparation.parent)
-                defer { destination.close() }
-                let readPolicy: () throws -> AuthorityCodePolicy = {
-                    try journal.read { transaction in
-                        try AuthoritySelfValidation.validate(transaction: transaction)
-                        try validator(transaction)
-                        let trust = try transaction.approvalTrustSnapshot()
-                        guard trust.macID == self.configuration.command.macID,
-                              trust.accountID == self.configuration.command.accountID,
-                              let policy = try transaction.codePolicy()?.policy else { throw AuthorityTransportAccessError.unconfigured }
-                        return policy
+            try withProtectedMachineAccess { access in
+                try access.withSelectedCandidate(requirePlan: { store in
+                    try selection.requirePlan(store.runtimeActivation(accountID: configuration.command.accountID).plan)
+                }) { store, release in
+                    try selection.requireCurrent(plan: store.runtimeActivation(accountID: configuration.command.accountID).plan,
+                        configuration: configuration, release: release, bundlePath: bundle.path)
+                    guard let selected = try store.updateCandidate(), selected.selected else { throw UpdateSchedulingJournalError.notOffered }
+                    let destination = try ReleaseDestinationLease.acquire(path: selected.preparation.parent)
+                    defer { destination.close() }
+                    let readPolicy: () throws -> AuthorityCodePolicy = {
+                        try journal.read { transaction in
+                            try AuthoritySelfValidation.validate(transaction: transaction)
+                            try validator(transaction)
+                            let trust = try transaction.approvalTrustSnapshot()
+                            guard trust.macID == self.configuration.command.macID,
+                                  trust.accountID == self.configuration.command.accountID,
+                                  let policy = try transaction.codePolicy()?.policy else { throw AuthorityTransportAccessError.unconfigured }
+                            return policy
+                        }
                     }
+                    let prepared = try UpdateSchedulingPreparedRelease.capture(attemptID: selected.preparation.id,
+                        macID: configuration.command.macID, accountID: configuration.command.accountID, destination: destination,
+                        store: store, readPolicy: readPolicy)
+                    return try prepared.withCurrentCandidateLease(macID: configuration.command.macID, accountID: configuration.command.accountID,
+                        expected: selected, destination: destination, store: store, readPolicy: readPolicy, body)
                 }
-                let prepared = try UpdateSchedulingPreparedRelease.capture(attemptID: selected.preparation.id,
-                    macID: configuration.command.macID, accountID: configuration.command.accountID, destination: destination,
-                    store: store, readPolicy: readPolicy)
-                return try prepared.withCurrentCandidateLease(macID: configuration.command.macID, accountID: configuration.command.accountID,
-                    expected: selected, destination: destination, store: store, readPolicy: readPolicy, body)
             }
         }
     }
