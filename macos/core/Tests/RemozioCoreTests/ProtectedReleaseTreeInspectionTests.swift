@@ -227,12 +227,15 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             let child = copy.appendingPathComponent("nested/file")
             XCTAssertEqual(chmod(child.path, 0o644), 0)
             let check = RuntimePublicationController.HostCheck()
+            let timings = SetupRunTimings(span: .phase(.prepareRuntimeFiles))
             var signatures = 0, walks = 0
             func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
-                try check.verify(inventory: inventory, kind: kind, snapshot: {
-                    walks += 1
-                    return try lease.snapshotInstalledApplication(name: "Fixture.app")
-                }, verifySigned: { signatures += 1 }, verifyExecutable: {})
+                try SetupRunTimings.$current.withValue(timings) {
+                    try check.verify(inventory: inventory, kind: kind, snapshot: {
+                        walks += 1
+                        return try lease.snapshotInstalledApplication(name: "Fixture.app")
+                    }, verifySigned: { signatures += 1 }, verifyExecutable: {})
+                }
             }
             try verify(.boundary)
             let signed = try lease.snapshotInstalledApplication(name: "Fixture.app")
@@ -252,6 +255,9 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
             }
             XCTAssertEqual(signatures, 2)
             XCTAssertEqual(walks, 6)
+            let sample = try XCTUnwrap(timings.samples().first)
+            XCTAssertEqual(sample.count(.fullHost), 2)
+            XCTAssertEqual(sample.count(.lightHost), 1)
         }
     }
 

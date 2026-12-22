@@ -1376,6 +1376,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         fileprivate let token: SetupOwnerAsyncWork.Token
         fileprivate let consoleUser: SetupConsoleUser
         fileprivate let host: RunHostCheck
+        fileprivate let admittedAt: DispatchTime
     }
 
     func admitSetupRun(_ binding: SetupRunAdmission.Binding, authorize: () throws -> Void) throws -> SetupRunWorker {
@@ -1428,12 +1429,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 }
             }
             admitted = true
+            let admittedAt = DispatchTime.now()
             guard consoleUser() == binding.owner.uid else {
                 revokeSetupRun(incarnation: incarnation, reason: .consoleChanged)
                 throw AdministrativeSetupError.wrongAccount
             }
             monitorSetupRun(binding, admission: token, consoleUser: consoleUser, host: host, verifyPolicy: verifyPolicy)
-            return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host)
+            return SetupRunWorker(binding: binding, token: token, consoleUser: consoleUser, host: host, admittedAt: admittedAt)
         }
     }
 
@@ -1493,6 +1495,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private func executeSetupRun(_ worker: SetupRunWorker, verifyPeer: @escaping () throws -> XPCPeerCredentials,
         verifyPolicy: @escaping () throws -> Void, retained: RetainedSetupOperation?) -> SetupRunWire.Outcome {
         let binding = worker.binding
+        let timings = binding.target == binding.owner
+            ? SetupRunTimings(span: .afterPhase(nil), started: worker.admittedAt) : nil
         let boundary: () throws -> Void = {
             let peer: XPCPeerCredentials
             do { peer = try verifyPeer() } catch {
@@ -1516,9 +1520,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
         func performPhase(_ phase: SetupPhaseStatus.Phase, _ perform: () throws -> Bool) throws -> Bool {
             try boundary()
             try setupRunAdmission.beginStep(binding, peer: binding.peer)
+            timings?.advance(to: .phase(phase))
             SetupRunAdmission.logPhase(phase, state: .running)
             var state = SetupPhaseStatus.State.failed
-            defer { SetupRunAdmission.logPhase(phase, state: state) }
+            defer {
+                SetupRunAdmission.logPhase(phase, state: state)
+                timings?.advance(to: .afterPhase(phase))
+            }
             let complete = try phaseStatus.observe(phase, peer: binding.peer, owner: binding.owner,
                 outcome: { $0 ? .completed : .incomplete }) {
                 let complete = try perform()
@@ -1529,31 +1537,34 @@ public final class SetupAccountOwner: @unchecked Sendable {
             state = complete ? .completed : .incomplete
             return complete
         }
-        let result: SetupRunWire.Outcome
-        do {
-            let ordinary = try isOrdinarySetupRun(worker, verify: boundary)
-            if !ordinary, let retained {
-                _ = try performPhase(.startServices) {
-                    try setupRunAdmission.withRetainedLoan(binding, peer: binding.peer) { loan in
-                        try retained(loan, boundary)
-                    }
-                    return true
-                }
-                result = .completed
-            } else {
-                result = try SetupOrdinaryRun.execute(ordinary: ordinary,
-                    next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
-                    perform: { selection in
-                        try performPhase(selection.step.phase) {
-                            try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+        let terminal: SetupRunWire.Outcome = SetupRunTimings.$current.withValue(timings) {
+            let result: SetupRunWire.Outcome
+            do {
+                let ordinary = try isOrdinarySetupRun(worker, verify: boundary)
+                if !ordinary, let retained {
+                    _ = try performPhase(.startServices) {
+                        try setupRunAdmission.withRetainedLoan(binding, peer: binding.peer) { loan in
+                            try retained(loan, boundary)
                         }
-                    })
+                        return true
+                    }
+                    result = .completed
+                } else {
+                    result = try SetupOrdinaryRun.execute(ordinary: ordinary,
+                        next: { try self.nextOrdinarySetupStep(worker, verify: boundary) }, phase: { $0.step.phase },
+                        perform: { selection in
+                            try performPhase(selection.step.phase) {
+                                try self.performOrdinarySetupStep(selection, worker: worker, verify: boundary)
+                            }
+                        })
+                }
+            } catch {
+                result = .failed
             }
-        } catch {
-            result = .failed
+            let settled = setupRunAdmission.finishWorker(binding)
+            return settled ? result : .revoked
         }
-        let settled = setupRunAdmission.finishWorker(binding)
-        let terminal: SetupRunWire.Outcome = settled ? result : .revoked
+        timings?.report()
         SetupRunAdmission.logOutcome(terminal)
         return terminal
     }
@@ -1711,7 +1722,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 guard let self else { return }
                 self.setupRunAdmission.checkEnvironment(binding, consoleUID: consoleUser(),
                     verifyPolicy: verifyPolicy) {
-                    try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
+                    let timings = binding.target == binding.owner ? SetupRunTimings(span: .monitor) : nil
+                    defer { timings?.report() }
+                    try SetupRunTimings.$current.withValue(timings) {
+                        try self.verifySetupRunInstallation(binding, admission: admission, host: host.verify, kind: .current, exactProgress: false)
+                    }
                 }
             }
         }
@@ -3390,8 +3405,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     guard let app = try account.initialAuthority.codePolicy.entries.first(where: { $0.role == .app && $0.active }) else {
                         throw AdministrativeSetupError.changedInstallation
                     }
-                    selectedRelease = try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
-                        teamID: app.teamID, appIdentifier: app.identifier)
+                    selectedRelease = try SetupRunTimings.measure(.releaseInspection) {
+                        try SignedReleaseInspection.inspect(URL(fileURLWithPath: inventory.bundlePath),
+                            teamID: app.teamID, appIdentifier: app.identifier)
+                    }
                 } else { selectedRelease = nil }
                 let plan = try state.plan ?? RuntimeActivationPlan(account: account, initialization: initial,
                     runtime: runtime, inventory: inventory, gatewaySettingsRelease: selectedRelease, importIntent: imported, relayPlan: relayPlan)
