@@ -134,6 +134,16 @@ struct PairingRecoveryStageJournal {
         guard sqlite3_changes(db) == 1 else { throw PairingRecoveryStageError.noPendingStage }
     }
 
+    /// Uses the same condition as `expireDueStages`.
+    func hasDueStages(now: AuthorityMoment) throws -> Bool {
+        try statement("SELECT 1 FROM main.\(Self.table) WHERE state=0 AND incarnation=? AND deadline<=? LIMIT 1",
+                      [GatewayHostSnapshot.bytes(now.epoch), bytes(now.milliseconds)]) {
+            let step = sqlite3_step($0)
+            guard step == SQLITE_ROW || step == SQLITE_DONE else { throw JournalDatabaseError.storage(step) }
+            return step == SQLITE_ROW
+        }
+    }
+
     func expireDueStages(now: AuthorityMoment) throws {
         try mutate("UPDATE main.\(Self.table) SET state=2 WHERE state=0 AND incarnation=? AND deadline<=?",
                    [GatewayHostSnapshot.bytes(now.epoch), bytes(now.milliseconds)])
