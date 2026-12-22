@@ -20,9 +20,13 @@ enum RuntimePublicationController {
             }
         }
         private var pinned: (inventory: InstallationInventory, tree: ProtectedReleaseTreeInspection.Snapshot)?
+        private var requiresFullCheck = false
 
         func verify(inventory: InstallationInventory, kind: Kind, snapshot: () throws -> ProtectedReleaseTreeInspection.Snapshot,
                     verifySigned: () throws -> Void, verifyExecutable: () throws -> Void) throws {
+            var completed = false
+            defer { if !completed { requiresFullCheck = true } }
+            if kind.isCurrent, requiresFullCheck { throw AdministrativeSetupServiceError.wrongRelease }
             if case let .enrollmentCommit(previous, committed) = kind {
                 guard pinned?.inventory == previous, inventory == committed else { throw JournalLeaseError.identityChanged }
             } else if let pinned {
@@ -33,7 +37,7 @@ enum RuntimePublicationController {
             let before = try snapshot()
             if let pinned {
                 if before == pinned.tree {
-                    if kind.isCurrent { try verifyExecutable(); return }
+                    if kind.isCurrent { try verifyExecutable(); completed = true; return }
                 } else {
                     guard before.matchesExceptForRootAttributes(pinned.tree) else { throw JournalLeaseError.identityChanged }
                 }
@@ -41,6 +45,8 @@ enum RuntimePublicationController {
             try verifySigned()
             guard try snapshot() == before else { throw JournalLeaseError.identityChanged }
             pinned = (inventory, before)
+            requiresFullCheck = false
+            completed = true
         }
     }
 
@@ -60,6 +66,7 @@ enum RuntimePublicationController {
                     journal: journal, verifyCurrent: verify, verifyBoundary: verifyBoundary) { imported, joinedVerify in
                     try withoutActuallyEscaping(joinedVerify) { current in
                         let relayPlan = try imported.flatMap { try machine.sharedImportRelayPlan(expected: $0) }
+                        var runtimeFilesPublished = false
                         func verifyRelay() throws {
                             try current()
                             if let imported {
@@ -87,6 +94,7 @@ enum RuntimePublicationController {
                                 try timings.measure(.material) {
                                     try RuntimeMaterialPreparation.prepareFileIdentity(account: account, services: services, expected: reference,
                                         fileCustodyAccepted: fileCustodyAccepted, serviceActivityEnabled: serviceActivityEnabled,
+                                        publicationChecks: runtimeFilesPublished ? .confirmedRuntimeReadback : .runtimePreparation,
                                         selectAuditDelivery: selectAuditDelivery, verifyBoundary: verifyBoundary, verifyCurrent: verify)
                                 }
                             }, verifyActivity: { activity in
@@ -94,6 +102,7 @@ enum RuntimePublicationController {
                             }, publish: { bundle, material, verify in
                                 try timings.measure(.publication) {
                                     try publishNative(bundle: bundle, material: material, verifyCurrent: verify, verifyBoundary: verifyBoundary)
+                                    runtimeFilesPublished = true
                                 }
                             }, validatePublishedImport: { bundle, material, verify in
                                 try RuntimePublishedArtifactValidation.validate(bundle: bundle, material: material, verifyCurrent: verify,
@@ -168,7 +177,7 @@ enum RuntimePublicationController {
         if let activity = reference.serviceActivity { try verifyActivity(activity) }
         try verifyBoundary()
         try machine.retainRuntimeMaterial(reference)
-        try verifyBoundary()
+        try verifyCurrent()
         retainedReference = reference
         try didStage(.referenceRetained); try verify()
         let bundle = try RuntimeConfigurationBundle.initial(account: account, initialization: initialization,
@@ -177,11 +186,12 @@ enum RuntimePublicationController {
         try didStage(.filesPublished); try verify()
         if importIntent != nil { try validatePublishedImport(bundle, material, verify); try verify() }
         // Recheck the retained material after all outputs. An established reference never permits creation here.
+        try verifyBoundary()
         let confirmed = try restoreMaterial(services, reference, verify)
         guard try confirmed.reference == reference else { throw RuntimePreparationError.conflictingMaterial }
         try verify(); try verifyBoundary()
         try machine.completeRuntimePublication(reference)
-        try verifyBoundary()
+        try verifyCurrent()
         try didStage(.completed)
         let result = try machine.runtimePreparation(accountID: account.accountID)
         guard result.reference == reference, result.configurationPublished else { throw RuntimePreparationError.incomplete }
@@ -239,7 +249,8 @@ enum RuntimePublicationController {
         defer { for directory in directories.reversed() { directory.close() } }
         func open(_ path: String, _ visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
             try verifyCurrent()
-            let directory = try ProtectedSetupDirectory.createOrOpen(path: path, visibility: visibility)
+            let directory = try ProtectedSetupDirectory.createOrOpen(path: path, visibility: visibility,
+                beforePublication: verifyBoundary)
             directories.append(directory); return directory
         }
         try verifyBoundary()
@@ -247,10 +258,10 @@ enum RuntimePublicationController {
         let privateState = try open(bundle.paths.privateDirectory, .privateState)
         _ = try open(RuntimePreparationPaths.sharedDirectory + "/Services", .sharedMetadata)
         let shared = try open(bundle.paths.serviceDirectory, .sharedMetadata)
-        try verifyBoundary()
+        try verifyCurrent()
         func publish(_ bytes: Data, _ file: AdministrativeSetupPublication.File, _ directory: ProtectedSetupDirectory) throws {
-            _ = try AdministrativeSetupPublication.publish(bytes, file: file, directory: directory, owner: 0,
-                verify: verifyCurrent, verifyBoundary: verifyBoundary)
+            try AdministrativeSetupPublication.publishRuntimeFile(bytes, file: file, directory: directory, owner: 0,
+                verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         }
         try publish(bundle.elevationPolicy.canonicalBytes, .elevationPolicy, privateState)
         try publish(bundle.command.canonicalBytes, .commandConfiguration, privateState)

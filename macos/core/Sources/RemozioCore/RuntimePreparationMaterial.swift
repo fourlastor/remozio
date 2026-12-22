@@ -156,9 +156,12 @@ struct RuntimePreparationMaterial: CustomStringConvertible, CustomDebugStringCon
 
 /// Initial credential retention only. Registration, provider setup and runtime health are independent steps.
 enum RuntimeMaterialPreparation {
+    enum PublicationChecks { case full, runtimePreparation, confirmedRuntimeReadback }
+
     static func prepareFileIdentity(account: AccountPreparationIntent, services: ServiceAccountPlan,
                                     expected: RuntimeMaterialReference?, fileCustodyAccepted: Bool,
                                     serviceActivityEnabled: Bool = false,
+                                    publicationChecks: PublicationChecks = .full,
                                     selectAuditDelivery: (RuntimeMaterialReference?) throws -> UInt64? = { _ in nil },
                                     verifyBoundary: () throws -> Void = {},
                                     verifyCurrent: () throws -> Void) throws -> RuntimePreparationMaterial {
@@ -168,19 +171,26 @@ enum RuntimeMaterialPreparation {
         try services.validate(account: account); try verify()
         let authority = try AccountPreparationController.authorityDirectory(accountID: account.accountID)
         let path = (authority as NSString).deletingLastPathComponent + "/Runtime"
+        func open(_ path: String, visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
+            if publicationChecks == .full {
+                return try .createOrOpen(path: path, visibility: visibility)
+            }
+            return try .createOrOpen(path: path, visibility: visibility, beforePublication: verifyBoundary)
+        }
         let directory: ProtectedSetupDirectory
         if expected == nil {
-            try verifyBoundary()
-            directory = try ProtectedSetupDirectory.createOrOpen(path: path)
+            if publicationChecks == .full { try verifyBoundary() }
+            directory = try open(path, visibility: .privateState)
         } else {
             directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
                 owner: 0, createIfMissing: false)
         }
         defer { directory.close() }
-        if expected == nil { try verifyBoundary() }
+        if expected == nil, publicationChecks == .full { try verifyBoundary() }
         else { try verify() }
         return try restoreOrCreate(directory: directory, owner: 0, account: account, services: services,
-            expected: expected, selectAuditDelivery: selectAuditDelivery, verifyCurrent: verify, verifyBoundary: verifyBoundary, verifyMaterial: { material in
+            expected: expected, selectAuditDelivery: selectAuditDelivery, verifyCurrent: verify, verifyBoundary: verifyBoundary,
+            publicationChecks: publicationChecks, verifyMaterial: { material in
                 guard (material.serviceActivity != nil) == serviceActivityEnabled else { throw RuntimePreparationError.conflictingMaterial }
                 if let activity = material.serviceActivity {
                     try validateServiceActivity(account: account, activity: activity, verifyCurrent: verify)
@@ -191,14 +201,15 @@ enum RuntimeMaterialPreparation {
                     let paths = try RuntimePreparationPaths(accountID: account.accountID)
                     var opened: [ProtectedSetupDirectory] = []
                     defer { for directory in opened.reversed() { directory.close() } }
-                    try verifyBoundary()
+                    if publicationChecks == .full { try verifyBoundary() }
                     for path in [RuntimePreparationPaths.sharedDirectory, RuntimePreparationPaths.sharedDirectory + "/Services", paths.serviceDirectory] {
                         try verify()
-                        opened.append(try .createOrOpen(path: path, visibility: .sharedMetadata))
+                        opened.append(try open(path, visibility: .sharedMetadata))
                     }
-                    try verifyBoundary()
+                    if publicationChecks == .full { try verifyBoundary() } else { try verify() }
                     let prepared = try ServiceReleaseActivityFileProvisioning.prepare(account: account, services: services,
-                        mode: .createIfAbsent, expected: nil, verifyCurrent: verify, verifyBoundary: verifyBoundary)
+                        mode: .createIfAbsent, expected: nil, verifyCurrent: verify, verifyBoundary: verifyBoundary,
+                        verifyReadback: publicationChecks == .full ? nil : verify)
                     activity = try .init(services: services, identities: prepared.identities)
                 } else { activity = nil }
                 let now = Date()
@@ -221,11 +232,12 @@ enum RuntimeMaterialPreparation {
                                 services: ServiceAccountPlan, expected: RuntimeMaterialReference?,
                                 selectAuditDelivery: (RuntimeMaterialReference?) throws -> UInt64?,
                                 verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {},
+                                publicationChecks: PublicationChecks = .full,
                                 verifyMaterial: (RuntimePreparationMaterial) throws -> Void = { _ in },
                                 make: (UInt64?) throws -> RuntimePreparationMaterial,
                                 didStage: (AdministrativeSetupPublication.Stage) throws -> Void = { _ in }) throws -> RuntimePreparationMaterial {
         try restoreOrCreate(directory: directory, owner: owner, account: account, services: services, expected: expected,
-            verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary, verifyMaterial: { material in
+            verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary, publicationChecks: publicationChecks, verifyMaterial: { material in
                 let selected = try selectAuditDelivery(material.reference)
                 guard selected == material.auditDeliveryVersion else { throw RuntimePreparationError.conflictingMaterial }
                 try verifyMaterial(material)
@@ -242,12 +254,23 @@ enum RuntimeMaterialPreparation {
     static func restoreOrCreate(directory: ProtectedSetupDirectory, owner: uid_t, account: AccountPreparationIntent,
                                 services: ServiceAccountPlan, expected: RuntimeMaterialReference?,
                                 verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {},
+                                publicationChecks: PublicationChecks = .full,
                                 verifyMaterial: (RuntimePreparationMaterial) throws -> Void = { _ in },
                                 make: () throws -> RuntimePreparationMaterial,
                                 didStage: (AdministrativeSetupPublication.Stage) throws -> Void = { _ in }) throws -> RuntimePreparationMaterial {
         guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
         try services.validate(account: account); try expected?.validate(account: account, services: services)
         let file = AdministrativeSetupPublication.File.runtimeRecord
+        func publish(_ value: RuntimePreparationMaterial, didStage: (AdministrativeSetupPublication.Stage) throws -> Void = { _ in }) throws {
+            if publicationChecks == .full {
+                _ = try AdministrativeSetupPublication.publish(value.encoded, file: file, directory: directory,
+                    owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary, didStage: didStage)
+            } else {
+                try AdministrativeSetupPublication.publishRuntimeFile(value.encoded, file: file, directory: directory, owner: owner,
+                    retainedDuringThisRun: publicationChecks == .confirmedRuntimeReadback,
+                    verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary, didStage: didStage)
+            }
+        }
         func verify(_ value: RuntimePreparationMaterial) throws {
             try verifyCurrent(); try value.services.validate(account: account)
             guard try value.services.encoded == services.encoded else { throw RuntimePreparationError.changedScope }
@@ -272,15 +295,13 @@ enum RuntimeMaterialPreparation {
         try verifyCurrent()
         if let retained = try read() {
             try verify(retained)
-            _ = try AdministrativeSetupPublication.publish(retained.encoded, file: file, directory: directory,
-                owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary)
+            try publish(retained)
             guard let checked = try read(), try checked.encoded == retained.encoded else { throw RuntimePreparationError.conflictingMaterial }
             try verify(retained); return retained
         }
         guard expected == nil else { throw RuntimePreparationError.missingMaterial }
         let created = try make(); try verify(created)
-        _ = try AdministrativeSetupPublication.publish(created.encoded, file: file, directory: directory,
-            owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary, didStage: didStage)
+        try publish(created, didStage: didStage)
         guard let retained = try read(), try retained.reference == created.reference else {
             throw RuntimePreparationError.conflictingMaterial
         }

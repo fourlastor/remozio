@@ -255,6 +255,47 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         }
     }
 
+    func testFailedRuntimeHostCheckRequiresFreshSignatureAndKeepsInventoryPinned() throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner setup fixture") }
+        let account = try AccountPreparationFixture()
+        let other = try AccountPreparationFixture(releaseDigest: Data(repeating: 9, count: 32))
+        let machine = try account.open(initialize: true), otherMachine = try other.open(initialize: true)
+        defer { try? machine.close(); try? otherMachine.close() }
+        let inventory = try XCTUnwrap(machine.inventory())
+        let otherInventory = try XCTUnwrap(otherMachine.inventory())
+        XCTAssertNotEqual(inventory, otherInventory)
+
+        try fixture { _, lease in
+            let check = RuntimePublicationController.HostCheck()
+            var failSignature = false
+            var signatures = 0
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind, inventory selected: InstallationInventory) throws {
+                try check.verify(inventory: selected, kind: kind, snapshot: {
+                    try lease.snapshotInstalledApplication(name: "Fixture.app")
+                }, verifySigned: {
+                    signatures += 1
+                    if failSignature { throw PackageBootstrapError.wrongRelease }
+                }, verifyExecutable: {})
+            }
+            try verify(.boundary, inventory: inventory)
+            failSignature = true
+            XCTAssertThrowsError(try verify(.boundary, inventory: inventory)) {
+                XCTAssertEqual($0 as? PackageBootstrapError, .wrongRelease)
+            }
+            failSignature = false
+            XCTAssertThrowsError(try verify(.current, inventory: inventory)) {
+                XCTAssertEqual($0 as? AdministrativeSetupServiceError, .wrongRelease)
+            }
+            XCTAssertThrowsError(try verify(.boundary, inventory: otherInventory)) {
+                XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+            }
+            XCTAssertEqual(signatures, 2)
+            try verify(.boundary, inventory: inventory)
+            try verify(.current, inventory: inventory)
+            XCTAssertEqual(signatures, 3)
+        }
+    }
+
     func testWritableCopiedFileIsRejected() throws {
         try fixture { copy, lease in
             XCTAssertEqual(chmod(copy.appendingPathComponent("file").path, 0o666), 0)

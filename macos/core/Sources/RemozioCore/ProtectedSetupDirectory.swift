@@ -22,14 +22,21 @@ public final class ProtectedSetupDirectory: CustomStringConvertible {
     private var mode: mode_t { visibility == .privateState ? 0o700 : 0o755 }
 
     public static func createOrOpen(path: String, visibility: Visibility = .privateState) throws -> ProtectedSetupDirectory {
+        try createOrOpen(path: path, visibility: visibility, beforePublication: {})
+    }
+
+    static func createOrOpen(path: String, visibility: Visibility = .privateState,
+                             beforePublication: () throws -> Void) throws -> ProtectedSetupDirectory {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard path.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
-        return try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, visibility: visibility)
+        return try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, visibility: visibility,
+            beforePublication: beforePublication)
     }
 
     // Same-owner fixture seam. Product callers cannot change the owner, anchor or fault hooks.
     init(anchor: String, relativePath: String, owner: uid_t, visibility: Visibility = .privateState,
-         createIfMissing: Bool = true, didStage: (Stage) throws -> Void = { _ in }) throws {
+         createIfMissing: Bool = true, beforePublication: () throws -> Void = {},
+         didStage: (Stage) throws -> Void = { _ in }) throws {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         path = (anchor == "/" ? "" : anchor) + "/" + relativePath
         guard getuid() == owner, geteuid() == owner, !anchor.utf8.contains(0),
@@ -71,8 +78,17 @@ public final class ProtectedSetupDirectory: CustomStringConvertible {
                 guard acl_set_fd(fd, acl) == 0, fchmod(fd, mode) == 0 else { throw JournalLeaseError.system(errno) }
             } catch { _ = Darwin.close(fd); throw error }
             try retain(fd, parent: parent, name: staging, final: true)
+            defer {
+                if !created {
+                    var held = stat(), named = stat()
+                    if fstat(fd, &held) == 0, fstatat(parent, staging, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                       held.st_dev == named.st_dev, held.st_ino == named.st_ino {
+                        _ = unlinkat(parent, staging, AT_REMOVEDIR)
+                    }
+                }
+            }
             try validate(); try synchronize(fd); try synchronize(parent)
-            try didStage(.prepared); try validate()
+            try didStage(.prepared); try beforePublication(); try validate()
             guard renameatx_np(parent, staging, parent, name, UInt32(RENAME_EXCL)) == 0 else {
                 throw JournalLeaseError.system(errno)
             }

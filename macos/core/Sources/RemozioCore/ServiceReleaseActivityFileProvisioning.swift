@@ -12,7 +12,8 @@ enum ServiceReleaseActivityFileProvisioning {
     }
     static func prepare(account: AccountPreparationIntent, services: ServiceAccountPlan, mode: Mode,
                         expected: [ServiceAccountRole: PreparationFileIdentity]?,
-                        verifyCurrent: @escaping () throws -> Void, verifyBoundary: () throws -> Void = {}) throws -> Result {
+                        verifyCurrent: @escaping () throws -> Void, verifyBoundary: () throws -> Void = {},
+                        verifyReadback: (() throws -> Void)? = nil) throws -> Result {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let directory = try NativeServiceAccountDirectory(accountID: account.accountID, ownerUID: account.ownerUID)
         func verify() throws {
@@ -25,12 +26,14 @@ enum ServiceReleaseActivityFileProvisioning {
             owner: 0, visibility: .sharedMetadata, createIfMissing: false)
         defer { parent.close() }
         let groups = Dictionary(uniqueKeysWithValues: services.claims.map { ($0.role, $0.number) })
-        return try prepare(parent: parent, owner: 0, groups: groups, mode: mode, expected: expected, verifyCurrent: verify, verifyBoundary: verifyBoundary)
+        return try prepare(parent: parent, owner: 0, groups: groups, mode: mode, expected: expected,
+            verifyCurrent: verify, verifyBoundary: verifyBoundary, verifyReadback: verifyReadback)
     }
     // Same-owner fixtures prove publication mechanics, not Root ownership transfer or dedicated-group access.
     static func prepare(parent: ProtectedSetupDirectory, owner: uid_t, groups: [ServiceAccountRole: gid_t], mode: Mode,
                         expected: [ServiceAccountRole: PreparationFileIdentity]?, verifyCurrent: @escaping () throws -> Void,
-                        verifyBoundary: () throws -> Void = {}, didStage: (Stage) throws -> Void = { _ in }) throws -> Result {
+                        verifyBoundary: () throws -> Void = {}, verifyReadback: (() throws -> Void)? = nil,
+                        didStage: (Stage) throws -> Void = { _ in }) throws -> Result {
         guard getuid() == owner, geteuid() == owner, Set(groups.keys) == Set(ServiceAccountPlan.roles),
               groups.values.allSatisfy({ $0 > 0 && $0 < UInt32.max && $0 != 80 }),
               expected == nil || Set(expected!.keys) == Set(ServiceAccountPlan.roles) else { throw GatewayPreparationError.invalidRecord }
@@ -38,6 +41,9 @@ enum ServiceReleaseActivityFileProvisioning {
         func verify() throws {
             guard getpid() == processID, getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
             try verifyCurrent(); try parent.validate()
+        }
+        func recheck() throws {
+            if let verifyReadback { try verifyReadback() } else { try verifyBoundary() }
         }
         return try parent.withSharedDirectory { parentFD in
             try verify()
@@ -60,7 +66,7 @@ enum ServiceReleaseActivityFileProvisioning {
                     guard try inspect(fd, parent: parentFD, name: name, owner: owner, group: group) == identity else {
                         throw JournalLeaseError.identityChanged
                     }
-                    if expected == nil { try verifyBoundary() }
+                    if expected == nil { try recheck() }
                     identities[role] = identity; continue
                 }
                 guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
@@ -97,7 +103,7 @@ enum ServiceReleaseActivityFileProvisioning {
                 guard try inspect(staged, parent: parentFD, name: name, owner: owner, group: group) == identity else {
                     throw JournalLeaseError.identityChanged
                 }
-                try verifyBoundary()
+                try recheck()
                 identities[role] = identity; created.insert(role)
             }
             try verify()

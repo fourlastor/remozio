@@ -120,6 +120,22 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
         }
     }
 
+    func testFailedRuntimeBoundaryCheckLeavesNoFile() throws {
+        struct Refused: Error {}
+        try fixture { f in
+            XCTAssertThrowsError(try AdministrativeSetupPublication.publishRuntimeFile(Data([1]),
+                file: .commandConfiguration, directory: f.directory, owner: getuid(), verifyCurrent: {},
+                verifyBoundary: {
+                    let entries = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+                    XCTAssertEqual(entries.count, 1)
+                    XCTAssertTrue(entries.allSatisfy { $0.hasPrefix(".remozio-setup-") })
+                    throw Refused()
+                })) { XCTAssertTrue($0 is Refused) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [])
+        }
+    }
+
+
     func testLostPublicationAcknowledgmentCanReadTheRetainedIdenticalFile() throws {
         struct LostAcknowledgment: Error {}
         try fixture { f in
