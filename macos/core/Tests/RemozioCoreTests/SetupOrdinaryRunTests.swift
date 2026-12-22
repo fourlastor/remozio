@@ -149,6 +149,169 @@ final class SetupOrdinaryRunTests: XCTestCase {
         try f.installer.acquireExclusive().close()
     }
 
+    // MARK: Host checks by phase
+
+    func testEveryWriteInTheFirstTwoPhasesFollowsAFullHostCheck() throws {
+        let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+        defer { try? owner.close() }
+        XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+
+        // Fixtures skip the Root-only entry points: four full checks for the account folders and one light check of the service step.
+        let expected: [(span: String, full: Int, light: Int)] = [("after_phase_0", 0, 2), ("phase_1", 6, 4), ("after_phase_1", 0, 2),
+            ("phase_2", 7, 10), ("after_phase_2", 0, 2), ("after_phase_3", 0, 2), ("after_phase_4", 0, 2)]
+        for row in expected {
+            let checks = host.checks.filter { $0.span == row.span }
+            XCTAssertEqual(checks.filter(\.full).count, row.full, row.span)
+            XCTAssertEqual(checks.filter { !$0.full }.count, row.light, row.span)
+        }
+        XCTAssertEqual(assertWritesFollowFullChecks(host), ["phase_1": 5, "phase_2": 6])
+        XCTAssertEqual(host.checks.last { $0.span == "phase_1" }?.full, true)
+        XCTAssertEqual(host.checks.last { $0.span == "phase_2" }?.full, true)
+    }
+
+    private func assertWritesFollowFullChecks(_ host: HostRecorder, _ message: String = "") -> [String: Int] {
+        var writes: [String: Int] = [:]
+        for (check, next) in zip(host.checks, host.checks.dropFirst()) where check.state != next.state && HostRecorder.covered.contains(check.span) {
+            XCTAssertTrue(check.full, "A write followed a light check in \(check.span) \(message)")
+            writes[check.span, default: 0] += 1
+        }
+        return writes
+    }
+
+    func testSetupInterruptedAfterAccountStorageKeepsFullChecksBeforeTheRemainingWrites() throws {
+        let stages: [String]
+        do {
+            let f = try Fixture(), owner = try f.openOwner()
+            defer { try? owner.close() }
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+            stages = f.stages
+        }
+        // Five account stages. The service stages are the plan, two groups, two users, two validated roles and the completion.
+        XCTAssertEqual(stages.count, 13)
+        XCTAssertEqual(Set(stages).count, stages.count)
+        // A run that stops before the account storage is complete cannot continue yet, so the first four stages are not here.
+        for stage in stages.dropFirst(4) {
+            let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+            defer { try? owner.close() }
+            f.stoppedAt = stage
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .failed, stage)
+            XCTAssertNil(f.stoppedAt, stage)
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed, stage)
+            // No write is lost or repeated across the two runs.
+            XCTAssertEqual(assertWritesFollowFullChecks(host, stage).values.reduce(0, +), 11, stage)
+            XCTAssertEqual(f.services.writes.count, 4, stage)
+        }
+    }
+
+    func testAChangedReleaseStopsSetupAtTheNextCheckBeforeAnotherWrite() throws {
+        let total: Int
+        do {
+            let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+            defer { try? owner.close() }
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+            total = host.checks.count { HostRecorder.covered.contains($0.span) }
+        }
+        XCTAssertEqual(total, 33)
+        for index in 1...total {
+            let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+            defer { try? owner.close() }
+            var changed: HostRecorder.State?
+            host.beforeCheck = { position in
+                guard position == index else { return }
+                changed = try host.state()
+                try Data("changed".utf8).write(to: host.bundle.appendingPathComponent("Contents/added"))
+            }
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .failed, "check \(index)")
+            XCTAssertEqual(try host.state(), try XCTUnwrap(changed), "check \(index)")
+            XCTAssertEqual(host.checks.count, index)
+            XCTAssertTrue(f.registrations.isEmpty)
+        }
+    }
+
+    func testARootAttributeChangeBetweenPhasesRunsAFullCheckAndContinues() throws {
+        let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+        defer { try? owner.close() }
+        var touched = false
+        host.beforeCheck = { _ in
+            guard !touched, SetupRunTimings.current?.samples().last?.span.label == "after_phase_1" else { return }
+            touched = true
+            guard chmod(host.bundle.path, 0o755) == 0 else { throw JournalLeaseError.system(errno) }
+        }
+        XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+        XCTAssertEqual(host.checks.filter { $0.span == "after_phase_1" }.map(\.full), [true, false])
+    }
+
+    func testAFailedLightCheckStopsSetup() throws {
+        let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+        defer { try? owner.close() }
+        host.verifyExecutable = {
+            if SetupRunTimings.current?.samples().last?.span.label == "phase_2" { throw AdministrativeSetupServiceError.wrongRelease }
+        }
+        XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .failed)
+        XCTAssertEqual(f.accountPrepares, 1)
+        XCTAssertTrue(f.services.writes.isEmpty)
+    }
+
+    func testAccountAndServiceStepsOutsideASetupRunKeepFullChecks() throws {
+        let f = try Fixture()
+        var full = 0
+        let owner = try f.openOwner(verifyHost: { _ in full += 1 }, makeHostCheck: { { _, _ in XCTFail("Used the setup run check") } })
+        defer { try? owner.close() }
+        full = 0
+        let begun = try owner.beginEnrollment(callerUID: getuid(), allowedTargetUIDs: [0], disclosureAccepted: true)
+        XCTAssertTrue(try owner.resumeEnrollment(callerUID: getuid(), setupID: begun.setupID, expectedRevision: begun.revision).storagePrepared)
+        XCTAssertEqual(full, 10)
+        let services = try XCTUnwrap(owner.serviceAccountsProgress(callerUID: getuid()))
+        full = 0
+        XCTAssertTrue(try owner.resumeServiceAccounts(callerUID: getuid(), expected: services).complete)
+        XCTAssertEqual(full, 17)
+    }
+
+    /// Runs the production host check on an owned release tree. It records each check of the worker with the stored state at that moment.
+    private final class HostRecorder {
+        struct State: Equatable { let seconds: Int, nanoseconds: Int, directoryWrites: Int }
+        struct Check { let span: String, full: Bool, state: State }
+        static let covered: Set<String> = ["after_phase_0", "phase_1", "after_phase_1", "phase_2", "after_phase_2"]
+        let bundle: URL
+        private(set) var checks = [Check]()
+        var beforeCheck: (Int) throws -> Void = { _ in }
+        var verifyExecutable: () throws -> Void = {}
+        private let fixture: Fixture
+        private let lease: ReleaseDestinationLease
+
+        init(_ fixture: Fixture) throws {
+            self.fixture = fixture
+            bundle = fixture.account.root.appendingPathComponent("release/Fixture.app")
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            lease = try ReleaseDestinationLease(anchor: fixture.account.root.path, relativeDirectory: "release", owner: getuid())
+        }
+        deinit { lease.close() }
+
+        /// `lstat` opens no descriptor. Closing one would drop the SQLite locks of this process.
+        func state() throws -> State {
+            var info = stat()
+            guard lstat(fixture.account.root.path + "/machine/installation.sqlite", &info) == 0 else { throw JournalLeaseError.system(errno) }
+            return .init(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec, directoryWrites: fixture.services.writes.count)
+        }
+
+        /// Each setup run gets its own check, as in production.
+        func make() -> SetupAccountOwner.RuntimeHostCheck {
+            let host = RuntimePublicationController.HostCheck()
+            return { inventory, kind in
+                // Admission runs before the timings exist. The periodic monitor is not part of a phase.
+                let span = SetupRunTimings.current?.samples().last?.span.label
+                let recorded = span != nil && span != "monitor"
+                var full = false
+                if recorded { try self.beforeCheck(self.checks.count + 1) }
+                let state = try self.state()
+                defer { if recorded, let span { self.checks.append(.init(span: span, full: full, state: state)) } }
+                try host.verify(inventory: inventory, kind: kind,
+                    snapshot: { try self.lease.snapshotInstalledApplication(name: "Fixture.app") },
+                    verifySigned: { full = true }, verifyExecutable: self.verifyExecutable)
+            }
+        }
+    }
+
     /// Uses real protected stores and file publication, with owned keys and simulated system account and job registration.
     private final class Fixture {
         let account: AccountPreparationFixture
@@ -163,6 +326,13 @@ final class SetupOrdinaryRunTests: XCTestCase {
         var runtimePublications = 0
         var registrations = [AuthorityCodeRole]()
         var beforeRuntime: (() throws -> Void)?
+        private(set) var stages = [String]()
+        var stoppedAt: String?
+
+        private func stop(at stage: String) throws {
+            stages.append(stage)
+            if stage == stoppedAt { stoppedAt = nil; throw CancellationError() }
+        }
 
         init() throws {
             guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores and simulated native effects") }
@@ -190,22 +360,24 @@ final class SetupOrdinaryRunTests: XCTestCase {
             return try owner.setupRunBinding(request, peer: peer, incarnation: UUID(), retainedTarget: nil)
         }
 
-        func openOwner() throws -> SetupAccountOwner {
+        func openOwner(verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
+                       makeHostCheck: (() -> SetupAccountOwner.RuntimeHostCheck)? = nil) throws -> SetupAccountOwner {
             try .init(openMachine: { try self.account.open() }, expectedReleaseDigest: account.release,
-                resume: { try self.account.resumeStores($0, $1) }, accountCodePolicy: account.policy,
+                resume: { try self.account.resumeStores($0, $1) }, verifyHost: verifyHost, accountCodePolicy: account.policy,
                 lookupAccount: { uid in
                     guard uid == self.account.identity.uid else { throw AdministrativeSetupError.wrongAccount }
                     return self.account.identity
-                }, prepareAccount: { machine, expected, verify in
+                }, prepareAccount: { machine, expected, verify, boundary in
                     self.accountPrepares += 1
                     self.inventoryAtAccountPreparation = try machine.inventory()?.revision
-                    return try self.account.resume(machine, expected, verify: verify)
-                }, prepareServices: { machine, account, verify in
+                    return try withoutActuallyEscaping(boundary) { try self.account.resume(machine, expected, verify: verify, verifyBoundary: $0, stage: { try self.stop(at: "account-\($0)") }) }
+                }, prepareServices: { machine, account, verify, boundary in
                     let storage = try ServiceAccountPlanStorage(machine: machine, account: account)
                     var candidate: UInt32 = 19999
                     _ = try ServiceAccountPreparation.resume(account: account, storage: storage, directory: self.services,
                         makePlan: { try ServiceAccountAllocator.plan(account: account, reserved: machine.reservedServiceAccountNumbers(),
-                            candidate: { candidate += 1; return candidate }, available: { _ in true }) }, verifyCurrent: verify)
+                            candidate: { candidate += 1; return candidate }, available: { _ in true }) }, verifyCurrent: verify, verifyBoundary: boundary,
+                        didStage: { try self.stop(at: "service-\($0)") })
                     return try storage.load()
                 }, prepareRuntime: { machine, account, expected, custody, verify in
                     XCTAssertTrue(custody)
@@ -213,7 +385,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
                     return try withoutActuallyEscaping(verify) { scoped in
                         try self.prepareRuntime(machine, account: account, expected: expected, verify: scoped)
                     }
-                }, activationOperations: activation, releaseActivity: activity.open())
+                }, activationOperations: activation, releaseActivity: activity.open(), makeRuntimeHostCheck: makeHostCheck)
         }
 
         private func prepareRuntime(_ machine: PreparationIntentStore, account: AccountPreparationIntent,

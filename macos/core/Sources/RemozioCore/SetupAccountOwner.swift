@@ -56,8 +56,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let pairingPolicy: SetupPairingPolicy
     private let verifyAccountStartup: (Data, Data) throws -> Void
     private let lookupAccount: (uid_t) throws -> LocalAccountIdentity
-    private let prepareAccount: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent
-    private let prepareServices: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State
+    private let prepareAccount: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent
+    private let prepareServices: (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State
     private let prepareRuntime: (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState
     typealias RuntimeHostCheck = (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void
     private let makeRuntimeHostCheck: (() -> RuntimeHostCheck)?
@@ -110,10 +110,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
          verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
          accountCodePolicy: AuthorityCodePolicy? = nil, pairingPolicy: SetupPairingPolicy = .disabled,
          lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity = LocalAccountDirectory.lookup,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent = {
-             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2)
-         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
-             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2)
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent = {
+             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2, verifyBoundary: $3)
+         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
+             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2, verifyBoundary: $3)
          }, prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState = {
              try RuntimePublicationController.prepare(machine: $0, account: $1, expected: $2, fileCustodyAccepted: $3, verifyCurrent: $4)
          }, activationOperations: RuntimeActivationOperations = .native, releaseActivity: ReleaseActivityBarrier? = nil,
@@ -134,10 +134,10 @@ public final class SetupAccountOwner: @unchecked Sendable {
          verifyHost: @escaping (InstallationInventory) throws -> Void = { _ in },
          accountCodePolicy: AuthorityCodePolicy? = nil,
          lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity = LocalAccountDirectory.lookup,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent = {
-             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2)
-         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
-             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2)
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent = {
+             try AccountPreparationController.resume(machine: $0, expected: $1, verifyCurrent: $2, verifyBoundary: $3)
+         }, prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State = {
+             try ServiceAccountPreparation.prepare(machine: $0, account: $1, verifyCurrent: $2, verifyBoundary: $3)
          }, prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState = {
              try RuntimePublicationController.prepare(machine: $0, account: $1, expected: $2, fileCustodyAccepted: $3, verifyCurrent: $4)
          }, activationOperations: RuntimeActivationOperations = .native, releaseActivity: ReleaseActivityBarrier? = nil,
@@ -152,8 +152,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
          resume: @escaping (PreparationIntentStore, AuthorityInitializationIntent) throws -> AuthorityInitializationIntent,
          verifyHost: @escaping (InstallationInventory) throws -> Void,
          accountCodePolicy: AuthorityCodePolicy?, pairingPolicy: SetupPairingPolicy, lookupAccount: @escaping (uid_t) throws -> LocalAccountIdentity,
-         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> AccountPreparationIntent,
-         prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void) throws -> ServiceAccountPlanStorage.State,
+         prepareAccount: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> AccountPreparationIntent,
+         prepareServices: @escaping (PreparationIntentStore, AccountPreparationIntent, () throws -> Void, () throws -> Void) throws -> ServiceAccountPlanStorage.State,
          prepareRuntime: @escaping (PreparationIntentStore, AccountPreparationIntent, RuntimePreparationState, Bool, () throws -> Void) throws -> RuntimePreparationState,
          activationOperations: RuntimeActivationOperations, releaseActivity: ReleaseActivityBarrier?,
          gatewayJournalOperation: GatewaySetupJournalOperations?, gatewayActivationOperation: GatewaySetupActivationOperations?, gatewaySettingsOperation: GatewaySetupSettingsOperations?,
@@ -1573,7 +1573,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard worker.binding.target == worker.binding.owner else { return false }
         return try withMachine(admission: worker.token) { machine in
             try verify()
-            let inventory = try currentInventory(machine)
+            // Selection only reads. The selected step makes its own full host check before it writes.
+            let inventory = try currentInventory(machine, runtimeHostCheck: worker.host.check(.current))
             let account = try machine.accountPreparation(ownerUID: worker.binding.owner.uid)
             guard inventory.revision == worker.binding.inventoryRevision, account?.revision == worker.binding.enrollmentRevision else {
                 throw AdministrativeSetupError.staleProgress
@@ -1617,12 +1618,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let uid = binding.owner.uid
         return try withMachine(admission: worker.token) { machine in
             try verify()
-            let inventory = try currentInventory(machine)
+            // Selection only reads. The selected step makes its own full host check before it writes.
+            let inventory = try currentInventory(machine, runtimeHostCheck: worker.host.check(.current))
             func selected(_ step: OrdinarySetupStep) -> OrdinarySetupSelection {
                 .init(step: step, inventoryRevision: inventory.revision)
             }
             guard let account = try machine.accountPreparation(ownerUID: uid) else { return selected(.account(nil)) }
-            try verifyEnrollment(account, callerUID: uid, machine: machine)
+            try verifyEnrollment(account, callerUID: uid, machine: machine, runtimeHostCheck: worker.host.check(.current))
             guard try account.commandPolicy.allowedTargetUIDs == binding.request.allowedTargetUIDs else {
                 throw AdministrativeSetupError.staleProgress
             }
@@ -1704,7 +1706,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
     }
 
     // The owner lock serializes the pinned host check, including calls from the monitor.
-    fileprivate struct RunHostCheck: @unchecked Sendable { let verify: RuntimeHostCheck? }
+    fileprivate struct RunHostCheck: @unchecked Sendable {
+        let verify: RuntimeHostCheck?
+        func check(_ kind: RuntimePublicationController.HostCheck.Kind) -> ((InstallationInventory) throws -> Void)? {
+            verify.map { verify in { try verify($0, kind) } }
+        }
+    }
 
     private func monitorSetupRun(_ binding: SetupRunAdmission.Binding, admission: SetupOwnerAsyncWork.Token,
                                  consoleUser: @escaping SetupConsoleUser, host: RunHostCheck, verifyPolicy: @escaping @Sendable () throws -> Void) {
@@ -1769,7 +1776,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try withMachine(admission: run?.token) { machine in
             try run?.verify()
             try requireSetupRunInventory(run, machine: machine)
-            let inventory = try currentInventory(machine)
+            let inventory = try currentInventory(machine, runtimeHostCheck: run?.host.check(.boundary))
             guard let policy = accountCodePolicy else { throw AdministrativeSetupError.unavailable }
             let owner = try lookupAccount(callerUID)
             guard owner.uid == callerUID else { throw AdministrativeSetupError.wrongAccount }
@@ -1780,7 +1787,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             let intent = try machine.beginAccountPreparation(owner: owner, allowedTargetUIDs: allowedTargetUIDs,
                 disclosureAccepted: disclosureAccepted, expectedInventoryRevision: inventory.revision, pairingPolicy: pairingPolicy,
                 makeInitial: { mac, account in try Self.initialAuthority(macID: mac, accountID: account, codePolicy: policy) })
-            try verifyEnrollment(intent, callerUID: callerUID, machine: machine)
+            try verifyEnrollment(intent, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.current))
             return intent
         }
     }
@@ -1792,12 +1799,13 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard setupID.count == 16, expectedRevision.count == 16,
                   let expected = try machine.accountPreparation(ownerUID: callerUID), expected.setupID == setupID,
                   expected.revision == expectedRevision else { throw AdministrativeSetupError.staleProgress }
-            try verifyEnrollment(expected, callerUID: callerUID, machine: machine)
-            let result = try prepareAccount(machine, expected) {
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
                 try run?.verify()
-                try self.verifyEnrollment(expected, callerUID: callerUID, machine: machine)
+                try verifyEnrollment(expected, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(kind))
             }
-            try verifyEnrollment(result, callerUID: callerUID, machine: machine)
+            try verify(.current)
+            let result = try prepareAccount(machine, expected, { try verify(.current) }, { try verify(.boundary) })
+            try verifyEnrollment(result, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.boundary))
             return result
         }
     }
@@ -1820,15 +1828,16 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                 throw AdministrativeSetupError.wrongAccount
             }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            func verify(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+                try run?.verify()
+                try verifyEnrollment(account, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(kind))
+            }
+            try verify(.current)
             guard try SetupServiceAccountProgress(account: account, state: machine.serviceAccountPlan(accountID: account.accountID)) == expected else {
                 throw AdministrativeSetupError.staleProgress
             }
-            let state = try prepareServices(machine, account) {
-                try run?.verify()
-                try self.verifyEnrollment(account, callerUID: callerUID, machine: machine)
-            }
-            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let state = try prepareServices(machine, account, { try verify(.current) }, { try verify(.boundary) })
+            try verifyEnrollment(account, callerUID: callerUID, machine: machine, runtimeHostCheck: run?.host.check(.boundary))
             let result = try SetupServiceAccountProgress(account: account, state: state)
             try result.validateCompletion(of: expected)
             return result

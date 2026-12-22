@@ -41,16 +41,23 @@ final class ServiceAccountPlanStorage {
         return state
     }
     func retain(_ plan: ServiceAccountPlan, verify: () throws -> Void) throws {
-        try verify(); try plan.validate(account: account)
-        try operations.retain(plan, verify)
-        try verify()
+        try retain(plan, verifyCurrent: verify, verifyBoundary: verify)
+    }
+    /// `verifyBoundary` runs before the write. `verifyCurrent` confirms the scope after it.
+    func retain(_ plan: ServiceAccountPlan, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void) throws {
+        try verifyBoundary(); try plan.validate(account: account)
+        try operations.retain(plan, verifyBoundary)
+        try verifyCurrent()
         guard try load().plan == plan else { throw ServiceAccountProvisioningError.conflictingRecord }
     }
     func complete(_ plan: ServiceAccountPlan, verify: () throws -> Void) throws {
+        try complete(plan, verifyCurrent: verify, verifyBoundary: verify)
+    }
+    func complete(_ plan: ServiceAccountPlan, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void) throws {
         // The controller verifies current directory records around the retained transition.
-        try verify(); try plan.validate(account: account)
-        try operations.complete(plan, verify)
-        try verify()
+        try verifyBoundary(); try plan.validate(account: account)
+        try operations.complete(plan, verifyBoundary)
+        try verifyCurrent()
         guard try load() == State(plan: plan, complete: true) else { throw ServiceAccountProvisioningError.conflictingRecord }
     }
 }

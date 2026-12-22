@@ -149,7 +149,7 @@ final class RuntimeAuditUpgradeStartupFenceTests: XCTestCase {
         let f = try Fixture(), selected = try f.select(); var preparations = 0
         let owner = try SetupAccountOwner(machine: f.runtime.machine, expectedReleaseDigest: f.runtime.f.release,
             resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.policy, lookupAccount: { _ in f.runtime.f.identity },
-            prepareAccount: { _, expected, _ in preparations += 1; return expected },
+            prepareAccount: { _, expected, _, _ in preparations += 1; return expected },
             verifyAccountStartup: { mac, account in
                 XCTAssertEqual(mac, f.runtime.account.macID); XCTAssertEqual(account, f.runtime.account.accountID)
                 try RuntimeAuditUpgradeStartupFence.requireOpen(macID: mac, accountID: account, read: { try self.read(f) })
