@@ -39,6 +39,38 @@ public struct CommandReceiveStop: Sendable {
     func check() throws { if requested { throw CommandReceiveHostError.stopped } }
 }
 
+/// Checks the running code for one receiver and remembers the last success, so that an idle queue does not repeat
+/// the same check on every turn (#1200). Only the read before a wait may reuse it: that read accepts no message.
+final class CommandReceiveSelfCheck: Sendable {
+    /// The longest time that an idle receiver can wait on its queue after its running code stops being valid,
+    /// apart from the wait in progress. A changed requirement never waits for this limit.
+    static let reuseLimit: Duration = .seconds(5)
+
+    private struct Success: Sendable {
+        let requirement: String
+        let started: ContinuousClock.Instant
+    }
+    private let last = OSAllocatedUnfairLock<Success?>(initialState: nil)
+    private let validate: @Sendable (String) throws -> Void
+    private let now: @Sendable () -> ContinuousClock.Instant
+
+    /// The clock must keep counting while the Mac sleeps, so that the first turn after a wake runs the full check.
+    init(validate: @escaping @Sendable (String) throws -> Void, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        self.validate = validate; self.now = now
+    }
+
+    func require(_ requirement: String, reusingRecentSuccess: Bool) throws {
+        // The age counts from the start of the check, because the code could change while the check runs.
+        let started = now()
+        if reusingRecentSuccess, let success = last.withLock({ $0 }),
+           success.requirement.utf8.elementsEqual(requirement.utf8),
+           success.started.duration(to: started) < Self.reuseLimit { return }
+        last.withLock { $0 = nil }
+        try validate(requirement)
+        last.withLock { $0 = Success(requirement: requirement, started: started) }
+    }
+}
+
 /// Owns one receive right and serial command session lifetime. No service is registered by this owner.
 /// The caller serializes poll, assemble, run, and close. Only stop.requestStop() may run on another thread.
 public final class CommandReceiveHost {
@@ -46,7 +78,8 @@ public final class CommandReceiveHost {
     public let receiveWaitMilliseconds: UInt32
     private var port: mach_port_t
     private let registry: CommandSessionRegistry
-    private let loadContext: () throws -> CommandSessionRegistry.Context
+    private let loadContext: (@escaping @Sendable (String) throws -> Void) throws -> CommandSessionRegistry.Context
+    private let selfCheck: CommandReceiveSelfCheck
     private let userID: uid_t
     private let auditSessionID: au_asid_t?
     private let maximumPayloadBytes: Int
@@ -72,10 +105,10 @@ public final class CommandReceiveHost {
         try self.init(takingReceiveRight: takingReceiveRight, macID: macID, accountID: accountID,
             userID: userID, auditSessionID: auditSessionID, maximumSessions: maximumSessions,
             maximumPayloadBytes: maximumPayloadBytes, receiveWaitMilliseconds: receiveWaitMilliseconds,
-            replyTimeoutMilliseconds: replyTimeoutMilliseconds, capabilities: capabilities, context: { registry in
+            replyTimeoutMilliseconds: replyTimeoutMilliseconds, capabilities: capabilities, context: { registry, checkSelf in
                 guard geteuid() == 0 else { throw JournalLeaseError.rootRequired }
                 let snapshot = try journal.read { transaction in
-                    try AuthoritySelfValidation.validate(transaction: transaction)
+                    try checkSelf(AuthoritySelfValidation.requirement(transaction: transaction))
                     let trust = try transaction.directApprovalTrust(maximumPayloadBytes: maximumPayloadBytes)
                     guard trust.macID == macID, trust.accountID == accountID else { throw JournalDatabaseError.wrongScope }
                     guard let snapshot = try transaction.codePolicy() else { throw CommandSessionRegistryError.invalidCodePolicy }
@@ -88,10 +121,13 @@ public final class CommandReceiveHost {
     }
 
     /// Fixture policy seam. Product construction always reads the current protected journal.
+    /// The context passes the requirement for the running code to its second argument on every read.
     init(takingReceiveRight: mach_port_t, macID: Data, accountID: Data, userID: uid_t, auditSessionID: au_asid_t?,
          maximumSessions: Int, maximumPayloadBytes: Int, receiveWaitMilliseconds: UInt32 = 250,
          replyTimeoutMilliseconds: UInt32 = 5000, capabilities: CommandHandshakeCapabilities = .current,
-         context: @escaping (CommandSessionRegistry) throws -> CommandSessionRegistry.Context,
+         context: @escaping (CommandSessionRegistry, @escaping @Sendable (String) throws -> Void) throws -> CommandSessionRegistry.Context,
+         validateSelf: @escaping @Sendable (String) throws -> Void = { try DynamicCodeValidation.validateSelf(requirement: $0) },
+         selfCheckClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          observeTimeout: (@Sendable (MachCommandReceiveTimeoutStage) -> Void)? = nil,
          descriptorOutcome: @escaping (CommandHandshakeProfile, CapturedSubmission, CommandAdmissionRejectionReason) -> CommandAdmissionOutcome =
             { _, _, _ in .uncertain(.admissionRejected) },
@@ -113,7 +149,8 @@ public final class CommandReceiveHost {
         }
         let registry = try CommandSessionRegistry(macID: macID, accountID: accountID, userID: userID,
             auditSessionID: auditSessionID, maximumSessions: maximumSessions, capabilities: capabilities)
-        self.registry = registry; self.loadContext = { try context(registry) }
+        self.registry = registry; self.loadContext = { try context(registry, $0) }
+        self.selfCheck = CommandReceiveSelfCheck(validate: validateSelf, now: selfCheckClock)
         self.port = takingReceiveRight; self.userID = userID; self.auditSessionID = auditSessionID
         self.maximumPayloadBytes = maximumPayloadBytes; self.receiveWaitMilliseconds = receiveWaitMilliseconds
         self.replyTimeoutMilliseconds = replyTimeoutMilliseconds; transferred = true
@@ -238,10 +275,13 @@ public final class CommandReceiveHost {
             port = 0
         }
     }
-    private func currentContext() throws -> CommandSessionRegistry.Context {
+    /// Every read loads the current policy. Only the read before a wait may pass true: its context accepts no message.
+    private func currentContext(reusingRecentSelfCheck: Bool = false) throws -> CommandSessionRegistry.Context {
         do {
             try stop.check()
-            let context = try loadContext()
+            let context = try loadContext { [selfCheck] requirement in
+                try selfCheck.require(requirement, reusingRecentSuccess: reusingRecentSelfCheck)
+            }
             _ = try registry.prune(context: { context })
             try stop.check()
             return context
@@ -260,7 +300,7 @@ public final class CommandReceiveHost {
     private func receiveOne(submissionLimits: CBORLimits?,
                             handleInput: (sending ReceivedMachCommandInputSubmission) throws -> Void) throws -> CommandReceiveEvent {
         try begin(); defer { end() }
-        let before = try currentContext()
+        let before = try currentContext(reusingRecentSelfCheck: true)
         let receiver: MachCommandCallerReceiver
         do { receiver = try MachCommandCallerReceiver(receivePort: port, expression: before.expression, userID: userID,
             auditSessionID: auditSessionID, maxPayloadBytes: maximumPayloadBytes, observeTimeout: observeTimeout) }

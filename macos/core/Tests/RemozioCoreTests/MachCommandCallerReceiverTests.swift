@@ -4288,7 +4288,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         return try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: mac ?? handshakeMac,
             accountID: account ?? handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: maximum,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: wait, replyTimeoutMilliseconds: 20, capabilities: capabilities,
-            context: { _ in try context?() ?? initial })
+            context: { _, _ in try context?() ?? initial })
     }
     private func hostSession(_ host: CommandReceiveHost, endpoint: Endpoint,
                              capabilities: CommandHandshakeCapabilities = .current) throws -> CommandHandshakeProfile {
@@ -4447,6 +4447,187 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         }
         XCTAssertEqual(waits.withLock { $0 }, 1)
         XCTAssertFalse(receiveRightPresent(destination))
+    }
+
+    /// Drives the self-check of one host with a controlled clock. The requirement stands in for the protected policy.
+    private final class SelfCheckFixture: Sendable {
+        enum Failure: Error { case invalidCode }
+        struct State {
+            var requirement = "first", reads = 0, checks: [String] = [], failing = false
+            var now = ContinuousClock.now, checkDuration = Duration.zero
+        }
+        let state = Mutex(State())
+        var reads: Int { state.withLock { $0.reads } }
+        var checks: [String] { state.withLock { $0.checks } }
+        func advance(_ duration: Duration) { state.withLock { $0.now = $0.now.advanced(by: duration) } }
+    }
+    private func selfCheckedHost(_ endpoint: Endpoint, _ fixture: SelfCheckFixture) throws -> CommandReceiveHost {
+        let context = try registryContext()
+        return try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: handshakeMac,
+            accountID: handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
+            maximumPayloadBytes: 8192, receiveWaitMilliseconds: 20, replyTimeoutMilliseconds: 20,
+            context: { _, checkSelf in
+                let requirement = fixture.state.withLock { $0.reads += 1; return $0.requirement }
+                try checkSelf(requirement)
+                return context
+            }, validateSelf: { requirement in
+                try fixture.state.withLock {
+                    $0.checks.append(requirement)
+                    $0.now = $0.now.advanced(by: $0.checkDuration)
+                    if $0.failing { throw SelfCheckFixture.Failure.invalidCode }
+                }
+            }, selfCheckClock: { fixture.state.withLock { $0.now } })
+    }
+    private func pollIdle(_ host: CommandReceiveHost) throws {
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
+    }
+    private func assertInvalidCodeStops(_ host: CommandReceiveHost, port: mach_port_t) {
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? SelfCheckFixture.Failure, .invalidCode)
+        }
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        XCTAssertEqual(receiveReferences(port), 0)
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandReceiveHostError, .stopped)
+        }
+    }
+
+    func testHostIdleTurnsReadEveryPolicyButReuseOneSelfCheckBelowTheLimit() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        for turn in 1...4 {
+            try pollIdle(host)
+            XCTAssertEqual(fixture.reads, turn)
+            XCTAssertEqual(fixture.checks, ["first"])
+        }
+        fixture.advance(.seconds(5) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 1)
+        // Exactly five seconds old is too old.
+        fixture.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 2)
+        XCTAssertEqual(fixture.reads, 6)
+    }
+
+    func testHostSelfCheckAgeCountsFromTheStartOfTheCheck() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        fixture.state.withLock { $0.checkDuration = .seconds(3) }
+        try pollIdle(host)
+        fixture.advance(.seconds(2) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 1)
+        fixture.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 2)
+    }
+
+    func testHostFirstIdleTurnAfterSleepChecksItselfAndStopsWhenItsCodeIsInvalid() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        // The clock counts while the Mac sleeps, so a sleep looks like one long step between two turns.
+        fixture.advance(.seconds(8 * 3600))
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 2)
+        fixture.advance(.seconds(8 * 3600))
+        fixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
+        XCTAssertEqual(fixture.checks.count, 3)
+    }
+
+    func testHostChangedRequirementRunsTheSelfCheckOnTheNextIdleTurn() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        fixture.state.withLock { $0.requirement = "second" }
+        try pollIdle(host)
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks, ["first", "second"])
+        fixture.state.withLock { $0.requirement = "first"; $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
+        XCTAssertEqual(fixture.checks, ["first", "second", "first"])
+    }
+
+    func testHostChecksItselfAfterEveryHelloInputAndRejectedMessage() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 1)
+        let profile = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(fixture.checks.count, 2)
+        try enqueueHostInput(endpoint, binding: profile.callerBinding)
+        XCTAssertEqual(try host.poll { received in
+            XCTAssertEqual(fixture.checks.count, 3)
+            let capture = try self.hostCapture(host, received: received)
+            capture.close()
+        }, .inputHandled)
+        // Assembly checks once more.
+        XCTAssertEqual(fixture.checks.count, 4)
+        try endpoint.send(Data([1]))
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.malformed))
+        XCTAssertEqual(fixture.checks.count, 5)
+        try pollIdle(host)
+        XCTAssertEqual(fixture.checks.count, 5)
+    }
+
+    func testHostFailedSelfCheckAfterReceiptAcceptsNothingAndClosesTheMessage() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        let reply = try Endpoint(), baseline = try sendReferences(reply.port)
+        defer { host.close() }
+        try pollIdle(host)
+        fixture.state.withLock { $0.failing = true }
+        try MachCommandWire.send(CommandHandshakeOffer(nonce: Data(repeating: 1, count: 32)).canonicalBytes,
+            destination: endpoint.port, replyPort: reply.port, identifier: MachCommandCallerReceiver.helloMessageID,
+            timeoutMilliseconds: 1000)
+        assertInvalidCodeStops(host, port: endpoint.port)
+        // The read before the wait reused the first success, so only the read after receipt found the failure.
+        XCTAssertEqual(fixture.checks.count, 2)
+        XCTAssertEqual(try sendReferences(reply.port), baseline)
+        XCTAssertThrowsError(try receiver(reply, maximum: 4096).receiveHelloReply(timeoutMilliseconds: 10)) {
+            XCTAssertEqual($0 as? MachCommandCallerError, .timeout)
+        }
+
+        let inputEndpoint = try Endpoint(), inputFixture = SelfCheckFixture()
+        let inputHost = try selfCheckedHost(inputEndpoint, inputFixture)
+        defer { inputHost.close() }
+        let profile = try hostSession(inputHost, endpoint: inputEndpoint)
+        let checks = inputFixture.checks.count
+        var descriptors = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(Darwin.pipe(&descriptors), 0)
+        defer { _ = Darwin.close(descriptors[1]) }
+        try enqueueHostInput(inputEndpoint, binding: profile.callerBinding, descriptor: descriptors[0])
+        XCTAssertEqual(Darwin.close(descriptors[0]), 0)
+        XCTAssertEqual(fcntl(descriptors[1], F_SETNOSIGPIPE, 1), 0)
+        inputFixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(inputHost, port: inputEndpoint.port)
+        XCTAssertEqual(inputFixture.checks.count, checks + 1)
+        // No reader remains, so the host closed the input that it had received.
+        XCTAssertEqual(Darwin.write(descriptors[1], [1], 1), -1)
+        XCTAssertEqual(errno, EPIPE)
+    }
+
+    func testReceiveSelfCheckNeverRemembersAFailure() throws {
+        let fixture = SelfCheckFixture()
+        let check = CommandReceiveSelfCheck(validate: { requirement in
+            try fixture.state.withLock {
+                $0.checks.append(requirement)
+                if $0.failing { throw SelfCheckFixture.Failure.invalidCode }
+            }
+        }, now: { fixture.state.withLock { $0.now } })
+        try check.require("first", reusingRecentSuccess: true)
+        try check.require("first", reusingRecentSuccess: true)
+        XCTAssertEqual(fixture.checks.count, 1)
+        fixture.state.withLock { $0.failing = true }
+        XCTAssertThrowsError(try check.require("first", reusingRecentSuccess: false))
+        // The failure also cleared the earlier success.
+        XCTAssertThrowsError(try check.require("first", reusingRecentSuccess: true))
+        XCTAssertEqual(fixture.checks.count, 3)
+        fixture.state.withLock { $0.failing = false }
+        try check.require("first", reusingRecentSuccess: true)
+        try check.require("first", reusingRecentSuccess: true)
+        XCTAssertEqual(fixture.checks.count, 4)
     }
 
     func testHostReloadsAfterReceiptAndClosesImportedReplyWhenPolicyReadFails() throws {
@@ -8837,7 +9018,7 @@ extension MachCommandCallerReceiverTests {
         let host = try CommandReceiveHost(takingReceiveRight: receiver, macID: Data(repeating: 1, count: 16),
             accountID: Data(repeating: 2, count: 16), userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: receiveWaitMilliseconds, replyTimeoutMilliseconds: 100,
-            capabilities: capabilities, context: { _ in try policyRead(); return context }, observeTimeout: observeTimeout,
+            capabilities: capabilities, context: { _, _ in try policyRead(); return context }, observeTimeout: observeTimeout,
             descriptorOutcome: descriptorOutcome, beforeDescriptorImport: beforeDescriptorImport,
             waitAfterDescriptorRejection: waitAfterDescriptorRejection)
         guard mach_port_insert_right(mach_task_self_, receiver, receiver, UInt32(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
@@ -9697,7 +9878,7 @@ extension MachCommandCallerReceiverTests {
                 maximumSessions: configuration.maximumSessions, maximumPayloadBytes: configuration.submissionLimits.maxBytes,
                 receiveWaitMilliseconds: configuration.receiveWaitMilliseconds,
                 replyTimeoutMilliseconds: configuration.replyTimeoutMilliseconds, capabilities: configuration.capabilities,
-                context: { _ in context })
+                context: { _, _ in context })
             defer { host.close() }
             XCTAssertEqual(mach_port_insert_right(mach_task_self_, port, port, UInt32(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
             defer { _ = mach_port_deallocate(mach_task_self_, port) }
