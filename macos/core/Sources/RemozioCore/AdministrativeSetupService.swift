@@ -245,8 +245,10 @@ public final class AdministrativeSetupService: @unchecked Sendable {
             try placement.validate()
         }
         func verifyHost(_ inventory: InstallationInventory) throws {
-            let inspected = try checkedStartup()
-            try verifyInventoryHost(inventory, release: inspected)
+            try SetupRunTimings.measure(.fullHost) {
+                let inspected = try checkedStartup()
+                try verifyInventoryHost(inventory, release: inspected)
+            }
         }
         /// Called with the setup owner and release activity held for one runtime-files operation.
         private func makeRuntimeFileHostCheck() -> (InstallationInventory, RuntimePublicationController.HostCheck.Kind) throws -> Void {

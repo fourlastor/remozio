@@ -87,6 +87,92 @@ struct SetupProgressDiagnostics {
     }
 }
 
+private struct SetupCost {
+    var count = 0
+    var nanoseconds: UInt64 = 0
+    var milliseconds: UInt64 { nanoseconds / 1_000_000 }
+
+    mutating func record(_ elapsed: UInt64) {
+        count += 1
+        nanoseconds += elapsed
+    }
+}
+
+/// One setup worker or one independent monitor check.
+final class SetupRunTimings: @unchecked Sendable {
+    enum Span {
+        case phase(SetupPhaseStatus.Phase)
+        case afterPhase(SetupPhaseStatus.Phase?)
+        case monitor
+
+        var label: String {
+            switch self {
+            case .phase(let phase): "phase_\(phase.rawValue)"
+            case .afterPhase(let phase): "after_phase_\(phase?.rawValue ?? 0)"
+            case .monitor: "monitor"
+            }
+        }
+    }
+
+    enum Operation { case fullHost, lightHost, launchdWait }
+
+    struct Sample {
+        let span: Span
+        let nanoseconds: UInt64
+        fileprivate let costs: [Operation: SetupCost]
+
+        func count(_ operation: Operation) -> Int { costs[operation]?.count ?? 0 }
+        func milliseconds(_ operation: Operation) -> UInt64 { costs[operation]?.milliseconds ?? 0 }
+    }
+
+    @TaskLocal static var current: SetupRunTimings?
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "setup-run")
+    private let lock = NSLock()
+    private var span: Span
+    private var started: DispatchTime
+    private var costs: [Operation: SetupCost] = [:]
+    private var completed: [Sample] = []
+
+    init(span: Span, started: DispatchTime = .now()) {
+        self.span = span
+        self.started = started
+    }
+
+    func advance(to next: Span) {
+        lock.withLock {
+            let now = DispatchTime.now()
+            completed.append(sample(endingAt: now))
+            span = next
+            started = now
+            costs.removeAll()
+        }
+    }
+
+    func samples() -> [Sample] {
+        lock.withLock { completed + [sample(endingAt: .now())] }
+    }
+
+    private func sample(endingAt end: DispatchTime) -> Sample {
+        Sample(span: span, nanoseconds: end.uptimeNanoseconds - started.uptimeNanoseconds, costs: costs)
+    }
+
+    static func measure<T>(_ operation: Operation, since start: DispatchTime? = nil, _ work: () throws -> T) rethrows -> T {
+        guard let current else { return try work() }
+        let started = start ?? .now()
+        defer {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
+            current.lock.withLock { current.costs[operation, default: SetupCost()].record(elapsed) }
+        }
+        return try work()
+    }
+
+    func report() {
+        for sample in samples() {
+            Self.logger.notice("setup_runtime_cost span=\(sample.span.label, privacy: .public) elapsed_ms=\(sample.nanoseconds / 1_000_000, privacy: .public) full_calls=\(sample.count(.fullHost), privacy: .public) full_ms=\(sample.milliseconds(.fullHost), privacy: .public) light_calls=\(sample.count(.lightHost), privacy: .public) light_ms=\(sample.milliseconds(.lightHost), privacy: .public) launchd_calls=\(sample.count(.launchdWait), privacy: .public) launchd_ms=\(sample.milliseconds(.launchdWait), privacy: .public)")
+        }
+    }
+}
+
 /// One runtime preparation operation. The owner calls it synchronously under its lock.
 final class SetupRuntimePreparationTimings {
     enum Stage: String, CaseIterable {
@@ -100,14 +186,13 @@ final class SetupRuntimePreparationTimings {
     }
 
     private static let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "setup-run")
-    private var stages: [Stage: (count: Int, nanoseconds: UInt64)] = [:]
+    private var stages: [Stage: SetupCost] = [:]
 
     func measure<T>(_ stage: Stage, _ work: () throws -> T) rethrows -> T {
         let started = DispatchTime.now()
         defer {
             let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
-            stages[stage, default: (0, 0)].count += 1
-            stages[stage, default: (0, 0)].nanoseconds += elapsed
+            stages[stage, default: SetupCost()].record(elapsed)
         }
         return try work()
     }
@@ -115,7 +200,7 @@ final class SetupRuntimePreparationTimings {
     func report() {
         for stage in Stage.allCases {
             guard let timing = stages[stage] else { continue }
-            Self.logger.notice("setup_runtime_cost stage=\(stage.rawValue, privacy: .public) calls=\(timing.count, privacy: .public) elapsed_ms=\(timing.nanoseconds / 1_000_000, privacy: .public)")
+            Self.logger.notice("setup_runtime_cost stage=\(stage.rawValue, privacy: .public) calls=\(timing.count, privacy: .public) elapsed_ms=\(timing.milliseconds, privacy: .public)")
         }
     }
 }

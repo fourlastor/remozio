@@ -24,6 +24,7 @@ enum RuntimePublicationController {
 
         func verify(inventory: InstallationInventory, kind: Kind, snapshot: () throws -> ProtectedReleaseTreeInspection.Snapshot,
                     verifySigned: () throws -> Void, verifyExecutable: () throws -> Void) throws {
+            let started = SetupRunTimings.current.map { _ in DispatchTime.now() }
             var completed = false
             defer { if !completed { requiresFullCheck = true } }
             if kind.isCurrent, requiresFullCheck { throw AdministrativeSetupServiceError.wrongRelease }
@@ -37,13 +38,19 @@ enum RuntimePublicationController {
             let before = try snapshot()
             if let pinned {
                 if before == pinned.tree {
-                    if kind.isCurrent { try verifyExecutable(); completed = true; return }
+                    if kind.isCurrent {
+                        try SetupRunTimings.measure(.lightHost, since: started, verifyExecutable)
+                        completed = true
+                        return
+                    }
                 } else {
                     guard before.matchesExceptForRootAttributes(pinned.tree) else { throw JournalLeaseError.identityChanged }
                 }
             }
-            try verifySigned()
-            guard try snapshot() == before else { throw JournalLeaseError.identityChanged }
+            try SetupRunTimings.measure(.fullHost, since: started) {
+                try verifySigned()
+                guard try snapshot() == before else { throw JournalLeaseError.identityChanged }
+            }
             pinned = (inventory, before)
             requiresFullCheck = false
             completed = true

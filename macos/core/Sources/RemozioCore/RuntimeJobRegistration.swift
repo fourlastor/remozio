@@ -105,8 +105,10 @@ enum RuntimeJobRegistration {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job) { verifyAdmission in
             try reconcile(job: job, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary, requireMaintenanceOpen: { _ in try verifyAdmission() },
-                inspect: { try inspect(job) }, bootstrap: {
-                    _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
+                inspect: { try SetupRunTimings.measure(.launchdWait) { try inspect(job) } }, bootstrap: {
+                    _ = try SetupRunTimings.measure(.launchdWait) {
+                        try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
+                    }
                 })
         }
     }

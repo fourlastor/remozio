@@ -5,6 +5,24 @@ import XCTest
 @testable import RemozioCore
 
 final class SetupOrdinaryRunTests: XCTestCase {
+    func testRunTimingsKeepTransitionsSeparateAndCountFailedOperations() throws {
+        enum Failure: Error { case expected }
+        let timings = SetupRunTimings(span: .afterPhase(nil))
+        try SetupRunTimings.$current.withValue(timings) {
+            SetupRunTimings.measure(.fullHost) {}
+            timings.advance(to: .phase(.startServices))
+            SetupRunTimings.measure(.launchdWait) {}
+            XCTAssertThrowsError(try SetupRunTimings.measure(.lightHost) { throw Failure.expected })
+            timings.advance(to: .afterPhase(.startServices))
+            SetupRunTimings.measure(.fullHost) {}
+        }
+        let samples = timings.samples()
+        XCTAssertEqual(samples.map { $0.span.label }, ["after_phase_0", "phase_4", "after_phase_4"])
+        XCTAssertEqual(samples.map { $0.count(.fullHost) }, [1, 0, 1])
+        XCTAssertEqual(samples.map { $0.count(.lightHost) }, [0, 1, 0])
+        XCTAssertEqual(samples.map { $0.count(.launchdWait) }, [0, 1, 0])
+    }
+
     private typealias Phase = SetupPhaseStatus.Phase
 
     func testRetainedSetupReturnsTypedResultWithoutReadingOrWritingThePlan() throws {
