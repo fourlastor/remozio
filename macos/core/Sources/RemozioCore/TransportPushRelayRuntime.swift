@@ -53,6 +53,7 @@ actor TransportPushRelayRuntime {
     }
     private nonisolated let state: State
     private let verifyCurrent: @Sendable () throws -> Void
+    private let verifyPolling: @Sendable () throws -> Void
     private let makeAttempt: @Sendable () async throws -> PushRelayForwardingAttempt
     private let interval: UInt64
     private let initialRetry: UInt64
@@ -72,8 +73,9 @@ actor TransportPushRelayRuntime {
     /// Opens a fresh Root connection with Transport's own identity for each attempt.
     static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64 = idlePollMilliseconds,
                        verifyCurrent: @escaping @Sendable () throws -> Void,
+                       verifyPolling: (@Sendable () throws -> Void)? = nil,
                        report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> TransportPushRelayRuntime {
-        try .init(intervalMilliseconds: intervalMilliseconds, verifyCurrent: verifyCurrent, makeAttempt: { verify in
+        try .init(intervalMilliseconds: intervalMilliseconds, verifyCurrent: verifyCurrent, verifyPolling: verifyPolling, makeAttempt: { verify in
             try transport.requireNativeProcess()
             try verify()
             return try .native(transport: transport, intervalMilliseconds: intervalMilliseconds)
@@ -82,12 +84,15 @@ actor TransportPushRelayRuntime {
     /// Owned attempts exercise lifetime races. This constructor does not perform native admission.
     init(intervalMilliseconds: UInt64 = 1000, initialRetryMilliseconds: UInt64 = 1000,
          maximumRetryMilliseconds: UInt64 = 30000, verifyCurrent: @escaping @Sendable () throws -> Void,
+         verifyPolling: (@Sendable () throws -> Void)? = nil,
          makeAttempt: @escaping @Sendable (@escaping @Sendable () throws -> Void) async throws -> PushRelayForwardingAttempt,
          report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws {
         guard (10...60000).contains(intervalMilliseconds), (100...60000).contains(initialRetryMilliseconds),
               (initialRetryMilliseconds...300000).contains(maximumRetryMilliseconds) else { throw PushRelayForwardingRuntimeError.invalidConfiguration }
         let state = State(report: report)
         let verify: @Sendable () throws -> Void = { try state.requireLive(); try verifyCurrent(); try state.requireLive() }
+        let verifyPolling = verifyPolling ?? verifyCurrent
+        self.verifyPolling = { try state.requireLive(); try verifyPolling(); try state.requireLive() }
         self.state = state; self.verifyCurrent = verify; self.makeAttempt = { try await makeAttempt(verify) }
         interval = intervalMilliseconds; initialRetry = initialRetryMilliseconds; maximumRetry = maximumRetryMilliseconds
     }
@@ -110,9 +115,9 @@ actor TransportPushRelayRuntime {
         do {
             try await attempt.value; try verify()
             state.update(.ready); opening = nil; state.opening(nil)
-            let initialRetry = initialRetry, maximumRetry = maximumRetry
+            let initialRetry = initialRetry, maximumRetry = maximumRetry, verifyPolling = verifyPolling
             let polling = Task {
-                await Self.run(state: state, make: make, verify: verify, interval: interval,
+                await Self.run(state: state, make: make, verify: verify, verifyPolling: verifyPolling, interval: interval,
                     initialRetry: initialRetry, maximumRetry: maximumRetry)
             }
             worker = polling; state.worker(polling)
@@ -122,12 +127,13 @@ actor TransportPushRelayRuntime {
         guard (10...60000).contains(milliseconds) else { throw PushRelayForwardingRuntimeError.invalidConfiguration }
     }
     private static func run(state: State, make: @escaping @Sendable () async throws -> PushRelayForwardingAttempt,
-                            verify: @escaping @Sendable () throws -> Void, interval: UInt64,
+                            verify: @escaping @Sendable () throws -> Void,
+                            verifyPolling: @escaping @Sendable () throws -> Void, interval: UInt64,
                             initialRetry: UInt64, maximumRetry: UInt64) async {
         var retry = initialRetry
         while true {
             do {
-                try verify()
+                try verifyPolling()
                 if state.value.withLock({ $0.attempt == nil }) {
                     state.update(.starting)
                     let backend = try await make()
@@ -136,12 +142,12 @@ actor TransportPushRelayRuntime {
                     try await backend.start(); try verify(); state.update(.ready)
                 }
                 guard let backend = state.value.withLock({ $0.attempt }) else { throw PushRelayForwardingRuntimeError.closed }
-                try verify(); try await backend.poll(); try verify()
+                try verifyPolling(); try await backend.poll(); try verifyPolling()
                 retry = initialRetry
                 try await Task.sleep(for: .milliseconds(backend.intervalMilliseconds ?? interval))
             } catch {
                 await state.closeCurrent()
-                do { try verify() } catch { state.update(.failed); return }
+                do { try verifyPolling() } catch { state.update(.failed); return }
                 guard PushRelayForwardingAttempt.isRetryable(error) else { state.update(.failed); return }
                 state.update(.waiting(retryMilliseconds: retry))
                 do { try await Task.sleep(for: .milliseconds(retry)) } catch { return }

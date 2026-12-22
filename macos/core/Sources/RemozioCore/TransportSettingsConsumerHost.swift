@@ -92,10 +92,10 @@ actor TransportSettingsConsumerHost {
         guard started, !retiring else { throw GatewayServiceError.unavailable }
         guard !polling else { return }
         polling = true; defer { polling = false }
-        try Task.checkCancellation(); try lifetime.validate(); try await pollControl(); await pollConnector()
+        try Task.checkCancellation(); try lifetime.validatePolling(); try await pollControl(); await pollConnector()
         if cleanupRequired {
             do { try await settleForeground() } catch {}
-            try lifetime.validate(); return
+            try lifetime.validatePolling(); return
         }
         guard ContinuousClock.now >= retryAt else { return }
         do {
@@ -117,7 +117,7 @@ actor TransportSettingsConsumerHost {
             retryAt = ContinuousClock.now.advanced(by: retryDelay)
         }
         guard !retiring else { throw GatewayServiceError.unavailable }
-        try lifetime.validate()
+        try lifetime.validatePolling()
     }
     private func beginForegroundCleanup() -> (id: UUID, task: Task<Void, Error>)? {
         if let foregroundCleanup { return foregroundCleanup }

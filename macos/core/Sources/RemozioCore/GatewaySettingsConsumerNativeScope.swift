@@ -23,6 +23,7 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
     private let requirement: String
     private var barrier: ServiceReleaseActivityBarrier?
     private var baseline: ServiceReleaseActivityToken?
+    private var accountTrust: ServiceAccountTrust?
     private var closed = false
 
     static func decodeGatewayStartup(_ bytes: Data, path: String) throws ->
@@ -91,6 +92,8 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
             let barrier = try ServiceReleaseActivityBarrier.open(services: activity.services, role: host.serviceRole,
                 expected: activity.identity(for: host.serviceRole), verifyCurrent: { [weak current] in
                     guard let current else { throw GatewayPreparationError.changedScope }; try current.validateMetadata()
+                }, verifyPolling: { [weak current] in
+                    guard let current else { throw GatewayPreparationError.changedScope }; try current.validateMetadata(polling: true)
                 })
             let baseline = try barrier.acquireShared()
             current.lock.withLock { current.barrier = barrier; current.baseline = baseline }
@@ -133,16 +136,24 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
         self.configuration = configuration; self.path = path; self.bytes = bytes; self.placement = placement
         self.bundleIdentity = bundleIdentity; self.requirement = requirement
     }
-    private func validateMetadata() throws {
+    /// The account, directory and code checks. They use only constant values, so the background check needs no lock.
+    private static func validateIdentity(host: GatewaySettingsConsumerHostConfiguration, requirement: String) throws {
+        try DedicatedServiceAccount.requireCurrent(serviceUID: host.serviceUID, ownerUID: host.runtime.services.ownerUID)
+        let directory = try ServiceAccountDirectoryReader()
+        try requireRetainedAccount(host: host, state: directory.state(claim:kind:))
+        try DynamicCodeValidation.validateSelf(requirement: requirement)
+        guard try DynamicCodeValidation.selfPath() == host.bundlePath + "/" + host.consumerExecutableRelativePath else {
+            throw GatewayPreparationError.changedScope
+        }
+    }
+    /// A poll relies on the background identity check while its trust lasts. Without one, a poll runs the full check.
+    private func validateMetadata(polling: Bool = false) throws {
         try lock.withLock {
             guard !closed else { throw GatewayPreparationError.changedScope }
-            let host = configuration, services = host.runtime.services
-            try DedicatedServiceAccount.requireCurrent(serviceUID: host.serviceUID, ownerUID: services.ownerUID)
-            guard getgid() == host.serviceUID, getegid() == host.serviceUID else { throw GatewayPreparationError.changedScope }
-            let directory = try ServiceAccountDirectoryReader()
-            try Self.requireRetainedAccount(host: host, state: directory.state(claim:kind:))
-            try DynamicCodeValidation.validateSelf(requirement: requirement)
-            guard try DynamicCodeValidation.selfPath() == host.bundlePath + "/" + host.consumerExecutableRelativePath,
+            let host = configuration
+            try accountTrust?.require()
+            if !polling || accountTrust == nil { try Self.validateIdentity(host: host, requirement: requirement) }
+            guard getgid() == host.serviceUID, getegid() == host.serviceUID,
                   try ProtectedServiceConfiguration.readPublic(path: path) == bytes else { throw GatewayPreparationError.changedScope }
             try placement.validate()
             guard try placement.preparationCopyIdentity(name: URL(fileURLWithPath: host.bundlePath).lastPathComponent) == bundleIdentity else {
@@ -153,6 +164,21 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
     func validate() throws {
         let token = try lock.withLock { guard !closed, let baseline else { throw GatewayPreparationError.changedScope }; return baseline }
         try token.validate()
+    }
+    func validatePolling() throws {
+        let token = try lock.withLock { guard !closed, let baseline else { throw GatewayPreparationError.changedScope }; return baseline }
+        try token.validatePolling()
+    }
+    /// Moves the identity checks of Transport's polls to one background check. `lost` must close the host.
+    func startAccountTrust(lost: @escaping @Sendable () -> Void) throws {
+        guard configuration.role == .transport else { throw GatewayPreparationError.changedScope }
+        let host = configuration, requirement = requirement
+        let trust = try ServiceAccountTrust(check: { try Self.validateIdentity(host: host, requirement: requirement) }, lost: lost)
+        try lock.withLock {
+            guard !closed, accountTrust == nil else { throw GatewayPreparationError.changedScope }
+            accountTrust = trust
+        }
+        trust.start()
     }
     func acquireActivity() throws -> any OwnedReleaseActivity {
         let current = try lock.withLock { guard !closed, let barrier else { throw GatewayPreparationError.changedScope }; return barrier }
@@ -167,6 +193,7 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
         let previous = lock.withLock { () -> ServiceReleaseActivityToken? in
             guard !closed else { return nil }; closed = true
             let old = baseline; baseline = nil
+            accountTrust?.stop()
             placement.close(); return old
         }
         // A barrier callback can need the metadata lock. Never close or acquire a token while holding it.

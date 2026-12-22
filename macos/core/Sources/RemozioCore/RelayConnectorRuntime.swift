@@ -25,7 +25,8 @@ actor RelayConnectorRuntime: OwnedTransportRelayConnector {
                        options: RelayConnectorSupervisor.Options = .standard) throws -> RelayConnectorRuntime {
         guard scope.configuration == bootstrap.host else { throw RuntimePreparationError.changedScope }
         return try .init(retryMilliseconds: retryMilliseconds, load: {
-            guard let reference = try RelayConnectorStartupReference.loadNative(scope: scope, bootstrap: bootstrap) else { return nil }
+            // This only finds the reference. Starting the connector runs the full checks again.
+            guard let reference = try RelayConnectorStartupReference.loadNative(scope: scope, bootstrap: bootstrap, polling: true) else { return nil }
             try RelayConnectorStartupReference.validateReleaseFormats(release.manifest.components)
             return reference
         }, make: { try $0.makeNativeSupervisor(scope: scope, bootstrap: bootstrap, options: options) })
