@@ -754,13 +754,21 @@ public final class ApprovalRequestCoordinator {
             guard let retained = entries[id]?.retained else { return false }
             return (retained.phase == .queued || retained.phase == .presented) && now.milliseconds >= retained.deadlineMilliseconds
         }.sorted { $0.lexicographicallyPrecedes($1) }
-        try write { tx in
+        // A checkpointed write commits the continuity store twice even if the journal does not change (#1200).
+        // Every sweep still validates the storage leases, the checkpoint and the journal head.
+        let hasWork = try !expired.isEmpty || read { tx in
             _ = try head(tx)
-            if checkpointed != nil { try tx.expireDueRecoveryStages(now: now) }
-            for id in expired {
-                guard let entry = entries[id] else { throw ApprovalCoordinatorError.unknownRequest }
-                try append(tx, requestID: id, category: entry.category, kind: .expired, outcome: .expired,
-                    reason: .authorizationExpired, receiptTimeMs: receiptTimeMs)
+            return try checkpointed != nil && tx.hasDueRecoveryStages(now: now)
+        }
+        if hasWork {
+            try write { tx in
+                _ = try head(tx)
+                if checkpointed != nil { try tx.expireDueRecoveryStages(now: now) }
+                for id in expired {
+                    guard let entry = entries[id] else { throw ApprovalCoordinatorError.unknownRequest }
+                    try append(tx, requestID: id, category: entry.category, kind: .expired, outcome: .expired,
+                        reason: .authorizationExpired, receiptTimeMs: receiptTimeMs)
+                }
             }
         }
         for id in expired { _ = try replace(id, phase: .expired, reason: .authorizationExpired, now: now) }

@@ -996,6 +996,63 @@ final class CheckpointedJournalTests: XCTestCase {
         XCTAssertFalse(try fixture.store.read().recoveryRequired)
     }
 
+    func testIdleExpirySweepsCommitNothingAndADueRequestCommitsOnce() throws {
+        let fixture = try Fixture(), owner = try requestStartupOwner(fixture), clock = try AuthorityClock()
+        defer { try? owner.close() }
+        try owner.prepareRequests(clockEpoch: clock.epoch, maximumPayloadBytes: 16384)
+        let start = try clock.now().milliseconds
+        func sweep(at offset: UInt64) throws -> [Data] {
+            let now = AuthorityMoment(epoch: clock.epoch, milliseconds: start + offset)
+            return try owner.withRequests { try $0.expirePending(now: now, receiptTimeMs: nil).map(\.requestID) }
+        }
+        let empty = try fixture.commitCounts()
+        for offset in 0..<5 { XCTAssertEqual(try sweep(at: UInt64(offset)), []) }
+        XCTAssertEqual(try fixture.commitCounts(), empty)
+
+        let observed = AuthorityMoment(epoch: clock.epoch, milliseconds: start + 10)
+        let draft = try ApprovalRequestDraft(contract: RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1),
+            requiredFeatures: [], capture: Data([0xa0]), actions: [CapturedAction(choice: .execute, scope: .currentRequest)],
+            firstObservedAt: observed, deadlineMilliseconds: start + 10_010, createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 11000)
+        let request = try owner.withRequests { try $0.admitFixture(draft, now: observed, receiptTimeMs: nil).requestID }
+        let pending = try fixture.commitCounts()
+        XCTAssertEqual(try sweep(at: 10_008), [])
+        XCTAssertEqual(try sweep(at: 10_009), [])
+        XCTAssertEqual(try fixture.commitCounts(), pending)
+
+        // One checkpointed write commits the journal once and the continuity store twice.
+        XCTAssertEqual(try sweep(at: 10_010), [request])
+        let expired = CommitCounts(journal: pending.journal + 1, continuity: pending.continuity + 2)
+        XCTAssertEqual(try fixture.commitCounts(), expired)
+        for offset in 10_011..<10_014 { XCTAssertEqual(try sweep(at: UInt64(offset)), []) }
+        XCTAssertEqual(try fixture.commitCounts(), expired)
+    }
+
+    func testIdleExpirySweepStillRejectsChangedStorageAndClock() throws {
+        enum Change: CaseIterable { case journal, continuity, lease, clock }
+        for change in Change.allCases {
+            let fixture = try Fixture(), owner = try requestStartupOwner(fixture), clock = try AuthorityClock()
+            defer { try? owner.close() }
+            try owner.prepareRequests(clockEpoch: clock.epoch, maximumPayloadBytes: 16384)
+            let now = try clock.now()
+            XCTAssertEqual(try owner.withRequests { try $0.expirePending(now: now, receiptTimeMs: nil).count }, 0)
+            var next = now
+            switch change {
+            case .journal: try fixture.sql("INSERT INTO approval_enrollments_v1 VALUES(zeroblob(16),zeroblob(16),0,x'01')", journal: true)
+            case .continuity: try fixture.sql("UPDATE continuity_v1 SET repair=1")
+            case .lease:
+                let path = fixture.root.appendingPathComponent("continuity/continuity.sqlite").path
+                guard chmod(path, 0o644) == 0 else { throw Fault.injected }
+            case .clock: next = AuthorityMoment(epoch: UUID(), milliseconds: now.milliseconds)
+            }
+            let time = next
+            XCTAssertThrowsError(try owner.withRequests { try $0.expirePending(now: time, receiptTimeMs: nil).count }, "\(change)")
+            // The first failure must retire the request owner, so a later sweep stops before it reads storage.
+            XCTAssertThrowsError(try owner.withRequests { try $0.expirePending(now: now, receiptTimeMs: nil).count }, "\(change)") {
+                XCTAssertEqual($0 as? ApprovalCoordinatorError, .unavailable, "\(change)")
+            }
+        }
+    }
+
     func testServiceClosesPairedStoresOnShutdownAndConstructionFailure() throws {
         for wrongScope in [false, true] {
             let fixture = try Fixture()
@@ -1684,6 +1741,8 @@ final class CheckpointedJournalTests: XCTestCase {
             installedGeneration: installed, minimumGeneration: minimum, codeDirectoryHash: Data(repeating: 8, count: 20), active: active)])
     }
 
+    struct CommitCounts: Equatable { let journal: UInt32, continuity: UInt32 }
+
     final class Fixture {
         let root: URL
         let epoch = Data(repeating: 3, count: 16)
@@ -1777,6 +1836,16 @@ final class CheckpointedJournalTests: XCTestCase {
             }
             defer { sqlite3_exec(connection, "ROLLBACK", nil, nil, nil) }
             try body()
+        }
+        func commitCounts() throws -> CommitCounts {
+            try CommitCounts(journal: commitCount("journal/journal.sqlite"), continuity: commitCount("continuity/continuity.sqlite"))
+        }
+        /// SQLite increments the big-endian counter at byte 24 on each commit that changes a rollback-journal database.
+        private func commitCount(_ path: String) throws -> UInt32 {
+            let file = try FileHandle(forReadingFrom: root.appendingPathComponent(path))
+            defer { try? file.close() }
+            guard let header = try file.read(upToCount: 28), header.count == 28 else { throw Fault.injected }
+            return header.suffix(4).reduce(0) { $0 << 8 | UInt32($1) }
         }
         func sql(_ query: String, journal: Bool = false) throws {
             var connection: OpaquePointer?

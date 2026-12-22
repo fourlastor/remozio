@@ -5024,7 +5024,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         try maintenance.start()
         XCTAssertEqual(tick.wait(timeout: .now() + 3), .success)
         XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: setupID)?.state }, .pending)
-        XCTAssertEqual(try f.continuity.read().committed.authorityDigest, before.authorityDigest)
+        XCTAssertEqual(try f.continuity.read().committed, before)
         f.environment.time.value = stage.deadline
         let timeout = DispatchTime.now() + 3
         while try f.journal.read({ try $0.recoveryStage(setupID: setupID)?.state }) == .pending {
@@ -5034,6 +5034,7 @@ final class AuthorityJournalSchema19MigrationTests: XCTestCase, @unchecked Senda
         }
         maintenance.close()
         XCTAssertNil(error.value)
+        XCTAssertEqual(try f.continuity.read().committed.generation, before.generation + 1)
         XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: setupID)?.state }, .deadlineElapsed)
         try f.assertCheckpoint()
         try close(f)

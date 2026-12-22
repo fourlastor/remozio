@@ -716,6 +716,10 @@ public final class JournalTransaction {
         }
     }
 
+    func hasDueRecoveryStages(now: AuthorityMoment) throws -> Bool {
+        try withRecoveryStages { try $0?.hasDueStages(now: now) ?? false }
+    }
+
     func expireDueRecoveryStages(now: AuthorityMoment) throws {
         try withRecoveryStages(write: true) { try $0?.expireDueStages(now: now) }
     }
