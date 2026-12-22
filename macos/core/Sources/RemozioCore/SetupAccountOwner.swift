@@ -1579,7 +1579,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard inventory.revision == worker.binding.inventoryRevision, account?.revision == worker.binding.enrollmentRevision else {
                 throw AdministrativeSetupError.staleProgress
             }
-            guard let account else { return true }
+            // An import record needs complete account storage, so an account without it can only continue ordinary setup.
+            guard let account, account.storagePrepared else { return true }
             do { return try SharedSetupImportActivationScope.current(machine: machine, account: account) == nil }
             catch RuntimeActivationError.incomplete { return false }
         }

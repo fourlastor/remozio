@@ -178,7 +178,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         return writes
     }
 
-    func testSetupInterruptedAfterAccountStorageKeepsFullChecksBeforeTheRemainingWrites() throws {
+    func testSetupInterruptedAtAnyStageKeepsFullChecksBeforeTheRemainingWrites() throws {
         let stages: [String]
         do {
             let f = try Fixture(), owner = try f.openOwner()
@@ -189,8 +189,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
         // Five account stages. The service stages are the plan, two groups, two users, two validated roles and the completion.
         XCTAssertEqual(stages.count, 13)
         XCTAssertEqual(Set(stages).count, stages.count)
-        // A run that stops before the account storage is complete cannot continue yet, so the first four stages are not here.
-        for stage in stages.dropFirst(4) {
+        for stage in stages {
             let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
             defer { try? owner.close() }
             f.stoppedAt = stage
