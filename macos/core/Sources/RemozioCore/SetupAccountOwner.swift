@@ -1868,7 +1868,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             if let runtimeFilePreparation {
                 result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, timings,
                     verifyCurrent, verifyBoundary)
-                // The native publisher surrounds its final durable write with full checks.
+                // The native publisher checks the signature before its final durable write.
                 try verifyCurrent()
             } else {
                 result = try prepareRuntime(machine, account, state, fileCustodyAccepted, verifyCurrent)

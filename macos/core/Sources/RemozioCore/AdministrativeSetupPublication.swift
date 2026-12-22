@@ -222,11 +222,20 @@ public enum AdministrativeSetupPublication {
             verifyAt: { _ in try verify() }, verifyBoundary: verifyBoundary, didStage: didStage)
     }
 
-    enum VerificationPoint { case preflight, retainedReadback, publication }
+    enum VerificationPoint { case preflight, retainedReadback, beforePublication, publishedReadback }
+    enum BoundaryPoint { case beforeRetainedSynchronization, retainedReadback, beforePublication, publishedReadback }
 
     static func publish(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
                         retainedActivation: RetainedActivationMetadata? = nil,
                         verifyAt: (VerificationPoint) throws -> Void, verifyBoundary: () throws -> Void = {},
+                        didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
+        try publish(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation,
+            verifyAt: verifyAt, verifyBoundaryAt: { _ in try verifyBoundary() }, didStage: didStage)
+    }
+
+    static func publish(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
+                        retainedActivation: RetainedActivationMetadata? = nil,
+                        verifyAt: (VerificationPoint) throws -> Void, verifyBoundaryAt: (BoundaryPoint) throws -> Void,
                         didStage: (Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= file.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
@@ -239,12 +248,12 @@ public enum AdministrativeSetupPublication {
             var existing = stat()
             if fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
                 try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
-                try verifyBoundary()
+                try verifyBoundaryAt(.beforeRetainedSynchronization)
                 try synchronizeRetained(parent: parent, name: name, bytes: bytes, owner: fileOwner, mode: file.mode,
                     group: group, retainedActivation: retainedActivation)
                 guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
                 try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
-                try verifyAt(.retainedReadback); try directory.validate(); try verifyBoundary()
+                try verifyAt(.retainedReadback); try directory.validate(); try verifyBoundaryAt(.retainedReadback)
                 return .retained
             }
             guard errno == ENOENT else { throw JournalLeaseError.system(errno) }
@@ -294,8 +303,8 @@ public enum AdministrativeSetupPublication {
             try retainedActivation?.validate(staged, mode: file.mode)
             try ProtectedStorageMetadata.validate(fd, staged, directory: false, privateObject: file.mode == 0o600,
                 owner: fileOwner, ancestorOwner: owner)
-            try directory.validate(); try didStage(.staged); try verifyAt(.publication); try directory.validate()
-            try verifyBoundary(); try directory.validate()
+            try directory.validate(); try didStage(.staged); try verifyAt(.beforePublication); try directory.validate()
+            try verifyBoundaryAt(.beforePublication); try directory.validate()
             try validateNamedFile(fd: fd, parent: parent, name: staging, bytes: bytes, owner: fileOwner, mode: file.mode,
                 group: group, retainedActivation: retainedActivation)
             guard renameatx_np(parent, staging, parent, name, UInt32(RENAME_EXCL)) == 0 else {
@@ -305,11 +314,32 @@ public enum AdministrativeSetupPublication {
             try didStage(.published)
             guard fsync(parent) == 0 else { throw JournalLeaseError.system(errno) }
             try match(bytes, file: file, directory: directory, owner: owner, retainedActivation: retainedActivation)
-            try verifyAt(.publication); try directory.validate(); try verifyBoundary()
+            try verifyAt(.publishedReadback); try directory.validate(); try verifyBoundaryAt(.publishedReadback)
             return .created
         }
         if file.requiresSharedDirectory { return try directory.withSharedDirectory(publish) }
         return try directory.withDirectory(publish)
+    }
+
+    static func publishRuntimeFile(_ bytes: Data, file: File,
+        directory: ProtectedSetupDirectory, owner: uid_t, retainedDuringThisRun: Bool = false,
+        verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void,
+        didStage: (Stage) throws -> Void = { _ in }) throws {
+        _ = try publish(bytes, file: file, directory: directory, owner: owner, verifyAt: { point in
+            switch point {
+            case .preflight, .beforePublication: try verifyCurrent()
+            case .retainedReadback, .publishedReadback: break
+            }
+        }, verifyBoundaryAt: { point in
+            switch point {
+            case .beforePublication:
+                try verifyBoundary()
+            case .beforeRetainedSynchronization:
+                if retainedDuringThisRun { try verifyCurrent() } else { try verifyBoundary() }
+            case .retainedReadback, .publishedReadback:
+                try verifyCurrent()
+            }
+        }, didStage: didStage)
     }
 
     /// Replace only optional settings metadata. The caller holds its scope and independently verifies native quiescence.

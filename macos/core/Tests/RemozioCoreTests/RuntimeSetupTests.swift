@@ -120,10 +120,10 @@ final class RuntimeSetupTests: XCTestCase {
                     walkCounts.append(walks)
                 })
             XCTAssertTrue(state.configurationPublished)
-            XCTAssertEqual(checkpointCounts, [3, 5, 5 + 2 * fileCount, 9 + 2 * fileCount])
+            XCTAssertEqual(checkpointCounts, [3, 4, 4 + 2 * fileCount, 8 + 2 * fileCount])
             XCTAssertEqual(walkCounts, zip(currentCounts, checkpointCounts).map { current, signed in current + 2 * signed })
             try verify(.boundary)
-            XCTAssertEqual(signed, 10 + 2 * fileCount)
+            XCTAssertEqual(signed, 9 + 2 * fileCount)
             XCTAssertEqual(walks, currents + 2 * signed)
             currentsByStage.append(currentCounts + [currents])
             walksByStage.append(walkCounts + [walks])
@@ -131,6 +131,95 @@ final class RuntimeSetupTests: XCTestCase {
         // Each new file adds eleven nested callbacks, three publication callbacks, and two signed checks.
         XCTAssertEqual(zip(currentsByStage[1], currentsByStage[0]).map { eight, one in eight - one }, [0, 0, 98, 98, 98])
         XCTAssertEqual(zip(walksByStage[1], walksByStage[0]).map { eight, one in eight - one }, [0, 0, 126, 126, 126])
+    }
+
+    func testFreshRuntimeChecksTheSignatureBeforeEveryPublication() throws {
+        let fixture = try fixture()
+        let inventory = try XCTUnwrap(fixture.machine.inventory())
+        let root = fixture.f.root
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("release/Fixture.app"),
+            withIntermediateDirectories: true)
+        let release = try ReleaseDestinationLease(anchor: root.path, relativeDirectory: "release", owner: getuid())
+        defer { release.close() }
+        let host = RuntimePublicationController.HostCheck()
+        var fullChecks: [RuntimePreparationState] = []
+        var stageCounts: [Int] = []
+        func check(_ kind: RuntimePublicationController.HostCheck.Kind) throws {
+            try host.verify(inventory: inventory, kind: kind, snapshot: {
+                try release.snapshotInstalledApplication(name: "Fixture.app")
+            }, verifySigned: { fullChecks.append(try fixture.state) }, verifyExecutable: {})
+        }
+        func full() throws { try check(.boundary) }
+        let current = { try check(.current) }
+
+        func publishDirectory(_ relativePath: String, visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
+            let before = fullChecks.count
+            return try ProtectedSetupDirectory(anchor: root.path, relativePath: relativePath, owner: getuid(),
+                visibility: visibility, didStage: { stage in
+                    if case .prepared = stage {
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path))
+                        try full()
+                    } else {
+                        XCTAssertEqual(fullChecks.count, before + 1)
+                    }
+                })
+        }
+        try full()
+        var openedRuntime: ProtectedSetupDirectory?
+        defer { openedRuntime?.close() }
+        let state = try RuntimePublicationController.prepare(machine: fixture.machine, account: fixture.account,
+            expected: fixture.state, verifyCurrent: current, verifyBoundary: full,
+            verifyServices: { XCTAssertEqual($0, fixture.plan) }, verifyAuthority: { _ in },
+            restoreMaterial: { services, reference, verify in
+                if reference == nil {
+                    openedRuntime = try publishDirectory("new-runtime", visibility: .privateState)
+                    let servicesDirectory = try publishDirectory("Services", visibility: .sharedMetadata)
+                    defer { servicesDirectory.close() }
+                    let shared = try publishDirectory("Services/account", visibility: .sharedMetadata)
+                    defer { shared.close() }
+                    var stagedAt = 0
+                    _ = try ServiceReleaseActivityFileProvisioning.prepare(parent: shared, owner: getuid(),
+                        groups: [.transport: getgid(), .gateway: getgid()], mode: .createIfAbsent, expected: nil,
+                        verifyCurrent: current, verifyBoundary: full, verifyReadback: current, didStage: { stage in
+                            switch stage {
+                            case .staged: stagedAt = fullChecks.count
+                            case .published: XCTAssertEqual(fullChecks.count, stagedAt + 1)
+                            }
+                        })
+                }
+                let directory = try XCTUnwrap(openedRuntime)
+                let before = fullChecks.count
+                return try RuntimeMaterialPreparation.restoreOrCreate(directory: directory, owner: getuid(),
+                    account: fixture.account, services: services, expected: reference, verifyCurrent: verify,
+                    verifyBoundary: full, publicationChecks: reference == nil ? .runtimePreparation : .confirmedRuntimeReadback,
+                    make: {
+                        XCTAssertNil(reference)
+                        let now = Date()
+                        return try .create(services: services, notValidBefore: now.addingTimeInterval(-60),
+                            notValidAfter: now.addingTimeInterval(600))
+                    }, didStage: { stage in
+                        if case .published = stage { XCTAssertEqual(fullChecks.count, before + 1) }
+                    })
+            }, publish: { bundle, _, verify in
+                try full()
+                for index in 0..<8 {
+                    let directory = try ProtectedSetupDirectory(anchor: root.path, relativePath: "output-\(index)", owner: getuid())
+                    defer { directory.close() }
+                    let before = fullChecks.count
+                    try AdministrativeSetupPublication.publishRuntimeFile(bundle.command.canonicalBytes,
+                        file: .commandConfiguration, directory: directory, owner: getuid(),
+                        verifyCurrent: verify, verifyBoundary: full, didStage: { stage in
+                            if case .published = stage { XCTAssertEqual(fullChecks.count, before + 1) }
+                        })
+                    XCTAssertEqual(fullChecks.count, before + 1)
+                }
+            }, didStage: { _ in stageCounts.append(fullChecks.count) })
+        XCTAssertTrue(state.configurationPublished)
+        XCTAssertEqual(stageCounts, [7, 8, 17, 19])
+        XCTAssertEqual(fullChecks.count, 19)
+        XCTAssertNil(fullChecks.dropFirst(7).first?.reference)
+        XCTAssertEqual(fullChecks.last?.reference, state.reference)
+        XCTAssertEqual(fullChecks.last?.configurationPublished, false)
     }
 
     private func fixture(pairingPolicy: SetupPairingPolicy = .disabled) throws -> Fixture {

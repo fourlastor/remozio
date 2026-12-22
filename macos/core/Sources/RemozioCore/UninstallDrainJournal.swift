@@ -220,7 +220,7 @@ struct UninstallDrainJournal {
                 if exists { try verifyRetained() } else { try verify() }
             case .retainedReadback:
                 try verifyRetained()
-            case .publication:
+            case .beforePublication, .publishedReadback:
                 try verify()
             }
         }, body)

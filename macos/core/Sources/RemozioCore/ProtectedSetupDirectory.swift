@@ -22,9 +22,16 @@ public final class ProtectedSetupDirectory: CustomStringConvertible {
     private var mode: mode_t { visibility == .privateState ? 0o700 : 0o755 }
 
     public static func createOrOpen(path: String, visibility: Visibility = .privateState) throws -> ProtectedSetupDirectory {
+        try createOrOpen(path: path, visibility: visibility, beforePublication: {})
+    }
+
+    static func createOrOpen(path: String, visibility: Visibility = .privateState,
+                             beforePublication: () throws -> Void) throws -> ProtectedSetupDirectory {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         guard path.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
-        return try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, visibility: visibility)
+        return try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, visibility: visibility, didStage: { stage in
+            if case .prepared = stage { try beforePublication() }
+        })
     }
 
     // Same-owner fixture seam. Product callers cannot change the owner, anchor or fault hooks.
