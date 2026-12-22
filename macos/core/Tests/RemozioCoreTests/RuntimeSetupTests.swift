@@ -137,6 +137,10 @@ final class RuntimeSetupTests: XCTestCase {
         let fixture = try fixture()
         let inventory = try XCTUnwrap(fixture.machine.inventory())
         let root = fixture.f.root
+        let sharedRoot = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("remozio-runtime-shared-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: sharedRoot, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o755])
+        defer { try? FileManager.default.removeItem(at: sharedRoot) }
         try FileManager.default.createDirectory(at: root.appendingPathComponent("release/Fixture.app"),
             withIntermediateDirectories: true)
         let release = try ReleaseDestinationLease(anchor: root.path, relativeDirectory: "release", owner: getuid())
@@ -152,11 +156,12 @@ final class RuntimeSetupTests: XCTestCase {
         func full() throws { try check(.boundary) }
         let current = { try check(.current) }
 
-        func publishDirectory(_ relativePath: String, visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
+        func publishDirectory(_ relativePath: String, anchor: URL,
+                              visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
             let before = fullChecks.count
-            return try ProtectedSetupDirectory(anchor: root.path, relativePath: relativePath, owner: getuid(),
+            return try ProtectedSetupDirectory(anchor: anchor.path, relativePath: relativePath, owner: getuid(),
                 visibility: visibility, beforePublication: {
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: anchor.appendingPathComponent(relativePath).path))
                     try full()
                 }, didStage: { stage in
                     if case .published = stage { XCTAssertEqual(fullChecks.count, before + 1) }
@@ -170,10 +175,10 @@ final class RuntimeSetupTests: XCTestCase {
             verifyServices: { XCTAssertEqual($0, fixture.plan) }, verifyAuthority: { _ in },
             restoreMaterial: { services, reference, verify in
                 if reference == nil {
-                    openedRuntime = try publishDirectory("new-runtime", visibility: .privateState)
-                    let servicesDirectory = try publishDirectory("Services", visibility: .sharedMetadata)
+                    openedRuntime = try publishDirectory("new-runtime", anchor: root, visibility: .privateState)
+                    let servicesDirectory = try publishDirectory("Services", anchor: sharedRoot, visibility: .sharedMetadata)
                     defer { servicesDirectory.close() }
-                    let shared = try publishDirectory("Services/account", visibility: .sharedMetadata)
+                    let shared = try publishDirectory("Services/account", anchor: sharedRoot, visibility: .sharedMetadata)
                     defer { shared.close() }
                     var stagedAt = 0
                     _ = try ServiceReleaseActivityFileProvisioning.prepare(parent: shared, owner: getuid(),
