@@ -1868,10 +1868,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
             if let runtimeFilePreparation {
                 result = try runtimeFilePreparation.prepare(machine, account, state, fileCustodyAccepted, timings,
                     verifyCurrent, verifyBoundary)
+                // The native publisher surrounds its final durable write with full checks.
+                try verifyCurrent()
             } else {
                 result = try prepareRuntime(machine, account, state, fileCustodyAccepted, verifyCurrent)
+                try verifyBoundary()
             }
-            try verifyBoundary()
             let progress = try SetupRuntimeProgress(account: account, services: services, state: result)
             try progress.validateCompletion(of: expected)
             return progress
