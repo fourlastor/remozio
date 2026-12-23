@@ -56,7 +56,7 @@ Gateway acceptance transfers provider retries to the gateway. Rejected submissio
 
 `AuthorityWakeStartupConfiguration` pins the request configuration, Root public key, gateway identity, code policy, lease, and polling interval. Root loads it from protected metadata.
 
-`AuthorityWakeService.open` requires the Root account and a live presence callback. It restores the hardware signer and protected stores before starting any listener. One clock serves request preparation and lease publication.
+`AuthorityWakeService.open` requires the Root account and the account's presence configuration. It restores the hardware signer and protected stores before starting any listener. One clock serves request preparation and lease publication.
 
 The service owns the publisher task. Shutdown cancels publication and retires its gateway connection before closing request storage.
 

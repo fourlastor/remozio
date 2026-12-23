@@ -85,18 +85,6 @@ public actor AuthorityWakeService {
         }
     }
     /// Restore the hardware Root signer and both protected stores before any listener starts.
-    public static func open(configuration: AuthorityWakeStartupConfiguration,
-                            routing: @escaping @Sendable () throws -> PresenceRouting,
-                            reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
-                            commandReceiverFactory: AuthorityCommandReceiveFactory? = nil,
-                            commandExecutionFactory: AuthorityCommandExecutionFactory? = nil,
-                            onCommandAuthorized: @escaping @Sendable (AuthorityCommandAuthorizationNotice) -> Void = { _ in }) throws -> AuthorityWakeService {
-        guard getuid() == 0, geteuid() == 0 else { throw GatewayServiceError.wrongAccount }
-        let clock = try AuthorityClock()
-        let journal = try AuthorityService.openJournal(configuration: configuration.request.service)
-        return try compose(configuration: configuration, journal: journal, clock: clock, presence: nil, appEndpoint: nil, pairingConfiguration: nil,
-            routing: routing, reconcileExpired: reconcileExpired, commandReceiverFactory: commandReceiverFactory, commandExecutionFactory: commandExecutionFactory, onCommandAuthorized: onCommandAuthorized)
-    }
     public static func open(configuration: AuthorityPresenceStartupConfiguration,
                             reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
                             commandReceiverFactory: AuthorityCommandReceiveFactory? = nil,
@@ -155,13 +143,13 @@ public actor AuthorityWakeService {
         }
         let presence = AuthorityPresenceRuntime(configuration: accountPresence, clockEpoch: clock.epoch)
         return try compose(configuration: configuration, journal: journal, clock: clock, presence: presence, appEndpoint: appEndpoint, pairingConfiguration: pairingConfiguration,
-            routing: { throw AuthorityPresenceError.unavailable }, updateSchedulingFactory: updateSchedulingFactory,
+            updateSchedulingFactory: updateSchedulingFactory,
             reconcileExpired: reconcileExpired, commandReceiverFactory: commandReceiverFactory, commandExecutionFactory: commandExecutionFactory, onCommandAuthorized: onCommandAuthorized)
     }
     private static func compose(configuration: AuthorityWakeStartupConfiguration, journal: AuthorityJournal, clock: AuthorityClock,
-                                presence: AuthorityPresenceRuntime?, appEndpoint: AuthorityPresenceEndpointConfiguration?,
-                                pairingConfiguration: AuthorityPairingSetupConfiguration?, routing: @escaping @Sendable () throws -> PresenceRouting,
-                                updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory? = nil,
+                                presence: AuthorityPresenceRuntime, appEndpoint: AuthorityPresenceEndpointConfiguration,
+                                pairingConfiguration: AuthorityPairingSetupConfiguration?,
+                                updateSchedulingFactory: AuthorityUpdateSchedulingStartupFactory?,
                                 reconcileExpired: @escaping @Sendable ([ApprovalRequestState]) throws -> Void,
                                 commandReceiverFactory: AuthorityCommandReceiveFactory?,
                                 commandExecutionFactory: AuthorityCommandExecutionFactory?,
@@ -169,21 +157,15 @@ public actor AuthorityWakeService {
         do {
             let signer = try EnclaveAuthorityRequestSigner.load(path: configuration.request.keyRecordPath,
                 configuration: configuration.request.service, expectedPublicKey: configuration.request.authorityPublicKey, journal: journal)
-            let ownerRouting: (@Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting)?
-            if let presence { ownerRouting = { owner, moment in try presence.routing(owner: owner, now: moment) } }
-            else { ownerRouting = nil }
             let phonePushWall: @Sendable () throws -> UInt64 = {
                 let value = Date().timeIntervalSince1970 * 1000
                 guard value.isFinite, value >= 0, value < Double(UInt64.max) else { throw AuthorityClockError.overflow }
                 return UInt64(value)
             }
-            let providers: AuthorityRequestProviders
-            if let presence {
-                let routingWall: (@Sendable () -> UInt64?)? = configuration.request.service.maximumPayloadBytes >= PhoneRoutingFrame.maximumBytes
-                    ? { @Sendable in try? phonePushWall() } : nil
-                providers = try AuthorityRequestProviders(configuration: configuration.request.service, signer: signer,
-                    presence: presence, routingWallTime: routingWall)
-            } else { providers = try AuthorityRequestProviders(configuration: configuration.request.service, signer: signer, routing: routing) }
+            let routingWall: (@Sendable () -> UInt64?)? = configuration.request.service.maximumPayloadBytes >= PhoneRoutingFrame.maximumBytes
+                ? { @Sendable in try? phonePushWall() } : nil
+            let providers = try AuthorityRequestProviders(configuration: configuration.request.service, signer: signer,
+                presence: presence, routingWallTime: routingWall)
             let auditVersions: Set<UInt64> = providers.phoneAudit == nil ? [] : configuration.request.service.auditVersions.intersection([1])
             let retired = AuthorityRequestRetirementSignal()
             let relaySigner: EnclaveAuthorityRequestSigner
@@ -195,11 +177,10 @@ public actor AuthorityWakeService {
                 PushRelaySettingsDiagnostic.authorityKeyUnavailable.record()
                 throw error
             }
-            let relayRouting: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting =
-                ownerRouting ?? { _, _ in try routing() }
             let relayRegistration = PushRelayRegistration(identity: configuration.relay)
             let pushRelay = PushRelayRoot(journal: journal, signer: relaySigner, registration: relayRegistration,
-                clock: { try clock.now() }, wall: phonePushWall, routing: relayRouting)
+                clock: { try clock.now() }, wall: phonePushWall,
+                routing: { owner, mode, moment in try presence.routing(owner: owner, mode: mode, now: moment) })
             let updateScheduling = try updateSchedulingFactory?(journal, signer, clock)
             let executionWorker = try commandExecutionFactory?(journal, clock)
             let service = try AuthorityService(configuration: configuration.request.service, journal: journal,
@@ -226,20 +207,17 @@ public actor AuthorityWakeService {
                     _ = executionWorker?.enqueue(notice)
                     onCommandAuthorized(notice)
                 })
-            let presenceListener: AuthorityPresenceXPCListener?
-            if let presence, let appEndpoint {
-                presenceListener = try AuthorityPresenceXPCListener(configuration: appEndpoint, journal: journal, presence: presence, clock: clock,
-                    pairingConfiguration: pairingConfiguration, signer: pairingConfiguration == nil ? nil : signer,
-                    minimumEnvelopeVersion: configuration.request.service.minimumEnvelopeVersion, auditVersions: auditVersions,
-                    pushRelay: pushRelay)
-            } else { presenceListener = nil }
-            if let pairingAccess = presenceListener?.pairingAccess, let pairingOwners = presenceListener?.maintenancePairingOwners {
+            let presenceListener = try AuthorityPresenceXPCListener(configuration: appEndpoint, journal: journal, presence: presence, clock: clock,
+                pairingConfiguration: pairingConfiguration, signer: pairingConfiguration == nil ? nil : signer,
+                minimumEnvelopeVersion: configuration.request.service.minimumEnvelopeVersion, auditVersions: auditVersions,
+                pushRelay: pushRelay)
+            if let pairingAccess = presenceListener.pairingAccess, let pairingOwners = presenceListener.maintenancePairingOwners {
                 try service.preparePairingProofs(access: pairingAccess, owners: pairingOwners)
             }
             let commandReceiver = try commandReceiverFactory?(journal, clock)
             let result = try AuthorityWakeService(accountID: configuration.request.service.accountID, interval: configuration.pollMilliseconds,
-                startRequests: { try service.start(); try presenceListener?.start() },
-                closeRequests: { presenceListener?.close(); try service.close() },
+                startRequests: { try service.start(); try presenceListener.start() },
+                closeRequests: { presenceListener.close(); try service.close() },
                 requestsRetired: { retired.value.withLock { $0 } }, presence: presence, commandReceiver: commandReceiver, commandExecutionWorker: executionWorker,
                 stopRequestProducers: { await journal.stopCommandExchanges() },
                 updateScheduling: updateScheduling, pushRelay: pushRelay, makeInstalledReadinessReply: { request, expected, verifyCurrent in
@@ -249,11 +227,11 @@ public actor AuthorityWakeService {
                         verifyCurrent: verifyCurrent, sign: signer.sign)
                     return try MachineUpdateConsumerHealthPacket(roleReply: reply, gatewayHead: nil).encoded
                 })
-            if let executionWorker, let presenceListener {
+            if let executionWorker {
                 result.maintenanceOwners.withLock { $0 = .init(journal: journal, execution: executionWorker, pairing: presenceListener, clock: clock) }
             }
             return result
-        } catch { presence?.close(); try? journal.close(); throw error }
+        } catch { presence.close(); try? journal.close(); throw error }
     }
     nonisolated func maintenancePresence() -> AuthorityPresenceXPCListener? {
         maintenanceOwners.withLock { owners in owners?.pairing.supportsMaintenance == true ? owners?.pairing : nil }

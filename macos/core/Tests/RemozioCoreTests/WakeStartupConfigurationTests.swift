@@ -133,11 +133,5 @@ final class WakeStartupConfigurationTests: XCTestCase {
             reconcileExpired: { _ in XCTFail("Wrong account reached presence cleanup") })) {
             XCTAssertEqual($0 as? GatewayServiceError, .wrongAccount)
         }
-        XCTAssertThrowsError(try AuthorityWakeService.open(configuration: root(), routing: {
-            XCTFail("Wrong account reached presence")
-            throw AuthorityWakeError.closed
-        }, reconcileExpired: { _ in XCTFail("Wrong account reached request cleanup") })) {
-            XCTAssertEqual($0 as? GatewayServiceError, .wrongAccount)
-        }
     }
 }

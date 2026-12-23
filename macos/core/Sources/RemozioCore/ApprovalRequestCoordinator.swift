@@ -97,6 +97,8 @@ public final class ApprovalRequestCoordinator {
     private var detailRetirementContinuing = false
     private var detailRetirementCursor: Data?
     private var retainedBytes = 0
+    /// Attempted storage reads. An idle Mac repeats them all day, so tests keep their number small (#1200).
+    private(set) var verifiedReads: UInt64 = 0
     private var deliveryBytes = 0
     private let wakePublication: RetainedWakePublication
     /// The most wake deliveries the coordinator keeps at once. It was the old wake hint limit.
@@ -1498,11 +1500,24 @@ public final class ApprovalRequestCoordinator {
     /// Reads relay settings, phones and pending removals in one transaction.
     func pushRelaySnapshot() throws -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data]) {
         try running()
+        return try read { try Self.pushRelayState($0) }
+    }
+    private static func pushRelayState(_ tx: JournalTransaction) throws
+        -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data]) {
+        try tx.withPushRelay { relay in
+            guard let relay else { return (nil, [], []) }
+            return (try relay.settings(), try relay.phones(), try relay.revocations())
+        }
+    }
+
+    /// Everything one relay turn needs, read in one verified transaction, so all of it describes the same moment.
+    func pushRelayTurn() throws -> PushRelayTurn {
+        try running()
         return try read { tx in
-            try tx.withPushRelay { relay in
-                guard let relay else { return (nil, [], []) }
-                return (try relay.settings(), try relay.phones(), try relay.revocations())
-            }
+            _ = try head(tx)
+            let relay = try Self.pushRelayState(tx)
+            return PushRelayTurn(settings: relay.settings, phones: relay.phones, revocations: relay.revocations,
+                mode: try tx.routingState().mode, trust: try tx.requestDeliveryTrust())
         }
     }
 
@@ -1528,6 +1543,7 @@ public final class ApprovalRequestCoordinator {
     }
     private func read<Value>(_ body: (JournalTransaction) throws -> Value) throws -> Value {
         try running()
+        verifiedReads += 1
         do {
             if let checkpointed { return try checkpointed.read(body) }
             return try database.read(body)
