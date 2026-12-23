@@ -91,7 +91,7 @@ final class UninstallDrainCoordinator {
         let directory = try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()),
             owner: 0, createIfMissing: false)
         let placement = try ReleaseDestinationLease.acquire(path: path)
-        let releaseReuse = PackageBootstrap.SignedReleaseReuse()
+        let releaseReuse = PackageBootstrap.SignedReleaseReuse(requiresSnapshot: true)
         func registration() throws -> UpdateAdmissionLockIdentity? {
             try readRegistration(placement: placement, macID: configuration.macID,
                 installationID: configuration.installationID, releaseDigest: configuration.releaseDigest) {
@@ -761,15 +761,20 @@ final class UninstallDrainCoordinator {
                 case .cancelling, .cancelled: throw JournalLeaseError.invalidated
                 }
                 let finished = initial.recording(.activityQuiesced)
+                var publishing = false
                 func verify() throws {
                     try hold.validate(in: coordinator.placement)
-                    try coordinator.verifyForDrainProgress(initial)
+                    // A status poll on another thread can store shared evidence at any time, so the check before
+                    // publication ignores it.
+                    let reuse = publishing ? nil : coordinator.releaseReuse
+                    publishing = false
+                    try coordinator.verifyForDrainProgress(initial) { try coordinator.capturePreview(reuse) }
                 }
                 try coordinator.reusingReleaseForPublication {
                     try coordinator.withUninstallFence(verifying: verify) {
                         try coordinator.journal.append(finished, verifying: verify, beforePublication: {
                             // Check the signature in full after staging the record and before publishing it.
-                            coordinator.releaseReuse?.discardEvidence()
+                            publishing = true
                         })
                     }
                 }
