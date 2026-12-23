@@ -731,7 +731,8 @@ final class UninstallDrainCoordinator {
                         if let existing = try journal.plan() {
                             plan = existing
                         } else {
-                            plan = try UninstallRemovalPlan(drain: finished, preview: coordinator.capturePreview(nil))
+                            // This preview reads the complete state again. The full check before publication covers the plan.
+                            plan = try UninstallRemovalPlan(drain: finished, preview: coordinator.capturePreview(release))
                         }
                         try coordinator.requireRemovalPermission()
                         try journal.retain(plan, verify: verifyFull, verifyPreflight: verifyRead)
