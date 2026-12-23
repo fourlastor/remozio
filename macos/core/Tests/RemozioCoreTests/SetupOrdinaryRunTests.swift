@@ -251,6 +251,30 @@ final class SetupOrdinaryRunTests: XCTestCase {
         XCTAssertTrue(f.services.writes.isEmpty)
     }
 
+    /// The pause before this activation uses a light check, so the activation needs a full check of its own.
+    /// The rest of the activation reads fixed Root paths, so this test stops at the check.
+    func testImportedAccountActivationStartsWithAFullHostCheckBeforeItReadsTheAccount() throws {
+        enum Failure: Error { case changedRelease }
+        let f = try Fixture()
+        var opened = false, full = 0
+        let owner = try f.openOwner(verifyHost: { _ in
+            guard opened else { return }
+            full += 1
+            throw Failure.changedRelease
+        }, makeHostCheck: { { _, _ in XCTFail("Used the setup run check") } })
+        defer { try? owner.close() }
+        opened = true
+        let hash = Data(repeating: 1, count: 20)
+        let release = try SignedReleaseEvidence(manifest: .init(release: "1", build: "1", components: [
+            .init(role: .app, identifier: "dev.sebastiano.remozio.macos", generation: 1, relativePath: "Contents/MacOS/Remozio",
+                codeDirectoryHash: nil, build: "1", teamID: "ABCDEFGHIJ", formats: [])]), codeDirectoryHashes: [.app: hash])
+        let policy = try XPCPeerPolicy(teamID: "ABCDEFGHIJ", componentIdentifier: "dev.sebastiano.remozio.macos",
+            approvedCodeDirectoryHashes: [hash], expectedUserID: getuid())
+        XCTAssertThrowsError(try owner.retainedActivationFrame(peer: .init(processID: getpid(), userID: getuid(), auditSessionID: 1),
+            incarnation: UUID(), policy: policy, candidate: release, verify: {})) { XCTAssertEqual($0 as? Failure, .changedRelease) }
+        XCTAssertEqual(full, 1)
+    }
+
     func testAccountAndServiceStepsOutsideASetupRunKeepFullChecks() throws {
         let f = try Fixture()
         var full = 0
