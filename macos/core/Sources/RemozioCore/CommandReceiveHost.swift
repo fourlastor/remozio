@@ -42,8 +42,9 @@ public struct CommandReceiveStop: Sendable {
 /// Checks the running code for one receiver and remembers the last success, so that an idle queue does not repeat
 /// the same check on every turn (#1200). Only the read before a wait may reuse it: that read accepts no message.
 final class CommandReceiveSelfCheck: Sendable {
-    /// The longest time that an idle receiver can wait on its queue after its running code stops being valid,
-    /// apart from the wait in progress. A changed requirement never waits for this limit.
+    /// The longest age of a check that a policy read may reuse. An idle receiver can also reuse that read for up to
+    /// `CommandReceiveRecentPolicy.reuseLimit`, so it starts no wait later than the sum of both limits after its
+    /// running code stops being valid. A changed requirement never waits for this limit.
     static let reuseLimit: Duration = .seconds(5)
 
     private struct Success: Sendable {
@@ -71,6 +72,24 @@ final class CommandReceiveSelfCheck: Sendable {
     }
 }
 
+/// Remembers the policy of the last successful read, so that an idle queue does not read the journal on every turn
+/// (#1200). Only the read before a wait may reuse it: that read accepts no message.
+struct CommandReceiveRecentPolicy {
+    /// The longest time that an idle receiver can start a wait with an old policy.
+    static let reuseLimit: Duration = .seconds(1)
+
+    private var last: (context: CommandSessionRegistry.Context, started: ContinuousClock.Instant)?
+
+    func context(at now: ContinuousClock.Instant) -> CommandSessionRegistry.Context? {
+        guard let last, last.started.duration(to: now) < Self.reuseLimit else { return nil }
+        return last.context
+    }
+    /// The age counts from the start of the read, because the policy could change while the read runs.
+    mutating func remember(_ context: CommandSessionRegistry.Context, started: ContinuousClock.Instant) {
+        last = (context, started)
+    }
+}
+
 /// Owns one receive right and serial command session lifetime. No service is registered by this owner.
 /// The caller serializes poll, assemble, run, and close. Only stop.requestStop() may run on another thread.
 public final class CommandReceiveHost {
@@ -80,6 +99,8 @@ public final class CommandReceiveHost {
     private let registry: CommandSessionRegistry
     private let loadContext: (@escaping @Sendable (String) throws -> Void) throws -> CommandSessionRegistry.Context
     private let selfCheck: CommandReceiveSelfCheck
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private var recentPolicy = CommandReceiveRecentPolicy()
     private let userID: uid_t
     private let auditSessionID: au_asid_t?
     private let maximumPayloadBytes: Int
@@ -96,7 +117,7 @@ public final class CommandReceiveHost {
     public var retainedSessionCount: Int { registry.retainedSessionCount }
 
     /// Transfer the actual receive right, including failure. Do not retain another consumer or destroy its borrowed name.
-    /// The journal must already own validated protected storage. No cached policy fallback is used.
+    /// The journal must already own validated protected storage. A message is only accepted with a policy read after its receipt.
     public convenience init(takingReceiveRight: mach_port_t, journal: AuthorityJournal, macID: Data, accountID: Data,
                             userID: uid_t, auditSessionID: au_asid_t? = nil, maximumSessions: Int,
                             maximumPayloadBytes: Int, receiveWaitMilliseconds: UInt32 = 250,
@@ -122,12 +143,13 @@ public final class CommandReceiveHost {
 
     /// Fixture policy seam. Product construction always reads the current protected journal.
     /// The context passes the requirement for the running code to its second argument on every read.
+    /// The clock gives the age of the remembered policy and self-check. It must keep counting while the Mac sleeps.
     init(takingReceiveRight: mach_port_t, macID: Data, accountID: Data, userID: uid_t, auditSessionID: au_asid_t?,
          maximumSessions: Int, maximumPayloadBytes: Int, receiveWaitMilliseconds: UInt32 = 250,
          replyTimeoutMilliseconds: UInt32 = 5000, capabilities: CommandHandshakeCapabilities = .current,
          context: @escaping (CommandSessionRegistry, @escaping @Sendable (String) throws -> Void) throws -> CommandSessionRegistry.Context,
          validateSelf: @escaping @Sendable (String) throws -> Void = { try DynamicCodeValidation.validateSelf(requirement: $0) },
-         selfCheckClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          observeTimeout: (@Sendable (MachCommandReceiveTimeoutStage) -> Void)? = nil,
          descriptorOutcome: @escaping (CommandHandshakeProfile, CapturedSubmission, CommandAdmissionRejectionReason) -> CommandAdmissionOutcome =
             { _, _, _ in .uncertain(.admissionRejected) },
@@ -150,7 +172,7 @@ public final class CommandReceiveHost {
         let registry = try CommandSessionRegistry(macID: macID, accountID: accountID, userID: userID,
             auditSessionID: auditSessionID, maximumSessions: maximumSessions, capabilities: capabilities)
         self.registry = registry; self.loadContext = { try context(registry, $0) }
-        self.selfCheck = CommandReceiveSelfCheck(validate: validateSelf, now: selfCheckClock)
+        self.selfCheck = CommandReceiveSelfCheck(validate: validateSelf, now: clock); self.now = clock
         self.port = takingReceiveRight; self.userID = userID; self.auditSessionID = auditSessionID
         self.maximumPayloadBytes = maximumPayloadBytes; self.receiveWaitMilliseconds = receiveWaitMilliseconds
         self.replyTimeoutMilliseconds = replyTimeoutMilliseconds; transferred = true
@@ -275,12 +297,20 @@ public final class CommandReceiveHost {
             port = 0
         }
     }
-    /// Every read loads the current policy. Only the read before a wait may pass true: its context accepts no message.
-    private func currentContext(reusingRecentSelfCheck: Bool = false) throws -> CommandSessionRegistry.Context {
+    /// Only the context before a wait may come from recent results: it accepts no message. Every other call reads the
+    /// policy and checks the running code. Both kinds check the stop signal and the retained sessions.
+    private func currentContext(beforeWait: Bool = false) throws -> CommandSessionRegistry.Context {
         do {
             try stop.check()
-            let context = try loadContext { [selfCheck] requirement in
-                try selfCheck.require(requirement, reusingRecentSuccess: reusingRecentSelfCheck)
+            let context: CommandSessionRegistry.Context
+            let started = now()
+            if beforeWait, let recent = recentPolicy.context(at: started) { context = recent }
+            else {
+                context = try loadContext { [selfCheck] requirement in
+                    try selfCheck.require(requirement, reusingRecentSuccess: beforeWait)
+                }
+                // Only a successful read gets here. A failed one stops the receiver, so nothing can reuse an older policy.
+                recentPolicy.remember(context, started: started)
             }
             _ = try registry.prune(context: { context })
             try stop.check()
@@ -300,7 +330,7 @@ public final class CommandReceiveHost {
     private func receiveOne(submissionLimits: CBORLimits?,
                             handleInput: (sending ReceivedMachCommandInputSubmission) throws -> Void) throws -> CommandReceiveEvent {
         try begin(); defer { end() }
-        let before = try currentContext(reusingRecentSelfCheck: true)
+        let before = try currentContext(beforeWait: true)
         let receiver: MachCommandCallerReceiver
         do { receiver = try MachCommandCallerReceiver(receivePort: port, expression: before.expression, userID: userID,
             auditSessionID: auditSessionID, maxPayloadBytes: maximumPayloadBytes, observeTimeout: observeTimeout) }
@@ -327,7 +357,7 @@ public final class CommandReceiveHost {
             return .rejected(capacity ? .capacity : .malformed)
         } catch let error as MachCommandCallerError {
             // Rejected traffic must observe a changed or unreadable policy at once. A timeout delivered nothing, and
-            // the next turn reads the policy before it waits, so an idle turn reads it only once (#1200).
+            // the next turn gets a policy at most one second old before it waits (#1200).
             if error == .timeout { try stop.check() } else { _ = try currentContext() }
             switch error {
             case .timeout: return .idle

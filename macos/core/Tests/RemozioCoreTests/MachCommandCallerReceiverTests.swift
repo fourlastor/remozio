@@ -4283,12 +4283,19 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     private func host(_ endpoint: Endpoint, maximum: Int = 4, wait: UInt32 = 20,
                       capabilities: CommandHandshakeCapabilities = .current, mac: Data? = nil, account: Data? = nil,
+                      clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                       context: (() throws -> CommandSessionRegistry.Context)? = nil) throws -> CommandReceiveHost {
         let initial = try registryContext()
         return try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: mac ?? handshakeMac,
             accountID: account ?? handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: maximum,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: wait, replyTimeoutMilliseconds: 20, capabilities: capabilities,
-            context: { _, _ in try context?() ?? initial })
+            context: { _, _ in try context?() ?? initial }, clock: clock)
+    }
+    /// Time moves only when a test asks for it, so a slow machine cannot expire the remembered policy.
+    private final class ReceiveClock: Sendable {
+        private let value = Mutex(ContinuousClock.now)
+        func now() -> ContinuousClock.Instant { value.withLock { $0 } }
+        func advance(_ duration: Duration) { value.withLock { $0 = $0.advanced(by: duration) } }
     }
     private func hostSession(_ host: CommandReceiveHost, endpoint: Endpoint,
                              capabilities: CommandHandshakeCapabilities = .current) throws -> CommandHandshakeProfile {
@@ -4400,12 +4407,13 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testHostPrunesOnIdleAndInvalidTrafficWhileKeepingTheReceiveLifetimeUsable() throws {
-        let endpoint = try Endpoint()
+        let endpoint = try Endpoint(), clock = ReceiveClock()
         var current = try registryContext()
-        let host = try host(endpoint, context: { current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { current })
         _ = try hostSession(host, endpoint: endpoint)
         XCTAssertEqual(host.retainedSessionCount, 1)
         current = try registryContext(revision: UUID())
+        clock.advance(CommandReceiveRecentPolicy.reuseLimit)
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
         XCTAssertEqual(host.retainedSessionCount, 0)
         _ = try hostSession(host, endpoint: endpoint)
@@ -4420,25 +4428,140 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         host.close()
     }
 
-    func testHostIdleTurnReadsPolicyOnceAndRejectedTrafficReadsItTwice() throws {
-        let endpoint = try Endpoint(), current = try registryContext()
+    func testHostIdleTurnsReuseOnePolicyBelowTheLimitAndReadItAgainAtTheLimitAndAfterSleep() throws {
+        let endpoint = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
         var reads = 0
-        let host = try host(endpoint, context: { reads += 1; return current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
         defer { host.close() }
-        for turn in 1...3 {
-            XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
-            XCTAssertEqual(reads, turn)
-        }
+        for _ in 1...3 { try pollIdle(host) }
+        XCTAssertEqual(reads, 1)
+        clock.advance(.seconds(1) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        // Exactly one second old is too old.
+        clock.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+        // The clock counts while the Mac sleeps.
+        clock.advance(.seconds(8 * 3600))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 3)
+        try pollIdle(host)
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testHostPolicyAgeCountsFromTheStartOfTheRead() throws {
+        let endpoint = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
+        var reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: {
+            reads += 1
+            clock.advance(.milliseconds(600))
+            return current
+        })
+        defer { host.close() }
+        try pollIdle(host)
+        clock.advance(.milliseconds(400) - .nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        clock.advance(.nanoseconds(1))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testHostReadsThePolicyAfterEveryMessageAndThenRemembersThatRead() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock()
+        var current = try registryContext(), reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        defer { host.close() }
+        try pollIdle(host)
+        XCTAssertEqual(reads, 1)
+        // The policy changes below the limit. The hello must be accepted under the new one.
+        current = try registryContext(revision: UUID())
+        clock.advance(.milliseconds(900))
+        let profile = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(reads, 2)
+        // The older read is too old now, but the read after the hello is not. The old revision would retire the session.
+        clock.advance(.milliseconds(900))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+        try enqueueHostInput(endpoint, binding: profile.callerBinding)
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed() }, .inputHandled)
+        XCTAssertEqual(reads, 3)
+        // Rejected traffic also reads again, and its read is remembered.
+        current = try registryContext(revision: UUID())
         try endpoint.send(Data([1]))
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.malformed))
-        XCTAssertEqual(reads, 5)
+        XCTAssertEqual(reads, 4)
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        clock.advance(.milliseconds(900))
+        try pollIdle(host)
+        XCTAssertEqual(reads, 4)
+    }
+
+    func testHostRejectsACallerUnderAnOldPolicyAndAcceptsItsNextHello() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), reply = try Endpoint()
+        var current = try registryContext(expression: "identifier \"dev.remozio.never\""), reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        defer { host.close() }
+        try pollIdle(host)
+        current = try registryContext(revision: UUID())
+        // The remembered policy refuses this caller. Our client sees no reply and sends a new hello.
+        try MachCommandWire.send(CommandHandshakeOffer(nonce: Data(repeating: 1, count: 32)).canonicalBytes,
+            destination: endpoint.port, replyPort: reply.port, identifier: MachCommandCallerReceiver.helloMessageID,
+            timeoutMilliseconds: 1000)
+        XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .rejected(.wrongPeer))
+        XCTAssertEqual(reads, 2)
+        _ = try hostSession(host, endpoint: endpoint)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+    }
+
+    func testHostChecksRetainedSessionsOnTurnsThatReuseThePolicy() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), context = try registryContext(expression: "true")
+        var owned: CommandSessionRegistry?, reads = 0
+        let host = try CommandReceiveHost(takingReceiveRight: endpoint.transferReceiveRight(), macID: handshakeMac,
+            accountID: handshakeAccount, userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
+            maximumPayloadBytes: 8192, receiveWaitMilliseconds: 20, replyTimeoutMilliseconds: 20,
+            context: { registry, _ in owned = registry; reads += 1; return context }, clock: { clock.now() })
+        defer { host.close() }
+        try pollIdle(host)
+        let registry = try XCTUnwrap(owned), peerEndpoint = try Endpoint(), peer = try Peer(endpoint: peerEndpoint)
+        let message = try receiver(peerEndpoint, expression: peer.expression).receive(timeoutMilliseconds: 5000)
+        let reply = try Endpoint()
+        XCTAssertEqual(mach_port_mod_refs(mach_task_self_, reply.port, MACH_PORT_RIGHT_SEND, 1), KERN_SUCCESS)
+        let offer = try CommandHandshakeOffer(nonce: Data(repeating: 0xd3, count: 32))
+        _ = try registry.accept(hello: MachCommandHello(payload: try offer.canonicalBytes, caller: message.caller,
+            reply: MachCommandReplyRight(taking: reply.port)), context: { context })
+        try receiver(reply, maximum: 4096).receiveHelloReply(timeoutMilliseconds: 1000).caller.close()
+        try pollIdle(host)
+        XCTAssertEqual(host.retainedSessionCount, 1)
+        try peer.stop()
+        try pollIdle(host)
+        XCTAssertEqual(host.retainedSessionCount, 0)
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testHostStopRequestEndsTheNextTurnThatWouldReuseThePolicy() throws {
+        let endpoint = try Endpoint(), clock = ReceiveClock(), current = try registryContext()
+        var reads = 0
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
+        try pollIdle(host)
+        host.stop.requestStop()
+        XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }) {
+            XCTAssertEqual($0 as? CommandReceiveHostError, .stopped)
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(receiveReferences(endpoint.port), 0)
     }
 
     func testHostStopsBeforeItsNextWaitWhenPolicyFailsDuringAnIdleWait() throws {
-        let port = WorkerPort(), failed = Mutex(false), waits = Mutex(0)
+        let port = WorkerPort(), failed = Mutex(false), waits = Mutex(0), clock = ReceiveClock()
         let host = try Self.workerHost(port: port, context: registryContext(), policyRead: {
             if failed.withLock({ $0 }) { throw CommandSessionRegistryError.invalidCodePolicy }
-        }, observeTimeout: { _ in waits.withLock { $0 += 1 }; failed.withLock { $0 = true } })
+        }, observeTimeout: { _ in
+            waits.withLock { $0 += 1 }; failed.withLock { $0 = true }
+            clock.advance(CommandReceiveRecentPolicy.reuseLimit)
+        }, clock: { clock.now() })
         let destination = port.value.withLock { $0 }
         defer { host.close(); _ = mach_port_deallocate(mach_task_self_, destination) }
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
@@ -4476,7 +4599,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
                     $0.now = $0.now.advanced(by: $0.checkDuration)
                     if $0.failing { throw SelfCheckFixture.Failure.invalidCode }
                 }
-            }, selfCheckClock: { fixture.state.withLock { $0.now } })
+            }, clock: { fixture.state.withLock { $0.now } })
     }
     private func pollIdle(_ host: CommandReceiveHost) throws {
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("unexpected input") }, .idle)
@@ -4492,35 +4615,51 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         }
     }
 
-    func testHostIdleTurnsReadEveryPolicyButReuseOneSelfCheckBelowTheLimit() throws {
+    func testHostPolicyReadsReuseOneSelfCheckBelowTheLimit() throws {
         let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
         defer { host.close() }
-        for turn in 1...4 {
+        for turn in 1...5 {
             try pollIdle(host)
             XCTAssertEqual(fixture.reads, turn)
             XCTAssertEqual(fixture.checks, ["first"])
+            fixture.advance(.seconds(1))
         }
+        // Exactly five seconds old is too old.
+        try pollIdle(host)
+        XCTAssertEqual(fixture.reads, 6)
+        XCTAssertEqual(fixture.checks.count, 2)
+    }
+
+    func testHostChecksItselfAtMostOnePolicyLimitAfterTheSelfCheckLimit() throws {
+        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+        defer { host.close() }
+        try pollIdle(host)
+        // The worst case: the last read that may reuse the check, and then the last turn that may reuse that read.
         fixture.advance(.seconds(5) - .nanoseconds(1))
         try pollIdle(host)
-        XCTAssertEqual(fixture.checks.count, 1)
-        // Exactly five seconds old is too old.
-        fixture.advance(.nanoseconds(1))
+        XCTAssertEqual(fixture.reads, 2)
+        fixture.advance(.seconds(1) - .nanoseconds(1))
         try pollIdle(host)
+        XCTAssertEqual(fixture.reads, 2)
+        XCTAssertEqual(fixture.checks.count, 1)
+        fixture.advance(.nanoseconds(1))
+        fixture.state.withLock { $0.failing = true }
+        assertInvalidCodeStops(host, port: endpoint.port)
         XCTAssertEqual(fixture.checks.count, 2)
-        XCTAssertEqual(fixture.reads, 6)
     }
 
     func testHostSelfCheckAgeCountsFromTheStartOfTheCheck() throws {
-        let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
-        defer { host.close() }
-        fixture.state.withLock { $0.checkDuration = .seconds(3) }
-        try pollIdle(host)
-        fixture.advance(.seconds(2) - .nanoseconds(1))
-        try pollIdle(host)
-        XCTAssertEqual(fixture.checks.count, 1)
-        fixture.advance(.nanoseconds(1))
-        try pollIdle(host)
-        XCTAssertEqual(fixture.checks.count, 2)
+        let cases: [(delay: Duration, checks: Int)] = [(.seconds(2) - .nanoseconds(1), 1), (.seconds(2), 2)]
+        for (delay, checks) in cases {
+            let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
+            defer { host.close() }
+            fixture.state.withLock { $0.checkDuration = .seconds(3) }
+            try pollIdle(host)
+            fixture.advance(delay)
+            try pollIdle(host)
+            XCTAssertEqual(fixture.reads, 2)
+            XCTAssertEqual(fixture.checks.count, checks)
+        }
     }
 
     func testHostFirstIdleTurnAfterSleepChecksItselfAndStopsWhenItsCodeIsInvalid() throws {
@@ -4537,14 +4676,17 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         XCTAssertEqual(fixture.checks.count, 3)
     }
 
-    func testHostChangedRequirementRunsTheSelfCheckOnTheNextIdleTurn() throws {
+    func testHostChangedRequirementRunsTheSelfCheckOnTheNextPolicyRead() throws {
         let endpoint = try Endpoint(), fixture = SelfCheckFixture(), host = try selfCheckedHost(endpoint, fixture)
         defer { host.close() }
         try pollIdle(host)
         fixture.state.withLock { $0.requirement = "second" }
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
         try pollIdle(host)
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
         try pollIdle(host)
         XCTAssertEqual(fixture.checks, ["first", "second"])
+        fixture.advance(CommandReceiveRecentPolicy.reuseLimit)
         fixture.state.withLock { $0.requirement = "first"; $0.failing = true }
         assertInvalidCodeStops(host, port: endpoint.port)
         XCTAssertEqual(fixture.checks, ["first", "second", "first"])
@@ -4704,14 +4846,14 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testHostRejectsNonFileportInputAndRunStillAssemblesTheNextSubmission() throws {
-        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext()
+        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
         var reads = 0
-        let host = try host(endpoint, context: { reads += 1; return current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; return current })
         let profile = try hostSession(host, endpoint: endpoint)
         let baseline = try sendReferences(carried.port), before = reads
         try endpoint.sendInput(Data([1]), fileport: carried.port)
         XCTAssertEqual(try host.poll { $0.closeIfUnclaimed(); XCTFail("malformed input reached handler") }, .rejected(.malformed))
-        XCTAssertEqual(reads, before + 2)
+        XCTAssertEqual(reads, before + 1)
         XCTAssertEqual(try sendReferences(carried.port), baseline)
         XCTAssertEqual(host.retainedSessionCount, 1)
         XCTAssertEqual(receiveReferences(endpoint.port), 1)
@@ -4732,12 +4874,12 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     func testHostNonFileportRejectionStillObservesPolicyReadFailure() throws {
         enum Failure: Error { case policy }
-        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext()
+        let endpoint = try Endpoint(), carried = try Endpoint(), current = try registryContext(), clock = ReceiveClock()
         var reads = 0, failAt = Int.max
-        let host = try host(endpoint, context: { reads += 1; if reads == failAt { throw Failure.policy }; return current })
+        let host = try host(endpoint, clock: { clock.now() }, context: { reads += 1; if reads == failAt { throw Failure.policy }; return current })
         _ = try hostSession(host, endpoint: endpoint)
         let baseline = try sendReferences(carried.port)
-        failAt = reads + 2
+        failAt = reads + 1
         try endpoint.sendInput(Data([1]), fileport: carried.port)
         XCTAssertThrowsError(try host.poll { $0.closeIfUnclaimed(); XCTFail("malformed input reached handler") }) {
             guard case Failure.policy = $0 else { return XCTFail("expected current policy failure: \($0)") }
@@ -9010,7 +9152,8 @@ extension MachCommandCallerReceiverTests {
                                        -> CommandAdmissionOutcome = { _, _, _ in .uncertain(.admissionRejected) },
                                    beforeDescriptorImport: (@Sendable (CommandDescriptorImportSlot) throws -> Void)? = nil,
                                    waitAfterDescriptorRejection: @escaping @Sendable (UInt32) -> Void =
-                                       { Thread.sleep(forTimeInterval: Double($0) / 1000) }) throws -> CommandReceiveHost {
+                                       { Thread.sleep(forTimeInterval: Double($0) / 1000) },
+                                   clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) throws -> CommandReceiveHost {
         var receiver: mach_port_t = 0
         guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &receiver) == KERN_SUCCESS else {
             throw MachCommandCallerError.configuration
@@ -9018,7 +9161,7 @@ extension MachCommandCallerReceiverTests {
         let host = try CommandReceiveHost(takingReceiveRight: receiver, macID: Data(repeating: 1, count: 16),
             accountID: Data(repeating: 2, count: 16), userID: geteuid(), auditSessionID: nil, maximumSessions: 4,
             maximumPayloadBytes: 8192, receiveWaitMilliseconds: receiveWaitMilliseconds, replyTimeoutMilliseconds: 100,
-            capabilities: capabilities, context: { _, _ in try policyRead(); return context }, observeTimeout: observeTimeout,
+            capabilities: capabilities, context: { _, _ in try policyRead(); return context }, clock: clock, observeTimeout: observeTimeout,
             descriptorOutcome: descriptorOutcome, beforeDescriptorImport: beforeDescriptorImport,
             waitAfterDescriptorRejection: waitAfterDescriptorRejection)
         guard mach_port_insert_right(mach_task_self_, receiver, receiver, UInt32(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
@@ -9027,16 +9170,22 @@ extension MachCommandCallerReceiverTests {
         port.value.withLock { $0 = receiver }
         return host
     }
+    /// Every look at this clock is one policy limit later, so no turn reuses a policy and the test need not wait.
+    private static func readEveryTurn() -> @Sendable () -> ContinuousClock.Instant {
+        let clock = ReceiveClock()
+        return { clock.advance(CommandReceiveRecentPolicy.reuseLimit); return clock.now() }
+    }
     private func receiveWorker(_ fixture: CommandRequestFixture, port: WorkerPort,
                                makeHost: (@Sendable () throws -> CommandReceiveHost)? = nil,
                                policyRead: @escaping @Sendable () throws -> Void = {},
+                               clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
                                receiptTime: @escaping @Sendable () -> UInt64? = { nil },
                                onAdmission: @escaping @Sendable (Result<IssuedRequestPayload, any Error>) -> Void = { _ in },
                                report: @escaping @Sendable (AuthorityCommandReceiveWorker.Status) -> Void = { _ in }) throws -> AuthorityCommandReceiveWorker {
         let journal = try XCTUnwrap(fixture.authority), epoch = fixture.clock
         let context = CommandSessionRegistry.Context(expression: "always", roleRevision: UUID())
         return try AuthorityCommandReceiveWorker(ownedJournal: journal, submissionLimits: assemblyLimits,
-            makeHost: makeHost ?? { try Self.workerHost(port: port, context: context, policyRead: policyRead) },
+            makeHost: makeHost ?? { try Self.workerHost(port: port, context: context, policyRead: policyRead, clock: clock) },
             resolve: { _ in .refuse(.policyRejected) }, draft: { _ in throw ApprovalCoordinatorError.invalidDraft },
             clock: { .init(epoch: epoch, milliseconds: 110) }, receiptTime: receiptTime, onAdmission: onAdmission, report: report)
     }
@@ -9065,7 +9214,7 @@ extension MachCommandCallerReceiverTests {
         guard geteuid() != 0 else { throw XCTSkip("Normal-user fixture") }
         let fixture = try CommandRequestFixture(checkpointed: true, owned: true), port = WorkerPort()
         let reads = Mutex(0), sampled = Mutex<[UInt64]>([]), current = Mutex<UInt64>(100), admitted = Mutex(false)
-        let worker = try receiveWorker(fixture, port: port, policyRead: { reads.withLock { $0 += 1 } }, receiptTime: {
+        let worker = try receiveWorker(fixture, port: port, policyRead: { reads.withLock { $0 += 1 } }, clock: Self.readEveryTurn(), receiptTime: {
             let now = current.withLock { $0 }; sampled.withLock { $0.append(now) }; return now
         }, onAdmission: {
             guard case .failure(let error) = $0 else { return XCTFail("Normal-user fixture admitted a command") }
@@ -9212,7 +9361,7 @@ extension MachCommandCallerReceiverTests {
         let fixture = try CommandRequestFixture(checkpointed: true, owned: true), port = WorkerPort(), failed = Mutex(false)
         let worker = try receiveWorker(fixture, port: port, policyRead: {
             if failed.withLock({ $0 }) { throw CommandSessionRegistryError.invalidCodePolicy }
-        })
+        }, clock: Self.readEveryTurn())
         try await worker.start(); failed.withLock { $0 = true }
         try await waitForReceiveWorker { worker.isRetired }
         await worker.close()
