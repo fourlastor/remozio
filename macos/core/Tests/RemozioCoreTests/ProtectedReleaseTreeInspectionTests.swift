@@ -61,6 +61,34 @@ final class ProtectedReleaseTreeInspectionTests: XCTestCase {
         }
     }
 
+    func testOneSignatureCheckCoversAPreviewOnlyWithEqualSnapshots() throws {
+        try fixture { copy, lease in
+            let name = copy.lastPathComponent
+            func current() throws -> PackageBootstrap.InstalledCopy {
+                (try lease.preparationCopyIdentity(name: name), .snapshot(try lease.snapshotInstalledApplication(name: name)))
+            }
+            let original = try current()
+            XCTAssertTrue(PackageBootstrap.signatureCheckCovers(original: original, current: try current()))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: nil, current: original))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: nil))
+            let replaced = PreparationFileIdentity(device: original.bundle.device, inode: original.bundle.inode + 1)
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: (replaced, original.tree)))
+
+            let counts: PackageBootstrap.InstalledCopy = (original.bundle, .counts(try lease.inspectInstalledApplication(name: name)))
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: counts, current: counts), "file counts are not enough")
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: counts))
+
+            let handle = try FileHandle(forWritingTo: copy.appendingPathComponent("nested/file"))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data("def".utf8))
+            let changed = try current()
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: original, current: changed), "same size, new content")
+
+            try descriptor(copy) { fd in try attribute(fd, "com.apple.macl", Data(repeating: 0, count: 72)) }
+            XCTAssertFalse(PackageBootstrap.signatureCheckCovers(original: changed, current: try current()), "root attribute")
+        }
+    }
+
     func testRemovalCommitRechecksSignatureAfterRootAttributeChange() throws {
         let release = try signedReleaseEvidence()
         try fixture { copy, lease in

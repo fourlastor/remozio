@@ -191,7 +191,8 @@ public enum PackageBootstrap {
         onFailure: (FailureStage) -> Void = { _ in }) throws -> UninstallPreview {
         try atStage(.callerIdentity, onFailure: onFailure) { try verifyCaller(profile) }
         return try withInstalled(profile, onTreeFailure: onTreeFailure, onTreeRetry: nil,
-                                 tracePreview: tracePreview, releaseReuse: releaseReuse, onFailure: onFailure) { shared, release, placement in
+                                 tracePreview: tracePreview, releaseReuse: releaseReuse, snapshotsTree: true,
+                                 onFailure: onFailure) { shared, release, placement in
             try atStage(.uninstallPreview, onFailure: onFailure, tracePreview: tracePreview) {
                 guard try inspectState(shared: shared, owner: 0, bundlePath: MachineBootstrap.bundlePath,
                     machinePath: MachineBootstrap.machineDirectory, release: release) == .retained else {
@@ -257,10 +258,6 @@ public enum PackageBootstrap {
             return try body()
         }
 
-        func discardEvidence() {
-            lock.withLock { held = nil }
-        }
-
         func evidence(bundle: PreparationFileIdentity, tree: Tree) -> SignedReleaseEvidence? {
             let result: (SignedReleaseEvidence?, Miss?, Int) = lock.withLock {
                 guard openScopes > 0 else { return (nil, .noScope, openScopes) }
@@ -306,6 +303,16 @@ public enum PackageBootstrap {
         }
     }
 
+    typealias InstalledCopy = (bundle: PreparationFileIdentity, tree: SignedReleaseReuse.Tree)
+
+    /// One signature check covers a whole preview when exact snapshots from before that check and after the reads match.
+    /// File counts alone never do. A process with root rights could still change a file without changing its metadata;
+    /// the next full check would see that change (#1236).
+    static func signatureCheckCovers(original: InstalledCopy?, current: InstalledCopy?) -> Bool {
+        guard let original, let current, case .snapshot = original.tree else { return false }
+        return original.bundle == current.bundle && original.tree == current.tree
+    }
+
     static func requireRegisteredUninstallFormats(_ profile: PackageBootstrapProfile) throws {
         try verifyCaller(profile)
         try withInstalled(profile, onTreeFailure: nil, onTreeRetry: nil, onFailure: { _ in }) { _, release, _ in
@@ -321,7 +328,7 @@ public enum PackageBootstrap {
     private static func withInstalled<T>(_ profile: PackageBootstrapProfile,
         onTreeFailure: ((FailureStage, InstalledTreeFailure) -> Void)?,
         onTreeRetry: ((FailureStage, InstalledTreeFailure, Int) -> Void)?, tracePreview: Bool = false,
-        releaseReuse: SignedReleaseReuse? = nil, onFailure: (FailureStage) -> Void,
+        releaseReuse: SignedReleaseReuse? = nil, snapshotsTree: Bool = false, onFailure: (FailureStage) -> Void,
         body: (ProtectedSetupDirectory, SignedReleaseEvidence, ReleaseDestinationLease) throws -> T) throws -> T {
         let bundle = URL(fileURLWithPath: MachineBootstrap.bundlePath)
         let placement = try atStage(.destinationLease, onFailure: onFailure) {
@@ -330,7 +337,7 @@ public enum PackageBootstrap {
         defer { placement.close() }
         func inspectTree(_ stage: FailureStage) throws -> SignedReleaseReuse.Tree {
             try tracePreviewPhase(stage, enabled: tracePreview) {
-                if releaseReuse?.requiresSnapshot == true,
+                if snapshotsTree,
                    let snapshot = try? placement.snapshotInstalledApplication(name: bundle.lastPathComponent) {
                     return .snapshot(snapshot)
                 }
@@ -352,8 +359,8 @@ public enum PackageBootstrap {
         func bundleIdentity() throws -> PreparationFileIdentity {
             try placement.preparationCopyIdentity(name: bundle.lastPathComponent)
         }
-        let initialIdentity = try releaseReuse == nil ? nil : bundleIdentity()
-        let reused = initialIdentity.flatMap { releaseReuse?.evidence(bundle: $0, tree: tree) }
+        let original: InstalledCopy? = try snapshotsTree ? (bundleIdentity(), tree) : nil
+        let reused = original.flatMap { releaseReuse?.evidence(bundle: $0.bundle, tree: $0.tree) }
         let release = try reused ?? atStage(.signedRelease, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         try atStage(.profilePins, onFailure: onFailure) { try profile.validate(release) }
         let shared = try atStage(.sharedDirectory, onFailure: onFailure) {
@@ -365,25 +372,22 @@ public enum PackageBootstrap {
         try atStage(.sharedDirectoryRecheck, onFailure: onFailure) { try shared.validate() }
         try atStage(.destinationLeaseRecheck, onFailure: onFailure) { try placement.validate() }
         let rechecked = try inspectTree(.installedTreeRecheck)
-        let identity = try releaseReuse == nil ? nil : bundleIdentity()
+        let current: InstalledCopy? = try snapshotsTree ? (bundleIdentity(), rechecked) : nil
         func recheckSignature() throws -> SignedReleaseEvidence {
             try atStage(.signedReleaseRecheck, onFailure: onFailure, tracePreview: tracePreview, inspectRelease)
         }
         let checked: (release: SignedReleaseEvidence, fresh: Bool)
-        if let reused, let releaseReuse, let initialIdentity, let identity {
-            checked = try releaseReuse.recheck(reused, original: (initialIdentity, tree), current: (identity, rechecked),
-                inspect: recheckSignature)
+        if let reused, let releaseReuse, let original, let current {
+            checked = try releaseReuse.recheck(reused, original: original, current: current, inspect: recheckSignature)
+        } else if signatureCheckCovers(original: original, current: current) {
+            checked = (release, true)
         } else {
             checked = (try recheckSignature(), true)
         }
         try atStage(.profilePinsRecheck, onFailure: onFailure) { try profile.validate(checked.release) }
-        if checked.fresh, let releaseReuse, let identity {
-            if !releaseReuse.requiresSnapshot {
-                releaseReuse.store(checked.release, bundle: identity, tree: rechecked)
-            } else if case .snapshot = tree, tree == rechecked, initialIdentity == identity,
-                      try inspectTree(.installedTreeRecheck) == tree, try bundleIdentity() == identity {
-                releaseReuse.store(checked.release, bundle: identity, tree: tree)
-            }
+        if checked.fresh, let releaseReuse, let current, signatureCheckCovers(original: original, current: current),
+           try inspectTree(.installedTreeRecheck) == tree, try bundleIdentity() == current.bundle {
+            releaseReuse.store(checked.release, bundle: current.bundle, tree: tree)
         }
         return value
     }

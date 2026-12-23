@@ -169,16 +169,20 @@ final class UninstallDrainTests: XCTestCase {
         var checksBeforeFenceLock: [Bool] = []
         var appendChecks: [Bool] = []
         var stagedAppendChecks: [Bool] = []
+        var checksWithSharedEvidence: [Bool] = []
         let f = try UpdateAdmissionTestFixture(), peer = caller()
         let directory = try ProtectedSetupDirectory(anchor: f.activity.root.path, relativePath: "Machine",
             owner: getuid(), createIfMissing: false)
         defer { directory.close() }
         let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
-            expected: f.identity, releaseReuse: reuse, capture: {
-                let needsFullCheck = reuse.evidence(bundle: bundle, tree: .counts(tree)) == nil
+            expected: f.identity, releaseReuse: reuse, captureWithReuse: { offered in
+                let needsFullCheck = offered?.evidence(bundle: bundle, tree: .counts(tree)) == nil
                 if needsFullCheck {
                     fullChecks += 1
-                    reuse.store(release, bundle: bundle, tree: .counts(tree))
+                    offered?.store(release, bundle: bundle, tree: .counts(tree))
+                }
+                if offered == nil {
+                    checksWithSharedEvidence.append(reuse.evidence(bundle: bundle, tree: .counts(tree)) != nil)
                 }
                 if publishingQuiescence {
                     // The coordinator takes the exclusive fence lock after verifying the fence and before appending.
@@ -197,7 +201,7 @@ final class UninstallDrainTests: XCTestCase {
                     }
                 }
                 return self.preview()
-            })
+            }, capture: { self.preview() })
         let work = try f.activity.open().acquireShared()
         let session = try host.beginOwned(observe: { peer }) {}
         XCTAssertEqual(fullChecks, 1, "begin checks the signature once")
@@ -209,6 +213,7 @@ final class UninstallDrainTests: XCTestCase {
         XCTAssertEqual(checksBeforeFenceLock, [false, true, false], "the poll and retained fence readback reuse evidence")
         XCTAssertEqual(appendChecks, [false, false, true, false, false], "append checks the signature in full once")
         XCTAssertEqual(stagedAppendChecks, [true], "the full check happens while the record is still staged")
+        XCTAssertEqual(checksWithSharedEvidence, [true], "the full check ignores shared evidence that is available")
     }
 
     func testFirstRemovalCommitUsesLocalProofOnlyForReadChecks() throws {
