@@ -164,7 +164,7 @@ final class ServiceAccountTrustTests: XCTestCase, @unchecked Sendable {
         try await until { lifetime.closes.count == 1 }
         do { try await host.poll(); XCTFail("A closed host cannot poll") } catch {}
     }
-    func testAnIdleControlPollUsesOnlyThePollingCheck() async throws {
+    func testAControlPollMakesNoCheckOnceTheForwarderRuns() async throws {
         let activity = Activity()
         let control = try TransportHostControl(listener: Listener(), activity: activity, makeForwarder: {
             try .init(verifyCurrent: {}, makeAttempt: { _ in
@@ -174,7 +174,7 @@ final class ServiceAccountTrustTests: XCTestCase, @unchecked Sendable {
         try await control.start(); try await control.poll()
         let full = activity.full.count, polling = activity.polling.count
         for _ in 0..<5 { try await control.poll() }
-        XCTAssertEqual(activity.full.count, full); XCTAssertEqual(activity.polling.count, polling + 5)
+        XCTAssertEqual(polling, 1); XCTAssertEqual(activity.full.count, full); XCTAssertEqual(activity.polling.count, polling)
         try await control.close()
     }
     func testForegroundRunsTheFullCheckToStartAndThePollingCheckToPoll() async throws {
