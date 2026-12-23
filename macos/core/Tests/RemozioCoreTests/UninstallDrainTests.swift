@@ -220,8 +220,8 @@ final class UninstallDrainTests: XCTestCase {
             var failPublication = false
             var scopes: [PackageBootstrap.SignedReleaseReuse] = []
             let expected: [Check] = retainFence
-                ? [.seed, .read, .read, .full, .read, .full]
-                : [.seed, .full, .full, .full, .full, .read, .full]
+                ? [.seed, .read, .read, .read, .read, .full]
+                : [.seed, .full, .full, .full, .read, .read, .full]
             let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
                 expected: f.identity, captureWithReuse: { reuse in
                     if recording {
@@ -262,6 +262,31 @@ final class UninstallDrainTests: XCTestCase {
             XCTAssertEqual(try session.commitRemovalOwned(observe: { peer }), plan)
             XCTAssertTrue(checks.isEmpty)
         }
+    }
+
+    func testAChangeAfterThePlanPreviewStopsTheRemovalCommitAtTheFullCheck() throws {
+        let f = try UpdateAdmissionTestFixture(), peer = caller()
+        var recording = false
+        var reusing = 0, full = 0
+        let host = try UninstallDrainCoordinator.openOwned(anchor: f.activity.root.path, relativeDirectory: "Machine",
+            expected: f.identity, captureWithReuse: { reuse in
+                guard recording else { return self.preview() }
+                if reuse != nil { reusing += 1; return self.preview() }
+                full += 1
+                return self.preview(inode: 99)
+            }, capture: { self.preview() })
+        let session = try host.beginOwned(observe: { peer }) {}
+        defer { session.close() }
+        XCTAssertEqual(try session.poll(), .activityQuiesced)
+
+        recording = true
+        XCTAssertThrowsError(try session.commitRemovalOwned(observe: { peer })) {
+            XCTAssertEqual($0 as? UninstallDrainError, .stalePreview)
+        }
+        XCTAssertEqual(reusing, 5)
+        XCTAssertEqual(full, 1)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: f.activity.directory.appendingPathComponent(UninstallRemovalJournal.planName).path))
     }
 
     func testRetainedDrainClosesAdmissionAfterSessionLossAndRespectsExistingWork() throws {
