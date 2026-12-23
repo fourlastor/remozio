@@ -24,6 +24,15 @@ protocol PushRelaySigning: Sendable {
 }
 extension EnclaveAuthorityRequestSigner: PushRelaySigning {}
 
+/// The journal state of one relay turn, from one verified read.
+struct PushRelayTurn: Sendable {
+    let settings: PushRelaySettings?
+    let phones: [PushRelayPhone]
+    let revocations: [Data]
+    let mode: RoutingMode
+    let trust: RequestDeliveryTrust
+}
+
 /// Root's push relay sender. Root decides every request and signs it with the relay key.
 /// Transport fetches signed requests, sends them, and returns the HTTP results. Transport cannot change a signed byte.
 ///
@@ -33,6 +42,9 @@ public final class PushRelayRoot: @unchecked Sendable {
     static let maximumBatch = 8
     static let leaseMilliseconds: UInt64 = 30_000
     static let failureBackoffMilliseconds: UInt64 = 60_000
+
+    /// Called inside the journal's request serialization, with the routing mode just read from the same journal.
+    typealias Routing = @Sendable (ApprovalRequestCoordinator, RoutingMode, AuthorityMoment) throws -> PresenceRouting
 
     enum Kind: Equatable, Sendable {
         case info(PushRelayEndpoint)
@@ -52,6 +64,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         var expiresAt: UInt64?
         /// Wakes and repair registrations are not derived from journal state, so a turn does not remove them.
         var oneShot = false
+        func isDue(at wallNow: UInt64) -> Bool { notBefore <= wallNow && leasedUntil <= wallNow }
     }
     private struct State {
         var items: [UUID: Item] = [:]
@@ -67,13 +80,13 @@ public final class PushRelayRoot: @unchecked Sendable {
     private let registration: PushRelayRegistration
     private let clock: @Sendable () throws -> AuthorityMoment
     private let wall: @Sendable () throws -> UInt64
-    private let routing: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting
+    private let routing: Routing
     private let session = UUID()
     let publicKey: Data
 
     init(journal: AuthorityJournal, signer: any PushRelaySigning, registration: PushRelayRegistration,
          clock: @escaping @Sendable () throws -> AuthorityMoment, wall: @escaping @Sendable () throws -> UInt64,
-         routing: @escaping @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting) {
+         routing: @escaping Routing) {
         self.journal = journal; self.signer = signer; self.registration = registration
         self.clock = clock; self.wall = wall; self.routing = routing; publicKey = signer.publicKey
     }
@@ -114,13 +127,22 @@ public final class PushRelayRoot: @unchecked Sendable {
     // MARK: Publisher turn
 
     /// One bounded turn. It reads journal state and open wake work, and queues the requests the relay needs.
+    /// It runs about once per second all day, so an idle turn makes one verified read (#1200).
+    /// A failed read, routing decision or wake reconciliation leaves the queue as it was.
     func reconcile() throws {
         try state.withLock { guard !$0.closed else { throw AuthorityWakeError.closed } }
-        let snapshot = try journal.withRequests { try $0.pushRelaySnapshot() }
-        let moment = try clock()
+        // Wakes follow the existing request delivery rules, also without a relay. The clock is read under the journal
+        // lock, so another request operation cannot move the owner's time past it.
+        let (snapshot, wakes, route, moment) = try journal.withRequests { [session, routing, clock] owner in
+            try owner.requireWakePublicationSession(session)
+            let turn = try owner.pushRelayTurn(), now = try clock()
+            let route = try routing(owner, turn.mode, now)
+            let wakes = try owner.reconcileWakePublications(routing: route, now: now, receiptTimeMs: nil, trust: turn.trust)
+            return (turn, wakes, route, now)
+        }
         guard let settings = snapshot.settings else {
             state.withLock { $0.items.removeAll(); $0.order.removeAll(); $0.status = .notConfigured }
-            try acknowledgeWakes(phones: [], endpointReady: false, now: moment)
+            try acknowledgeWithdrawals(wakes.withdrawals)
             return
         }
         var standing: [(Kind, PushRelayFields)] = []
@@ -153,18 +175,14 @@ public final class PushRelayRoot: @unchecked Sendable {
             }
             current.order.removeAll { current.items[$0] == nil }
         }
-        try acknowledgeWakes(phones: ready ? snapshot.phones.filter { $0.state == .active } : [], endpointReady: ready, now: moment)
+        try acknowledgeWithdrawals(wakes.withdrawals)
+        guard ready, route.destination == .phones else { return }
+        try queueWakes(wakes.registrations, phones: snapshot.phones.filter { $0.state == .active }, now: moment)
     }
 
-    /// Wakes follow the existing request delivery rules. A delivery to a phone without an active relay registration
-    /// waits. Withdrawals need no relay call: a wake carries no request content, and the phone fetches only open requests.
-    private func acknowledgeWakes(phones: [PushRelayPhone], endpointReady: Bool, now: AuthorityMoment) throws {
-        let work = try journal.withRequests { [session, routing] owner in
-            try owner.requireWakePublicationSession(session)
-            let route = try routing(owner, now)
-            return (try owner.reconcileWakePublications(routing: route, now: now, receiptTimeMs: nil), route)
-        }
-        for delivery in work.0.withdrawals {
+    /// Withdrawals need no relay call: a wake carries no request content, and the phone fetches only open requests.
+    private func acknowledgeWithdrawals(_ withdrawals: [PhoneRequestDelivery]) throws {
+        for delivery in withdrawals {
             _ = try journal.withRequests { [session] owner in
                 try owner.requireWakePublicationSession(session)
                 return try owner.acknowledgeWakeWithdrawal(delivery)
@@ -176,8 +194,11 @@ public final class PushRelayRoot: @unchecked Sendable {
                 current.order.removeAll { current.items[$0] == nil }
             }
         }
-        guard endpointReady, work.1.destination == .phones else { return }
-        for delivery in work.0.registrations {
+    }
+
+    /// A delivery to a phone without an active relay registration waits.
+    private func queueWakes(_ registrations: [PhoneRequestDelivery], phones: [PushRelayPhone], now: AuthorityMoment) throws {
+        for delivery in registrations {
             guard let phone = phones.first(where: {
                 $0.phoneID == delivery.recipient.phoneID && $0.enrollmentEpoch == delivery.recipient.enrollmentEpoch
             }), delivery.deadlineMilliseconds > now.milliseconds else { continue }
@@ -187,8 +208,8 @@ public final class PushRelayRoot: @unchecked Sendable {
                 enrollment: binding.enrollmentTag, ttlSeconds: ttl)
             let acknowledged = try journal.withRequests { [session, routing, clock] owner in
                 try owner.requireWakePublicationSession(session)
-                let moment = try clock()
-                return try owner.acknowledgeWakeRegistration(delivery, routing: routing(owner, moment), now: moment, receiptTimeMs: nil)
+                let mode = try owner.localRoutingState().mode, moment = try clock()
+                return try owner.acknowledgeWakeRegistration(delivery, routing: routing(owner, mode, moment), now: moment, receiptTimeMs: nil)
             }
             guard acknowledged else { continue }
             state.withLock {
@@ -207,22 +228,26 @@ public final class PushRelayRoot: @unchecked Sendable {
     // MARK: Transport
 
     /// Signs up to `maximumBatch` due requests with a fresh time and ID. A leased request is handed out again
-    /// only after its lease ends without a result.
+    /// only after its lease ends without a result. Transport asks about once per second, so a call without due work
+    /// reads nothing. The settings are read before any lease: a failed read must not block the due requests.
     func work() throws -> PushRelayWorkBatch {
         let wallNow = try wall(), moment = try clock()
-        guard let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: []) }
-        let due: [(UUID, Data, PushRelayFields)] = state.withLock { current in
-            guard !current.closed else { return [] }
+        let hasDueWork = state.withLock { current in
             for id in current.order {
                 if let expires = current.items[id]?.expiresAt, expires <= moment.milliseconds { current.items.removeValue(forKey: id) }
             }
             current.order.removeAll { current.items[$0] == nil }
+            return !current.closed && current.items.values.contains { $0.isDue(at: wallNow) }
+        }
+        guard hasDueWork, let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: []) }
+        let due: [(UUID, Data, PushRelayFields)] = state.withLock { current in
+            guard !current.closed else { return [] }
             var batch: [(UUID, Data, PushRelayFields)] = []
             // Items go out in the order they were queued. A repair registration is queued at the front.
             // Order does not protect a removed phone: removal deletes its relay state here at once, and its wake
             // fails at the relay after the revoke, or at the phone, which drops wakes for pairings it does not know.
             for id in current.order where batch.count < Self.maximumBatch {
-                guard var item = current.items[id], item.notBefore <= wallNow, item.leasedUntil <= wallNow else { continue }
+                guard var item = current.items[id], item.isDue(at: wallNow) else { continue }
                 item.leasedUntil = wallNow + Self.leaseMilliseconds
                 current.items[id] = item
                 if case .info = item.kind { current.infoRequested = false }

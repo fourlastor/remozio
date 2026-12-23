@@ -169,9 +169,6 @@ public actor AuthorityWakeService {
         do {
             let signer = try EnclaveAuthorityRequestSigner.load(path: configuration.request.keyRecordPath,
                 configuration: configuration.request.service, expectedPublicKey: configuration.request.authorityPublicKey, journal: journal)
-            let ownerRouting: (@Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting)?
-            if let presence { ownerRouting = { owner, moment in try presence.routing(owner: owner, now: moment) } }
-            else { ownerRouting = nil }
             let phonePushWall: @Sendable () throws -> UInt64 = {
                 let value = Date().timeIntervalSince1970 * 1000
                 guard value.isFinite, value >= 0, value < Double(UInt64.max) else { throw AuthorityClockError.overflow }
@@ -195,8 +192,9 @@ public actor AuthorityWakeService {
                 PushRelaySettingsDiagnostic.authorityKeyUnavailable.record()
                 throw error
             }
-            let relayRouting: @Sendable (ApprovalRequestCoordinator, AuthorityMoment) throws -> PresenceRouting =
-                ownerRouting ?? { _, _ in try routing() }
+            let relayRouting: PushRelayRoot.Routing
+            if let presence { relayRouting = { owner, mode, moment in try presence.routing(owner: owner, mode: mode, now: moment) } }
+            else { relayRouting = { _, _, _ in try routing() } }
             let relayRegistration = PushRelayRegistration(identity: configuration.relay)
             let pushRelay = PushRelayRoot(journal: journal, signer: relaySigner, registration: relayRegistration,
                 clock: { try clock.now() }, wall: phonePushWall, routing: relayRouting)

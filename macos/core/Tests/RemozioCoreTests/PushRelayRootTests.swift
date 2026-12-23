@@ -76,12 +76,38 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
             decisionLimits: limits, signingLimits: limits, auditLimits: limits)
         return AuthorityJournal(requests: requests)
     }
-    private func relay(_ journal: AuthorityJournal) -> PushRelayRoot {
+    /// Decides the routing of a test relay and records the mode of every evaluation.
+    private final class Router: Sendable {
+        struct State { var destination = RequestDestination.phones, modes: [RoutingMode] = [], failing = false }
+        let state = Mutex(State())
+        func route(_ mode: RoutingMode) throws -> PresenceRouting {
+            try state.withLock {
+                $0.modes.append(mode)
+                if $0.failing { throw Failure.fixture }
+                return PresenceRouting(destination: $0.destination, reason: .manualAway, detectionLimited: false)
+            }
+        }
+        func takeModes() -> [RoutingMode] { state.withLock { state in defer { state.modes = [] }; return state.modes } }
+    }
+    private func reads(_ journal: AuthorityJournal, _ body: () throws -> Void) throws -> UInt64 {
+        let before = try journal.withRequests { $0.verifiedReads }
+        try body()
+        return try journal.withRequests { $0.verifiedReads } - before
+    }
+    private func openRequest(_ journal: AuthorityJournal) throws -> Data {
+        let moment = clock.now()
+        let draft = try ApprovalRequestDraft(contract: contract, requiredFeatures: [1], capture: Data([0xa0]),
+            actions: [.init(choice: .execute, scope: .currentRequest), .init(choice: .decline, scope: .currentRequest)],
+            firstObservedAt: moment, deadlineMilliseconds: moment.milliseconds + 30_000,
+            createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 1100)
+        return try journal.withRequests { try $0.admitFixture(draft, now: moment, receiptTimeMs: nil).requestID }
+    }
+    private func relay(_ journal: AuthorityJournal, router: Router = Router(), onClock: @escaping @Sendable () -> Void = {}) -> PushRelayRoot {
         let identity = try! PushRelayBindingIdentity(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
             lifecycleEpoch: id(22))
         return PushRelayRoot(journal: journal, signer: signer, registration: PushRelayRegistration(identity: identity),
-            clock: { [clock] in clock.now() }, wall: { [clock] in clock.wall() },
-            routing: { _, _ in PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false) })
+            clock: { [clock] in onClock(); return clock.now() }, wall: { [clock] in clock.wall() },
+            routing: { _, mode, _ in try router.route(mode) })
     }
     private func candidate(phone: UInt8, enrollment: UInt8 = 9) throws -> Data {
         let binding = try GatewayTokenBinding(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
@@ -333,12 +359,7 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try journal.withRequests { owner in
             try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
         }
-        let moment = clock.now()
-        let draft = try ApprovalRequestDraft(contract: contract, requiredFeatures: [1], capture: Data([0xa0]),
-            actions: [.init(choice: .execute, scope: .currentRequest), .init(choice: .decline, scope: .currentRequest)],
-            firstObservedAt: moment, deadlineMilliseconds: moment.milliseconds + 30_000,
-            createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 1100)
-        _ = try journal.withRequests { try $0.admitFixture(draft, now: moment, receiptTimeMs: nil) }
+        _ = try openRequest(journal)
         try relay.reconcile()
         let wake = try XCTUnwrap(relay.work().items.first)
         XCTAssertEqual(wake.request.operation, .wake)
@@ -349,6 +370,122 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(wake, 200, #"{"result":"sent"}"#))
         try relay.reconcile()
         XCTAssertEqual(try relay.work().items, [], "One request wakes the phone once")
+    }
+
+    func testAnIdleTurnReadsTheJournalOnceAndRoutesOnceWithAndWithoutARelay() throws {
+        let journal = try journal(enrolled: true), router = Router(), relay = relay(journal, router: router)
+        try relay.start(); defer { relay.close() }
+        XCTAssertEqual(try reads(journal) { try relay.reconcile() }, 1)
+        XCTAssertEqual(router.takeModes(), [.automatic])
+        try ready(journal, relay)
+        _ = router.takeModes()
+        XCTAssertEqual(try reads(journal) { try relay.reconcile() }, 1)
+        XCTAssertEqual(router.takeModes(), [.automatic])
+
+        _ = try journal.withRequests { [clock] in
+            try $0.setLocalRoutingMode(.away, expectedRevision: 0, now: clock.now(), receiptTimeMs: nil)
+        }
+        try relay.reconcile()
+        XCTAssertEqual(router.takeModes(), [.away], "The next turn uses the changed mode")
+    }
+
+    func testWorkReadsTheSettingsOnlyWhenARequestIsDue() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        XCTAssertEqual(try reads(journal) { XCTAssertEqual(try relay.work().items, []) }, 0)
+        try relay.setEndpoint(endpoint)
+        try relay.reconcile()
+        XCTAssertEqual(try reads(journal) { XCTAssertEqual(try relay.work().items.count, 1) }, 1)
+        XCTAssertEqual(try reads(journal) { XCTAssertEqual(try relay.work().items, []) }, 0, "A leased request is not due")
+        clock.advance(PushRelayRoot.leaseMilliseconds)
+        XCTAssertEqual(try reads(journal) { XCTAssertEqual(try relay.work().items.count, 1) }, 1)
+    }
+
+    func testAFailedSettingsReadLeavesDueRequestsWithoutALease() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try relay.setEndpoint(endpoint)
+        try relay.reconcile()
+        // The journal refuses a read from inside a request operation, and stays usable.
+        try journal.withRequests { _ in
+            XCTAssertThrowsError(try relay.work()) { XCTAssertEqual($0 as? JournalDatabaseError, .transactionActive) }
+        }
+        XCTAssertEqual(try relay.work().items.map(\.request.operation), [.info])
+    }
+
+    func testAnExpiredWakeIsDroppedWithoutASettingsRead() throws {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        try offer(journal, phone: 5)
+        let stored = try candidate(phone: 5)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
+        }
+        _ = try openRequest(journal)
+        try relay.reconcile()
+        clock.advance(30_000)
+        XCTAssertEqual(try reads(journal) { XCTAssertEqual(try relay.work().items, []) }, 0)
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "The turn after an expiry finds a consistent queue")
+    }
+
+    func testAFailedRoutingReadLeavesTheQueueForTheNextTurn() throws {
+        let journal = try journal(), router = Router(), relay = relay(journal, router: router)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        try offer(journal, phone: 5)
+        router.state.withLock { $0.failing = true }
+        XCTAssertThrowsError(try relay.reconcile())
+        XCTAssertEqual(try relay.work().items, [], "A turn without a routing decision queues nothing")
+        router.state.withLock { $0.failing = false }
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items.map(\.request.operation), [.register])
+    }
+
+    func testATurnReadsTheClockInsideTheRequestOperation() throws {
+        let journal = try journal(), refused = Mutex<[Bool]>([])
+        // A clock read outside the operation can be older than the time another request operation already used.
+        let relay = relay(journal, onClock: {
+            let inside = (try? journal.withRequests { _ in () }) == nil
+            refused.withLock { $0.append(inside) }
+        })
+        try relay.start(); defer { relay.close() }
+        try relay.reconcile()
+        XCTAssertEqual(refused.withLock { $0 }, [true])
+    }
+
+    func testATurnWithoutARelayStillHandlesWithdrawals() throws {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        let request = try openRequest(journal)
+        try relay.reconcile()
+        func withdrawals() throws -> Int {
+            try journal.withRequests { [clock] in
+                try $0.reconcileWakePublications(routing: PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false),
+                    now: clock.now(), receiptTimeMs: nil).withdrawals.count
+            }
+        }
+        _ = try journal.withRequests { [clock] in
+            try $0.retirePending(requestID: request, reason: .cancelled, now: clock.now(), receiptTimeMs: nil)
+        }
+        XCTAssertEqual(try withdrawals(), 1)
+        try relay.reconcile()
+        XCTAssertEqual(try withdrawals(), 0)
+        XCTAssertEqual(relay.status, .notConfigured)
+    }
+
+    func testATurnNeedsItsPublicationSessionAndAnOpenJournal() throws {
+        let journal = try journal(), router = Router(), relay = relay(journal, router: router)
+        XCTAssertThrowsError(try relay.reconcile(), "The publication session has not started")
+        try relay.start()
+        try relay.reconcile()
+        XCTAssertEqual(router.takeModes().count, 1)
+        try journal.close()
+        XCTAssertThrowsError(try relay.reconcile())
+        XCTAssertEqual(router.takeModes(), [])
+        relay.close()
+        XCTAssertThrowsError(try relay.reconcile()) { XCTAssertEqual($0 as? AuthorityWakeError, .closed) }
     }
 
     func testRelayRegistrationsSurviveAJournalReopenWithoutChangingTrust() throws {
