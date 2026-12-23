@@ -75,9 +75,12 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
         self.operations = operations; state = State(operations); self.verifyCurrent = verifyCurrent; self.report = report
         self.verifyPolling = verifyPolling ?? verifyCurrent
     }
-    private func requireCurrent(polling: Bool = false) throws {
+    private func requireLive() throws {
         try Task.checkCancellation()
         guard !state.value.withLock({ $0.retired }) else { throw DirectHostError.stopped }
+    }
+    private func requireCurrent(polling: Bool = false) throws {
+        try requireLive()
         try polling ? verifyPolling() : verifyCurrent()
         guard !state.value.withLock({ $0.retired }) else { throw DirectHostError.stopped }
     }
@@ -89,12 +92,13 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
             try operations.startPairing(); try requireCurrent()
         } catch { retire(); throw error }
     }
+    /// The host checks the release before each poll. The check here protects the relay update, the only write.
     func poll() async throws {
         guard started else { throw DirectHostError.stopped }
-        try requireCurrent(polling: true)
+        try requireLive()
         let current = await operations.directState(); try requireCurrent(polling: true)
         if previous != current { report(current); previous = current }
-        try await operations.updateRelay(current); try requireCurrent(polling: true)
+        try await operations.updateRelay(current); try requireLive()
         switch current {
         case .stopped, .authorityUnavailable, .failed: throw DirectHostError.authorityUnavailable
         case .noEligiblePhones, .starting, .ready: break

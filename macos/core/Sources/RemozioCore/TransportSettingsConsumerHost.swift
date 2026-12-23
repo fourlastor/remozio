@@ -88,6 +88,7 @@ actor TransportSettingsConsumerHost {
         connectorPoll = (UUID(), task, completion)
     }
     /// Optional failure leaves direct routes available. Invalid whole-process scope still stops this host.
+    /// The check at the start covers the turn. A failed check retires the shared role lock, so a later turn cannot miss it.
     func poll() async throws {
         guard started, !retiring else { throw GatewayServiceError.unavailable }
         guard !polling else { return }
@@ -115,9 +116,10 @@ actor TransportSettingsConsumerHost {
             if retiring { throw error }
             do { try await settleForeground() } catch {}
             retryAt = ContinuousClock.now.advanced(by: retryDelay)
+            guard !retiring else { throw GatewayServiceError.unavailable }
+            try lifetime.validatePolling()
         }
         guard !retiring else { throw GatewayServiceError.unavailable }
-        try lifetime.validatePolling()
     }
     private func beginForegroundCleanup() -> (id: UUID, task: Task<Void, Error>)? {
         if let foregroundCleanup { return foregroundCleanup }

@@ -133,8 +133,8 @@ actor TransportPushRelayRuntime {
         var retry = initialRetry
         while true {
             do {
-                try verifyPolling()
                 if state.value.withLock({ $0.attempt == nil }) {
+                    try verifyPolling()
                     state.update(.starting)
                     let backend = try await make()
                     try state.retain(backend)
@@ -142,7 +142,8 @@ actor TransportPushRelayRuntime {
                     try await backend.start(); try verify(); state.update(.ready)
                 }
                 guard let backend = state.value.withLock({ $0.attempt }) else { throw PushRelayForwardingRuntimeError.closed }
-                try verifyPolling(); try await backend.poll(); try verifyPolling()
+                // Each round can send push requests, so it starts with a check.
+                try verifyPolling(); try await backend.poll()
                 retry = initialRetry
                 try await Task.sleep(for: .milliseconds(backend.intervalMilliseconds ?? interval))
             } catch {

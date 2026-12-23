@@ -29,10 +29,11 @@ actor TransportHostControl: OwnedTransportSettingsControl {
         catch { retiring = true; listener.close(); throw error }
     }
     /// Forwarder failure keeps the listener and direct routes available. A changed release still stops this host.
+    /// The host checks the release before each poll. This poll checks it again only before it makes a forwarder.
     func poll() async throws {
         guard started, !retiring else { throw GatewayServiceError.unavailable }
-        try activity.validatePolling()
         guard !forwarderStarted, forwarder == nil, ContinuousClock.now >= retryAt else { return }
+        try activity.validatePolling()
         let instance: TransportPushRelayRuntime
         do { instance = try makeForwarder() } catch { retryAt = ContinuousClock.now.advanced(by: retryDelay); return }
         forwarder = instance
