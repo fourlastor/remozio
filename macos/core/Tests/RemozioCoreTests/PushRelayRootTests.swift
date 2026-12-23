@@ -48,7 +48,9 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         let limits = try limits
         return try JournalDatabase(lease: ProtectedJournalLease(anchor: fixture.root.path, relativeDirectory: "store", owner: getuid()),
             macID: id(1), accountID: id(2), recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-            maximumConsumptions: 30, busyMilliseconds: 100, initialize: initialize)
+            maximumConsumptions: 30, busyMilliseconds: 100, initialize: initialize,
+            routingPolicy: RoutingJournalPolicy(clockEpoch: clock.epoch, challengeLifetimeMillis: 30_000, maximumOperations: 8,
+                payloadLimits: limits, signingLimits: limits))
     }
     private func journal(enrolled: Bool = false) throws -> AuthorityJournal {
         let limits = try limits
