@@ -83,7 +83,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
         let observed = RuntimeActivationOperations(prepare: operations.prepare, validate: operations.validate,
             register: { job, verify, boundary in
                 try RuntimeJobRegistration.reconcile(job: job, verifyCurrent: verify, verifyBoundary: boundary,
-                    requireMaintenanceOpen: { selected in
+                    afterBootstrap: .current, requireMaintenanceOpen: { selected in
                         try RuntimeMaintenanceBootstrapGuard.requireOpen(selected, installationID: h.f.account.installationID,
                             openMachine: { try h.f.f.open() }, verifyConfiguration: {})
                     }, inspect: {
@@ -106,7 +106,7 @@ final class RuntimeActivationOwnerTests: XCTestCase {
         defer { try? owner.close() }
         let before = try XCTUnwrap(owner.activationProgress(callerUID: getuid()))
         XCTAssertTrue(try owner.resumeActivation(callerUID: getuid(), expected: before).jobsRegistered)
-        XCTAssertEqual(stageSignatures, [3, 9, 11, 13, 15, 17])
+        XCTAssertEqual(stageSignatures, [2, 5, 7, 8, 9, 10])
         XCTAssertEqual(transitions, 1)
         XCTAssertGreaterThan(currents, signed)
         XCTAssertEqual(walks, currents + 2 * signed)

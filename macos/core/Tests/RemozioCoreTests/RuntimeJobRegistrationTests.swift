@@ -97,6 +97,16 @@ final class RuntimeJobRegistrationTests: XCTestCase {
         XCTAssertThrowsError(try RuntimeJobRegistration.reconcile(verifyCurrent: {}, inspect: { throw LostReply() },
             bootstrap: { XCTFail("Unknown is not absent") }))
     }
+    func testBootstrapKeepsItsFullCheckAndOnlyAnExplicitChoiceDropsTheOneAfterIt() throws {
+        for after in [RuntimeJobRegistration.CheckAfterBootstrap.boundary, .current] {
+            var events = [String](), registered = false
+            try RuntimeJobRegistration.reconcile(verifyCurrent: { events.append("current") },
+                inspect: { registered ? .matching : .absent },
+                bootstrap: { registered = true; events.append("bootstrap") }, verifyBoundary: { events.append("full") },
+                afterBootstrap: after)
+            XCTAssertEqual(events, ["current", "full", "current", "bootstrap"] + (after == .boundary ? ["full"] : []) + ["current", "current"])
+        }
+    }
     func testLostBootstrapAcknowledgmentReconcilesTheExactJobWithoutASecondMutation() throws {
         var reads = 0, starts = 0
         try RuntimeJobRegistration.reconcile(verifyCurrent: {}, inspect: { reads += 1; return reads == 1 ? .absent : .matching }, bootstrap: {

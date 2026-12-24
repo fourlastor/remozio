@@ -3399,8 +3399,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 guard expected.ownerUID == callerUID, let account = try machine.accountPreparation(ownerUID: callerUID) else {
                     throw AdministrativeSetupError.wrongAccount
                 }
+                // Only a setup run has a check that already passed. The full check before the plan is retained covers these reads.
                 let inventory = try verifyEnrollment(account, callerUID: callerUID, machine: machine,
-                    runtimeHostCheck: verifyHost(.boundary))
+                    runtimeHostCheck: verifyHost(run == nil ? .boundary : .current))
                 let runtime = try machine.runtimePreparation(accountID: account.accountID)
                 let state = try machine.runtimeActivation(accountID: account.accountID)
                 guard try SetupActivationProgress(account: account, runtime: runtime, state: state) == expected,
@@ -3430,7 +3431,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                     _ = try verifyActivation(machine: machine, account: account, initialization: initial, plan: plan,
                         callerUID: callerUID, enrolled: false, expectedImport: imported, runtimeHostCheck: verifyHost(kind))
                 }
-                try verify(.boundary); try activationOperations.didStage(.intentRetained)
+                try activationOperations.didStage(.intentRetained)
                 try verify(.current)
                 try activationOperations.prepare(plan, account, initial, inventory, { try verify(.current) }, { try verify(.boundary) })
                 try activationOperations.didStage(.filesPublished); try verify(.boundary)
@@ -3462,7 +3463,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             return try machines.useActivation { machine in
                 _ = try verifyEnrolled(machine, .boundary)
                 try machine.markRuntimeJobsRegistered(plan)
-                _ = try verifyEnrolled(machine, .boundary)
+                _ = try verifyEnrolled(machine, .current)
                 try activationOperations.didStage(.completed)
                 let value = try SetupActivationProgress(account: account, runtime: machine.runtimePreparation(accountID: account.accountID),
                     state: machine.runtimeActivation(accountID: account.accountID))

@@ -75,7 +75,6 @@ enum RuntimeActivationFiles {
             try verifyBoundary()
             jobs = try ProtectedSetupDirectory.createOrOpen(path: InstalledAccountJobManifest.directory, visibility: .sharedMetadata)
             directories.append(jobs)
-            try verifyBoundary()
             try publish(plan: plan, privateState: privateState, jobs: jobs, owner: 0,
                 verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         } else { jobs = try existing(InstalledAccountJobManifest.directory, .sharedMetadata) }
@@ -91,12 +90,12 @@ enum RuntimeActivationFiles {
                         owner: uid_t, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {},
                         didPublish: (Int) throws -> Void = { _ in }) throws {
         try verifyCurrent()
-        _ = try AdministrativeSetupPublication.publish(plan.host.canonicalBytes, file: .commandHost,
-            directory: privateState, owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary)
+        try AdministrativeSetupPublication.publishRuntimeFile(plan.host.canonicalBytes, file: .commandHost,
+            directory: privateState, owner: owner, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         try didPublish(0)
         for (index, job) in [plan.authorityJob, plan.transportJob].enumerated() {
-            _ = try AdministrativeSetupPublication.publish(job.bytes, file: .accountJob(accountID: plan.accountID, role: job.declaration.role),
-                directory: jobs, owner: owner, verify: verifyCurrent, verifyBoundary: verifyBoundary)
+            try AdministrativeSetupPublication.publishRuntimeFile(job.bytes, file: .accountJob(accountID: plan.accountID, role: job.declaration.role),
+                directory: jobs, owner: owner, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
             try didPublish(index + 1)
         }
         try verifyCurrent(); try privateState.validate(); try jobs.validate()
@@ -115,6 +114,6 @@ struct RuntimeActivationOperations {
                 verifyCurrent: $4, verifyBoundary: $5) },
             validate: { try RuntimeActivationFiles.validate(plan: $0, account: $1, initialization: $2, inventory: $3,
                 verifyCurrent: $4, verifyBoundary: $5) },
-            register: { try RuntimeJobRegistration.ensure($0, verifyCurrent: $1, verifyBoundary: $2) }, didStage: { _ in })
+            register: { try RuntimeJobRegistration.ensure($0, verifyCurrent: $1, verifyBoundary: $2, afterBootstrap: .current) }, didStage: { _ in })
     }
 }
