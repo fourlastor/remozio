@@ -129,6 +129,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let checks = Mutex(SetupAccountOwner.StatusLaneCheck.verified), touches = Mutex(0)
         let dispatchAllowed = Mutex(true), closeWhileOpening = Mutex(false)
         let clock = Mutex<UInt64>(1)
+        let refusals = Mutex<[String]>([]), openFails = Mutex(false), disconnectWhileOpening = Mutex(false)
         var phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? {
             guard phaseStatusSupported else { return nil }
             return { [unowned self] value in
@@ -146,8 +147,10 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
                 self.selections.withLock { $0.append(mode) }
                 return mode == .statusOnly ? self.statusAllowed.withLock { $0 } : self.normalAllowed.withLock { $0 }
             },
-            openNormal: { [unowned self] _ in
+            openNormal: { [unowned self] close in
                 self.opens.withLock { $0 += 1 }
+                if self.openFails.withLock({ $0 }) { throw AdministrativeSetupError.changedInstallation }
+                if self.disconnectWhileOpening.withLock({ $0 }) { close() }
                 if self.closeWhileOpening.withLock({ $0 }) { self.dispatchAllowed.withLock { $0 = false } }
                 return self.recorder
             },
@@ -168,6 +171,10 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             },
             recoveryAllowed: { [unowned self] in self.recoveryAllowed.withLock { $0 } },
             onRecoveryHandshake: { [unowned self] in self.recoveryHandshakes.withLock { $0 += 1 } },
+            helloRefused: { [unowned self] refusal, error in
+                let entry = refusal.rawValue + (error.map { " " + SetupProgressDiagnostics.errorCase($0) } ?? "")
+                self.refusals.withLock { $0.append(entry) }
+            },
             invalidate: { [unowned self] in self.invalidations.withLock { $0 += 1 } })
     }
 
@@ -451,6 +458,35 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         let reply = Reply<UInt64>(); failing.hello(reply: reply.callback)
         XCTAssertEqual(reply.only, 0); XCTAssertEqual(failing.state, .closed); XCTAssertEqual(h.invalidations.withLock { $0 }, 1)
         XCTAssertEqual(status(failing, try request()), .some(nil))
+    }
+    func testEachRefusedHelloReportsItsOwnReasonOnceAndClosesTheConnection() throws {
+        let cases: [(reason: String, opens: Int, arrange: (Harness) throws -> Void)] = [
+            ("peer_verification wrong_connection", 0, { $0.verified.withLock { $0 = false } }),
+            ("normal_not_allowed", 0, { $0.dispatchAllowed.withLock { $0 = false } }),
+            ("slot_not_available", 0, { $0.normalAllowed.withLock { $0 = false } }),
+            ("lane_already_selected", 0, { XCTAssertNotNil(self.status($0.facade, try self.request()) ?? nil) }),
+            ("connection_closed", 0, { $0.facade.close() }),
+            ("endpoint_not_opened changed_installation", 1, { $0.openFails.withLock { $0 = true } }),
+            ("closed_during_opening", 1, { $0.disconnectWhileOpening.withLock { $0 = true } }),
+            ("normal_stopped_during_opening", 1, { $0.closeWhileOpening.withLock { $0 = true } }),
+        ]
+        for (reason, opens, arrange) in cases {
+            for name in Self.hellos {
+                let h = Harness()
+                try arrange(h)
+                let result = Self.selectors[name]!(h.facade)
+                XCTAssertFalse(result.0, reason); XCTAssertTrue(result.1, reason)
+                XCTAssertEqual(h.refusals.withLock { $0 }, [reason], name)
+                XCTAssertEqual(h.opens.withLock { $0 }, opens, reason)
+                XCTAssertEqual(h.facade.state, .closed, reason)
+                XCTAssertEqual(h.invalidations.withLock { $0 }, 1, reason)
+            }
+        }
+    }
+    func testAcceptedHellosReportNoRefusal() {
+        let h = Harness()
+        for name in Self.hellos { XCTAssertTrue(Self.selectors[name]!(h.facade).0, name) }
+        XCTAssertEqual(h.refusals.withLock { $0 }, [])
     }
     func testUnverifiedHelloNeverReachesTheOwner() {
         let h = Harness(); h.verified.withLock { $0 = false }

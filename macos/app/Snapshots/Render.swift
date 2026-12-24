@@ -137,6 +137,7 @@ struct RenderSetupPreview {
         typealias Notice = MacOrdinarySetupControls.Notice
         let states: [(String, [State], Notice?, Bool)] = [
             ("choices", [.pending, .pending, .pending, .pending], nil, false),
+            ("unavailable", [.pending, .pending, .pending, .pending], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
@@ -147,10 +148,13 @@ struct RenderSetupPreview {
             let rows = zip(MacOrdinarySetupControls.Phase.allCases, phases).map {
                 MacOrdinarySetupControls.Row(phase: $0, state: $1, elapsedMilliseconds: $1 == .running ? 240_000 : nil)
             }
+            let firstRun = name == "choices" || name == "unavailable"
             let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
-                savedTargets: name == "choices" ? nil : [0], rows: rows,
-                notice: notice, working: working, completed: name == "done", continuing: name != "choices",
-                canStart: !working, startBlockedReason: nil, canCancel: working, canClose: !working, targets: .constant("0"),
+                savedTargets: firstRun ? nil : [0], rows: rows,
+                notice: notice, working: working, completed: name == "done", continuing: !firstRun,
+                canStart: !working && notice != .unavailable,
+                startBlockedReason: notice == .unavailable ? "Setup progress is unavailable. Refresh to try again." : nil,
+                canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, .light))

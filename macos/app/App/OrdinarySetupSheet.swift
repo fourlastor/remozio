@@ -34,6 +34,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     private var startBlockedReason: LocalizedStringKey? {
         switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
                                                 requestIsValid: request != nil) {
+        case .availableProgress:
+            return "Setup progress is unavailable. Refresh to try again."
         case .commandPolicyAndFileCustody:
             return "Accept the command policy and allow private-file storage for the transport TLS key to start setup."
         case .commandPolicy:
@@ -253,7 +255,8 @@ struct OrdinarySetupContent: View {
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
         case .incomplete: "This step needs more work. Continue resumes from saved progress."
         case .retained: "This setup needs recovery. Open Setup recovery from the main window."
-        case .unavailable: "Setup progress is unavailable. Refresh to try again."
+        // Until setup completes, the footer shows this next to the disabled button.
+        case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil
         case nil: nil
         }
     }

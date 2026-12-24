@@ -104,7 +104,7 @@ public final class MacOrdinarySetupControls {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
+        case availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -144,13 +144,17 @@ public final class MacOrdinarySetupControls {
     }
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
                                         requestIsValid: Bool) -> StartRequirement? {
-        guard canStart else { return nil }
+        guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
         case (false, true): return .commandPolicy
         case (true, false): return .fileCustody
         case (true, true): return requestIsValid ? nil : .validTargetUIDs
         }
+    }
+    /// Only a successful refresh can enable Start. A retained setup needs recovery instead.
+    private var needsRefreshToStart: Bool {
+        mode == .compound && !working && !completed && notice != .retained && (notice == .unavailable || !progress.loaded)
     }
     public var isContinuing: Bool {
         progress.progress != nil || notice == .interrupted || notice == .incomplete

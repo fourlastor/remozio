@@ -32,6 +32,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private let phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)?
     private let check: () -> SetupAccountOwner.StatusLaneCheck
     private let touch: () -> Void
+    private let helloRefused: (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void
     private let invalidate: () -> Void
     private var current = State.undecided
     private var endpoint: (any SetupNormalEndpoint)?
@@ -53,7 +54,9 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          checkRecoveryOpening: @escaping () throws -> Void = {}, recoveryAllowed: @escaping () -> Bool = { false },
          onRecoveryHandshake: @escaping () -> Void = {},
          uninstall: (any SetupUninstallLane)? = nil,
+         helloRefused: @escaping (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void = SetupProgressDiagnostics.helloRefused,
          invalidate: @escaping () -> Void) {
+        self.helloRefused = helloRefused
         self.verify = verify; self.select = select; self.openNormal = openNormal; self.status = status; self.statusV3 = statusV3
         self.phaseStatus = phaseStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
@@ -290,32 +293,39 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     // MARK: Normal routing
 
     /// A supported hello on an undecided connection is the only path that builds the mutation endpoint.
+    /// Each refusal that closes the connection reports the check that failed.
     private func hello(_ forward: (any SetupNormalEndpoint) -> Void, refuse: () -> Void) {
+        func refuseAndClose(_ refusal: SetupProgressDiagnostics.HelloRefusal, _ error: (any Error)? = nil) {
+            helloRefused(refusal, error)
+            close(); refuse()
+        }
         // Prove the peer on the exported call stack before the owner is touched. The endpoint checks again per call.
-        guard (try? verify()) != nil else { close(); refuse(); return }
+        do { _ = try verify() } catch { refuseAndClose(.peerVerification, error); return }
         let state = lock.withLock { current }
         if state == .recoveryOnly || state == .openingRecovery || state == .uninstallOnly { refuse(); return }
-        guard normalAllowed() else { close(); refuse(); return }
-        let decision = lock.withLock { () -> (open: Bool, existing: (any SetupNormalEndpoint)?) in
+        guard normalAllowed() else { refuseAndClose(.normalNotAllowed); return }
+        let decision = lock.withLock { () -> (refusal: SetupProgressDiagnostics.HelloRefusal?, existing: (any SetupNormalEndpoint)?) in
             switch current {
             case .undecided:
-                guard select(.normal) else { return (false, nil) }
+                guard select(.normal) else { return (.slotNotAvailable, nil) }
                 current = .openingNormal
-                return (true, nil)
-            case .normal: return (false, endpoint)
-            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .uninstallOnly, .closed: return (false, nil)
+                return (nil, nil)
+            case .normal: return (endpoint == nil ? .connectionClosed : nil, endpoint)
+            case .closed: return (.connectionClosed, nil)
+            case .statusOnly, .openingNormal, .openingRecovery, .recoveryOnly, .uninstallOnly: return (.laneAlreadySelected, nil)
             }
         }
         if let existing = decision.existing { forward(existing); return }
-        guard decision.open else { close(); refuse(); return }
+        if let refusal = decision.refusal { refuseAndClose(refusal); return }
         let opened: any SetupNormalEndpoint
-        do { opened = try openNormal({ [weak self] in self?.close() }) } catch { close(); refuse(); return }
-        let installed = lock.withLock { () -> Bool in
-            guard current == .openingNormal, normalAllowed() else { return false }
+        do { opened = try openNormal({ [weak self] in self?.close() }) } catch { refuseAndClose(.endpointNotOpened, error); return }
+        let refusal = lock.withLock { () -> SetupProgressDiagnostics.HelloRefusal? in
+            guard current == .openingNormal else { return .closedDuringOpening }
+            guard normalAllowed() else { return .normalStoppedDuringOpening }
             current = .normal; endpoint = opened
-            return true
+            return nil
         }
-        guard installed else { opened.close(); close(); refuse(); return }
+        if let refusal { opened.close(); refuseAndClose(refusal); return }
         forward(opened)
     }
     /// Every other normal selector requires the endpoint that only a successful normal hello can create.
