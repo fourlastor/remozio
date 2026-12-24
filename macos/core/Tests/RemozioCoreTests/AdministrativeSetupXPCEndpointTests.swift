@@ -297,14 +297,15 @@ final class AdministrativeSetupXPCEndpointTests: XCTestCase {
     func testEveryInvocationRechecksIdentityAfterSuccessfulHandshake() throws {
         try fixture { root in
             let machine = try store(root, initialize: true), inventory = try inventory(machine), expected = try begin(root, machine, inventory)
-            var accepted = true, checks = 0, executions = 0, authorizations = 0
+            var accepted = true, checks = 0, executions = 0, authorizations = 0, refusedHellos = 0
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest, observe: { executions += 1 }); defer { try? owner.close() }
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: {
                 checks += 1; if !accepted { throw Interrupted() }; return getuid()
-            }, authorize: { _ in authorizations += 1 }, invalidate: {})
+            }, authorize: { _ in authorizations += 1 }, invalidate: {}, helloRefused: { _ in refusedHellos += 1 })
             XCTAssertEqual(hello(endpoint), 1); accepted = false
             XCTAssertNil(try execute(endpoint, expected: expected))
             XCTAssertEqual(checks, 2); XCTAssertEqual(authorizations, 0); XCTAssertEqual(executions, 0)
+            XCTAssertEqual(refusedHellos, 0, "only a refused hello is reported")
         }
     }
     func testStaleRevisionAndChangedInstallationDoNotInvokeController() throws {

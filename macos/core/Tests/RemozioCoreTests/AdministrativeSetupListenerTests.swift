@@ -118,10 +118,13 @@ final class AdministrativeSetupListenerTests: XCTestCase, @unchecked Sendable {
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
             let registry = try SetupConnectionSlots(maximumConnections: 1, timeoutMilliseconds: 5000); try registry.start()
             let id = try XCTUnwrap(registry.reserve()), ready = Count()
+            var refusals = 0
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { throw Interrupted() }, authorize: { _ in },
-                invalidate: { registry.remove(id) }, onHandshake: { ready.increment(); registry.handshake(id) })
+                invalidate: { registry.remove(id) }, onHandshake: { ready.increment(); registry.handshake(id) },
+                helloRefused: { XCTAssertTrue($0 is Interrupted); refusals += 1 })
             XCTAssertFalse(registry.install(Connection(endpoint: endpoint, activateHandshake: true), id: id))
-            XCTAssertEqual(ready.value, 0); XCTAssertNotNil(registry.reserve()); registry.close()
+            XCTAssertEqual(ready.value, 0); XCTAssertEqual(refusals, 1)
+            XCTAssertNotNil(registry.reserve()); registry.close()
         }
     }
     func testRegistryShutdownClosesAllEndpointsWithoutClosingTheSharedStore() throws {

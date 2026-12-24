@@ -33,11 +33,13 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         private var results: [SetupRunWire.Outcome]
         private var samples: [SetupPhaseStatus.Observation]
         private var phaseFailure: (any Error)?
+        private var progressFailure: (any Error)?
         private var retained: Readback?
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
              completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
-             phaseFailure: (any Error)? = nil) {
+             phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil) {
+            self.progressFailure = progressFailure
             self.supported = supported
             self.failsCapabilityCheck = failsCapabilityCheck
             self.results = results
@@ -69,7 +71,11 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
             return results.isEmpty ? .failed : results.removeFirst()
         }
         func recorded() -> [String] { events }
-        func progress() -> SetupAccountEnrollmentProgress? { events.append("protected"); return retained?.account }
+        func progress() throws -> SetupAccountEnrollmentProgress? {
+            events.append("protected")
+            if let failure = progressFailure { progressFailure = nil; throw failure }
+            return retained?.account
+        }
         func serviceAccountsProgress() -> SetupServiceAccountProgress? { retained?.services }
         func runtimeProgress() -> SetupRuntimeProgress? { retained?.runtime }
         func activationProgress() -> SetupActivationProgress? { retained?.activation }
@@ -139,6 +145,24 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.mode, .unavailable)
         XCTAssertNil(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false))
+    }
+
+    func testUnavailableProgressExplainsStartUntilARefreshSucceeds() async {
+        let failure = AdministrativeSetupChannelError.closed
+        for driver in [Driver(progressFailure: failure), Driver(phaseFailure: failure), Driver(phaseFailure: CancellationError())] {
+            let model = controls(driver)
+            await model.refresh()
+            XCTAssertFalse(model.canStart)
+            // Both boxes are ticked, so no missing choice can explain the disabled button.
+            XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
+                .availableProgress)
+            XCTAssertEqual(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false),
+                .availableProgress)
+
+            await model.refresh()
+            XCTAssertTrue(model.canStart)
+            XCTAssertNil(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true))
+        }
     }
 
     func testPhaseStatusFailureStopsBeforeAccountProgressAndCanRetry() async {

@@ -63,6 +63,24 @@ struct SetupProgressDiagnostics {
         logger.error("setup_progress_failed operation=listener phase=\(phase, privacy: .public) error_case=slot_expired timeout_ms=\(timeoutMilliseconds, privacy: .public)")
     }
 
+    /// Why the service refused a normal hello and closed its connection.
+    enum HelloRefusal: String {
+        case peerVerification = "peer_verification"
+        case normalNotAllowed = "normal_not_allowed"
+        case slotNotAvailable = "slot_not_available"
+        case laneAlreadySelected = "lane_already_selected"
+        case connectionClosed = "connection_closed"
+        case endpointNotOpened = "endpoint_not_opened"
+        case closedDuringOpening = "closed_during_opening"
+        case normalStoppedDuringOpening = "normal_stopped_during_opening"
+        case endpointHello = "endpoint_hello"
+    }
+
+    static func helloRefused(_ refusal: HelloRefusal, _ error: (any Error)?) {
+        let code = error.map(errorCase) ?? "none"
+        logger.error("setup_hello_refused reason=\(refusal.rawValue, privacy: .public) error_case=\(code, privacy: .public)")
+    }
+
     static func errorCase(_ error: any Error) -> String {
         switch error {
         case is CancellationError: "cancelled"

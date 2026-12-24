@@ -71,6 +71,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let authorize: (Data) throws -> Void
     private let invalidate: () -> Void
     private let onHandshake: @Sendable () -> Void
+    private let helloRefused: (any Error) -> Void
     private let auditUpgradeOperations: SetupAuditUpgradeEndpointOperations?
     private let retainedActivation: SetupRetainedActivationEndpointOperations?
     private let setupPhasePeer: () -> XPCPeerCredentials?
@@ -144,7 +145,9 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
          authorize: @escaping (Data) throws -> Void, invalidate: @escaping () -> Void,
          onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil,
          retainedActivation: SetupRetainedActivationEndpointOperations? = nil,
-         setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }, setupRun: SetupRunEndpointOperations? = nil) {
+         setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }, setupRun: SetupRunEndpointOperations? = nil,
+         helloRefused: @escaping (any Error) -> Void = { SetupProgressDiagnostics.helloRefused(.endpointHello, $0) }) {
+        self.helloRefused = helloRefused
         self.setupRun = setupRun
         self.retainedActivation = retainedActivation
         self.setupPhasePeer = setupPhasePeer
@@ -967,7 +970,15 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             send { reply(completed.value) }
         } catch { close(); reply(nil) }
     }
+    /// Every hello runs here with `handshake`, and its caller closes the connection on any error.
     private func operation<T>(handshake: Bool = false, _ body: (uid_t) throws -> T) throws -> (value: T, activity: ReleaseActivityToken?) {
+        do { return try admittedOperation(handshake: handshake, body) }
+        catch {
+            if handshake { helloRefused(error) }
+            throw error
+        }
+    }
+    private func admittedOperation<T>(handshake: Bool, _ body: (uid_t) throws -> T) throws -> (value: T, activity: ReleaseActivityToken?) {
         let uid = try verify()
         return try lock.withLock {
             guard !closed, !busy, ready != handshake else { throw AdministrativeSetupError.unavailable }
