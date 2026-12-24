@@ -12,12 +12,15 @@ internal object CommandNotificationIntents {
     fun inbox(context: Context) = Intent(context, MainActivity::class.java)
         .setAction(OPEN_INBOX).setData("remozio:inbox:v1".toUri())
         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    fun request(context: Context, target: CommandNotificationTarget) = inbox(context)
+    fun request(context: Context, target: CommandNotificationTarget) = Intent(context, ApprovalActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         .setAction(OPEN_REQUEST).setData(target.encode().toUri())
+
+    fun approvalTarget(intent: Intent): CommandNotificationTarget? =
+        if (intent.action == OPEN_REQUEST) CommandNotificationTarget.decode(intent.dataString) else null
     fun receive(intent: Intent, navigation: CommandInboxNavigation) {
         when (intent.action) {
             OPEN_INBOX -> if (intent.dataString == "remozio:inbox:v1") navigation.request(null)
-            OPEN_REQUEST -> CommandNotificationTarget.decode(intent.dataString)?.let(navigation::request)
         }
     }
 }

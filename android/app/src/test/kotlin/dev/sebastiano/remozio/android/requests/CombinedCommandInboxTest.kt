@@ -67,6 +67,33 @@ class CombinedCommandInboxTest {
         override fun close() = connection.close()
     }
 
+    @Test fun approvalRetainsItsFirstSessionAndReviewIsScopedToIt() = runBlocking<Unit> {
+        val peer = Peer(1, 20, 100)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        try {
+            val one = ScopedCommandRequest(peer.owner, peer.issue(7))
+            val two = ScopedCommandRequest(peer.owner, peer.issue(9))
+            val target = CommandNotificationTarget.from(one)
+            val model = ApprovalActivityModel()
+            model.bind(target, two)
+            assertNull(model.request)
+            model.bind(target, one)
+            model.openFullCommand()
+            model.bind(CommandNotificationTarget.from(two), two)
+            assertSame(one, model.request)
+            assertTrue(model.fullCommandOpened)
+
+            val next = ApprovalActivityModel()
+            next.bind(CommandNotificationTarget.from(two), two)
+            assertFalse(next.fullCommandOpened)
+            peer.status(one.session, remaining = null)
+            val snapshot = one.session.snapshot { ElapsedInstant(0, 100u) }
+            val outcome = approvalResult(checkNotNull(snapshot.status), id(101))
+            assertEquals(ApprovalResult.CANCELLED, outcome)
+            assertNull(approvalCapture(snapshot, outcome))
+        } finally { peer.close(); job.cancelAndJoin() }
+    }
+
     @Test fun equalRequestIDsAndLabelsRemainDistinctAcrossMacsAndAccounts() = runBlocking<Unit> {
         val peers = listOf(Peer(1, 20, 100), Peer(2, 21, 100), Peer(3, 20, 101))
         val jobs = peers.map { launch(start = CoroutineStart.UNDISPATCHED) { it.connection.run() } }

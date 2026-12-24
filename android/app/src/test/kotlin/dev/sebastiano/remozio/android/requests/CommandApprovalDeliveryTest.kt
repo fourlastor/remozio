@@ -26,14 +26,17 @@ class CommandApprovalDeliveryTest {
     private val decline = ApprovalMessage(1u, ApprovalMessageType.DECISION,
         SigningPurpose.CANCELLATION, byteArrayOf(2), ByteArray(64))
 
-    @Test fun firstFailureBeforeWriteReleasesTheChoice() = runBlocking<Unit> {
+    @Test fun aKnownNotSentAnswerRequiresAnExplicitRetryOfTheSameSignature() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
         state.deliver(state.attempts.begin(), approval) { throw CommandDecisionNotSent() }
         assertEquals(CommandActionStage.UNAVAILABLE, state.stage)
-        assertNull(state.retained)
-        state.deliver(state.attempts.begin(), decline) { assertSame(decline, it) }
+        assertSame(approval, state.retained)
+        var retry: Pair<Any, ApprovalMessage>? = null
+        state.retry(foreground = true, connected = { true }) { ticket, message -> retry = ticket to message }
+        val (ticket, message) = checkNotNull(retry)
+        state.deliver(ticket, message) { assertSame(approval, it) }
         assertEquals(CommandActionStage.AWAITING, state.stage)
-        assertSame(decline, state.retained)
+        assertSame(approval, state.retained)
     }
 
     @Test fun aRetryThatDoesNotStartKeepsTheEarlierUncertainty() = runBlocking<Unit> {
@@ -79,6 +82,7 @@ class CommandApprovalDeliveryTest {
         assertBlocked(foreground = false)
         assertBlocked(connected = false)
         assertBlocked(stage = CommandActionStage.AWAITING)
+        assertBlocked(stage = CommandActionStage.REFUSED)
         assertBlocked(message = null)
     }
 

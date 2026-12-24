@@ -15,7 +15,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
-import dev.sebastiano.remozio.android.requests.CommandInspection
+import dev.sebastiano.remozio.android.requests.ApprovalWindow
+import dev.sebastiano.remozio.android.requests.RequestStatusCard
+import dev.sebastiano.remozio.android.requests.approvalDetails
 import dev.remozio.protocol.CborLimits
 import dev.remozio.protocol.CommandCapture
 import dev.remozio.protocol.RequestPhase
@@ -63,8 +65,14 @@ internal fun DevelopmentTools() {
         val bytes = resources.openRawResource(resource).use { it.readBytes() }
         CommandCapture(bytes, CborLimits(8192, 16, 1024), expectedSchemaVersion = schema)
     }
-    CommandInspection(capture, stringResource(R.string.sample_mac), stringResource(R.string.sample_account),
-        onDismiss = { scene = null }, sample = true, status = status)
+    ApprovalWindow(onClose = { scene = null }) {
+        androidx.compose.foundation.lazy.LazyColumn {
+            item { Text(stringResource(R.string.sample_command_notice)) }
+            if (capture != null) approvalDetails(capture, status, "", technical = true, raw = false,
+                onTechnical = {}, onRaw = {})
+            else item { RequestStatusCard(status) }
+        }
+    }
 }
 
 /** Static display fixtures. They never enter the verifier, tracker, or a transport. */

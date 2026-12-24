@@ -66,7 +66,7 @@ internal class ForegroundCommandConnections(
     }
 
 
-    /** The root activity owns this call for its STARTED lifetime; individual screens must not run connections. */
+    /** The application owns this call for its foreground lifetime. */
     suspend fun runForeground() = running.withLock {
         supervisorScope {
             val peers = mutableMapOf<CborValue.Bytes, Running>()
