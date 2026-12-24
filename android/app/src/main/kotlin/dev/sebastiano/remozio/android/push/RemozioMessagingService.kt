@@ -61,7 +61,7 @@ class RemozioMessagingService : FirebaseMessagingService() {
     }
 }
 
-/** Posts the generic alert and commits demand before requesting network work. */
+/** Posts a silent note and commits demand before requesting network work. A slow fetch turns the note into an alert. */
 class FCMWakeWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         val generation = generation() ?: return Result.failure()
@@ -73,11 +73,15 @@ class FCMWakeWorker(context: Context, parameters: WorkerParameters) : CoroutineW
             val receipt = app.wakeNotifications.receiveAndAdmit(generation,
                 mapOf("wake_v1" to identifier, "enrollment_v1" to enrollment))
             report(app, generation, wakeDeliveryStatus(receipt?.receipt))
-            when (receipt?.demand) {
-                WakeDemandAdmission.NONE -> Result.success()
-                WakeDemandAdmission.CHECK_JOURNAL -> if (app.wakeWork.reconcile(generation)) Result.success() else retryBounded(app)
-                else -> retryBounded(app)
+            // Work queued by an older version has no arrival time, so it counts as late.
+            val scheduled = app.wakeHints.alongside(receipt?.recordID, inputData.getLong(WAKE_RECEIVED_AT, 0)) {
+                when (receipt?.demand) {
+                    WakeDemandAdmission.NONE -> true
+                    WakeDemandAdmission.CHECK_JOURNAL -> app.wakeWork.reconcile(generation)
+                    else -> false
+                }
             }
+            if (scheduled) Result.success() else retryBounded(app)
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { retryBounded(app) }
     }

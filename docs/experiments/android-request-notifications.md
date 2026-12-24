@@ -1,7 +1,27 @@
 # Android request notifications
 
 Notification taps now use the default combined inbox. They never send a decision.
-The existing generic push notification remains a navigation hint with no request identity or approval action.
+The generic push notification remains a navigation hint with no request identity or approval action.
+
+## Content
+
+One notification for each request shows the target user, the Mac, the command, the folder and a countdown.
+All of it comes from the signed request and its signed status, except the Mac name, which was saved at pairing.
+
+- A command of up to 120 characters without escaped characters appears in full. Any other command appears as the executable path and the number of arguments.
+- `argv[0]` is signed separately from the path. When it is neither the path nor its file name, the short form counts it as an argument.
+- Text that contains right-to-left characters also uses the short form, because it can move the words around it.
+- A path over 400 characters is replaced by a sentence. Android cuts long notification text without a notice.
+- The countdown can only move earlier. An uncertain phone clock removes it.
+- One request alerts once while the app process lives. Later updates are silent, and they do not bring back a dismissed notification.
+- A new connection to the same Mac shows a pending request again without a sound. A request that the user dismissed stays away.
+- The notification stays on the phone. Android does not copy it to a watch.
+- The notification disappears when the signed time is over.
+- Two or more pending requests, from any Mac, have a group summary.
+
+The notification has private visibility. A locked phone that hides sensitive notification content shows only "Approval request" and "Unlock to see the request."
+When the user lets Android show sensitive content on the lock screen, a locked phone shows the command. Private visibility cannot override that setting, and Android ignores the lock-screen visibility that an app sets on its channel. An API 37 emulator showed both.
+After a process restart, the app no longer knows which notifications the user dismissed. A request that is still pending can then alert again.
 
 ## Authenticated targets
 

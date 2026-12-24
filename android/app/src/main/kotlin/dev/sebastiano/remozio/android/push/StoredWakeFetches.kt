@@ -23,6 +23,8 @@ internal class StoredWakeFetches(
     private val acquire: suspend (CborValue.Bytes) -> CommandConnection,
     private val timeoutMillis: () -> Long,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Runs under enrollmentAccess, so a wake that is being admitted cannot lose its hint. */
+    private val onComplete: (CborValue.Bytes) -> Unit = {},
 ) {
     private class Entry(val record: StoredPhoneEnrollment) {
         val mutex = Mutex()
@@ -84,7 +86,9 @@ internal class StoredWakeFetches(
         return enrollmentAccess.withLock {
             val active = activeLocked()
             if (!current(entry, active) || provider.generation() != generation) return@withLock WakeFetchResult.OBSOLETE
-            if (demand.complete(ticket)) WakeFetchResult.COMPLETE else WakeFetchResult.RETRY
+            if (!demand.complete(ticket)) return@withLock WakeFetchResult.RETRY
+            try { onComplete(entry.record.enrollment.recordID) } catch (_: Exception) { }
+            WakeFetchResult.COMPLETE
         }
     }
     private fun current(entry: Entry, active: List<StoredPhoneEnrollment>) = !entry.retired &&

@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.push
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.work.*
 import dev.remozio.phone.push.WakeDemandTicket
 import dev.remozio.protocol.PushData
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.combine
 internal const val WAKE_GENERATION = "provider_generation"
 internal const val WAKE_IDENTIFIER = "wake"
 internal const val WAKE_ENROLLMENT = "enrollment"
+/** Elapsed realtime when the message arrived. The alert deadline must survive the process. */
+internal const val WAKE_RECEIVED_AT = "received_at"
 
 /** Independent revision guards have no prerequisite that an older worker can cancel. */
 internal class AndroidWakeWork(
@@ -38,7 +41,8 @@ internal class AndroidWakeWork(
                 val fields = wake.encode()
                 val request = OneTimeWorkRequestBuilder<FCMWakeWorker>()
                     .setInputData(workDataOf(WAKE_GENERATION to generation.toString(),
-                        WAKE_IDENTIFIER to fields["wake_v1"], WAKE_ENROLLMENT to fields["enrollment_v1"]))
+                        WAKE_IDENTIFIER to fields["wake_v1"], WAKE_ENROLLMENT to fields["enrollment_v1"],
+                        WAKE_RECEIVED_AT to SystemClock.elapsedRealtime()))
                     .addTag(INGRESS_TAG).addTag(generationTag(generation))
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS)
                     .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build()

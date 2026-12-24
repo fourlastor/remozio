@@ -178,4 +178,10 @@ class StoredWakeNotificationsTest {
         assertNull(f.receiver.receiveAndAdmit(old, wake(active))); assertEquals(0, marks); assertTrue(f.posted.isEmpty())
     }
 
+    @Test fun aRepeatedWakeStillNamesTheRecordThatMayNeedAnAlert() = runBlocking {
+        val f = Fixture({ _, _, _ -> }); val row = record(1); f.archive.prepare(row, true)
+        assertEquals(row.recordID, assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(row))).recordID)
+        assertEquals(row.recordID, assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(row))).recordID)
+        assertNull(assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(record(2)))).recordID)
+    }
 }

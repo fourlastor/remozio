@@ -1,0 +1,149 @@
+package dev.sebastiano.remozio.android.push
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.os.SystemClock
+import android.service.notification.StatusBarNotification
+import androidx.test.platform.app.InstrumentationRegistry
+import dev.remozio.phone.push.WakeNotificationResult
+import dev.remozio.protocol.CborValue
+import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
+import dev.sebastiano.remozio.android.requests.CommandNotificationText
+import dev.sebastiano.remozio.android.requests.CommandNotificationText.Command
+import dev.sebastiano.remozio.android.requests.CommandRequestNotice
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** Posts fabricated requests and reads back what Android holds. The IDs select no real request. */
+class RequestNotificationsTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext.applicationContext
+    private val manager = context.getSystemService(NotificationManager::class.java)
+    private val publisher = AndroidWakeNotifications(context, 60_000)
+    private val record = id(1)
+
+    private fun id(value: Int, size: Int = 16) = CborValue.Bytes(ByteArray(size) { value.toByte() })
+    private fun notice(request: Int, command: Command = Command.Whole("/usr/bin/id -u"), user: String? = "root",
+                       lifetime: Long = 60_000, countdown: Boolean = true, update: Boolean = false, alert: Boolean = !update) = CommandRequestNotice(
+        CommandNotificationTarget(record, id(2), id(3), id(4), id(request), id(request, 32)),
+        CommandNotificationText(501u, user, "Studio", command, "/Users/alex/projects/app"), lifetime, countdown, update, alert)
+    private fun posted() = manager.activeNotifications.filter { it.tag?.startsWith("remozio.wake.") == true }
+    private fun await(what: String, condition: (List<StatusBarNotification>) -> Boolean): List<StatusBarNotification> {
+        val end = SystemClock.elapsedRealtime() + 5_000
+        while (SystemClock.elapsedRealtime() < end) { posted().let { if (condition(it)) return it }; SystemClock.sleep(20) }
+        throw AssertionError("$what: ${posted().map { it.notification.title() }}")
+    }
+    private fun Notification.title() = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+    private fun Notification.text() = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+    private fun Notification.bigText() = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+    private fun post(notice: CommandRequestNotice) = assertEquals(WakeNotificationResult.POSTED, publisher.postRequest(notice))
+
+    @Before fun allow() {
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        publisher.cancelAll(); await("empty") { it.isEmpty() }
+    }
+    @After fun clear() { publisher.cancelRecord(record); publisher.cancelAll() }
+
+    @Test fun aRequestShowsTheSignedTextACountdownAndAGenericPublicVersion() {
+        val before = System.currentTimeMillis()
+        post(notice(7))
+        val value = await("request") { it.size == 1 }.single().notification
+        assertEquals("Run as root on Studio?", value.title())
+        assertEquals("/usr/bin/id -u", value.text())
+        assertEquals("/usr/bin/id -u\nin /Users/alex/projects/app", value.bigText())
+        assertEquals(RequestNotificationChannel.ID, value.channelId)
+        assertTrue(value.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER))
+        assertTrue(value.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN))
+        assertTrue(value.`when` in before + 60_000..System.currentTimeMillis() + 60_000)
+        assertEquals(Notification.VISIBILITY_PRIVATE, value.visibility)
+        assertTrue("The command stays on the phone", value.flags and Notification.FLAG_LOCAL_ONLY != 0)
+        val public = value.publicVersion
+        assertEquals("Approval request", public.title()); assertEquals("Unlock to see the request.", public.text())
+        assertNull(public.bigText())
+        // Neither version shows an identifier.
+        val shown = listOf(value, public).flatMap { listOf(it.title(), it.text(), it.bigText()) }.joinToString()
+        assertFalse(shown.contains("0707")); assertFalse(shown.contains("remozio:"))
+    }
+
+    @Test fun theShortFormNamesTheArgumentCountAndAnUnnamedUserShowsItsNumber() {
+        post(notice(7, Command.Shortened("/bin/echo", 1), user = null, countdown = false))
+        val value = await("request") { it.size == 1 }.single().notification
+        assertEquals("Run as user 501 on Studio?", value.title())
+        assertEquals("/bin/echo and 1 argument", value.text())
+        assertEquals("/bin/echo\nand 1 argument\nin /Users/alex/projects/app", value.bigText())
+        assertFalse(value.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER))
+        assertFalse(value.extras.getBoolean(Notification.EXTRA_SHOW_WHEN))
+        post(notice(8, Command.Shortened(null, 12)))
+        assertTrue(await("second") { rows -> rows.any { it.notification.text()?.endsWith("and 12 arguments") == true } }.isNotEmpty())
+    }
+
+    @Test fun aSummaryAppearsWithTheSecondRequestAndItsRemovalNeverTakesARequestAway() {
+        post(notice(7, lifetime = 60_000)); post(notice(8, lifetime = 30_000))
+        val rows = await("summary") { it.size == 3 }.map { it.notification }
+        val summary = rows.single { it.flags and Notification.FLAG_GROUP_SUMMARY != 0 }
+        assertEquals("2 approval requests", summary.title())
+        val children = rows - summary
+        assertTrue(children.all { it.group == summary.group })
+        assertEquals(children.sortedBy { it.`when` }, children.sortedBy { it.sortKey })
+        publisher.cancelRequest(notice(8).target)
+        val left = await("one request") { it.size == 2 }.map { it.notification.title() }.toSet()
+        assertEquals(setOf("Run as root on Studio?", "1 approval request"), left)
+        SystemClock.sleep(500); assertEquals(2, posted().size)
+        // A new process does not know the old summary, and still keeps a new request.
+        val restarted = AndroidWakeNotifications(context, 60_000)
+        restarted.postRequest(notice(9)); await("restarted") { it.size == 3 }
+        restarted.cancelRequest(notice(9).target); publisher.cancelRequest(notice(7).target)
+        await("none") { it.isEmpty() }
+    }
+
+    @Test fun anUpdateDoesNotBringBackADismissedRequest() {
+        post(notice(7)); val shown = await("request") { it.size == 1 }.single()
+        post(notice(7, lifetime = 20_000, update = true))
+        await("update") { rows -> rows.singleOrNull()?.notification?.`when`?.let { it < shown.notification.`when` } == true }
+        manager.cancel(shown.tag, shown.id); await("dismissed") { it.isEmpty() }
+        post(notice(7, lifetime = 10_000, update = true)); SystemClock.sleep(500)
+        assertTrue(posted().isEmpty())
+    }
+
+    @Test fun removingARequestTellsWhetherTheUserDismissedItAndARepeatIsSilent() {
+        post(notice(7)); await("request") { it.size == 1 }
+        assertTrue(publisher.cancelRequest(notice(7).target)); await("removed") { it.isEmpty() }
+        assertEquals(WakeNotificationResult.POSTED, publisher.postGeneric(record, true)); await("generic") { it.size == 1 }
+        post(notice(7, alert = false))
+        // A repeated request does not answer a newer wake.
+        val rows = await("repeat") { it.size == 2 }
+        val shown = rows.single { it.notification.title() == "Run as root on Studio?" }
+        manager.cancel(shown.tag, shown.id); await("dismissed") { it.size == 1 }
+        assertFalse(publisher.cancelRequest(notice(7).target))
+    }
+
+    @Test fun theSilentNoteBecomesTheGenericAlertAndTheRequestReplacesIt() {
+        assertEquals(WakeNotificationResult.POSTED, publisher.postChecking(record))
+        val checking = await("note") { it.size == 1 }.single().notification
+        assertEquals(RequestNotificationChannel.RESULTS_ID, checking.channelId)
+        assertEquals("Checking for a request from your Mac…", checking.text())
+        assertEquals(WakeNotificationResult.POSTED, publisher.postGeneric(record, true))
+        val generic = await("alert") { it.singleOrNull()?.notification?.channelId == RequestNotificationChannel.ID }.single().notification
+        assertEquals("A Mac needs your approval", generic.title())
+        post(notice(7))
+        await("request") { it.singleOrNull()?.notification?.title() == "Run as root on Studio?" }
+    }
+
+    @Test fun theNewChannelsReplaceTheOldOne() {
+        manager.createNotificationChannel(
+            android.app.NotificationChannel("pending_requests_v1", "Old", NotificationManager.IMPORTANCE_HIGH))
+        assertTrue(AndroidNotificationSetup(context).prepare())
+        assertNull(manager.getNotificationChannel("pending_requests_v1"))
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, assertNotNullValue(manager.getNotificationChannel("approval_requests")).importance)
+        val results = assertNotNullValue(manager.getNotificationChannel("request_results"))
+        assertEquals(NotificationManager.IMPORTANCE_LOW, results.importance)
+    }
+    private fun <T : Any> assertNotNullValue(value: T?): T { assertNotNull(value); return value!! }
+}

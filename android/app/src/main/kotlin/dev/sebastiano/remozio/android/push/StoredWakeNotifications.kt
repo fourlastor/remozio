@@ -16,7 +16,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal enum class WakeDemandAdmission { NONE, CHECK_JOURNAL, FAILED }
-internal class StoredWakeReceipt(val receipt: WakeReceipt, val demand: WakeDemandAdmission)
+/** [recordID] is present for a known wake, also when a stopped worker repeats it, because its fetch may need a generic alert. */
+internal class StoredWakeReceipt(val receipt: WakeReceipt, val demand: WakeDemandAdmission, val recordID: CborValue.Bytes? = null)
 
 /** Reads the trusted archive before each hint. A provider can select a saved tag, never supply a route or identity. */
 internal class StoredWakeNotifications(
@@ -73,7 +74,12 @@ internal class StoredWakeNotifications(
                     } else if (markDemand && receipt.reception == WakeReception.DUPLICATE) {
                         demand = WakeDemandAdmission.CHECK_JOURNAL
                     }
-                    StoredWakeReceipt(receipt, demand)
+                    val known = receipt.enrollment?.takeIf {
+                        receipt.reception == WakeReception.ACCEPTED || receipt.reception == WakeReception.DUPLICATE
+                    }
+                    StoredWakeReceipt(receipt, demand, known?.let { wake ->
+                        entries.values.single { it.wake === wake }.record.enrollment.recordID
+                    })
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { invalidateAllLocked(); null }
