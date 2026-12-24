@@ -119,6 +119,30 @@ final class AuthorityKeyProvisioningTests: XCTestCase {
             XCTAssertFalse(created)
         }
     }
+    func testPendingRecordIsPublishedOnlyDirectlyAfterItsPublicationCheck() throws {
+        try fixture { root, state in
+            let chosen = try record()
+            try place(chosen, state: state, name: AuthorityKeyProvisioningStorage.pendingName)
+            let storage = try open(root); defer { storage.close() }
+            let final = state.appendingPathComponent(AuthorityKeyProvisioningStorage.recordName).path
+            var events = [String]()
+            func restore(_ check: () throws -> Void) throws {
+                _ = try storage.restoreOrCreate(macID: mac, accountID: account, expectedPublicKey: chosen.publicKey,
+                    create: { XCTFail("A pending record must be kept"); return chosen },
+                    verify: { _ in events.append("record") }, verifyPublication: {
+                        events.append(FileManager.default.fileExists(atPath: final) ? "full-after" : "full-before")
+                        try check()
+                    })
+            }
+            XCTAssertThrowsError(try restore { throw AuthorityRequestSignerError.unavailable })
+            XCTAssertFalse(FileManager.default.fileExists(atPath: final))
+            XCTAssertEqual(events.last, "full-before")
+            events = []
+            try restore {}
+            XCTAssertTrue(FileManager.default.fileExists(atPath: final))
+            XCTAssertEqual(events.suffix(2), ["full-before", "full-after"])
+        }
+    }
     func testLockExcludesAnotherOwnerAndDirectoryReplacementRetiresTheLease() throws {
         try fixture { root, state in
             let storage = try open(root); defer { storage.close() }

@@ -169,11 +169,65 @@ final class SetupOrdinaryRunTests: XCTestCase {
         XCTAssertEqual(host.checks.last { $0.span == "phase_2" }?.full, true)
     }
 
+    func testEveryWriteInTheLastPhaseHasItsOwnFullHostCheck() throws {
+        let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+        defer { try? owner.close() }
+        XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+
+        // The fixture skips the Root-only jobs folder and its full check, so a signed build counts ten.
+        let checks = host.checks.filter { $0.span == "phase_4" }
+        XCTAssertEqual(checks.filter(\.full).count, 9)
+        XCTAssertEqual(checks.first?.full, false)
+        XCTAssertEqual(checks.last?.full, false)
+        // The plan, three files, the enrollment, two registrations and the completion.
+        XCTAssertEqual(assertEachWriteInTheLastPhaseHasItsOwnFullCheck(host), 8)
+    }
+
+    func testAChangedReleaseStopsTheLastPhaseAtTheNextCheckBeforeAnotherWrite() throws {
+        let total: Int
+        do {
+            let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+            defer { try? owner.close() }
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed)
+            total = host.checks.count { $0.span == "phase_4" }
+        }
+        XCTAssertGreaterThan(total, 9)
+        for index in 1...total {
+            let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
+            defer { try? owner.close() }
+            var changed: HostRecorder.State?, position = 0
+            host.beforeCheck = { _ in
+                guard SetupRunTimings.current?.samples().last?.span.label == "phase_4" else { return }
+                position += 1
+                guard position == index else { return }
+                changed = try host.state()
+                try Data("changed".utf8).write(to: host.bundle.appendingPathComponent("Contents/added"))
+            }
+            XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .failed, "check \(index)")
+            XCTAssertEqual(try host.state(), try XCTUnwrap(changed), "check \(index)")
+            XCTAssertEqual(position, index)
+        }
+    }
+
     private func assertWritesFollowFullChecks(_ host: HostRecorder, _ message: String = "") -> [String: Int] {
         var writes: [String: Int] = [:]
         for (check, next) in zip(host.checks, host.checks.dropFirst()) where check.state != next.state && HostRecorder.covered.contains(check.span) {
             XCTAssertTrue(check.full, "A write followed a light check in \(check.span) \(message)")
             writes[check.span, default: 0] += 1
+        }
+        return writes
+    }
+
+    /// Registration reads its files again with light checks after its full check. So a full check must have seen the state
+    /// that each write starts from: one full check never covers two writes.
+    private func assertEachWriteInTheLastPhaseHasItsOwnFullCheck(_ host: HostRecorder, _ message: String = "") -> Int {
+        var writes = 0, checked: HostRecorder.State?
+        for (check, next) in zip(host.checks, host.checks.dropFirst()) {
+            guard check.span == "phase_4" else { checked = nil; continue }
+            if check.full { checked = check.state }
+            guard check.state != next.state else { continue }
+            XCTAssertEqual(checked, check.state, "A write had no full check of its own \(message)")
+            writes += 1
         }
         return writes
     }
@@ -187,7 +241,8 @@ final class SetupOrdinaryRunTests: XCTestCase {
             stages = f.stages
         }
         // Five account stages. The service stages are the plan, two groups, two users, two validated roles and the completion.
-        XCTAssertEqual(stages.count, 13)
+        // Six activation stages.
+        XCTAssertEqual(stages.count, 19)
         XCTAssertEqual(Set(stages).count, stages.count)
         for stage in stages {
             let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
@@ -198,6 +253,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
             XCTAssertEqual(try owner.executeSetupRunOwned(f.binding(owner)), .completed, stage)
             // No write is lost or repeated across the two runs.
             XCTAssertEqual(assertWritesFollowFullChecks(host, stage).values.reduce(0, +), 11, stage)
+            XCTAssertEqual(assertEachWriteInTheLastPhaseHasItsOwnFullCheck(host, stage), 8, stage)
             XCTAssertEqual(f.services.writes.count, 4, stage)
         }
     }
@@ -292,7 +348,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
 
     /// Runs the production host check on an owned release tree. It records each check of the worker with the stored state at that moment.
     private final class HostRecorder {
-        struct State: Equatable { let seconds: Int, nanoseconds: Int, directoryWrites: Int }
+        struct State: Equatable { let seconds: Int, nanoseconds: Int, directoryWrites: Int, activationFiles: [String], registrations: Int }
         struct Check { let span: String, full: Bool, state: State }
         static let covered: Set<String> = ["after_phase_0", "phase_1", "after_phase_1", "phase_2", "after_phase_2"]
         let bundle: URL
@@ -314,7 +370,8 @@ final class SetupOrdinaryRunTests: XCTestCase {
         func state() throws -> State {
             var info = stat()
             guard lstat(fixture.account.root.path + "/machine/installation.sqlite", &info) == 0 else { throw JournalLeaseError.system(errno) }
-            return .init(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec, directoryWrites: fixture.services.writes.count)
+            return .init(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec, directoryWrites: fixture.services.writes.count,
+                activationFiles: try fixture.activationFiles(), registrations: fixture.registrations.count)
         }
 
         /// Each setup run gets its own check, as in production.
@@ -368,6 +425,12 @@ final class SetupOrdinaryRunTests: XCTestCase {
             runtime = try .init(anchor: anchor, relativePath: "runtime", owner: getuid())
             state = try .init(anchor: anchor, relativePath: "activation", owner: getuid())
             jobs = try .init(anchor: anchor, relativePath: "jobs", owner: getuid(), visibility: .sharedMetadata)
+        }
+
+        /// Final names only. A temporary file is not a published one.
+        func activationFiles() throws -> [String] {
+            try [state, jobs].flatMap { try FileManager.default.contentsOfDirectory(atPath: $0.path) }
+                .filter { !$0.hasPrefix(".remozio-setup-") }.sorted()
         }
 
         func read<Value>(_ body: (PreparationIntentStore) throws -> Value) throws -> Value {
@@ -446,13 +509,14 @@ final class SetupOrdinaryRunTests: XCTestCase {
                         owner: getuid(), verify: verify)
                 }
             }, register: { job, verify, boundary in
+                if self.registrations.contains(job.declaration.role) { try verify(); return }
                 try boundary()
                 try self.read { machine in
                     XCTAssertTrue(try XCTUnwrap(machine.inventory()).services.contains(job.declaration))
                 }
                 self.registrations.append(job.declaration.role)
                 try verify()
-            }, didStage: { _ in })
+            }, didStage: { try self.stop(at: "activation-\($0)") })
         }
     }
 }
