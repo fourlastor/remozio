@@ -49,7 +49,7 @@ The ingress checks a limit of 256 unfinished jobs. Queue errors and capacity ref
 These diagnostics describe recent ingress and worker results, not the current queue length. They contain no tokens or request identifiers.
 
 The router keeps duplicate and alert-throttle state in process memory. It does not provide durable duplicate suppression across process restarts.
-The silent note and the generic alert use a stable local record tag and expire after 60 seconds. Their expiry makes no claim about a request's actual state.
+The silent note and the generic alert use a stable local record tag. The note expires after 60 seconds. The alert expires after 5 minutes, the time that a request can be open. Their expiry makes no claim about a request's actual state.
 The note becomes an alert when the fetch has not finished 5 seconds after the message arrived. A connection that looks live does not stop the alert, because its network can already be gone.
 Only an answer from the Mac or an alert for a signed request stops it. The Mac also wakes a connected phone, so a request that alerted covers one wake that arrives within the next 10 seconds.
 The queued work stores the arrival time. If Android stops the process or starts the work late, the work posts the alert before it schedules the fetch.

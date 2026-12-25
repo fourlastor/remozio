@@ -96,11 +96,11 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try body()
         return try journal.withRequests { $0.verifiedReads } - before
     }
-    private func openRequest(_ journal: AuthorityJournal) throws -> Data {
+    private func openRequest(_ journal: AuthorityJournal, lifetime: UInt64 = 30_000) throws -> Data {
         let moment = clock.now()
         let draft = try ApprovalRequestDraft(contract: contract, requiredFeatures: [1], capture: Data([0xa0]),
             actions: [.init(choice: .execute, scope: .currentRequest), .init(choice: .decline, scope: .currentRequest)],
-            firstObservedAt: moment, deadlineMilliseconds: moment.milliseconds + 30_000,
+            firstObservedAt: moment, deadlineMilliseconds: moment.milliseconds + lifetime,
             createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 1100)
         return try journal.withRequests { try $0.admitFixture(draft, now: moment, receiptTimeMs: nil).requestID }
     }
@@ -372,6 +372,36 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(wake, 200, #"{"result":"sent"}"#))
         try relay.reconcile()
         XCTAssertEqual(try relay.work().items, [], "One request wakes the phone once")
+    }
+
+    /// Returns the push lifetime of the first attempt and of an attempt after `delay` milliseconds without a result.
+    private func wakeLifetimes(request lifetime: UInt64, delay: UInt64) throws -> [Int?] {
+        let journal = try journal(enrolled: true), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        try offer(journal, phone: 5)
+        let stored = try candidate(phone: 5)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
+        }
+        _ = try openRequest(journal, lifetime: lifetime)
+        try relay.reconcile()
+        func next() throws -> Int? {
+            let body = try XCTUnwrap(relay.work().items.first).request.body
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])["ttl"] as? Int
+        }
+        let first = try next()
+        clock.advance(delay)
+        return [first, try next()]
+    }
+
+    func testAPushLivesAsLongAsItsRequestUpToFiveMinutes() throws {
+        let approval = AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds
+        XCTAssertEqual(try wakeLifetimes(request: approval, delay: 100_000), [300, 200], "A later attempt must not outlive the request")
+    }
+
+    func testALongerRequestStaysWithinTheRelayLimit() throws {
+        XCTAssertEqual(try wakeLifetimes(request: 400_000, delay: 200_000), [300, 200])
     }
 
     func testAnIdleTurnReadsTheJournalOnceAndRoutesOnceWithAndWithoutARelay() throws {

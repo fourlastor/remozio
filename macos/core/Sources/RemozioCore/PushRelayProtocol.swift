@@ -45,7 +45,7 @@ public enum PushRelayFields: Sendable, Equatable {
     case revoke(phone: Data)
 
     public static let maximumTokenBytes = 1024
-    public static let maximumWakeTTLSeconds = 60
+    public static let maximumWakeTTLSeconds = 300
 
     public var operation: PushRelayOperation {
         switch self {

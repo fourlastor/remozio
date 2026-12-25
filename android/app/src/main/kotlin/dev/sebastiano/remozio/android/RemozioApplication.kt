@@ -88,7 +88,7 @@ class RemozioApplication : Application() {
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
-    private val notificationPublisher by lazy { AndroidWakeNotifications(this, 60_000) }
+    private val notificationPublisher by lazy { AndroidWakeNotifications(this) }
     private val commandNotifications: CommandRequestNotifications by lazy {
         CommandRequestNotifications(RequestElapsedClock::now, { notice ->
             notificationPublisher.postRequest(notice).also {

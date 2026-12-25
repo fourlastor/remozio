@@ -154,7 +154,7 @@ Every body has `ts`, the time in Unix seconds, and `id`, 16 random bytes. The re
 | `info` | none | `{"result":"ok","project_id":...,"package":...}` |
 | `register` | `phone` (32 bytes), `token` (the FCM token) | `{"result":"ok"}`, or status 409 with `{"result":"phone_limit"}` |
 | `challenge` | `phone`, `candidate` (16 bytes), `challenge` (32 bytes), `enrollment` (32 bytes) | `{"result": "sent" \| "unknown_phone" \| "unregistered" \| "wrong_project"}` |
-| `wake` | `phone`, `wake` (32 bytes), `enrollment` (32 bytes), `ttl` (1 to 60 seconds) | the same as `challenge` |
+| `wake` | `phone`, `wake` (32 bytes), `enrollment` (32 bytes), `ttl` (1 to 300 seconds) | the same as `challenge` |
 | `revoke` | `phone` | `{"result":"ok"}`, also when the phone was not registered |
 
 `unregistered` means that Firebase no longer knows the phone's token. `wrong_project` means that the token belongs to another Firebase project. In both cases the relay deletes the phone, and the Mac asks the phone to register again.

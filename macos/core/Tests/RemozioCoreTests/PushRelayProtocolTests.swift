@@ -45,12 +45,17 @@ final class PushRelayProtocolTests: XCTestCase {
             .register(phone: phone, token: "back\\slash"), .register(phone: phone, token: String(repeating: "a", count: 1025)),
             .challenge(phone: phone, candidate: Data(count: 15), challenge: Data(count: 32), enrollment: Data(count: 32)),
             .wake(phone: phone, wake: Data(count: 32), enrollment: Data(count: 32), ttlSeconds: 0),
-            .wake(phone: phone, wake: Data(count: 32), enrollment: Data(count: 32), ttlSeconds: 61),
+            .wake(phone: phone, wake: Data(count: 32), enrollment: Data(count: 32), ttlSeconds: 301),
             .revoke(phone: Data(count: 33)),
         ]
         for fields in bad { XCTAssertThrowsError(try PushRelayRequest(fields, timestamp: 1, id: id), "\(fields)") }
         XCTAssertThrowsError(try PushRelayRequest(.info, timestamp: 1, id: Data(count: 15)))
         XCTAssertThrowsError(try PushRelayRequest(.info, timestamp: -1, id: id))
+    }
+
+    func testAWakeAcceptsTheWholeRelayLimit() throws {
+        let request = try PushRelayRequest(.wake(phone: phone, wake: Data(count: 32), enrollment: Data(count: 32), ttlSeconds: 300), timestamp: 1, id: id)
+        XCTAssertEqual(try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])["ttl"] as? Int, 300)
     }
 
     func testSignedBytesBindHostPathAndBody() throws {

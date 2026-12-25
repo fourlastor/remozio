@@ -203,9 +203,8 @@ public final class PushRelayRoot: @unchecked Sendable {
                 $0.phoneID == delivery.recipient.phoneID && $0.enrollmentEpoch == delivery.recipient.enrollmentEpoch
             }), delivery.deadlineMilliseconds > now.milliseconds else { continue }
             let binding = try candidateBinding(phone.candidate)
-            let ttl = Int(min(UInt64(PushRelayFields.maximumWakeTTLSeconds), max(1, (delivery.deadlineMilliseconds - now.milliseconds) / 1000)))
             let fields = PushRelayFields.wake(phone: phone.handle, wake: PushRelayRegistration.random(32),
-                enrollment: binding.enrollmentTag, ttlSeconds: ttl)
+                enrollment: binding.enrollmentTag, ttlSeconds: Self.wakeTTL(until: delivery.deadlineMilliseconds, now: now.milliseconds))
             let acknowledged = try journal.withRequests { [session, routing, clock] owner in
                 try owner.requireWakePublicationSession(session)
                 let mode = try owner.localRoutingState().mode, moment = try clock()
@@ -219,6 +218,11 @@ public final class PushRelayRoot: @unchecked Sendable {
                 $0.order.append(id)
             }
         }
+    }
+
+    private static func wakeTTL(until deadline: UInt64, now: UInt64) -> Int {
+        let remaining = deadline > now ? (deadline - now) / 1000 : 0
+        return Int(min(UInt64(PushRelayFields.maximumWakeTTLSeconds), max(1, remaining)))
     }
 
     private func candidateBinding(_ candidate: Data) throws -> GatewayTokenBinding {
@@ -251,7 +255,12 @@ public final class PushRelayRoot: @unchecked Sendable {
                 item.leasedUntil = wallNow + Self.leaseMilliseconds
                 current.items[id] = item
                 if case .info = item.kind { current.infoRequested = false }
-                batch.append((id, item.requestID, item.fields))
+                var fields = item.fields
+                // A push must not outlive its request, also when an earlier attempt failed.
+                if case .wake(let phone, let wake, let enrollment, _) = fields, let expires = item.expiresAt {
+                    fields = .wake(phone: phone, wake: wake, enrollment: enrollment, ttlSeconds: Self.wakeTTL(until: expires, now: moment.milliseconds))
+                }
+                batch.append((id, item.requestID, fields))
             }
             return batch
         }

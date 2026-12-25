@@ -4,7 +4,7 @@
 export const MAX_BODY_BYTES = 2048;
 export const MAX_TOKEN_BYTES = 1024;
 export const MAX_CLOCK_SKEW_SECONDS = 120;
-export const MAX_WAKE_TTL_SECONDS = 60;
+export const MAX_WAKE_TTL_SECONDS = 300;
 
 export type Operation = "info" | "register" | "challenge" | "wake" | "revoke";
 export const OPERATIONS: readonly Operation[] = ["info", "register", "challenge", "wake", "revoke"];

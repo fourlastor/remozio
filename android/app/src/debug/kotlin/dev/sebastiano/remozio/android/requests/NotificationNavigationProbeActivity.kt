@@ -46,7 +46,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                 override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
                 override fun onActivityDestroyed(activity: Activity) = Unit
             }
-            val notifications = AndroidWakeNotifications(this@NotificationNavigationProbeActivity,60_000)
+            val notifications = AndroidWakeNotifications(this@NotificationNavigationProbeActivity)
             val manager = checkNotNull(getSystemService(NotificationManager::class.java))
             var pa: PendingIntent? = null; var pb: PendingIntent? = null; var sheet: ApprovalActivity? = null
             var stage = "pending-intent-identity"
