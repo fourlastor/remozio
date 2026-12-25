@@ -206,7 +206,7 @@ def inspect_built_app(configuration):
     require(not info.get('LSUIElement', False), 'The app must remain reachable after hiding its menu item')
     strings = app / 'Contents/Resources/en.lproj/Localizable.strings'
     resources = plistlib.loads(run('plutil', '-convert', 'xml1', '-o', '-', str(strings)).stdout.encode())
-    require(resources.get('This Mac is not configured') == 'This Mac is not configured', 'Missing application strings')
+    require(resources.get('Set up Remozio to start.') == 'Set up Remozio to start.', 'Missing application strings')
     daemon_directory = app / 'Contents/Library/LaunchDaemons'
     require({p.name for p in daemon_directory.iterdir()} == {'dev.sebastiano.remozio.macos.setup.plist', 'dev.sebastiano.remozio.macos.authority.plist'}, 'Unexpected bundled daemon manifests')
     job = plistlib.loads((daemon_directory / 'dev.sebastiano.remozio.macos.setup.plist').read_bytes())

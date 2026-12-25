@@ -16,7 +16,7 @@ public enum MainWindowState: Equatable, Sendable {
 
         public init(_ snapshot: PairedPhoneSnapshot) {
             let blocked = snapshot.phones.count { snapshot.repairNotices[$0] != nil }
-            self.init(usable: snapshot.phones.count - blocked, needNewPairing: blocked)
+            self.init(usable: snapshot.phones.count - blocked, needNewPairing: blocked + snapshot.phonesRequiringNewPairing.count)
         }
 
         init(usable: Int, needNewPairing: Int) {

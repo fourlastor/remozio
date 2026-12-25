@@ -53,7 +53,7 @@ final class MainWindowStateTests: XCTestCase {
         for ready in [MainWindowState.ready(phones: 1), .readyOnThisMac, .checkingPhones, .phonesUnavailable] { XCTAssertNil(ready.action) }
     }
 
-    func testAPhoneWithARepairNoticeIsNotUsable() {
+    func testAPhoneThatNeedsANewPairingIsNotUsable() {
         func phone(_ byte: UInt8) -> DeliveryRecipient {
             .init(phoneID: Data(repeating: byte, count: 16), enrollmentEpoch: Data(repeating: byte, count: 16))
         }
@@ -61,5 +61,11 @@ final class MainWindowStateTests: XCTestCase {
             phones: [phone(1), phone(2)], rePairablePhones: [phone(3)], revocationAvailability: .available,
             gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil, repairNotices: [phone(2): .biometricChanged])
         XCTAssertEqual(MainWindowState.Phones(snapshot), .init(usable: 1, needNewPairing: 1))
+        // The snapshot keeps a restricted phone in its own list, not in `phones`.
+        let restricted = PairedPhoneSnapshot(macID: Data(count: 16), accountID: Data(count: 16), revision: UUID(),
+            phones: [], rePairablePhones: [], revocationAvailability: .available,
+            gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil,
+            phonesRequiringNewPairing: [Data(repeating: 4, count: 16)])
+        XCTAssertEqual(state(destination: .phones, phones: .init(restricted)), .needsNewPairing)
     }
 }

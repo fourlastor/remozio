@@ -129,6 +129,29 @@ final class MacSetupServiceControlsTests: XCTestCase {
         XCTAssertEqual(subject.state, .enabled)
         XCTAssertNil(subject.operation)
     }
+    @MainActor func testEnableDuringAnInspectionWaitsAndRegistersOnce() async {
+        let driver = SetupRegistrationDriver(), subject: MacSetupServiceControls
+        subject = MacSetupServiceControls(driver: driver)
+        var resume: CheckedContinuation<Void, Never>?
+        driver.inspection = {
+            await withCheckedContinuation { resume = $0 }
+            driver.inspection = nil
+            return driver.value
+        }
+        driver.registration = { driver.value = .enabled; return driver.value }
+        let reading = Task { await subject.refresh() }
+        while resume == nil { await Task.yield() }
+        XCTAssertEqual(subject.operation, .inspecting)
+        let clicks = [Task { await subject.enable() }, Task { await subject.enable() }]
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(driver.registrations, 0)
+        resume?.resume()
+        await reading.value
+        for click in clicks { await click.value }
+        XCTAssertEqual(subject.state, .enabled)
+        XCTAssertEqual(driver.registrations, 1)
+        XCTAssertNil(subject.operation)
+    }
     @MainActor func testFailedRegistrationCannotClaimEnabledFromPreviousState() async {
         let driver = SetupRegistrationDriver(), subject: MacSetupServiceControls
         subject = MacSetupServiceControls(driver: driver)
