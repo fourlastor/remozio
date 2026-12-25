@@ -19,7 +19,9 @@ public enum GatewaySetupField: String, CaseIterable, Sendable {
         case .candidateLifetime: "300000"
         case .deliveryFlights, .probeAttempts, .wakeAttempts: "2"
         case .sendInterval: "100"
-        case .retryMaximum, .wakeLifetime: "60000"
+        case .retryMaximum: "60000"
+        // The gateway refuses a request that lives longer than this, so it must cover the whole approval time.
+        case .wakeLifetime: "300000"
         case .wakeEntries: "128"
         case .wakeTTL: "60"
         }
