@@ -159,16 +159,20 @@ class CombinedCommandInboxTest {
             val now = { ElapsedInstant(0, 100u) }
             val model = ApprovalActivityModel {}
             assertTrue(model.open(target, NotificationChoice.APPROVE, now))
-            assertEquals(NotificationChoice.APPROVE, model.takeChoice())
-            assertNull(model.takeChoice())
+            assertTrue(model.takeChoice(NotificationChoice.APPROVE))
+            assertNull(model.choice)
+            assertFalse(model.takeChoice(NotificationChoice.APPROVE))
 
             // A tap on the notification body does not remove a choice. A new choice replaces the old one.
             assertFalse(model.open(target, NotificationChoice.APPROVE, now))
             assertFalse(model.open(target, clock = now))
             assertEquals(NotificationChoice.APPROVE, model.choice)
             assertFalse(model.open(target, NotificationChoice.DENY, now))
+            // The step for the old Approve neither runs nor removes the newer Deny.
+            assertFalse(model.takeChoice(NotificationChoice.APPROVE))
             assertEquals(NotificationChoice.DENY, model.choice)
-            model.dropChoice()
+            assertTrue(model.takeChoice(NotificationChoice.DENY))
+            assertNull(model.choice)
 
             // A choice for a waiting request never acts on the open one.
             model.bind(target, one)

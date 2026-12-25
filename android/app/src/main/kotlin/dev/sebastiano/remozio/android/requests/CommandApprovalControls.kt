@@ -223,7 +223,7 @@ internal fun CommandApprovalControls(
     choice: NotificationChoice? = null,
     /** Without this, an Approve from the notification never runs. */
     commandWasWhole: Boolean = false,
-    takeChoice: () -> NotificationChoice? = { null },
+    takeChoice: (checked: NotificationChoice) -> Boolean = { false },
     onClose: () -> Unit,
     content: @Composable (controls: @Composable () -> Unit) -> Unit,
 ) {
@@ -366,14 +366,14 @@ internal fun CommandApprovalControls(
         val step = choice?.let {
             notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, availability, requiresReview, commandWasWhole)
         }
-        LaunchedEffect(choice, step) {
+        // A newer choice restarts this effect with its own step.
+        if (choice != null && step != null) LaunchedEffect(choice, step) {
             when (step) {
                 // The prompt closes first. The next step then runs the Deny.
                 ChoiceStep.STOP_PROMPT -> stop()
-                ChoiceStep.DROP -> takeChoice()
-                // A newer choice can replace this one before the effect runs. The step was not checked for that one.
-                ChoiceStep.RUN -> if (takeChoice() == choice) decide(choice == NotificationChoice.APPROVE)
-                ChoiceStep.WAIT, null -> Unit
+                ChoiceStep.DROP -> takeChoice(choice)
+                ChoiceStep.RUN -> if (takeChoice(choice)) decide(choice == NotificationChoice.APPROVE)
+                ChoiceStep.WAIT -> Unit
             }
         }
         val lockout by produceState(state.lockedOutUntil > android.os.SystemClock.elapsedRealtime(), state.lockedOutUntil) {
