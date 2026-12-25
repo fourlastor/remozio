@@ -9,8 +9,21 @@ import SwiftUI
 
 struct PairingPhoneRow: Identifiable {
     let id: Data
-    let suffix: String
+    let title: String
 }
+
+/// The phone's name. The end of the phone ID follows when another listed phone has the same name, or replaces a missing name.
+private func phoneTitle(_ phoneID: Data, among rows: [Data], names: [Data: String]) -> String {
+    let suffix = phoneID.suffix(4)
+    let matching = rows.filter { $0.suffix(4) == suffix }
+    var identifier = suffix.map { String(format: "%02X", $0) }.joined()
+    if matching.count > 1, let position = matching.firstIndex(of: phoneID) {
+        identifier = String(localized: "\(identifier), \(position + 1) of \(matching.count)")
+    }
+    guard let name = names[phoneID] else { return String(localized: "Phone \(identifier)") }
+    return rows.count { names[$0] == name } > 1 ? String(localized: "\(name) (\(identifier))") : name
+}
+
 struct PairingPresentation {
     var phase: MacPairingSessionPhase = .idle
     var invitationText: String?
@@ -31,8 +44,13 @@ struct PairingPresentation {
         } else {
             invitationText = try? (snapshot.rePairInvitation?.exportText() ?? snapshot.invitation?.exportText())
         }
-        phones = snapshot.candidates.filter { $0.phase == .proposed }.map {
-            .init(id: $0.id, suffix: $0.proposal.phone.scope.phoneID.suffix(4).map { String(format: "%02X", $0) }.joined())
+        let proposed = snapshot.candidates.filter { $0.phase == .proposed }
+        let phoneIDs = proposed.map(\.proposal.phone.scope.phoneID)
+        let names = Dictionary(proposed.compactMap { candidate in
+            candidate.proposal.phoneName.map { (candidate.proposal.phone.scope.phoneID, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        phones = proposed.map {
+            .init(id: $0.id, title: phoneTitle($0.proposal.phone.scope.phoneID, among: phoneIDs, names: names))
         }
         comparisonCodePrefix = snapshot.comparisonCodePrefix
         remainingSeconds = snapshot.remainingMilliseconds.map { ($0 + 999) / 1000 }
@@ -215,12 +233,12 @@ struct RePairSheet: View {
     let controls: MacPairingControls
     let requestID: UUID
     let selection: PairedPhoneSelection
-    let identifier: String
+    let phoneTitle: String
 
     var body: some View {
         PairingSheetContent(state: controls.presentation, working: controls.working,
             onSelect: controls.select, onConfirm: controls.confirm,
-            onClose: { controls.stopRePair(sheet: requestID); dismiss() }, rePairIdentifier: identifier)
+            onClose: { controls.stopRePair(sheet: requestID); dismiss() }, rePairTitle: phoneTitle)
             .task { await controls.startRePair(selection, sheet: requestID) }
             .onDisappear { controls.stopRePair(sheet: requestID) }
     }
@@ -261,13 +279,13 @@ struct PairingSheetContent: View {
     let onSelect: (Data) -> Void
     let onConfirm: (String) -> Void
     let onClose: () -> Void
-    var rePairIdentifier: String? = nil
+    var rePairTitle: String? = nil
     @State private var copiedCredential: PairingPasteboardEntry? = nil
     @State private var enteredGroup = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Group {
-                if let rePairIdentifier { Text("Re-pair phone \(rePairIdentifier)") }
+                if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
             }.font(.title2).accessibilityAddTraits(.isHeader)
             ScrollView {
@@ -333,7 +351,7 @@ struct PairingSheetContent: View {
         case .waitingForPhone:
             if let text = state.invitationText {
                 Group {
-                    if rePairIdentifier != nil { Text("Open the retained Mac in Remozio on your phone and choose Re-pair.") }
+                    if rePairTitle != nil { Text("Open the retained Mac in Remozio on your phone and choose Re-pair.") }
                     else { Text("Open Remozio on your phone and choose Pair a Mac.") }
                 }.font(.headline)
                 Text("Keep the phone and Mac on the same network for this setup.").foregroundStyle(.primary)
@@ -355,8 +373,8 @@ struct PairingSheetContent: View {
                 Button { onSelect(phone.id) } label: {
                     HStack {
                         Image(systemName: "iphone")
-                        if let rePairIdentifier { Text("Re-pair phone \(rePairIdentifier)") }
-                        else { Text("Pair phone \(phone.suffix)") }
+                        if let rePairTitle { Text("Re-pair \(rePairTitle)") }
+                        else { Text("Pair \(phone.title)") }
                         Spacer()
                         Image(systemName: "chevron.right")
                     }
@@ -461,18 +479,18 @@ struct GatewayRevocationWarning: View {
 struct PairedPhonesSheet: View {
     private struct Confirmation {
         let selection: PairedPhoneSelection
-        let identifier: String
+        let title: String
     }
 
     private struct RePairRequest: Identifiable {
         let id = UUID()
         let selection: PairedPhoneSelection
-        let identifier: String
+        let title: String
     }
 
     private struct DiscardConfirmation {
         let record: ExpiredRePairRecord
-        let identifier: String
+        let title: String
     }
 
     let rePairControls: MacPairingControls
@@ -507,10 +525,10 @@ struct PairedPhonesSheet: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(snapshot.phones, id: \.self) { phone in
-                                let id = displayID(phone, among: snapshot.phones)
+                                let title = title(phone.phoneID, among: snapshot.phones.map(\.phoneID))
                                 HStack {
                                     VStack(alignment: .leading) {
-                                        Text("Phone \(id)")
+                                        Text(verbatim: title)
                                         switch snapshot.repairNotices[phone] {
                                         case .legacyPolicy:
                                             Text("Pair again from your phone to update its approval key.").font(.caption)
@@ -523,10 +541,10 @@ struct PairedPhonesSheet: View {
                                     Spacer()
                                     Button("Revoke…") {
                                         guard let selection = snapshot.selection(for: phone) else { return }
-                                        confirmation = Confirmation(selection: selection, identifier: id)
+                                        confirmation = Confirmation(selection: selection, title: title)
                                         showingConfirmation = true
                                     }
-                                    .accessibilityLabel(Text("Revoke phone \(id)"))
+                                    .accessibilityLabel(Text("Revoke \(title)"))
                                     .disabled(busy)
                                 }
                             }
@@ -534,25 +552,20 @@ struct PairedPhonesSheet: View {
                                 Text("Phones that need a new pairing").font(.headline)
                                 NewPhonePairingInstructions().font(.caption)
                                 ForEach(snapshot.phonesRequiringNewPairing, id: \.self) { phone in
-                                    let identifier = displayID(phone, among: snapshot.phonesRequiringNewPairing)
-                                    Text("Phone \(identifier)")
+                                    Text(verbatim: title(phone, among: snapshot.phonesRequiringNewPairing))
                                 }
                             }
                             if !snapshot.rePairablePhones.isEmpty { Text("Revoked phones").font(.headline) }
                             ForEach(snapshot.rePairablePhones, id: \.self) { phone in
-                                let identifier = displayID(phone, among: snapshot.rePairablePhones)
-                                let epoch = phone.enrollmentEpoch.suffix(4).map { String(format: "%02X", $0) }.joined()
+                                let title = title(phone.phoneID, among: snapshot.rePairablePhones.map(\.phoneID))
                                 HStack {
-                                    VStack(alignment: .leading) {
-                                        Text("Phone \(identifier)")
-                                        Text("Enrollment \(epoch)").font(.caption)
-                                    }
+                                    Text(verbatim: title)
                                     Spacer()
                                     Button("Re-pair…") {
                                         guard let selection = snapshot.rePairSelection(for: phone) else { return }
-                                        rePairRequest = RePairRequest(selection: selection, identifier: identifier)
+                                        rePairRequest = RePairRequest(selection: selection, title: title)
                                     }
-                                    .accessibilityLabel(Text("Re-pair phone \(identifier)"))
+                                    .accessibilityLabel(Text("Re-pair \(title)"))
                                     .disabled(busy)
                                 }
                             }
@@ -590,13 +603,13 @@ struct PairedPhonesSheet: View {
         }
         .sheet(item: $rePairRequest, onDismiss: { run { await refresh() } }) { request in
             RePairSheet(controls: rePairControls, requestID: request.id, selection: request.selection,
-                identifier: request.identifier)
+                phoneTitle: request.title)
         }
         .alert("Revoke this phone?", isPresented: $showingConfirmation, presenting: confirmation) { item in
             Button("Cancel", role: .cancel) {}
             Button("Revoke", role: .destructive) { run { await revoke(item.selection) } }
         } message: { item in
-            Text("Phone \(item.identifier) will lose access to this Mac. Pair it again to restore access.")
+            Text("\(item.title) will lose access to this Mac. Pair it again to restore access.")
         }
         .confirmationDialog("Discard this expired re-pair attempt?", isPresented: $showingDiscardConfirmation,
                             titleVisibility: .visible, presenting: discardConfirmation) { item in
@@ -605,7 +618,7 @@ struct PairedPhonesSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("This Mac will no longer tell phone \(item.identifier) that the attempt expired. The phone keeps its setup until you pair it again or remove the setup on the phone.")
+            Text("This Mac will no longer tell \(item.title) that the attempt expired. The phone keeps its setup until you pair it again or remove the setup on the phone.")
         }
         .onChange(of: showingDiscardConfirmation) { _, showing in
             if !showing { discardConfirmation = nil }
@@ -622,11 +635,11 @@ struct PairedPhonesSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(records, id: \.phoneID) { record in
-                        let identifier = displayID(record.phoneID, among: records.map(\.phoneID))
+                        let title = title(record.phoneID, among: records.map(\.phoneID))
                         let expiry = Date(timeIntervalSince1970: Double(record.originalExpiryUnixMilliseconds) / 1000)
                         HStack {
                             VStack(alignment: .leading) {
-                                Text("Phone \(identifier)")
+                                Text(verbatim: title)
                                 switch record.reason {
                                 case .deadlineElapsed:
                                     Text("Pairing time expired").font(.caption)
@@ -638,10 +651,10 @@ struct PairedPhonesSheet: View {
                             }
                             Spacer()
                             Button("Discard…") {
-                                discardConfirmation = DiscardConfirmation(record: record, identifier: identifier)
+                                discardConfirmation = DiscardConfirmation(record: record, title: title)
                                 showingDiscardConfirmation = true
                             }
-                            .accessibilityLabel(Text("Discard expired re-pair attempt for phone \(identifier)"))
+                            .accessibilityLabel(Text("Discard expired re-pair attempt for \(title)"))
                             .disabled(busy)
                         }
                     }
@@ -673,16 +686,8 @@ struct PairedPhonesSheet: View {
         }
     }
 
-    private func displayID(_ phone: DeliveryRecipient, among rows: [DeliveryRecipient]) -> String {
-        displayID(phone.phoneID, among: rows.map(\.phoneID))
-    }
-
-    private func displayID(_ phoneID: Data, among rows: [Data]) -> String {
-        let suffix = phoneID.suffix(4)
-        let matching = rows.filter { $0.suffix(4) == suffix }
-        let shortID = suffix.map { String(format: "%02X", $0) }.joined()
-        guard matching.count > 1, let position = matching.firstIndex(of: phoneID) else { return shortID }
-        return String(localized: "\(shortID), \(position + 1) of \(matching.count)")
+    private func title(_ phoneID: Data, among rows: [Data]) -> String {
+        phoneTitle(phoneID, among: rows, names: snapshot?.phoneNames ?? [:])
     }
 
     private func run(_ work: @escaping @MainActor () async -> Void) {

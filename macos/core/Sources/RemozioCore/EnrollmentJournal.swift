@@ -332,6 +332,17 @@ final class EnrollmentJournal {
         }
     }
 
+    /// The name from the active pairing of each phone, or from its latest pairing. Unreadable pairings give no name.
+    func phoneNames(in rows: [StoredApprovalEnrollment]) throws -> [Data: String] {
+        try Dictionary(grouping: rows) { $0.approval.phoneID }.compactMapValues { enrollments in
+            let current = enrollments.filter(\.approval.active)
+            let pairings = try (current.isEmpty ? enrollments : current).compactMap { row in
+                do { return try pairing(row) } catch EnrollmentJournalError.corruptData { return nil }
+            }
+            return pairings.max { $0.issuedAtUnixMillis < $1.issuedAtUnixMillis }?.phoneName
+        }
+    }
+
     /// A retained successor's verified transcript names the preceding epoch.
     func rePairPredecessors(in rows: [StoredApprovalEnrollment]) throws -> [DeliveryRecipient] {
         let restricted = try restrictedPhones()

@@ -312,7 +312,7 @@ final class AuthorityPairingSetupAccess: Sendable {
         if let legacy = try? PairingTranscript.decode(proposalBytes) {
             guard legacy.replacement == nil else { throw AuthorityPairingSetupError.unsupportedReplacement }
             return try PairingPhoneProposal(phone: legacy.phone, transportKey: legacy.transportKey,
-                decisionKey: legacy.decisionKey, biometricKey: legacy.biometricKey)
+                decisionKey: legacy.decisionKey, biometricKey: legacy.biometricKey, phoneName: legacy.phoneName)
         }
         let proposal = try PairingPhoneProposal.decode(proposalBytes)
         guard proposal.replacement != nil else { throw AuthorityPairingSetupError.unsupportedReplacement }
@@ -375,7 +375,7 @@ final class AuthorityPairingSetupAccess: Sendable {
                 macAuthorityKey: self.authorityPublicKey, macTransportKey: self.configuration.transportPublicKey,
                 transportKey: proposal.transportKey, decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey,
                 enrollmentTag: self.random(32), replacement: proposal.replacement, expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) },
-                issuedAtUnixMillis: wall, expiresAtUnixMillis: expiry.partialValue)
+                issuedAtUnixMillis: wall, expiresAtUnixMillis: expiry.partialValue, phoneName: proposal.phoneName)
             if let window {
                 try proposal.validate(transcript)
                 try window.publicInvitation.validateMacClaims(in: transcript)
@@ -464,12 +464,13 @@ final class AuthorityPairingSetupAccess: Sendable {
                     }
                 }
             }
-            return PairedPhoneSnapshot(macID: self.macID, accountID: self.accountID, revision: trust.approval.revision,
+            return try PairedPhoneSnapshot(macID: self.macID, accountID: self.accountID, revision: trust.approval.revision,
                 phones: active.map(DeliveryRecipient.init),
                 rePairablePhones: rePairable,
                 revocationAvailability: availability, gatewayRevocationHealth: health,
                 gatewayInconclusiveSinceUnixMillis: health == .grantAbandonmentInconclusive ? inconclusiveSince : nil,
-                repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) })
+                repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) },
+                phoneNames: includeRePairRestrictions ? tx.phoneNames(in: trust.enrollments) : [:])
         }
     }
 

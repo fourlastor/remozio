@@ -43,6 +43,7 @@ final class MainWindowStateTests: XCTestCase {
             XCTAssertEqual(running(.init(usable: 0, needNewPairing: 0)), .noPhone)
             XCTAssertEqual(running(.init(usable: 0, needNewPairing: 1)), .needsNewPairing)
             XCTAssertEqual(running(.init(usable: 1, needNewPairing: 1)), .ready(phones: 1))
+            XCTAssertEqual(running(.init(usable: 1, needNewPairing: 0, name: "Pixel")), .ready(phones: 1, name: "Pixel"))
             XCTAssertEqual(running(.init(usable: 2, needNewPairing: 0)), .ready(phones: 2))
             // A Mac without a usable phone is not ready, also when its owner sits in front of it.
             XCTAssertEqual(running(.init(usable: 1, needNewPairing: 0), to: .localMac), .readyOnThisMac)
@@ -59,8 +60,9 @@ final class MainWindowStateTests: XCTestCase {
         }
         let snapshot = PairedPhoneSnapshot(macID: Data(count: 16), accountID: Data(count: 16), revision: UUID(),
             phones: [phone(1), phone(2)], rePairablePhones: [phone(3)], revocationAvailability: .available,
-            gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil, repairNotices: [phone(2): .biometricChanged])
-        XCTAssertEqual(MainWindowState.Phones(snapshot), .init(usable: 1, needNewPairing: 1))
+            gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil, repairNotices: [phone(2): .biometricChanged],
+            phoneNames: [phone(1).phoneID: "Pixel 11 Pro", phone(2).phoneID: "Old phone"])
+        XCTAssertEqual(MainWindowState.Phones(snapshot), .init(usable: 1, needNewPairing: 1, name: "Pixel 11 Pro"))
         // The snapshot keeps a restricted phone in its own list, not in `phones`.
         let restricted = PairedPhoneSnapshot(macID: Data(count: 16), accountID: Data(count: 16), revision: UUID(),
             phones: [], rePairablePhones: [], revocationAvailability: .available,

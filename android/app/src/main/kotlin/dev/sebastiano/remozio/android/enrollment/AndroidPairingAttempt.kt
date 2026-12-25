@@ -1,6 +1,8 @@
 package dev.sebastiano.remozio.android.enrollment
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import dev.sebastiano.remozio.android.biometrics.AndroidBiometricKeyCreation
 import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionKeyCreation
@@ -50,6 +52,11 @@ internal suspend fun <T> awaitPairingRoute(open: suspend () -> T): T = try {
     currentCoroutineContext().ensureActive()
     throw IOException("Pairing route timed out")
 }
+
+/** The name from the phone's settings, or its model. The user recognizes the phone by it on the Mac. */
+internal fun phoneName(context: Context): String? =
+    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.let(PairingPhoneName::from)
+        ?: PairingPhoneName.from(Build.MODEL)
 
 /** One explicit setup owner. No network input can select a retained record or activate it without its Root receipt. */
 internal class AndroidPairingAttempt(
@@ -159,7 +166,7 @@ internal class AndroidPairingAttempt(
             setOf(1uL), commandInspectionCapabilities(), emptySet())
         fun claim(ref: EnrollmentKeyReference) = PairingKey(ref.keyID.copyBytes(), ref.publicKey.copyBytes().takeLast(65).toByteArray())
         val proposal = PairingPhoneProposal(offer, claim(checkNotNull(transportKey)), claim(checkNotNull(decisionKey)),
-            claim(checkNotNull(biometricKey)), rePair?.predecessor)
+            claim(checkNotNull(biometricKey)), rePair?.predecessor, phoneName(application()))
         active()
         val keys = arrayOf<javax.net.ssl.KeyManager>(checkNotNull(identity).identity.keyManager)
         val timeout = LocalNetworkSettings(application()).timeoutSeconds() * 1000L

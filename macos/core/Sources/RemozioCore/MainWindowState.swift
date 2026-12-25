@@ -5,7 +5,8 @@ public enum MainWindowState: Equatable, Sendable {
     case needsSetup, settingUp, setupFailed, needsSystemApproval, setupUnavailable
     case notRunning
     case checkingPhones, phonesUnavailable, noPhone, needsNewPairing
-    case ready(phones: Int), readyOnThisMac
+    /// `name` is the name of the only phone, when it has one.
+    case ready(phones: Int, name: String? = nil), readyOnThisMac
 
     public enum Action: Equatable, Sendable { case setUp, openSystemSettings, tryAgain, checkSetup, pairPhone, showPhones }
 
@@ -13,15 +14,19 @@ public enum MainWindowState: Equatable, Sendable {
     public struct Phones: Equatable, Sendable {
         let usable: Int
         let needNewPairing: Int
+        let name: String?
 
         public init(_ snapshot: PairedPhoneSnapshot) {
-            let blocked = snapshot.phones.count { snapshot.repairNotices[$0] != nil }
-            self.init(usable: snapshot.phones.count - blocked, needNewPairing: blocked + snapshot.phonesRequiringNewPairing.count)
+            let usable = snapshot.phones.filter { snapshot.repairNotices[$0] == nil }
+            self.init(usable: usable.count,
+                needNewPairing: snapshot.phones.count - usable.count + snapshot.phonesRequiringNewPairing.count,
+                name: usable.count == 1 ? snapshot.phoneNames[usable[0].phoneID] : nil)
         }
 
-        init(usable: Int, needNewPairing: Int) {
+        init(usable: Int, needNewPairing: Int, name: String? = nil) {
             self.usable = usable
             self.needNewPairing = needNewPairing
+            self.name = name
         }
     }
 
@@ -31,7 +36,7 @@ public enum MainWindowState: Equatable, Sendable {
         // A running approval service is the result that counts. The setup service is only the way to get there.
         if let destination {
             if let phones {
-                if phones.usable > 0 { self = destination == .localMac ? .readyOnThisMac : .ready(phones: phones.usable) }
+                if phones.usable > 0 { self = destination == .localMac ? .readyOnThisMac : .ready(phones: phones.usable, name: phones.name) }
                 else { self = phones.needNewPairing > 0 ? .needsNewPairing : .noPhone }
             } else { self = phonesUnavailable ? .phonesUnavailable : .checkingPhones }
             return

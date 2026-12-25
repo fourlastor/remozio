@@ -50,7 +50,8 @@ struct RenderSetupPreview {
         let states: [(String, MainWindowState, Bool)] = [
             ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false),
             ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
-            ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
+            ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
+            ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
             ("ready-local", .readyOnThisMac, false),
         ]
         for (label, state, late) in states {
@@ -488,7 +489,7 @@ struct RenderSetupPreview {
             state.comparisonCodePrefix = phase == .comparing ? "37MRQ S9XSE 3EMYL" : nil
             state.comparisonMismatch = name == "pairing-code-mismatch-light"
             state.remainingSeconds = 42
-            state.phones = [.init(id: Data(repeating: 1, count: 16), suffix: "C4D8E012")]
+            state.phones = [.init(id: Data(repeating: 1, count: 16), title: "Pixel 11 Pro")]
             let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {})
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))

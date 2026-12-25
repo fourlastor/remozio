@@ -385,14 +385,15 @@ public actor AuthorityPairingChannel {
                 trustedMinimum: context.minimumEnvelopeVersion), macAuthorityKey: context.authorityPublicKey,
             macTransportKey: context.transportPublicKey, transportKey: proposal.transportKey,
             decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey, enrollmentTag: Data(count: 32),
-            replacement: nil, expectedTrustRevision: Data(count: 16), issuedAtUnixMillis: 0, expiresAtUnixMillis: 1)
+            replacement: nil, expectedTrustRevision: Data(count: 16), issuedAtUnixMillis: 0, expiresAtUnixMillis: 1,
+            phoneName: proposal.phoneName)
         return try await stage(local, authorization: authorization)
     }
     /// Retain and show the returned transcript. The proposal's Mac-generated fields are replaced by Root.
     public func stage(_ proposal: PairingTranscript, authorization: Data) async throws -> PairingTranscript {
         guard proposal.replacement == nil else { throw AuthorityPairingChannelError.invalidMessage }
         let claims = try PairingPhoneProposal(phone: proposal.phone, transportKey: proposal.transportKey,
-            decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey)
+            decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey, phoneName: proposal.phoneName)
         return try await stage(claims, bytes: proposal.encode(), authorization: authorization)
     }
 

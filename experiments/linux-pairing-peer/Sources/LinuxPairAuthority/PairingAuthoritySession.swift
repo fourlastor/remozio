@@ -191,7 +191,8 @@ public final class PairingAuthoritySession {
                 macAuthorityKey: identity.authorityPublicKey, macTransportKey: identity.transportPublicKey,
                 transportKey: proposal.transportKey, decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey,
                 enrollmentTag: randomBytes(32), replacement: nil, expectedTrustRevision: try store.trustRevision(),
-                issuedAtUnixMillis: issued, expiresAtUnixMillis: issued + UInt64(limitMilliseconds))
+                issuedAtUnixMillis: issued, expiresAtUnixMillis: issued + UInt64(limitMilliseconds),
+                phoneName: proposal.phoneName)
             try proposal.validate(transcript)
             try identity.invitation().validateMacClaims(in: transcript)
             return transcript
