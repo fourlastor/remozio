@@ -58,6 +58,8 @@ Concurrency, timeout, and retry interval are explicit bounded settings. Failed f
 
 The fetch adapter must authenticate the selected enrollment, fetch its complete pending set, and verify results before delivering them to request owners. Recheck the reservation around every await. A successful callback reports fetch completion only; it never implies user consent, a decision, or terminal request state.
 
+A snapshot can also ask for the status of one request that the process no longer holds. The caller supplies the stored request ID and digest as a `CommandStatusQuery`. The answer needs a valid signature from the enrolled Mac, the same digest and the same enrollment. It creates no request session and grants no action authority. A complete snapshot without an answer means that the Mac no longer knows the request.
+
 The scheduler uses a separate monotonic elapsed clock. Negative or regressing readings close this process owner. Parent cancellation or explicit close closes the router and cancels workers. `closeAndJoin` waits for cooperative cleanup before the host releases transport or key resources. A blocking, non-cooperative adapter can delay shutdown; it must supply cancellable network calls and bounded cleanup.
 
 Timers run only for active fetch timeouts and queued retry delays. Idle schedulers wait for a signal. This coroutine owner is not an Android background execution entitlement. The Android Firebase worker now acquires an admitted work window and restores trusted enrollments for generic notifications. Connecting this fetch scheduler and reconciling pending requests after process death remain follow-up work.

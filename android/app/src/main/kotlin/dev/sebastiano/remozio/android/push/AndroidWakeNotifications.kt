@@ -92,6 +92,28 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         return result
     }
 
+    /** Silent, and without the command. A repeated post replaces the text. */
+    internal fun postMissed(target: CommandNotificationTarget, mac: String, expired: Boolean): Boolean = publish {
+        val text = if (expired) R.string.request_missed_expired else R.string.request_missed_unchecked
+        manager.notify(missedTag(target), NOTIFICATION_ID, builder(RequestNotificationChannel.RESULTS_ID, inbox())
+            .setContentTitle(context.getString(R.string.request_missed_title, mac))
+            .setContentText(context.getString(text))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(context.getString(text)))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(builder(RequestNotificationChannel.RESULTS_ID, inbox())
+                .setContentTitle(context.getString(R.string.request_missed_public_title))
+                .setContentText(context.getString(R.string.request_missed_public))
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
+            .setAutoCancel(true).setOnlyAlertOnce(true).setSilent(true).setTimeoutAfter(MISSED_LIFETIME_MILLIS).build())
+    } == WakeNotificationResult.POSTED
+
+    /** An unknown state counts as removed, so a dismissed notification never comes back. */
+    internal fun isMissedShown(target: CommandNotificationTarget): Boolean = try {
+        manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == missedTag(target) }
+    } catch (_: RuntimeException) { false }
+
+    internal fun cancelMissed(target: CommandNotificationTarget) = manager.cancel(missedTag(target), NOTIFICATION_ID)
+
     private fun request(notice: CommandRequestNotice, alert: Boolean): Notification {
         val text = notice.text
         val command = when (val command = text.command) {
@@ -199,6 +221,7 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         group.remove(SystemClock.elapsedRealtime(), ::matches)
     }
     private fun requestTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".request." + target.encode()
+    private fun missedTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".missed." + target.encode()
     private fun checkingTag(recordID: CborValue.Bytes) = recordTag(recordID) + ".checking"
     private fun recordTag(recordID: CborValue.Bytes): String {
         val bytes = recordID.copyBytes(); require(bytes.size == 16)
@@ -215,6 +238,7 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
 
     private companion object {
         const val NOTIFICATION_ID = 1
+        const val MISSED_LIFETIME_MILLIS = 43_200_000L
         const val GROUP = "remozio.requests"
         const val SUMMARY_TAG = "remozio.wake.requests"
     }

@@ -181,6 +181,11 @@
     <string name="request_notification_review">Review</string>
     <string name="request_notification_public_title">Approval request</string>
     <string name="request_notification_public">Unlock to see the request.</string>
+    <string name="request_missed_title">Missed request from %1$s</string>
+    <string name="request_missed_expired">The request expired. The command did not run.</string>
+    <string name="request_missed_unchecked">The time to answer is over. Remozio could not check the result.</string>
+    <string name="request_missed_public_title">Missed approval request</string>
+    <string name="request_missed_public">Unlock to see more.</string>
     <plurals name="request_notification_summary"><item quantity="one">%1$d approval request</item><item quantity="other">%1$d approval requests</item></plurals>
     <string name="update_notification_channel">App updates</string>
     <string name="update_confirmation_ready">Tap to confirm the Remozio update.</string>

@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.requests.ApprovalActivity
@@ -13,6 +15,9 @@ import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
 import dev.sebastiano.remozio.android.requests.CommandNotificationText.Command
 import dev.sebastiano.remozio.android.requests.CommandRequestNotice
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -182,4 +187,48 @@ class RequestNotificationsTest {
         assertEquals(NotificationManager.IMPORTANCE_LOW, results.importance)
     }
     private fun <T : Any> assertNotNullValue(value: T?): T { assertNotNull(value); return value!! }
+
+    private fun missed(request: Int) = notice(request).target
+    @Test fun aMissedRequestIsSilentAndShowsNoCommand() {
+        assertTrue(publisher.postMissed(missed(7), "Studio", expired = false)); await("unchecked") { it.size == 1 }; settle()
+        assertTrue(publisher.postMissed(missed(7), "Studio", expired = true))
+        val value = await("expired") { it.singleOrNull()?.notification?.text() == "The request expired. The command did not run." }.single().notification
+        assertEquals("Missed request from Studio", value.title())
+        assertEquals(RequestNotificationChannel.RESULTS_ID, value.channelId)
+        assertEquals(43_200_000L, value.timeoutAfter)
+        assertEquals(Notification.VISIBILITY_PRIVATE, value.visibility)
+        assertEquals("Missed approval request", value.publicVersion.title()); assertEquals("Unlock to see more.", value.publicVersion.text())
+        assertTrue(value.flags and Notification.FLAG_AUTO_CANCEL != 0)
+    }
+
+    @Test fun aDismissedMissedRequestIsKnownAndPairingRemovalClearsBoth() {
+        val notices = AndroidMissedNotices(context, publisher)
+        assertFalse(notices.wasDismissed(missed(7)))
+        assertTrue(notices.post(missed(7), "Studio", false)); await("posted") { it.size == 1 }
+        assertFalse(notices.wasDismissed(missed(7)))
+        publisher.cancelMissed(missed(7)); await("dismissed") { it.isEmpty() }
+        assertTrue("A new process also knows it", AndroidMissedNotices(context, publisher).wasDismissed(missed(7)))
+        assertTrue(notices.post(missed(8), "Studio", true)); await("second") { it.size == 1 }
+        notices.forgetRecord(record); publisher.cancelRecord(record); await("removed") { it.isEmpty() }
+        assertFalse(notices.wasDismissed(missed(7))); assertFalse(notices.wasDismissed(missed(8)))
+    }
+
+    @Test fun aSettledJobNeverStartsAgainAndADeadlineCanMove() {
+        val scope = CoroutineScope(SupervisorJob()); val work = AndroidMissedRequestWork(context, scope)
+        val manager = WorkManager.getInstance(context); val name = AndroidMissedRequestWork.name(missed(9))
+        fun states() = manager.getWorkInfosForUniqueWork(name).get().map { it.state }
+        fun awaitStates(expected: List<WorkInfo.State>) {
+            val end = SystemClock.elapsedRealtime() + 5_000
+            while (states() != expected) { assertTrue("${states()}", SystemClock.elapsedRealtime() < end); SystemClock.sleep(20) }
+        }
+        try {
+            val deadline = SystemClock.elapsedRealtime().toULong() + 600_000u
+            work.schedule(missed(9), deadline); awaitStates(listOf(WorkInfo.State.ENQUEUED))
+            val first = manager.getWorkInfosForUniqueWork(name).get().single().id
+            work.schedule(missed(9), deadline - 60_000u); work.cancel(missed(10)); SystemClock.sleep(500)
+            assertFalse(first == manager.getWorkInfosForUniqueWork(name).get().single().id)
+            work.cancelRecord(record); awaitStates(listOf(WorkInfo.State.CANCELLED))
+            work.schedule(missed(9), deadline); SystemClock.sleep(500); awaitStates(listOf(WorkInfo.State.CANCELLED))
+        } finally { scope.cancel(); manager.cancelUniqueWork(name).result.get(); manager.pruneWork().result.get() }
+    }
 }

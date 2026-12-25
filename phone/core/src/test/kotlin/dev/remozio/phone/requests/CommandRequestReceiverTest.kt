@@ -806,6 +806,50 @@ class CommandRequestReceiverTest {
         }
     }
 
+    private fun Mac.query(digest: ByteArray = request.requestDigest(bound, bound)) = CommandStatusQuery(request.requestID, digest)
+    @Test fun aSnapshotReadsTheResultOfARequestThatIsNoLongerInMemory() = runBlocking<Unit> {
+        val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val query = mac.query()
+        wire.snapshotReply(listOf(mac.status(terminal = true)))
+        enrollment.beginStatusQuery(query)
+        snapshot(enrollment, wire).run()
+        enrollment.endStatusQuery(query)
+        assertEquals(RequestPhase.EXPIRED, query.status?.phase)
+        assertTrue(enrollment.sessions().isEmpty(), "An answer creates no request")
+        val sent = assertIs<PendingRequestSnapshotFrame.Query>(PendingRequestSnapshotFrame.decode(wire.sent.receive()))
+        assertEquals(listOf(CborValue.Bytes(mac.request.requestID)), sent.retainedRequestIDs.map { CborValue.Bytes(it.copyBytes()) })
+        // The question is over, so the same status is unknown again.
+        val later = Wire(scope()); later.snapshotReply(listOf(mac.status(terminal = true)))
+        assertFails { snapshot(enrollment, later).run() }
+        enrollment.close()
+    }
+    @Test fun aStatusQueryRejectsAnotherKeyAndAnotherDigest() = runBlocking<Unit> {
+        val mac = Mac(); val other = Mac()
+        for ((frame, query) in listOf(other.status(terminal = true) to mac.query(), mac.status(terminal = true) to mac.query(id(9, 32)))) {
+            val enrollment = mac.enroll(); val wire = Wire(scope()); wire.snapshotReply(listOf(frame))
+            enrollment.beginStatusQuery(query)
+            assertFails { snapshot(enrollment, wire).run() }
+            assertNull(query.status)
+            enrollment.close()
+        }
+    }
+    @Test fun aLiveRequestWithAnotherDigestDoesNotAnswerAStatusQuery() = runBlocking<Unit> {
+        val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope())
+        wire.snapshotReply(listOf(mac.issued(), mac.status()))
+        val stale = mac.query(id(9, 32))
+        enrollment.beginStatusQuery(stale); snapshot(enrollment, wire).run(); enrollment.endStatusQuery(stale)
+        assertNull(stale.status); assertEquals(1, enrollment.sessions().size)
+        val exact = mac.query(); val again = Wire(scope()); again.snapshotReply(listOf(mac.status()))
+        enrollment.beginStatusQuery(exact); snapshot(enrollment, again).run()
+        assertEquals(RequestPhase.PRESENTED, exact.status?.phase)
+        enrollment.close()
+    }
+    @Test fun aMacThatNoLongerKnowsTheRequestCompletesTheSnapshotWithoutAnAnswer() = runBlocking<Unit> {
+        val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val query = mac.query()
+        wire.snapshotReply(emptyList())
+        enrollment.beginStatusQuery(query); snapshot(enrollment, wire).run()
+        assertNull(query.status); enrollment.close()
+    }
+
     @Test fun snapshotCaptureRefusalCannotReportCompleteDelivery() = runBlocking<Unit> {
         val fixture = CommandCaptureBudgetFixture(capture, bound)
         val mac = Mac().apply { captureBytes = fixture.longCapture }

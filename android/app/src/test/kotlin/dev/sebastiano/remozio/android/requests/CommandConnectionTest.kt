@@ -77,8 +77,10 @@ class CommandConnectionTest {
         override fun close() { closed = true; end.complete(Unit) }
     }
     private fun owner(snapshot: (suspend (CoroutineScope, CommandRequestEnrollment) -> CommandConnectionWire)? = null,
+                      onDecision: (CommandRequestSession) -> Unit = {},
                       open: suspend (CoroutineScope, CommandRequestEnrollment) -> CommandConnectionWire) =
-        CommandConnection(record, limits, open, { time }, dispatcher = Dispatchers.Unconfined, openSnapshot = snapshot)
+        CommandConnection(record, limits, open, { time }, dispatcher = Dispatchers.Unconfined, openSnapshot = snapshot,
+            onDecision = onDecision)
 
     @Test fun biometricRecoveryReportsOnceOnTheNegotiatedForegroundWire() = runBlocking<Unit> {
         for (supported in listOf(false, true)) {
@@ -160,6 +162,17 @@ class CommandConnectionTest {
         owner.close(); running.cancelAndJoin()
         assertTrue(session.closed.value); assertTrue(wire.closed)
         assertEquals(CommandConnectionState.CLOSED, owner.connectionState.value)
+    }
+
+    @Test fun aDecisionIsReportedBeforeItsWriteAndAlsoWithoutAConnection() = runBlocking<Unit> {
+        val wire = Wire(); lateinit var session: CommandRequestSession; val writesBefore = mutableListOf<Int>()
+        val owner = owner(onDecision = { assertSame(session, it); writesBefore += wire.sent.size }) { _, enrollment -> wire.also { session = issued(enrollment) } }
+        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { owner.run() } }
+        owner.approval(session).send(message(session))
+        assertEquals(listOf(0), writesBefore); assertEquals(1, wire.sent.size)
+        wire.end.complete(Unit); running.await()
+        assertFailsWith<CommandDecisionNotSent> { owner.approval(session).send(message(session)) }
+        assertEquals(listOf(0, 1), writesBefore); owner.close()
     }
 
     @Test fun legacyPairingCannotSendEvenAValidApproveButCanDecline() = runBlocking<Unit> {
@@ -269,6 +282,20 @@ class CommandConnectionTest {
         owner.approval(retained).send(message(retained))
         assertEquals(1, foreground.sent.size)
         owner.close(); run.cancelAndJoin()
+    }
+
+    @Test fun aStatusQuestionTellsAForgottenRequestFromABusyOrUnreachableMac() = runBlocking<Unit> {
+        val request = CborValue.Bytes(id(5)); val digest = CborValue.Bytes(id(9, 32))
+        val silent = owner(snapshot = { _, _ -> Wire().apply { end.complete(Unit) } }) { _, _ -> Wire() }
+        assertEquals(RequestAnswer.UNKNOWN, silent.askStatus(request, digest, 1000))
+        // The question does not stay behind.
+        assertEquals(RequestAnswer.UNKNOWN, silent.askStatus(request, digest, 1000)); silent.close()
+        val offline = owner(snapshot = { _, _ -> throw java.io.IOException("offline") }) { _, _ -> Wire() }
+        assertFails { offline.askStatus(request, digest, 1000) }; assertFails { offline.askStatus(request, digest, 1000) }; offline.close()
+        val busy = owner(snapshot = { _, _ -> error("No snapshot next to the open app") }) { _, _ -> Wire() }
+        val run = launch(start = CoroutineStart.UNDISPATCHED) { runCatching { busy.run() } }
+        withTimeout(5000) { while (busy.connectionState.value != CommandConnectionState.CONNECTED) yield() }
+        assertEquals(RequestAnswer.BUSY, busy.askStatus(request, digest, 1000)); busy.close(); run.cancelAndJoin()
     }
 
     @Test fun snapshotRefusesAnActiveOrQueuedForegroundOwnerWithoutOpening() = runBlocking<Unit> {
