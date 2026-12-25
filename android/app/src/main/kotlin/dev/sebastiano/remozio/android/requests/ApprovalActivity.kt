@@ -1,0 +1,254 @@
+package dev.sebastiano.remozio.android.requests
+
+import android.app.KeyguardManager
+import android.content.Intent
+import android.os.Bundle
+import android.view.Window
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.remozio.phone.requests.ElapsedInstant
+import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.RemozioApplication
+import dev.sebastiano.remozio.android.RemozioTheme
+import dev.sebastiano.remozio.android.enrollment.PairingPhase
+import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
+import dev.sebastiano.remozio.android.enrollment.PairingViewModel
+import kotlinx.coroutines.delay
+
+/** The launch intent is a lookup hint. Only the matching live session supplies command data. */
+class ApprovalActivity : ComponentActivity() {
+    private val model by lazy { ViewModelProvider(this)[ApprovalActivityModel::class.java] }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val app = application as RemozioApplication
+        if (getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false) {
+            finish()
+            return
+        }
+        val target = model.target ?: CommandNotificationTarget.decode(savedInstanceState?.getString(STATE_TARGET))
+            ?: CommandNotificationIntents.approvalTarget(intent)
+        if (target == null) {
+            finish()
+            return
+        }
+        if (model.target == null) model.open(target)
+        enableEdgeToEdge()
+        val protected = protectApprovalWindow(window)
+        val pairing = ViewModelProvider(this, PairingViewModel.Factory(app))[PairingViewModel::class.java]
+        setContent {
+            RemozioTheme {
+                if (protected) {
+                    val repair by pairing.state.collectAsStateWithLifecycle()
+                    val selected = model.target
+                    if (repair.phase == PairingPhase.CLOSED && selected != null) {
+                        key(selected) {
+                            ApprovalRequest(app.foregroundCommands, selected, model, {
+                                if (model.target === selected && !model.openWaiting()) finish()
+                            }) { request ->
+                                if (model.target === selected) {
+                                    model.endReview()
+                                    pairing.openRecovery(request.owner.recordID)
+                                }
+                            }
+                        }
+                    } else PairingSetupSheet(pairing, this)
+                } else ApprovalWindow(onClose = ::finish) {
+                    ApprovalMessageContent(R.string.approval_unprotected, ::finish)
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        val target = CommandNotificationIntents.approvalTarget(intent)
+        if (target != null && model.open(target)) setIntent(intent)
+        super.onNewIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        model.target?.let { outState.putString(STATE_TARGET, it.encode()) }
+    }
+
+    private companion object {
+        const val STATE_TARGET = "approval.target"
+    }
+}
+
+internal fun protectApprovalWindow(window: Window): Boolean = try {
+    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    window.setHideOverlayWindows(true)
+    true
+} catch (_: SecurityException) {
+    false
+}
+
+internal class ApprovalActivityModel : ViewModel() {
+    var target by mutableStateOf<CommandNotificationTarget?>(null)
+        private set
+    var request by mutableStateOf<ScopedCommandRequest?>(null)
+        private set
+    var ended by mutableStateOf(false)
+        private set
+    /** The user chose this request while another one was open. It opens when the user leaves that one. */
+    var waiting by mutableStateOf<CommandNotificationTarget?>(null)
+        private set
+
+    var actions = CommandApprovalViewState()
+        private set
+    var fullCommandOpened by mutableStateOf(false)
+        private set
+
+    fun open(candidate: CommandNotificationTarget, clock: () -> ElapsedInstant = RequestElapsedClock::now): Boolean {
+        if (ended) return false
+        if (target?.encode() == candidate.encode()) {
+            waiting = null
+            return false
+        }
+        if (mustKeepRequest(clock)) {
+            waiting = candidate
+            return false
+        }
+        show(candidate)
+        return true
+    }
+
+    /** Call only when the user leaves the current request, or when its result was shown. */
+    fun openWaiting(): Boolean {
+        val next = waiting ?: return false
+        if (ended) return false
+        show(next)
+        return true
+    }
+
+    /** Lets a new session for the same target replace one that cannot recover. An uncertain answer stays visible. */
+    fun reload() {
+        if (actions.stage != CommandActionStage.SENDING && !actions.decisionMayHaveReachedMac) resetRequest()
+    }
+
+    private fun mustKeepRequest(clock: () -> ElapsedInstant): Boolean {
+        when (actions.stage) {
+            CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING -> return true
+            else -> Unit
+        }
+        request?.let { current ->
+            val snapshot = current.session.snapshot(clock)
+            val outcome = snapshot.status?.let {
+                approvalResult(it, current.connection.record.enrollment.phoneID.copyBytes(), actions.decisionMayHaveReachedMac)
+            }
+            if (outcome == ApprovalResult.PENDING || outcome == ApprovalResult.UNCONFIRMED ||
+                (outcome == null && (!snapshot.closed || actions.decisionMayHaveReachedMac))) return true
+        }
+        return false
+    }
+
+    private fun show(next: CommandNotificationTarget) {
+        resetRequest()
+        actions = CommandApprovalViewState()
+        waiting = null
+        target = next
+    }
+
+    fun bind(target: CommandNotificationTarget, candidate: ScopedCommandRequest) {
+        if (!ended && this.target === target && request == null && target.matches(candidate)) request = candidate
+    }
+
+    fun openFullCommand() {
+        if (request != null && !ended) fullCommandOpened = true
+    }
+
+    fun endReview() {
+        ended = true
+        waiting = null
+        resetRequest()
+    }
+
+    private fun resetRequest() {
+        request = null
+        fullCommandOpened = false
+        actions.clear()
+    }
+
+    override fun onCleared() = endReview()
+}
+
+@Composable
+private fun ApprovalRequest(
+    runtime: ForegroundCommandConnections,
+    target: CommandNotificationTarget,
+    model: ApprovalActivityModel,
+    onClose: () -> Unit,
+    onRepair: (ScopedCommandRequest) -> Unit,
+) {
+    if (model.ended) {
+        LaunchedEffect(Unit) { onClose() }
+        return
+    }
+    val foreground by runtime.state.collectAsStateWithLifecycle()
+    val owners = (foreground as? ForegroundCommandState.Ready)?.owners.orEmpty()
+    val inbox = remember(owners) { observeCommandInbox(owners) }
+    val requests by inbox.collectAsStateWithLifecycle(initialValue = emptyList())
+    LaunchedEffect(target, requests, owners) {
+        requests.singleOrNull { it.isCurrent(owners) && target.matches(it) }?.let { model.bind(target, it) }
+    }
+
+    val request = model.request
+    val reviewState = rememberSaveableStateHolder()
+    if (request == null) {
+        var attempt by remember { mutableIntStateOf(0) }
+        var loading by remember { mutableStateOf(false) }
+        var timedOut by remember { mutableStateOf(false) }
+        LaunchedEffect(attempt) {
+            loading = false
+            timedOut = false
+            delay(300)
+            loading = true
+            delay(4_700)
+            timedOut = true
+        }
+        ApprovalWindow(onClose = onClose) {
+            if (timedOut) ApprovalMessageContent(R.string.approval_load_failed, onClose, onRetry = {
+                runtime.refresh()
+                attempt++
+            }) else if (loading) {
+                ApprovalLoadingContent()
+            }
+        }
+    } else {
+        val current = request.isCurrent(owners)
+        val approval = remember(request, runtime, onRepair) {
+            request.connection.approval(request.session, onRepair = { onRepair(request) }) {
+                runtime.reconnect(request.connection)
+            }
+        }
+        if (current) {
+            val accountSuffix = commandReviewAccountSuffix(request.owner, owners)
+            val macName = commandMacLabel(request.owner, owners) +
+                accountSuffix?.let { " · " + stringResource(R.string.commands_account_suffix, it) }.orEmpty()
+            CommandRequestApproval(request.session, macName, approval, model, reviewState, onClose)
+        } else {
+            val sending = model.actions.stage == CommandActionStage.SENDING
+            ApprovalWindow(onClose = onClose, sending = sending) {
+                when {
+                    sending || foreground == ForegroundCommandState.Stopped || foreground == ForegroundCommandState.Loading ->
+                        ApprovalLoadingContent()
+                    model.actions.decisionMayHaveReachedMac ->
+                        ApprovalMessageContent(R.string.approval_send_unknown, onClose)
+                    else -> ApprovalMessageContent(R.string.approval_load_failed, onClose, onRetry = {
+                        model.reload()
+                        runtime.refresh()
+                    })
+                }
+            }
+        }
+    }
+}

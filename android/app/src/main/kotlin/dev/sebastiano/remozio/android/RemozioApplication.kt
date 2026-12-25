@@ -2,6 +2,9 @@ package dev.sebastiano.remozio.android
 
 import android.app.Application
 import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.routing.*
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.remozio.phone.transport.PhoneRoutingChallenge
@@ -115,6 +118,11 @@ class RemozioApplication : Application() {
         wakeWork.start(scope)
         pushRegistrationWork.start(scope)
         scope.launch { pairing.reconcileRePairOnStartup() }
+        scope.launch(Dispatchers.Main.immediate) {
+            ProcessLifecycleOwner.get().lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                foregroundCommands.runForeground()
+            }
+        }
     }
     internal val macs by lazy {
         StoredMacReader({ AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },

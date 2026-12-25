@@ -14,12 +14,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.material3.Text
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModelProvider
-import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
 
 /** Run only with an empty, snapshotted emulator app. Targets are fabricated public IDs and cannot authorize anything. */
 class NotificationNavigationProbeActivity : ComponentActivity() {
@@ -29,8 +27,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
         check(applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
         setContent { RemozioTheme { Text(stringResource(R.string.notification_navigation_probe)) } }
         probeScope.launch {
-            val first = CompletableDeferred<MainActivity>()
-            val second = CompletableDeferred<MainActivity>()
+            val first = CompletableDeferred<ApprovalActivity>()
             fun target(n: Int): CommandNotificationTarget {
                 fun id(value: Int, size: Int = 16) = CborValue.Bytes(ByteArray(size) { value.toByte() })
                 return CommandNotificationTarget(id(n),id(20),id(100),id(5),id(7),id(8,32))
@@ -40,11 +37,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
             val a = target(1); val b = target(2)
             val callbacks = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) {
-                    if (activity !is MainActivity) return
-                    when (activity.intent.dataString) {
-                        a.encode() -> first.complete(activity)
-                        b.encode() -> second.complete(activity)
-                    }
+                    if (activity is ApprovalActivity && activity.intent.dataString == a.encode()) first.complete(activity)
                 }
                 override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
                 override fun onActivityStarted(activity: Activity) = Unit
@@ -55,7 +48,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
             }
             val notifications = AndroidWakeNotifications(this@NotificationNavigationProbeActivity,60_000)
             val manager = checkNotNull(getSystemService(NotificationManager::class.java))
-            var pa: PendingIntent? = null; var pb: PendingIntent? = null; var main: MainActivity? = null
+            var pa: PendingIntent? = null; var pb: PendingIntent? = null; var sheet: ApprovalActivity? = null
             var stage = "pending-intent-identity"
             application.registerActivityLifecycleCallbacks(callbacks)
             try {
@@ -76,30 +69,37 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                 }
                 withTimeout(15_000) {
                     stage = "first-tap"
-                    pa.send(); val initial = first.await(); main = initial
-                    val initialOwner = ViewModelProvider(initial)[CommandNavigationViewModel::class.java]
-                    initialOwner.navigation.state.first { it.unavailable && it.selected == null }
-                    stage = "second-tap"
-                    pb.send(); val received = second.await()
-                    check(received === initial)
-                    check(ViewModelProvider(received)[CommandNavigationViewModel::class.java] === initialOwner)
-                    check(received.intent.dataString == b.encode())
-                    initialOwner.navigation.state.first { it.unavailable && it.selected == null }
+                    pa.send(); val initial = first.await(); sheet = initial
+                    val model = ViewModelProvider(initial)[ApprovalActivityModel::class.java]
+                    val second = CompletableDeferred<Unit>()
+                    val observer = androidx.core.util.Consumer<android.content.Intent> { intent ->
+                        if (intent.dataString == b.encode()) second.complete(Unit)
+                    }
+                    initial.addOnNewIntentListener(observer)
+                    try {
+                        stage = "second-tap"
+                        pb.send(); second.await()
+                        check(initial.intent.dataString == b.encode())
+                        check(ViewModelProvider(initial)[ApprovalActivityModel::class.java] === model)
+                        check(model.request == null)
+                    } finally {
+                        initial.removeOnNewIntentListener(observer)
+                    }
                 }
                 stage = "await-cancellation"
                 notifications.cancelRequest(a);notifications.cancelRequest(b)
                 withTimeout(5_000) {
                     while (manager.activeNotifications.any { it.notification.contentIntent == pa || it.notification.contentIntent == pb }) delay(20)
                 }
-                Log.i(TAG,"{\"probe\":\"notification-navigation-v2\",\"success\":true,\"distinctPendingIntents\":true,\"sameMainActivity\":true,\"sameViewModel\":true,\"unsignedTargetsRejected\":true,\"publishedNotifications\":2,\"clearedNotifications\":true}")
-                // Keep the real MainActivity rejection visible for one settled native capture.
+                Log.i(TAG,"{\"probe\":\"notification-navigation-v2\",\"success\":true,\"distinctPendingIntents\":true,\"sameApprovalActivity\":true,\"sameViewModel\":true,\"unloadedTargetReplaced\":true,\"unsignedTargetsRejected\":true,\"publishedNotifications\":2,\"clearedNotifications\":true}")
+                // Keep the approval activity rejection visible for one settled native capture.
                 delay(8_000)
             } catch (failure: Exception) {
                 Log.e(TAG,"{\"probe\":\"notification-navigation-v2\",\"success\":false,\"failureClass\":\"${failure.javaClass.simpleName}\",\"stage\":\"$stage\"}")
             } finally {
                 application.unregisterActivityLifecycleCallbacks(callbacks)
                 try { notifications.cancelRequest(a);notifications.cancelRequest(b) } catch (_: Exception) { }
-                pa?.cancel();pb?.cancel();main?.finish();finish();probeScope.cancel()
+                pa?.cancel();pb?.cancel();sheet?.finish();finish();probeScope.cancel()
             }
         }
     }

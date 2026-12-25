@@ -67,6 +67,84 @@ class CombinedCommandInboxTest {
         override fun close() = connection.close()
     }
 
+    @Test fun approvalRetainsItsFirstSessionAndReviewIsScopedToIt() = runBlocking<Unit> {
+        val peer = Peer(1, 20, 100)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        try {
+            val one = ScopedCommandRequest(peer.owner, peer.issue(7))
+            val two = ScopedCommandRequest(peer.owner, peer.issue(9))
+            val target = CommandNotificationTarget.from(one)
+            val other = CommandNotificationTarget.from(two)
+            val model = ApprovalActivityModel()
+            val now = { ElapsedInstant(0, 100u) }
+            assertTrue(model.open(target, now))
+            assertTrue(model.open(other, now))
+            assertTrue(model.open(target, now))
+            model.bind(target, two)
+            assertNull(model.request)
+            model.bind(target, one)
+            peer.status(one.session)
+            model.openFullCommand()
+            assertNull(model.waiting)
+            assertFalse(model.open(other, now))
+            assertSame(other, model.waiting)
+            assertSame(target, model.target)
+            assertFalse(model.open(target, now))
+            assertNull(model.waiting)
+            assertFalse(model.open(other, now))
+            for (stage in listOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)) {
+                model.actions.stage = stage
+                assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+            }
+            model.actions.retained = ApprovalMessage(1u, ApprovalMessageType.DECISION,
+                SigningPurpose.BIOMETRIC_AUTHORIZATION, byteArrayOf(1), ByteArray(64))
+            model.actions.stage = CommandActionStage.UNCERTAIN
+            assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+            model.reload()
+            assertSame(one, model.request)
+            assertTrue(model.fullCommandOpened)
+
+            peer.status(one.session, revision = 2u, remaining = null)
+            val snapshot = one.session.snapshot(now)
+            val outcome = approvalResult(checkNotNull(snapshot.status), id(101))
+            assertEquals(ApprovalResult.CANCELLED, outcome)
+            assertNull(approvalCapture(snapshot, outcome))
+            assertTrue(model.open(other, now))
+            assertFalse(model.fullCommandOpened)
+            assertNull(model.actions.retained)
+            assertEquals(CommandActionStage.IDLE, model.actions.stage)
+            model.bind(target, one)
+            assertNull(model.request)
+            model.bind(other, two)
+            assertSame(two, model.request)
+
+            // The user chooses the first request, then leaves the second one without an answer.
+            peer.status(two.session)
+            model.openFullCommand()
+            assertFalse(model.open(target, now))
+            assertTrue(model.openWaiting())
+            assertSame(target, model.target)
+            assertNull(model.request)
+            assertNull(model.waiting)
+            assertFalse(model.fullCommandOpened)
+            assertFalse(model.openWaiting())
+            model.bind(target, two)
+            assertNull(model.request)
+
+            // A retry drops a session that cannot recover, and the full review with it.
+            model.bind(target, one)
+            model.openFullCommand()
+            model.reload()
+            assertNull(model.request)
+            assertFalse(model.fullCommandOpened)
+
+            model.bind(target, one)
+            model.endReview()
+            assertFalse(model.open(other, now))
+            assertNull(model.waiting)
+        } finally { peer.close(); job.cancelAndJoin() }
+    }
+
     @Test fun equalRequestIDsAndLabelsRemainDistinctAcrossMacsAndAccounts() = runBlocking<Unit> {
         val peers = listOf(Peer(1, 20, 100), Peer(2, 21, 100), Peer(3, 20, 101))
         val jobs = peers.map { launch(start = CoroutineStart.UNDISPATCHED) { it.connection.run() } }
@@ -77,6 +155,10 @@ class CombinedCommandInboxTest {
             assertEquals(3, rows.map { it.key }.toSet().size)
             rows.forEach { assertTrue(it.isCurrent(peers.map { p -> p.owner })) }
             assertEquals(2, peers.map { commandMacLabel(it.owner, peers.map { p -> p.owner }) }.toSet().size)
+            val owners = peers.map { it.owner }
+            assertEquals(commandAccountSuffix(peers[0].owner, owners), commandReviewAccountSuffix(peers[0].owner, owners))
+            assertNull(commandReviewAccountSuffix(peers[1].owner, owners))
+            assertEquals(commandAccountSuffix(peers[2].owner, owners), commandReviewAccountSuffix(peers[2].owner, owners))
             assertNotEquals(commandAccountSuffix(peers[0].owner, peers.map { it.owner }), commandAccountSuffix(peers[2].owner, peers.map { it.owner }))
         } finally { peers.forEach { it.close() }; jobs.forEach { it.cancelAndJoin() } }
     }

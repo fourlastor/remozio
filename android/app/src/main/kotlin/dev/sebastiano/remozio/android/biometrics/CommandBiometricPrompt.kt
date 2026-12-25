@@ -20,11 +20,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-sealed interface CommandBiometricResult {
+internal sealed interface CommandBiometricResult {
     data class Signed(val message: ApprovalMessage) : CommandBiometricResult
     data object Cancelled : CommandBiometricResult
     data class RecoveryRequired(val reason: BiometricRecoveryReason) : CommandBiometricResult
     data object Unavailable : CommandBiometricResult
+    data class Failed(val failure: CommandBiometricFailure) : CommandBiometricResult
+}
+
+internal enum class CommandBiometricFailure { NOT_ENROLLED, LOCKOUT, PERMANENT_LOCKOUT, UNAVAILABLE }
+
+internal fun commandBiometricError(code: Int): CommandBiometricResult = when (code) {
+    BiometricPrompt.BIOMETRIC_ERROR_CANCELED, BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED -> CommandBiometricResult.Cancelled
+    BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS -> CommandBiometricResult.Failed(CommandBiometricFailure.NOT_ENROLLED)
+    BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT -> CommandBiometricResult.Failed(CommandBiometricFailure.LOCKOUT)
+    BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT -> CommandBiometricResult.Failed(CommandBiometricFailure.PERMANENT_LOCKOUT)
+    else -> CommandBiometricResult.Failed(CommandBiometricFailure.UNAVAILABLE)
 }
 
 /** Owns the supplied identity. Close on request replacement or enrollment change, including Compose disposal. */
@@ -65,10 +76,8 @@ internal class CommandBiometricPrompt(
                 val cancellation = CancellationSignal().also { signal = it }
                 val prompt = BiometricPrompt.Builder(activity)
                     .setTitle(activity.getString(R.string.command_biometric_title))
-                    .setSubtitle(activity.getString(R.string.command_request_reference, request.reference))
-                    .setDescription(request.labels?.let {
-                        activity.getString(R.string.command_biometric_description, it.executable, it.host, it.account)
-                    } ?: activity.getString(R.string.command_biometric_description_fallback))
+                    .setSubtitle(request.host)
+                    .setDescription(request.command ?: activity.getString(R.string.approval_biometric_description_fallback))
                     .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                     .setNegativeButton(activity.getString(R.string.command_biometric_cancel), activity.mainExecutor) { _, _ ->
                         finish(attempt, CommandBiometricResult.Cancelled)
@@ -82,9 +91,7 @@ internal class CommandBiometricPrompt(
                             finish(attempt, outcome)
                         }
                         override fun onAuthenticationError(code: Int, message: CharSequence) {
-                            finish(attempt, if (code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
-                                code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED) CommandBiometricResult.Cancelled
-                                else CommandBiometricResult.Unavailable)
+                            finish(attempt, commandBiometricError(code))
                         }
                     })
                 monitor = activity.lifecycleScope.launch {

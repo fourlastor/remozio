@@ -24,6 +24,13 @@
         </service>
         <receiver android:name=".updates.UpdateStatusReceiver" android:exported="false" />
         <activity android:name=".updates.UpdateConfirmationActivity" android:exported="false" android:excludeFromRecents="true" />
+        <activity
+            android:name=".requests.ApprovalActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Remozio.Approval" />
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

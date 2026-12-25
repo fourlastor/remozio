@@ -26,7 +26,7 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
     val runtime = (LocalContext.current.applicationContext as RemozioApplication).foregroundCommands
     val state by runtime.state.collectAsStateWithLifecycle()
     val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
-    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, renderInspection = false, onReconnect = runtime::reconnect,
+    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, onReconnect = runtime::reconnect,
         onRepair = onRepair, manualRetry = manualRetry,
         notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
 }
@@ -34,7 +34,7 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
 /** Filters and selection belong to the display. All foreground connection jobs remain app-owned. */
 @Composable
 internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: () -> Unit, onRetry: () -> Unit,
-    navigation: CommandInboxNavigation = remember { CommandInboxNavigation() }, renderInspection: Boolean = true,
+    navigation: CommandInboxNavigation = remember { CommandInboxNavigation() },
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
     notificationWarning: @Composable () -> Unit = {}) {
@@ -49,7 +49,6 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     }
     val visibleOwners = owners.filter { filter == null || commandIdentityText(it.recordID) == filter }
     LaunchedEffect(owners, state, received, route.pending, route.selected) {
-        if (renderInspection) navigation.synchronize(owners, received, state is ForegroundCommandState.Ready)
         if (state is ForegroundCommandState.Ready && owners.none { commandIdentityText(it.recordID) == filter }) filter = null
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -109,7 +108,6 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
             }
         }
     }
-    if (renderInspection) CommandInspectionHost(navigation, owners, onReconnect, onRepair)
 }
 
 @Composable

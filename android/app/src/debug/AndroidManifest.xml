@@ -9,6 +9,12 @@
         <activity android:name=".PairingV2TestActivity" android:exported="false" android:excludeFromRecents="true" />
         <activity android:name=".AdbEndpointProbeActivity" android:exported="false" />
         <activity android:name=".BiometricProbeActivity" android:exported="false" />
+        <activity android:name=".ApprovalSheetPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
+        <activity android:name=".ApprovalSheetLongPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
+        <activity android:name=".ApprovalSheetExpiredPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
+        <activity android:name=".ApprovalSheetDarkPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
+        <activity android:name=".ApprovalSheetLargeFontPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
+        <activity android:name=".ApprovalSheetUnusualPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" android:noHistory="true" />
         <activity android:name=".requests.CombinedInboxPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" />
         <activity android:name=".requests.InboxDarkPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" />
         <activity android:name=".requests.InboxLargeFontPreviewActivity" android:exported="true" android:permission="android.permission.DUMP" android:excludeFromRecents="true" />

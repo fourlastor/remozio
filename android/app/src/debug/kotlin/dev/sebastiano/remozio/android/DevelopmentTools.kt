@@ -1,23 +1,51 @@
 package dev.sebastiano.remozio.android
 
 import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.platform.LocalContext
 import dev.remozio.phone.requests.RequestTiming
 import dev.remozio.phone.requests.TrackedRequestStatus
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import dev.sebastiano.remozio.android.requests.CommandInspection
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import dev.sebastiano.remozio.android.requests.ApprovalDecisionButtons
+import dev.sebastiano.remozio.android.requests.ApprovalCommandText
+import dev.sebastiano.remozio.android.requests.ApprovalMacName
+import dev.sebastiano.remozio.android.requests.ApprovalOutcome
+import dev.sebastiano.remozio.android.requests.ApprovalResult
+import dev.sebastiano.remozio.android.requests.ApprovalReview
+import dev.sebastiano.remozio.android.requests.ApprovalWindow
+import dev.sebastiano.remozio.android.requests.RequestStatusCard
+import dev.sebastiano.remozio.android.requests.approvalDetails
 import dev.remozio.protocol.CborLimits
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapture
+import dev.remozio.protocol.DeterministicCbor
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
@@ -33,6 +61,81 @@ private enum class SampleScene(val label: Int) {
     UNKNOWN(R.string.open_sample_unknown),
     CLOCK_UNCERTAIN(R.string.open_sample_clock),
 }
+
+/** The screenshot activity displays only bundled sample data. */
+open class ApprovalSheetPreviewActivity : ComponentActivity() {
+    protected enum class Scene { SHORT, LONG, EXPIRED, DARK, LARGE_FONT, UNUSUAL }
+    protected open val scene = Scene.SHORT
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val expired = scene == Scene.EXPIRED
+        val status = sampleStatus(if (expired) SampleScene.EXPIRED else SampleScene.PENDING,
+            ageMs = if (scene == Scene.SHORT) 5_000uL else 24_000uL)
+        val bounds = CborLimits(8192, 16, 1024)
+        val sample = resources.openRawResource(R.raw.sample_command).use { it.readBytes() }
+        val capture = CommandCapture(previewSample(sample, bounds), bounds)
+        val command = ApprovalCommandText(capture.executable.path, capture.arguments)
+        setContent {
+            RemozioTheme(darkTheme = scene == Scene.DARK) {
+                val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
+                var full by remember { mutableStateOf(false) }
+                ModalBottomSheet(onDismissRequest = ::finish,
+                    sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
+                        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
+                    val density = LocalDensity.current
+                    val fontScale = if (scene == Scene.LARGE_FONT) 2f else density.fontScale
+                    CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
+                        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 24.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            ApprovalMacName(stringResource(R.string.sample_mac))
+                            if (expired) {
+                                ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
+                            } else ApprovalReview(capture, status, command, "", full, { full = true }) { needsReview, body ->
+                                body {
+                                    ApprovalDecisionButtons(
+                                        showDeny = true, denyEnabled = false,
+                                        approveLabel = if (needsReview) R.string.approval_review_full else R.string.command_action_approve,
+                                        approveEnabled = needsReview, onDeny = {}, onApprove = { full = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun previewSample(sample: ByteArray, limits: CborLimits): ByteArray {
+        if (scene != Scene.SHORT && scene != Scene.LONG && scene != Scene.UNUSUAL) return sample
+        fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
+        val fields = (DeterministicCbor.decode(sample, limits) as CborValue.Fields).values
+        val updated = when (scene) {
+            Scene.SHORT -> {
+                val executable = (fields.getValue(1u) as CborValue.Fields).values
+                fields + mapOf(
+                    1uL to CborValue.Fields(executable + (0uL to bytes("/usr/bin/id"))),
+                    2uL to CborValue.ArrayValue(listOf(bytes("id"), bytes("-u"))),
+                )
+            }
+            Scene.LONG -> {
+                val alternate = ("sample program name " + "alternate ".repeat(48)).trimEnd()
+                fields + (2uL to CborValue.ArrayValue(listOf(bytes(alternate), bytes("sample"))))
+            }
+            else -> fields + (2uL to CborValue.ArrayValue(listOf(bytes("sample\u202Ename"), bytes("sample"))))
+        }
+        return DeterministicCbor.encode(CborValue.Fields(updated), limits)
+    }
+}
+
+class ApprovalSheetLongPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.LONG }
+class ApprovalSheetExpiredPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.EXPIRED }
+class ApprovalSheetDarkPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.DARK }
+class ApprovalSheetLargeFontPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.LARGE_FONT }
+class ApprovalSheetUnusualPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.UNUSUAL }
 
 @Composable
 internal fun DevelopmentTools() {
@@ -63,12 +166,18 @@ internal fun DevelopmentTools() {
         val bytes = resources.openRawResource(resource).use { it.readBytes() }
         CommandCapture(bytes, CborLimits(8192, 16, 1024), expectedSchemaVersion = schema)
     }
-    CommandInspection(capture, stringResource(R.string.sample_mac), stringResource(R.string.sample_account),
-        onDismiss = { scene = null }, sample = true, status = status)
+    ApprovalWindow(onClose = { scene = null }) {
+        androidx.compose.foundation.lazy.LazyColumn {
+            item { Text(stringResource(R.string.sample_command_notice)) }
+            if (capture != null) approvalDetails(capture, status, "", technical = true, raw = false,
+                onTechnical = {}, onRaw = {})
+            else item { RequestStatusCard(status) }
+        }
+    }
 }
 
 /** Static display fixtures. They never enter the verifier, tracker, or a transport. */
-private fun sampleStatus(scene: SampleScene): TrackedRequestStatus {
+private fun sampleStatus(scene: SampleScene, ageMs: ULong = 24_000uL): TrackedRequestStatus {
     val phase = when (scene) {
         SampleScene.EXPIRED -> RequestPhase.EXPIRED
         SampleScene.DISAPPEARED -> RequestPhase.CANCELLED
@@ -81,7 +190,7 @@ private fun sampleStatus(scene: SampleScene): TrackedRequestStatus {
         SampleScene.UNKNOWN -> RequestStatusReason.OUTCOME_UNAVAILABLE
         else -> RequestStatusReason.NONE
     }
-    val age = if (scene == SampleScene.ESTIMATE_PASSED) 70_000uL else 24_000uL
+    val age = if (scene == SampleScene.ESTIMATE_PASSED) 70_000uL else ageMs
     val remaining = if (phase.isTerminal) null else 36_000uL
     val estimate = if (scene == SampleScene.ESTIMATE_PASSED) 60_000uL else null
     val id = ByteArray(16) { 1 }

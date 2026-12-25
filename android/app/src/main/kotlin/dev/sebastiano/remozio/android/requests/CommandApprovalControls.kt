@@ -1,14 +1,14 @@
 package dev.sebastiano.remozio.android.requests
 
+import android.app.KeyguardManager
+import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -16,8 +16,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -40,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -71,7 +70,7 @@ internal fun commandActionAvailability(session: CommandRequestSession, record: S
 
 internal fun biometricRecoveryMessage(reason: BiometricRecoveryReason): Int = when (reason) {
     BiometricRecoveryReason.LEGACY_POLICY -> R.string.command_biometric_legacy_recovery
-    BiometricRecoveryReason.BIOMETRIC_CHANGED -> R.string.command_biometric_changed_recovery
+    BiometricRecoveryReason.BIOMETRIC_CHANGED -> R.string.approval_biometric_changed
 }
 
 internal enum class CommandActionStage { IDLE, PREPARING, BIOMETRIC, SENDING, AWAITING, UNAVAILABLE, UNCERTAIN, REFUSED }
@@ -87,9 +86,24 @@ internal class CommandActionAttempt {
 internal class CommandApprovalViewState {
     val attempts = CommandActionAttempt()
     var stage by mutableStateOf(CommandActionStage.IDLE)
+    private var announcedStage = CommandActionStage.IDLE
     var retained by mutableStateOf<ApprovalMessage?>(null)
+    val decisionMayHaveReachedMac: Boolean
+        get() = retained != null && when (stage) {
+            CommandActionStage.SENDING, CommandActionStage.AWAITING, CommandActionStage.UNCERTAIN -> true
+            else -> false
+        }
     var biometricRecovery by mutableStateOf<BiometricRecoveryReason?>(null)
         private set
+
+    var biometricFailure by mutableStateOf<CommandBiometricFailure?>(null)
+    var lockedOutUntil by mutableLongStateOf(0L)
+
+    fun biometricFailed(failure: CommandBiometricFailure) {
+        biometricFailure = failure
+        if (failure == CommandBiometricFailure.LOCKOUT) lockedOutUntil = android.os.SystemClock.elapsedRealtime() + 30_000L
+        stage = CommandActionStage.IDLE
+    }
 
     var refusal by mutableStateOf<DecisionRefusalFrame.Reason?>(null)
         private set
@@ -105,7 +119,18 @@ internal class CommandApprovalViewState {
         retained = null
         refusal = null
         biometricRecovery = null
+        biometricFailure = null
+        lockedOutUntil = 0L
         stage = CommandActionStage.IDLE
+        announcedStage = CommandActionStage.IDLE
+    }
+
+    fun enterActionStage(): Boolean {
+        val next = stage
+        if (next == announcedStage) return false
+        announcedStage = next
+        return next == CommandActionStage.REFUSED || next == CommandActionStage.UNAVAILABLE ||
+            next == CommandActionStage.UNCERTAIN
     }
 
     fun refuse(ticket: Any, message: ApprovalMessage, reason: DecisionRefusalFrame.Reason) {
@@ -116,14 +141,14 @@ internal class CommandApprovalViewState {
     }
 
     fun retry(foreground: Boolean, connected: () -> Boolean, deliver: (Any, ApprovalMessage) -> Unit) {
-        if (!foreground || stage != CommandActionStage.UNCERTAIN || !connected()) return
+        if (!foreground || stage !in setOf(CommandActionStage.UNCERTAIN, CommandActionStage.UNAVAILABLE) || !connected()) return
         val message = retained ?: return
         deliver(attempts.begin(), message)
     }
 
     suspend fun deliver(ticket: Any, message: ApprovalMessage, send: suspend (ApprovalMessage) -> Unit) {
         if (!attempts.owns(ticket)) return
-        val previouslyUncertain = retained != null
+        val previouslyUncertain = stage == CommandActionStage.UNCERTAIN
         retained = message
         refusal = null
         stage = CommandActionStage.SENDING
@@ -135,7 +160,6 @@ internal class CommandApprovalViewState {
             if (previouslyUncertain) {
                 stage = CommandActionStage.UNCERTAIN
             } else {
-                retained = null
                 stage = CommandActionStage.UNAVAILABLE
             }
         } catch (cancelled: CancellationException) {
@@ -154,6 +178,10 @@ internal fun CommandApprovalControls(
     status: TrackedRequestStatus?,
     state: CommandApprovalViewState,
     promptContext: CommandPromptContext,
+    requiresReview: Boolean = false,
+    onReview: () -> Unit = {},
+    onClose: () -> Unit,
+    content: @Composable (controls: @Composable () -> Unit) -> Unit,
 ) {
     if (status?.status?.phase !in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) return
     val activity = LocalActivity.current as? ComponentActivity
@@ -171,17 +199,26 @@ internal fun CommandApprovalControls(
         var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
         val availability = commandActionAvailability(session, context.record, RequestElapsedClock::now)
 
+        fun biometricsMissing() = activity?.getSystemService(BiometricManager::class.java)
+            ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+
         fun stop() {
             attempts.invalidate()
             job?.cancel(); job = null
             repairJob?.cancel(); repairJob = null
             prompt?.close(); prompt = null
-            state.stage = if (state.retained != null) CommandActionStage.UNCERTAIN else CommandActionStage.IDLE
+            state.stage = when (state.stage) {
+                CommandActionStage.SENDING, CommandActionStage.AWAITING -> CommandActionStage.UNCERTAIN
+                CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC -> CommandActionStage.IDLE
+                else -> state.stage
+            }
         }
         DisposableEffect(session, context.record, context.limits, lifecycle) {
             val observer = LifecycleEventObserver { _, event ->
                 foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                 if (event == Lifecycle.Event.ON_STOP) stop()
+                if (event == Lifecycle.Event.ON_RESUME && state.biometricFailure == CommandBiometricFailure.NOT_ENROLLED &&
+                    !biometricsMissing()) state.biometricFailure = null
             }
             lifecycle.addObserver(observer)
             onDispose { lifecycle.removeObserver(observer); stop() }
@@ -211,10 +248,19 @@ internal fun CommandApprovalControls(
             }
         }
 
+        fun unlocked() = activity?.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false
+
         fun decide(execute: Boolean) {
-            if (!foreground || activity == null || state.retained != null || (execute && state.biometricRecovery != null) ||
+            if (!foreground || activity == null || !unlocked() || state.retained != null ||
+                (execute && (state.biometricRecovery != null || requiresReview ||
+                    state.lockedOutUntil > android.os.SystemClock.elapsedRealtime())) ||
                 context.connectionState.value != CommandConnectionState.CONNECTED ||
                 state.stage !in setOf(CommandActionStage.IDLE, CommandActionStage.UNAVAILABLE, CommandActionStage.REFUSED)) return
+            if (execute && biometricsMissing()) {
+                state.biometricFailed(CommandBiometricFailure.NOT_ENROLLED)
+                return
+            }
+            if (execute) state.biometricFailure = null
             val ticket = attempts.begin()
             state.stage = CommandActionStage.PREPARING
             job = scope.launch {
@@ -241,7 +287,8 @@ internal fun CommandApprovalControls(
                                 when (result) {
                                     is CommandBiometricResult.Signed -> deliver(ticket, result.message)
                                     CommandBiometricResult.Cancelled -> state.stage = CommandActionStage.IDLE
-                                    CommandBiometricResult.Unavailable -> state.stage = CommandActionStage.UNAVAILABLE
+                                    CommandBiometricResult.Unavailable -> state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
+                                    is CommandBiometricResult.Failed -> state.biometricFailed(result.failure)
                                     is CommandBiometricResult.RecoveryRequired -> requireRecovery(ticket, result.reason)
                                 }
                             }
@@ -259,58 +306,96 @@ internal fun CommandApprovalControls(
                     throw cancelled
                 } catch (failure: BiometricRecoveryRequired) {
                     requireRecovery(ticket, failure.reason)
-                } catch (_: Exception) { if (attempts.owns(ticket)) state.stage = CommandActionStage.UNAVAILABLE }
-            }
-        }
-
-        val busy = state.stage in setOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)
-        val mayChoose = !busy && state.retained == null && foreground && activity != null && connected
-        val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() / 2 }
-        Column(Modifier.fillMaxWidth().heightIn(max = height).verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val label = when (state.stage) {
-                CommandActionStage.IDLE -> null
-                CommandActionStage.PREPARING -> R.string.command_action_preparing
-                CommandActionStage.BIOMETRIC -> R.string.command_action_biometric
-                CommandActionStage.SENDING -> R.string.command_action_sending
-                CommandActionStage.AWAITING -> R.string.command_action_awaiting
-                CommandActionStage.UNAVAILABLE -> R.string.command_action_unavailable
-                CommandActionStage.UNCERTAIN -> R.string.command_action_uncertain
-                CommandActionStage.REFUSED -> when (state.refusal) {
-                    DecisionRefusalFrame.Reason.REQUEST_CHANGED -> R.string.command_action_refused_request_changed
-                    DecisionRefusalFrame.Reason.ACTION_UNAVAILABLE -> R.string.command_action_refused_action_unavailable
-                    null -> null
-                }
-            }
-            if (label != null) Text(stringResource(label), style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            if (connectionState == CommandConnectionState.DISCONNECTED) {
-                Text(stringResource(R.string.commands_disconnected), style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = context.reconnect, enabled = foreground) { Text(stringResource(R.string.commands_reconnect)) }
-            } else if (connectionState == CommandConnectionState.CONNECTING) {
-                Text(stringResource(R.string.commands_connecting), style = MaterialTheme.typography.bodyMedium)
-            }
-            state.biometricRecovery?.let { reason ->
-                Text(stringResource(biometricRecoveryMessage(reason)), style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                context.onRepair?.let { onRepair ->
-                    TextButton(onClick = onRepair, enabled = foreground && !busy) {
-                        Text(stringResource(R.string.commands_pair_again))
+                } catch (_: Exception) {
+                    if (attempts.owns(ticket)) {
+                        if (execute) state.biometricFailed(CommandBiometricFailure.UNAVAILABLE)
+                        else state.stage = CommandActionStage.UNAVAILABLE
                     }
                 }
             }
-            if (availability.execute && state.biometricRecovery == null) Button(onClick = { decide(true) }, enabled = mayChoose, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.command_action_approve))
-            }
-            if (availability.decline) OutlinedButton(onClick = { decide(false) }, enabled = mayChoose, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.command_action_decline))
-            }
-            if (state.stage == CommandActionStage.UNCERTAIN && state.retained != null && (availability.execute || availability.decline)) {
-                OutlinedButton(onClick = {
-                    state.retry(foreground, {
-                        context.connectionState.value == CommandConnectionState.CONNECTED
-                    }, ::deliver)
-                }, enabled = foreground && connected, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.command_action_retry)) }
+        }
+
+        val busy = state.stage in setOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC,
+            CommandActionStage.SENDING, CommandActionStage.AWAITING)
+        val mayChoose = !busy && state.retained == null && foreground && unlocked() && connected
+        val lockout by produceState(state.lockedOutUntil > android.os.SystemClock.elapsedRealtime(), state.lockedOutUntil) {
+            val remaining = state.lockedOutUntil - android.os.SystemClock.elapsedRealtime()
+            value = remaining > 0
+            if (remaining > 0) { delay(remaining); value = false }
+        }
+        var offerReconnect by remember(connectionState) { mutableStateOf(false) }
+        LaunchedEffect(connectionState) {
+            if (!connected) { delay(COMMAND_MANUAL_RETRY_AFTER_MILLIS); offerReconnect = true }
+        }
+        content {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val stage = state.stage
+                val failure = state.biometricFailure
+                when {
+                    stage == CommandActionStage.REFUSED -> {
+                        ApprovalAnnouncement(R.string.approval_refused)
+                        ApprovalCloseButton(onClose)
+                    }
+                    busy -> {
+                        val signing = stage == CommandActionStage.PREPARING || stage == CommandActionStage.BIOMETRIC
+                        val text = if (signing) R.string.command_action_preparing
+                            else if (state.retained?.purpose == SigningPurpose.CANCELLATION) R.string.approval_denying
+                            else R.string.approval_approving
+                        if (stage == CommandActionStage.SENDING || stage == CommandActionStage.AWAITING) {
+                            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        ApprovalAnnouncement(text)
+                    }
+                    state.retained != null || stage == CommandActionStage.UNAVAILABLE -> {
+                        val uncertain = stage == CommandActionStage.UNCERTAIN
+                        ApprovalAnnouncement(if (uncertain) R.string.approval_send_unknown else R.string.approval_not_sent)
+                        OutlinedButton(onClick = {
+                            if (state.retained == null) state.stage = CommandActionStage.IDLE
+                            else state.retry(foreground && unlocked(), {
+                                context.connectionState.value == CommandConnectionState.CONNECTED &&
+                                    (availability.execute || availability.decline)
+                            }, ::deliver)
+                        }, enabled = foreground && connected && unlocked(), modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(if (uncertain) R.string.approval_send_again else R.string.approval_try_again))
+                        }
+                        ApprovalCloseButton(onClose)
+                    }
+                    else -> {
+                        if (!connected) {
+                            val label = if (offerReconnect) R.string.approval_connection_failed else R.string.approval_connecting
+                            Text(stringResource(label, promptContext.host),
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            if (offerReconnect) TextButton(onClick = context.reconnect) { Text(stringResource(R.string.approval_try_again)) }
+                        }
+                        state.biometricRecovery?.let {
+                            ApprovalAnnouncement(biometricRecoveryMessage(it))
+                            context.onRepair?.let { repair ->
+                                TextButton(onClick = repair, enabled = foreground) { Text(stringResource(R.string.commands_pair_again)) }
+                            }
+                        }
+                        when (failure) {
+                            CommandBiometricFailure.NOT_ENROLLED -> {
+                                ApprovalAnnouncement(R.string.approval_biometric_not_enrolled)
+                                TextButton(onClick = { activity?.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS)) },
+                                    enabled = foreground) { Text(stringResource(R.string.approval_open_settings)) }
+                            }
+                            CommandBiometricFailure.LOCKOUT -> if (lockout) ApprovalAnnouncement(R.string.approval_biometric_lockout)
+                            CommandBiometricFailure.PERMANENT_LOCKOUT -> ApprovalAnnouncement(R.string.approval_biometric_permanent_lockout)
+                            CommandBiometricFailure.UNAVAILABLE -> ApprovalAnnouncement(R.string.approval_biometric_unavailable)
+                            null -> Unit
+                        }
+                        val approve = when {
+                            state.biometricRecovery != null || failure == CommandBiometricFailure.NOT_ENROLLED -> null
+                            requiresReview -> R.string.approval_review_full
+                            failure == CommandBiometricFailure.PERMANENT_LOCKOUT || failure == CommandBiometricFailure.UNAVAILABLE -> R.string.approval_try_again
+                            else -> R.string.command_action_approve
+                        }
+                        ApprovalDecisionButtons(availability.decline, mayChoose && availability.decline,
+                            approve, mayChoose && !lockout && (requiresReview || availability.execute),
+                            onDeny = { decide(false) },
+                            onApprove = { if (requiresReview) onReview() else decide(true) })
+                    }
+                }
             }
         }
     }
