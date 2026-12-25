@@ -704,7 +704,7 @@ jobs:
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"'
       - name: Build, test and lint the Android app
         id: gradle
-        run: ./gradlew :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug :android-app:assembleRelease
+        run: ./gradlew :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug :android-app:assembleRelease :overlay-fixture:assembleDebug :overlay-fixture:lintDebug
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
         # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
