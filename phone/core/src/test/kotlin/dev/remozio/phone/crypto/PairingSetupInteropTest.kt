@@ -128,7 +128,7 @@ class PairingSetupInteropTest {
                 ByteArray(16) { 3 }, ByteArray(16) { 4 }), ByteArray(32).also(java.security.SecureRandom()::nextBytes),
                 setOf(1u), requests, emptySet())
             return PairingPhoneProposal(offer, PairingKey(ByteArray(16) { 5 }, point(transport)),
-                PairingKey(ByteArray(16) { 6 }, point(decision)), PairingKey(ByteArray(16) { 7 }, point(biometric)), replacement)
+                PairingKey(ByteArray(16) { 6 }, point(decision)), PairingKey(ByteArray(16) { 7 }, point(biometric)), replacement, "Pixel 11 Pro")
         }
         suspend fun open(parent: CoroutineScope, destination: Int = port): EncryptedRecordTransport = DirectTCPConnector().connect(parent,
             InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127,0,0,1)), destination))

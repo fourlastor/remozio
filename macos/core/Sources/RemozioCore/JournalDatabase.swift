@@ -1096,6 +1096,10 @@ public final class JournalTransaction {
         try withEnrollment(write: false) { try $0.rePairPredecessors(in: rows) }
     }
 
+    func phoneNames(in rows: [StoredApprovalEnrollment]) throws -> [Data: String] {
+        try withEnrollment(write: false) { try $0.phoneNames(in: rows) }
+    }
+
     /// Returns receipt material only for an active enrollment on an authenticated phone channel.
     public func committedPairing(setupID: Data, authenticatedPhoneID: Data, authenticatedEnrollmentEpoch: Data) throws -> PairingTranscript? {
         try withEnrollment(write: false) { try $0.committedPairing(setupID: setupID, phoneID: authenticatedPhoneID, epoch: authenticatedEnrollmentEpoch) }

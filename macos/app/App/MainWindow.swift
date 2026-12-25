@@ -18,8 +18,9 @@ extension MainWindowState {
         case .phonesUnavailable: String(localized: "Remozio is running, but it could not check your phones.")
         case .noPhone: String(localized: "No phone paired yet.")
         case .needsNewPairing: String(localized: "Pair your phone again to approve commands.")
-        case .ready(phones: 1): String(localized: "Ready. Approvals go to your phone.")
-        case .ready(let phones): String(localized: "Ready. Approvals go to your \(phones) phones.")
+        case .ready(phones: 1, name: let name?): String(localized: "Ready. Approvals go to \(name).")
+        case .ready(phones: 1, name: nil): String(localized: "Ready. Approvals go to your phone.")
+        case .ready(let phones, _): String(localized: "Ready. Approvals go to your \(phones) phones.")
         case .readyOnThisMac: String(localized: "Ready. New requests stay on this Mac.")
         }
     }

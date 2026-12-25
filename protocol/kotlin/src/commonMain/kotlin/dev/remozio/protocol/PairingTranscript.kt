@@ -31,6 +31,8 @@ class PairingTranscript(
     val transportKey: PairingKey, val decisionKey: PairingKey, val biometricKey: PairingKey,
     enrollmentTag: ByteArray, val replacement: PairingReplacement?, expectedTrustRevision: ByteArray,
     val issuedAtUnixMillis: ULong, val expiresAtUnixMillis: ULong,
+    /** The name that the phone gave itself. The signatures and the verification code cover it. */
+    val phoneName: String? = null,
 ) {
     val expectedTrustRevision = CborValue.Bytes(expectedTrustRevision)
     val setupID = CborValue.Bytes(setupID)
@@ -44,6 +46,7 @@ class PairingTranscript(
         require(minimumEnvelopeVersion > 0uL && selectedEnvelopeVersion ==
             selectEnvelopeVersion(phone.envelopeVersions, mac.envelopeVersions, minimumEnvelopeVersion))
         require(expiresAtUnixMillis > issuedAtUnixMillis)
+        require(phoneName == null || PairingPhoneName.isValid(phoneName))
         pairingPoint(macAuthorityKey); pairingPoint(macTransportKey)
         val keys = listOf(transportKey, decisionKey, biometricKey)
         require(keys.map { it.keyID }.toSet().size == 3)
@@ -61,7 +64,7 @@ class PairingTranscript(
         10uL to enrollmentTag, 11uL to (replacement?.value() ?: CborValue.Null),
         12uL to expectedTrustRevision, 13uL to CborValue.Unsigned(issuedAtUnixMillis),
         14uL to CborValue.Unsigned(expiresAtUnixMillis),
-    )), LIMITS)
+    ) + listOfNotNull(phoneName?.let { 15uL to CborValue.Text(it) })), LIMITS)
     fun digest(): ByteArray = sha256(signingInput(PairingProofPurpose.PHONE_BIOMETRIC))
     /** Compare on independently authenticated setup surfaces. Signing still binds the complete transcript. */
     fun verificationCode(): String {
@@ -88,7 +91,7 @@ class PairingTranscript(
         private val LIMITS = CborLimits(132_000, 4, 80)
         fun decode(bytes: ByteArray): PairingTranscript {
             val f = (DeterministicCbor.decode(bytes, LIMITS) as? CborValue.Fields)?.values ?: error("Invalid pairing")
-            require(f.keys == (0uL..14uL).toSet() && f[0u] == CborValue.Unsigned(1u))
+            require(f.keys - 15uL == (0uL..14uL).toSet() && f[0u] == CborValue.Unsigned(1u))
             fun b(k: ULong) = (f[k] as? CborValue.Bytes)?.copyBytes() ?: error("Invalid pairing")
             fun u(k: ULong) = (f[k] as? CborValue.Unsigned)?.value ?: error("Invalid pairing")
             val keys = (f[9u] as? CborValue.ArrayValue)?.values ?: error("Invalid pairing")
@@ -99,9 +102,10 @@ class PairingTranscript(
                 return row.map { (it as? CborValue.Bytes)?.copyBytes() ?: error("Invalid pairing") }
             }
             fun key(i: Int) = pair(keys[i]).let { PairingKey(it[0], it[1]) }
+            val phoneName = f[15u]?.let { (it as? CborValue.Text)?.value ?: error("Invalid pairing") }
             val replacement = if (f[11u] == CborValue.Null) null else pair(f.getValue(11u)).let { PairingReplacement(it[0], it[1]) }
             return PairingTranscript(b(1u), b(2u), ChannelOffer.decode(b(3u)), ChannelOffer.decode(b(4u)), u(5u), u(6u),
-                b(7u), b(8u), key(0), key(1), key(2), b(10u), replacement, b(12u), u(13u), u(14u)).also {
+                b(7u), b(8u), key(0), key(1), key(2), b(10u), replacement, b(12u), u(13u), u(14u), phoneName).also {
                 require(it.encode().contentEquals(bytes))
             }
         }

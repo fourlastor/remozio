@@ -85,7 +85,7 @@
 "Open Remozio on your phone and choose Pair a Mac." = "Open Remozio on your phone and choose Pair a Mac.";
 "Pair a phone" = "Pair a phone";
 "Pair a phone…" = "Pair a phone…";
-"Pair phone %@" = "Pair phone %@";
+"Pair %@" = "Pair %@";
 "Pairing invitation for this Mac" = "Pairing invitation for this Mac";
 "Pairing is unavailable." = "Pairing is unavailable.";
 "This phone needs a new pairing." = "This phone needs a new pairing.";
@@ -284,11 +284,10 @@
 "Setup reported that repair is required. Refresh for the current status." = "Setup reported that repair is required. Refresh for the current status.";
 "Setup reported that Restore did not finish. Refresh for the current status." = "Setup reported that Restore did not finish. Refresh for the current status.";
 "Setup recovery…" = "Setup recovery…";
-"Re-pair phone %@" = "Re-pair phone %@";
+"Re-pair %@" = "Re-pair %@";
 "Open the retained Mac in Remozio on your phone and choose Re-pair." = "Open the retained Mac in Remozio on your phone and choose Re-pair.";
 "Re-pair…" = "Re-pair…";
 "Revoked phones" = "Revoked phones";
-"Enrollment %@" = "Enrollment %@";
 "Those characters do not match. Check your phone and try again." = "Those characters do not match. Check your phone and try again.";
 "The codes do not match." = "The codes do not match.";
 "Someone might be intercepting pairing. Close this sheet and start again." = "Someone might be intercepting pairing. Close this sheet and start again.";
@@ -364,6 +363,7 @@
 "Remozio is running, but it could not check your phones." = "Remozio is running, but it could not check your phones.";
 "No phone paired yet." = "No phone paired yet.";
 "Pair your phone again to approve commands." = "Pair your phone again to approve commands.";
+"Ready. Approvals go to %@." = "Ready. Approvals go to %@.";
 "Ready. Approvals go to your phone." = "Ready. Approvals go to your phone.";
 "Ready. Approvals go to your %lld phones." = "Ready. Approvals go to your %lld phones.";
 "Ready. New requests stay on this Mac." = "Ready. New requests stay on this Mac.";

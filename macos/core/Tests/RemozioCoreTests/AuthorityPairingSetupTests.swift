@@ -145,7 +145,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         }
         func proposal(phone: UInt8 = 8, epoch: UInt8 = 9, keyBase: UInt8 = 32,
                       biometric: P256.Signing.PrivateKey? = nil, keyNamespace: UInt8? = nil,
-                      decision: P256.Signing.PrivateKey? = nil) throws -> PairingTranscript {
+                      decision: P256.Signing.PrivateKey? = nil, name: String? = nil) throws -> PairingTranscript {
             func keyID(_ offset: UInt8) -> Data {
                 var id = Data(repeating: keyBase + offset, count: 16)
                 if let keyNamespace { id[0] = keyNamespace }
@@ -166,7 +166,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                     publicKey: (decision ?? P256.Signing.PrivateKey()).publicKey.x963Representation),
                 biometricKey: .init(keyID: keyID(2), publicKey: (biometric ?? self.biometric).publicKey.x963Representation),
                 enrollmentTag: Data(repeating: 35, count: 32), replacement: nil,
-                expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) }, issuedAtUnixMillis: 1, expiresAtUnixMillis: 2)
+                expectedTrustRevision: withUnsafeBytes(of: &revision) { Data($0) }, issuedAtUnixMillis: 1, expiresAtUnixMillis: 2,
+                phoneName: name)
         }
         func activationRevision() -> AuthorityPairingSetupAccess.V2ActivationRevision {
             .init(authorityEpoch: environment.epoch,
@@ -502,18 +503,20 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(driver.commitSends.value, 1); XCTAssertEqual(try f.records(), 1); try f.assertCheckpoint()
         await channel.close()
     }
-    private func pairForRevocation(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil) async throws -> (AuthorityPairingChannel, ClientDriver) {
+    private func pairForRevocation(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil,
+                                   name: String? = nil) async throws -> (AuthorityPairingChannel, ClientDriver) {
         let driver = try ClientDriver(fixture), channel = client(fixture, driver: driver)
         _ = try await channel.start()
-        let transcript = try await channel.stage(fixture.proposal(decision: decision), authorization: authorization)
+        let transcript = try await channel.stage(fixture.proposal(decision: decision, name: name), authorization: authorization)
         _ = try await channel.commit(confirmedDigest: transcript.digest(), biometricProof: proof(transcript, fixture),
             authorization: authorization)
         return (channel, driver)
     }
 
-    private func pairForRepairNotices(_ fixture: Fixture, decision: P256.Signing.PrivateKey) async throws
+    private func pairForRepairNotices(_ fixture: Fixture, decision: P256.Signing.PrivateKey? = nil,
+                                      name: String? = nil) async throws
         -> (AuthorityPairingChannel, AuthorityMaintenancePairingOwners) {
-        let (channel, driver) = try await pairForRevocation(fixture, decision: decision)
+        let (channel, driver) = try await pairForRevocation(fixture, decision: decision, name: name)
         let owners = AuthorityMaintenancePairingOwners(admission: fixture.access.maintenanceAdmission)
         driver.endpoint.attachInstalledPairing(to: owners)
         try owners.retain(driver.endpoint, id: UUID())
@@ -523,7 +526,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
     private func rePairProposal(_ fixture: Fixture, predecessor: PairingReplacement,
                                 biometric: P256.Signing.PrivateKey, transportPoint: Data? = nil,
                                 epoch: UInt8 = 50, keyBase: UInt8 = 52,
-                                decision: P256.Signing.PrivateKey? = nil) throws -> PairingPhoneProposal {
+                                decision: P256.Signing.PrivateKey? = nil, name: String? = nil) throws -> PairingPhoneProposal {
         let scope = try ChannelScope(macID: fixture.mac, accountID: fixture.account,
             phoneID: predecessor.phoneID, enrollmentEpoch: Data(repeating: epoch, count: 16))
         let offer = try ChannelOffer(role: .phone, scope: scope, nonce: Data(repeating: 51, count: 32),
@@ -534,7 +537,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             decisionKey: .init(keyID: Data(repeating: keyBase + 1, count: 16),
                 publicKey: (decision ?? P256.Signing.PrivateKey()).publicKey.x963Representation),
             biometricKey: .init(keyID: Data(repeating: keyBase + 2, count: 16), publicKey: biometric.publicKey.x963Representation),
-            replacement: predecessor)
+            replacement: predecessor, phoneName: name)
     }
 
     func testRePairStagesAndCommitsOnlyAfterRevocation() async throws {
@@ -813,6 +816,52 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testPairedPhonesKeepTheNameFromTheirLatestPairing() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f, name: "Pixel 11 Pro")
+        defer { withExtendedLifetime(owners) {} }
+        let paired = try await channel.pairedPhonesForManagement()
+        let phone = try XCTUnwrap(paired.phones.first)
+        XCTAssertEqual(paired.phoneNames, [phone.phoneID: "Pixel 11 Pro"])
+
+        let predecessor = try PairingReplacement(phoneID: phone.phoneID, epoch: phone.enrollmentEpoch)
+        _ = try await channel.revokePhone(XCTUnwrap(paired.selection(for: phone)), authorization: authorization)
+        let revoked = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(revoked.rePairablePhones, [phone])
+        XCTAssertEqual(revoked.phoneNames, [phone.phoneID: "Pixel 11 Pro"])
+
+        let biometric = P256.Signing.PrivateKey()
+        let proposal = try rePairProposal(f, predecessor: predecessor, biometric: biometric, name: "Ada’s phone")
+        let staged = try await channel.stage(proposal, authorization: authorization)
+        XCTAssertEqual(staged.phoneName, "Ada’s phone")
+        let proof = try biometric.signature(for: staged.signingInput(purpose: .phoneBiometric)).rawRepresentation
+        _ = try await channel.commit(confirmedDigest: staged.digest(), biometricProof: proof, authorization: authorization)
+        let renamed = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(renamed.phones.map(\.phoneID), [phone.phoneID])
+        XCTAssertEqual(renamed.phoneNames, [phone.phoneID: "Ada’s phone"])
+        await channel.close()
+    }
+
+    func testAPhoneWithoutANameIsStillListed() async throws {
+        let f = try Fixture(), (channel, owners) = try await pairForRepairNotices(f)
+        defer { withExtendedLifetime(owners) {} }
+        let paired = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(paired.phones.count, 1)
+        XCTAssertTrue(paired.phoneNames.isEmpty)
+        await channel.close()
+    }
+
+    func testManagementRejectsUnreadablePhoneNames() throws {
+        let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16)
+        for name in ["", "  ", "Pixel\n11", String(repeating: "a", count: 65)] {
+            let encoded = try PairedPhoneSnapshot(macID: mac, accountID: account, revision: UUID(), phones: [], rePairablePhones: [],
+                revocationAvailability: .available, gatewayRevocationHealth: .clear, gatewayInconclusiveSinceUnixMillis: nil,
+                phoneNames: [Data(repeating: 3, count: 16): name])
+                .encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
+            XCTAssertThrowsError(try PairedPhoneSnapshot.decode(encoded, macID: mac, accountID: account, includeRePair: true,
+                includeRepairNotices: true, includeRePairRestrictions: true), name)
+        }
+    }
+
     func testManagementV5FitsMixedAndLargestSnapshotsAtTheEnrollmentLimit() throws {
         let mac = Data(repeating: 1, count: 16)
         let account = Data(repeating: 2, count: 16)
@@ -830,13 +879,15 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let revoked = Array(rows.dropFirst(activeCount).prefix(revokedCount))
             let restricted = rows.dropFirst(activeCount + revokedCount).map(\.phoneID)
             let notices = Dictionary(uniqueKeysWithValues: active.map { ($0, PhoneRepairNoticeFrame.Reason.biometricChanged) })
+            let names = Dictionary(uniqueKeysWithValues: rows.map { ($0.phoneID, String(repeating: "n", count: 64)) })
             let snapshot = PairedPhoneSnapshot(macID: mac, accountID: account, revision: revision, phones: active,
                 rePairablePhones: revoked, revocationAvailability: .available, gatewayRevocationHealth: .grantAbandonmentInconclusive,
-                gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted)
+                gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted,
+                phoneNames: names)
 
             let bytes = try snapshot.encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
-            XCTAssertLessThanOrEqual(bytes.count, 38_000)
-            if activeCount == 1024 { XCTAssertEqual(bytes.count, 36_935) }
+            XCTAssertLessThanOrEqual(bytes.count, 124_000)
+            if activeCount == 1024 { XCTAssertEqual(bytes.count, 122_954) }
             let decoded = try PairedPhoneSnapshot.decode(bytes, macID: mac, accountID: account, includeRePair: true,
                 includeRepairNotices: true, includeRePairRestrictions: true)
             XCTAssertEqual(decoded.revision, revision)
@@ -844,6 +895,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(decoded.rePairablePhones, revoked)
             XCTAssertEqual(decoded.phonesRequiringNewPairing, restricted)
             XCTAssertEqual(decoded.repairNotices, notices)
+            XCTAssertEqual(decoded.phoneNames, names)
             XCTAssertEqual(decoded.gatewayInconclusiveSinceUnixMillis, UInt64.max)
         }
     }

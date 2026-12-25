@@ -53,7 +53,8 @@ class LinuxPairToolLoopbackTest {
                 ByteArray(16) { tag }, ByteArray(16) { 4 }), ByteArray(32).also(java.security.SecureRandom()::nextBytes),
                 setOf(1u), emptyList(), emptySet())
             return PairingPhoneProposal(offer, PairingKey(ByteArray(16) { 5 }, transportPoint),
-                PairingKey(ByteArray(16) { 6 }, point(decision)), PairingKey(ByteArray(16) { 7 }, point(biometric)))
+                PairingKey(ByteArray(16) { 6 }, point(decision)), PairingKey(ByteArray(16) { 7 }, point(biometric)),
+                phoneName = "Pixel 11 Pro")
         }
         fun proof(transcript: PairingTranscript): ByteArray = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
             initSign(biometric.private); update(transcript.signingInput(PairingProofPurpose.PHONE_BIOMETRIC)); sign()

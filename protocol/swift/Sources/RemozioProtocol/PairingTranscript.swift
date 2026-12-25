@@ -55,18 +55,21 @@ public struct PairingTranscript: Sendable, CustomStringConvertible {
     public let expectedTrustRevision: Data
     public let issuedAtUnixMillis: UInt64
     public let expiresAtUnixMillis: UInt64
+    /// The name that the phone gave itself. The signatures and the verification code cover it.
+    public let phoneName: String?
 
     public init(setupID: Data, challenge: Data, phone: ChannelOffer, mac: ChannelOffer,
                 minimumEnvelopeVersion: UInt64, selectedEnvelopeVersion: UInt64,
                 macAuthorityKey: Data, macTransportKey: Data, transportKey: PairingKey,
                 decisionKey: PairingKey, biometricKey: PairingKey, enrollmentTag: Data,
                 replacement: PairingReplacement?, expectedTrustRevision: Data,
-                issuedAtUnixMillis: UInt64, expiresAtUnixMillis: UInt64) throws {
+                issuedAtUnixMillis: UInt64, expiresAtUnixMillis: UInt64, phoneName: String? = nil) throws {
         try pairingCheck(setupID.count == 16 && challenge.count == 32 && enrollmentTag.count == 32 && expectedTrustRevision.count == 16)
         try pairingCheck(phone.role == .phone && mac.role == .mac && phone.scope == mac.scope && phone.nonce != mac.nonce)
         try pairingCheck(minimumEnvelopeVersion > 0 && selectedEnvelopeVersion ==
             CompatibilityPolicy.envelopeVersion(local: phone.envelopeVersions, peer: mac.envelopeVersions, trustedMinimum: minimumEnvelopeVersion))
         try pairingCheck(expiresAtUnixMillis > issuedAtUnixMillis)
+        try pairingCheck(phoneName.map(PairingPhoneName.isValid) ?? true)
         try pairingPoint(macAuthorityKey); try pairingPoint(macTransportKey)
         let keys = [transportKey, decisionKey, biometricKey]
         try pairingCheck(Set(keys.map(\.keyID)).count == 3)
@@ -82,9 +85,10 @@ public struct PairingTranscript: Sendable, CustomStringConvertible {
         self.transportKey = transportKey; self.decisionKey = decisionKey; self.biometricKey = biometricKey
         self.enrollmentTag = enrollmentTag; self.replacement = replacement; self.expectedTrustRevision = expectedTrustRevision
         self.issuedAtUnixMillis = issuedAtUnixMillis; self.expiresAtUnixMillis = expiresAtUnixMillis
+        self.phoneName = phoneName
     }
     public func encode() throws -> Data {
-        try DeterministicCBOR.encode(.map([
+        var fields: [UInt64: CBORValue] = try [
             0: .unsigned(1), 1: .bytes(setupID), 2: .bytes(challenge),
             3: .bytes(phone.encode()), 4: .bytes(mac.encode()),
             5: .unsigned(minimumEnvelopeVersion), 6: .unsigned(selectedEnvelopeVersion),
@@ -92,7 +96,9 @@ public struct PairingTranscript: Sendable, CustomStringConvertible {
             9: .array([transportKey, decisionKey, biometricKey].map(\.value)),
             10: .bytes(enrollmentTag), 11: replacement?.value ?? .null,
             12: .bytes(expectedTrustRevision), 13: .unsigned(issuedAtUnixMillis), 14: .unsigned(expiresAtUnixMillis),
-        ]), limits: pairingLimits())
+        ]
+        if let phoneName { fields[15] = .text(phoneName) }
+        return try DeterministicCBOR.encode(.map(fields), limits: pairingLimits())
     }
     public func digest() throws -> Data { Data(SHA256.hash(data: try signingInput(purpose: .phoneBiometric))) }
     /// Compare this code on independently authenticated setup surfaces. It never replaces the complete confirmation digest.
@@ -122,7 +128,7 @@ public struct PairingTranscript: Sendable, CustomStringConvertible {
     public var description: String { "PairingTranscript(redacted)" }
     public static func decode(_ bytes: Data) throws -> PairingTranscript {
         guard case let .map(f) = try DeterministicCBOR.decode(bytes, limits: pairingLimits()),
-              Set(f.keys) == Set(0...UInt64(14)), f[0] == .unsigned(1),
+              Set(f.keys).subtracting([15]) == Set(0...UInt64(14)), f[0] == .unsigned(1),
               case let .array(keys) = f[9], keys.count == 3 else { throw PairingError.invalidTranscript }
         func b(_ k: UInt64) throws -> Data {
             guard case let .bytes(v) = f[k] else { throw PairingError.invalidTranscript }; return v
@@ -138,13 +144,19 @@ public struct PairingTranscript: Sendable, CustomStringConvertible {
         func key(_ index: Int) throws -> PairingKey {
             let (id, point) = try pair(keys[index]); return try PairingKey(keyID: id, publicKey: point)
         }
+        let phoneName: String?
+        switch f[15] {
+        case nil: phoneName = nil
+        case .text(let name): phoneName = name
+        default: throw PairingError.invalidTranscript
+        }
         let replacement: PairingReplacement?
         if f[11] == .null { replacement = nil }
         else { let (id, epoch) = try pair(f[11]); replacement = try PairingReplacement(phoneID: id, epoch: epoch) }
         let result = try PairingTranscript(setupID: b(1), challenge: b(2), phone: ChannelOffer.decode(b(3)), mac: ChannelOffer.decode(b(4)),
             minimumEnvelopeVersion: u(5), selectedEnvelopeVersion: u(6), macAuthorityKey: b(7), macTransportKey: b(8),
             transportKey: key(0), decisionKey: key(1), biometricKey: key(2), enrollmentTag: b(10), replacement: replacement,
-            expectedTrustRevision: b(12), issuedAtUnixMillis: u(13), expiresAtUnixMillis: u(14))
+            expectedTrustRevision: b(12), issuedAtUnixMillis: u(13), expiresAtUnixMillis: u(14), phoneName: phoneName)
         try pairingCheck(result.encode() == bytes)
         return result
     }

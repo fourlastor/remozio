@@ -17,6 +17,25 @@ class PairingSetupTest {
         }
         assertEquals("PairingPhoneProposal(redacted)", proposal.toString())
     }
+    @Test fun thePhoneNameIsPartOfTheClaims() {
+        val vectors = vectors()
+        val named = vectors.getValue("named").jsonObject
+        fun JsonObject.fixture(key: String) = hex(getValue(key).jsonPrimitive.content)
+        val cases = listOf(
+            Triple(named.fixture("proposal"), named.fixture("transcript"), vectors.fixture("transcript")),
+            Triple(named.fixture("rePairProposal"), named.fixture("rePairTranscript"),
+                vectors.getValue("rePair").jsonObject.fixture("transcript")),
+        )
+        for ((proposal, transcript, unnamed) in cases) {
+            val value = PairingPhoneProposal.decode(proposal)
+            assertEquals(named.getValue("phoneName").jsonPrimitive.content, value.phoneName)
+            assertContentEquals(proposal, value.encode())
+            value.validate(PairingTranscript.decode(transcript))
+            assertFails { value.validate(PairingTranscript.decode(unnamed)) }
+        }
+        val unnamed = PairingPhoneProposal.decode(vectors.fixture("proposal"))
+        assertFails { unnamed.validate(PairingTranscript.decode(named.fixture("transcript"))) }
+    }
     @Test fun rePairProposalBindsTheExactPredecessor() {
         val vectors = vectors()
         val rePair = vectors.getValue("rePair").jsonObject

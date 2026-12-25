@@ -12,9 +12,7 @@ class PairingInvitation(macID: ByteArray, accountID: ByteArray, val label: Strin
     val transportPublicKey = CborValue.Bytes(transportPublicKey)
     init {
         require(macID.size == 16 && accountID.size == 16)
-        require(label.encodeToByteArray(throwOnInvalidSequence = true).size in 1..200 && label.any { it != ' ' })
-        require(codePoints(label).all { n -> n >= 32 && n !in 127..159 && n !in 0x2028..0x202e &&
-            n !in 0x2066..0x2069 && n != 0x200e && n != 0x200f })
+        require(isDisplayableText(label, 200))
         require(minimumEnvelopeVersion > 0uL && !authorityPublicKey.contentEquals(transportPublicKey))
         pairingPoint(authorityPublicKey); pairingPoint(transportPublicKey)
     }

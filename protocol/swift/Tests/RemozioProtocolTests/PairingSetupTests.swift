@@ -10,7 +10,15 @@ final class PairingSetupTests: XCTestCase {
         let frame: String
         let digest: String
     }
+    private struct Named: Decodable {
+        let phoneName: String
+        let proposal: String
+        let transcript: String
+        let rePairProposal: String
+        let rePairTranscript: String
+    }
     private struct Vectors: Decodable {
+        let named: Named
         let proposal: String
         let transcript: String
         let rePair: RePair
@@ -56,6 +64,26 @@ final class PairingSetupTests: XCTestCase {
             XCTAssertEqual(try value.encode(), hex(row.hex)); XCTAssertEqual(value.description, "PairingSetupFrame(redacted)")
         }
         XCTAssertEqual(proposal.description, "PairingPhoneProposal(redacted)")
+    }
+    func testThePhoneNameIsPartOfTheClaims() throws {
+        let vectors = try vectors(), named = vectors.named
+        let cases = [(named.proposal, named.transcript, vectors.transcript),
+                     (named.rePairProposal, named.rePairTranscript, vectors.rePair.transcript)]
+        for (proposal, transcript, unnamed) in cases {
+            let value = try PairingPhoneProposal.decode(hex(proposal))
+            XCTAssertEqual(value.phoneName, named.phoneName)
+            XCTAssertEqual(try value.encode(), hex(proposal))
+            try value.validate(PairingTranscript.decode(hex(transcript)))
+            XCTAssertThrowsError(try value.validate(PairingTranscript.decode(hex(unnamed))))
+        }
+        let first = try PairingPhoneProposal.decode(hex(vectors.proposal))
+        XCTAssertThrowsError(try first.validate(PairingTranscript.decode(hex(named.transcript))))
+    }
+    func testPhoneNamesCompareTheExactText() {
+        XCTAssertTrue(PairingPhoneName.same(nil, nil))
+        XCTAssertTrue(PairingPhoneName.same("Pixel", "Pixel"))
+        XCTAssertFalse(PairingPhoneName.same("Pixel", nil))
+        XCTAssertFalse(PairingPhoneName.same("Andr\u{e9}", "Andre\u{301}"))
     }
     func testRePairProposalBindsTheExactPredecessor() throws {
         let vectors = try vectors()

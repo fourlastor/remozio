@@ -23,13 +23,8 @@ public struct PairingInvitation: Sendable, CustomStringConvertible {
 
     public init(macID: Data, accountID: Data, label: String, authorityPublicKey: Data,
                 transportPublicKey: Data, minimumEnvelopeVersion: UInt64) throws {
-        guard macID.count == 16, accountID.count == 16, (1...200).contains(label.utf8.count),
-              label.unicodeScalars.contains(where: { $0.value != 32 }),
-              label.unicodeScalars.allSatisfy({ scalar in
-                  let n = scalar.value
-                  return n >= 32 && !(127...159).contains(n) && !(0x2028...0x202e).contains(n) &&
-                      !(0x2066...0x2069).contains(n) && n != 0x200e && n != 0x200f
-              }), minimumEnvelopeVersion > 0, authorityPublicKey != transportPublicKey else {
+        guard macID.count == 16, accountID.count == 16, PairingPhoneName.isDisplayable(label, maximumBytes: 200),
+              minimumEnvelopeVersion > 0, authorityPublicKey != transportPublicKey else {
             throw PairingInvitationError.invalidInvitation
         }
         try pairingPoint(authorityPublicKey); try pairingPoint(transportPublicKey)
