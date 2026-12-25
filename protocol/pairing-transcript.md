@@ -49,7 +49,7 @@ Use deterministic CBOR. The outer map has keys 0 through 14, and key 15 when the
 
 Each key row is [16-byte key ID, 65-byte uncompressed P-256 point]. All five public points must differ. Phone key IDs must differ. Keys are validated as curve points. Transport points identify the same keys that transport adapters encode as SPKI; they do not include certificates.
 
-The phone name is the name that the phone gave itself. It has 1 to 64 UTF-8 bytes and at least one character that is not a space. It has no control characters, line separators or characters that change the text direction. The user recognizes the phone by it. The name grants nothing, and it does not identify a phone: two phones can have the same name. The signatures and the verification code cover it, because they cover the complete transcript.
+The phone name is the name that the phone gave itself. It has 1 to 64 UTF-8 bytes and at least one visible character. It has no control characters, line separators or characters that change the text direction. The user recognizes the phone by it. The name grants nothing, and it does not identify a phone: two phones can have the same name. The signatures and the verification code cover it, because they cover the complete transcript.
 
 Both offers must use the same Mac/account/phone/epoch scope. Roles must be phone and Mac, and their nonces must differ. Selection must equal the highest shared version at or above the supplied minimum. The host must check that this minimum matches its retained policy; a peer cannot choose the security floor. A replacement epoch must differ from the proposed new epoch. The host must match the old phone and epoch to the exact selected current enrollment.
 

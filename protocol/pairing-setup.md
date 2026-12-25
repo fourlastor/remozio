@@ -76,6 +76,7 @@ Each row contains a 16-byte key ID and a valid 65-byte P-256 point, in transport
 All three IDs and points must differ. Proposal limits are 66,000 bytes, depth 3, and 26 items.
 The phone can add its name as text in field 5, with the rules from the [pairing transcript](pairing-transcript.md#encoding).
 Root copies the name into the transcript. The phone refuses a transcript with another name.
+A Mac from before this field refuses a proposal that has it. Update the Mac before the phone.
 The proposal must use the phone role. The setup channel checks the invitation scope and exact returned phone claims.
 Version 1 adds an enrollment and retains its original encoding. It requires a phone ID that has no retained enrollment.
 A Mac can export a re-pair invitation for an eligible retained predecessor. The `remozio-repair:v1:` text
