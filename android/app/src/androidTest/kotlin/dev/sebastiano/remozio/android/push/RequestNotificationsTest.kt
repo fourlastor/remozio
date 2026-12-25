@@ -43,6 +43,8 @@ class RequestNotificationsTest {
     private fun Notification.title() = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
     private fun Notification.text() = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
     private fun Notification.bigText() = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+    /** Android drops updates from an app that posts more than about 5 times in a second, as these tests do. */
+    private fun settle() = SystemClock.sleep(1_500)
     private fun post(notice: CommandRequestNotice) = assertEquals(WakeNotificationResult.POSTED, publisher.postRequest(notice))
 
     @Before fun allow() {
@@ -92,9 +94,11 @@ class RequestNotificationsTest {
         val children = rows - summary
         assertTrue(children.all { it.group == summary.group })
         assertEquals(children.sortedBy { it.`when` }, children.sortedBy { it.sortKey })
+        settle()
         publisher.cancelRequest(notice(8).target)
-        val left = await("one request") { it.size == 2 }.map { it.notification.title() }.toSet()
-        assertEquals(setOf("Run as root on Studio?", "1 approval request"), left)
+        // Android removes the request first and updates the summary a moment later.
+        val left = setOf("Run as root on Studio?", "1 approval request")
+        await("one request") { rows -> rows.size == 2 && rows.map { it.notification.title() }.toSet() == left }
         SystemClock.sleep(500); assertEquals(2, posted().size)
         // A new process does not know the old summary, and still keeps a new request.
         val restarted = AndroidWakeNotifications(context, 60_000)
@@ -105,10 +109,10 @@ class RequestNotificationsTest {
 
     @Test fun anUpdateDoesNotBringBackADismissedRequest() {
         post(notice(7)); val shown = await("request") { it.size == 1 }.single()
-        post(notice(7, lifetime = 20_000, update = true))
+        settle(); post(notice(7, lifetime = 20_000, update = true))
         await("update") { rows -> rows.singleOrNull()?.notification?.`when`?.let { it < shown.notification.`when` } == true }
         manager.cancel(shown.tag, shown.id); await("dismissed") { it.isEmpty() }
-        post(notice(7, lifetime = 10_000, update = true)); SystemClock.sleep(500)
+        settle(); post(notice(7, lifetime = 10_000, update = true)); SystemClock.sleep(500)
         assertTrue(posted().isEmpty())
     }
 
@@ -122,6 +126,19 @@ class RequestNotificationsTest {
         val shown = rows.single { it.notification.title() == "Run as root on Studio?" }
         manager.cancel(shown.tag, shown.id); await("dismissed") { it.size == 1 }
         assertFalse(publisher.cancelRequest(notice(7).target))
+    }
+
+    @Test fun aRequestRemovedWithItsPairingDoesNotCountAsDismissed() {
+        post(notice(7)); await("request") { it.size == 1 }
+        publisher.cancelRecord(record); await("removed") { it.isEmpty() }
+        assertTrue(publisher.cancelRequest(notice(7).target))
+        assertFalse(publisher.cancelRequest(notice(7).target))
+    }
+
+    @Test fun aClearedHintLeavesTheRequestOfTheSameMac() {
+        post(notice(7)); publisher.postGeneric(record, true); await("both") { it.size == 2 }
+        publisher.clearHints(record)
+        assertEquals("Run as root on Studio?", await("request") { it.size == 1 }.single().notification.title())
     }
 
     @Test fun theSilentNoteBecomesTheGenericAlertAndTheRequestReplacesIt() {

@@ -102,7 +102,7 @@ class RemozioApplication : Application() {
             enrollmentAccess, pushClient, { ElapsedInstant(1, SystemClock.elapsedRealtime().toULong()) },
             // WakeHints limits its own alerts, because this first note is always silent.
             { recordID, _ -> wakeHints.received(recordID) },
-            { recordID -> try { wakeHints.finished(recordID) } finally { notifications.cancelRecord(recordID) } },
+            wakeHints::finished, notifications::cancelRecord,
             admit = { generation, selected, active ->
                 wakeDemand.admit(generation, selected.enrollment.enrollmentTag, active.map { it.enrollment.enrollmentTag }.toSet())
             },

@@ -26,6 +26,9 @@ internal class StoredWakeNotifications(
     private val provider: PushClientOwner,
     private val clock: () -> ElapsedInstant,
     private val post: (CborValue.Bytes, Boolean) -> WakeNotificationResult,
+    /** Removes only the generic hints of one record. */
+    private val clearHints: (CborValue.Bytes) -> Unit,
+    /** Removes every notification of a retired pairing. */
     private val cancel: (CborValue.Bytes) -> Unit,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val admit: ((UUID, StoredPhoneEnrollment, List<StoredPhoneEnrollment>) -> Unit)? = null,
@@ -48,7 +51,7 @@ internal class StoredWakeNotifications(
             try {
                 val active = open()?.use { it.snapshot().entries.filter { row -> row.phase == EnrollmentPhase.ACTIVE } } ?: emptyList()
                 val current = active.associateBy { it.enrollment.recordID }
-                invalidateRecordsLocked(entries.filter { (id, entry) -> current[id]?.sameConnectionAs(entry.record) != true }.keys)
+                forgetLocked(entries.filter { (id, entry) -> current[id]?.sameConnectionAs(entry.record) != true }.keys.toSet())
                 active.forEach { record ->
                     val e = record.enrollment
                     if (e.recordID !in entries) entries[e.recordID] = Entry(record,
@@ -82,19 +85,27 @@ internal class StoredWakeNotifications(
                     })
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { invalidateAllLocked(); null }
+            catch (_: Exception) { forgetAllLocked(); null }
         }
     }
 
     /** Pairing changes call this before durable publication, while holding the shared enrollment mutex. */
     fun invalidateRecordsLocked(recordIDs: Set<CborValue.Bytes>) {
+        forgetLocked(recordIDs)
+        recordIDs.forEach { id -> try { cancel(id) } catch (_: Exception) { } }
+    }
+    /**
+     * A failed read or a changed record says nothing about a pending request. Its connection can still be open,
+     * and that connection removes its own request notifications when it closes.
+     */
+    private fun forgetLocked(recordIDs: Set<CborValue.Bytes>) {
         recordIDs.forEach { id ->
             entries.remove(id)?.let { router.remove(it.wake) }
-            try { cancel(id) } catch (_: Exception) { }
+            try { clearHints(id) } catch (_: Exception) { }
         }
     }
-    private fun invalidateAllLocked() {
-        invalidateRecordsLocked(entries.keys.toSet())
+    private fun forgetAllLocked() {
+        forgetLocked(entries.keys.toSet())
         router.close(); router = router()
     }
     private fun router() = PushWakeRouter(1024, 4096, 4096, 86_400_000uL, 30_000uL)

@@ -33,6 +33,9 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         try { manager.activeNotifications.any { it.tag == SUMMARY_TAG } } catch (_: RuntimeException) { false }
     }
 
+    /** Requests that [cancelRecord] removed. Their connection asks for them later, and the user did not dismiss them. */
+    private val removedWithRecord = mutableSetOf<String>()
+
     init { require(timeoutMillis in 1..86_400_000) }
 
     fun post(enrollment: WakeEnrollment, alert: Boolean): WakeNotificationResult = postGeneric(tag(enrollment), alert)
@@ -82,6 +85,7 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         if (result == WakeNotificationResult.POSTED) {
             // Only a new request answers the generic alert. A repeated one may not be what the Mac asked for.
             if (notice.alert) try { manager.cancel(generic, NOTIFICATION_ID) } catch (_: RuntimeException) { }
+            removedWithRecord -= tag
             group.add(tag, SystemClock.elapsedRealtime(), notice.lifetimeMillis)
         }
         return result
@@ -161,11 +165,11 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         }
     }
 
-    /** Returns false when the notification was no longer there. An unknown state counts as shown. */
+    /** Returns false when the user or its timeout already removed the notification. An unknown state counts as shown. */
     @Synchronized
     internal fun cancelRequest(target: CommandNotificationTarget): Boolean {
         val tag = requestTag(target)
-        val shown = try { manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == tag } } catch (_: RuntimeException) { true }
+        val shown = removedWithRecord.remove(tag) || try { manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == tag } } catch (_: RuntimeException) { true }
         manager.cancel(tag, NOTIFICATION_ID)
         group.remove(SystemClock.elapsedRealtime()) { it == tag }
         return shown
@@ -176,7 +180,10 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         val prefix = recordTag(recordID)
         fun matches(tag: String?) = tag == prefix || tag?.startsWith("$prefix.") == true
         manager.activeNotifications.filter { it.id == NOTIFICATION_ID && matches(it.tag) }
-            .forEach { manager.cancel(it.tag, it.id) }
+            .forEach {
+                if (it.tag.startsWith("$prefix.request.")) removedWithRecord += it.tag
+                manager.cancel(it.tag, it.id)
+            }
         group.remove(SystemClock.elapsedRealtime(), ::matches)
     }
     private fun requestTag(target: CommandNotificationTarget) = recordTag(target.recordID) + ".request." + target.encode()
