@@ -467,6 +467,7 @@ struct RenderSetupPreview {
         }
         for (name, phase, dark) in [
             ("pairing-waiting-light", MacPairingSessionPhase.waitingForPhone, false),
+            ("pairing-two-phones-light", MacPairingSessionPhase.waitingForPhone, false),
             ("pairing-code-light", MacPairingSessionPhase.comparing, false),
             ("pairing-code-dark", MacPairingSessionPhase.comparing, true),
             ("pairing-code-mismatch-light", MacPairingSessionPhase.comparing, false),
@@ -496,11 +497,12 @@ struct RenderSetupPreview {
             state.phoneName = "Pixel 11 Pro"
             state.firstConnection = name.contains("late") ? .late : name.contains("connected") ? .connected : .waiting
             state.phones = [.init(id: Data(repeating: 1, count: 16), title: "Pixel 11 Pro")]
+            if name.contains("two-phones") { state.phones.append(.init(id: Data(repeating: 2, count: 16), title: "Ada’s phone")) }
             let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {})
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
             host.appearance = app.appearance
-            host.frame = NSRect(x: 0, y: 0, width: 540, height: 620)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
@@ -510,7 +512,7 @@ struct RenderSetupPreview {
             guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
             try png.write(to: output.appendingPathComponent(name + ".png"))
             window.contentView = nil
-            print(name + ": rendered synthetic pairing state")
+            print(name + ": rendered synthetic pairing state; size=\(host.frame.size)")
         }
     }
 }
