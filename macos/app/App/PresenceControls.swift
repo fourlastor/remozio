@@ -10,6 +10,8 @@ final class PresenceControls {
     private(set) var status: AuthorityPresenceStatus?
     private(set) var changing = false
     private(set) var configured = false
+    /// Until the first read ends, the other values say nothing about this Mac.
+    private(set) var checked = false
     private(set) var notice: String?
     @ObservationIgnored private var channel: AuthorityPresenceChannel?
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -62,7 +64,7 @@ final class PresenceControls {
     private func refresh() async {
         guard !changing else { return }
         refreshing = true
-        defer { refreshing = false }
+        defer { refreshing = false; checked = true }
         if let channel, let id = incarnation {
             do {
                 let current = try await channel.current()

@@ -254,7 +254,7 @@ struct OrdinarySetupContent: View {
         case .authorizationFailed: "macOS did not grant administrator approval."
         case .interrupted: "Setup was interrupted. Continue resumes from saved progress."
         case .incomplete: "This step needs more work. Continue resumes from saved progress."
-        case .retained: "This setup needs recovery. Open Setup recovery from the main window."
+        case .retained: "This setup needs recovery. Choose Setup recovery… in the Setup menu."
         // Until setup completes, the footer shows this next to the disabled button.
         case .unavailable: completed ? "Setup progress is unavailable. Refresh to try again." : nil
         case nil: nil

@@ -46,6 +46,31 @@ struct RenderSetupPreview {
             }
         }
     }
+    @MainActor static func renderMainWindow(output: URL, app: NSApplication) throws {
+        let states: [(String, MainWindowState, Bool)] = [
+            ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false),
+            ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
+            ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
+            ("ready-local", .readyOnThisMac, false),
+        ]
+        for (label, state, late) in states {
+            for dark in [false, true] {
+                let name = "main-" + label + (dark ? "-dark" : "-light")
+                let view = MainWindowContent(state: state, notificationsMayBeLate: late, onAction: { _ in })
+                app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = app.appearance; host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.contentView = host; host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2)); host.displayIfNeeded()
+                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
+                try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
+                print(name + ": inert main window state; fitting=\(host.fittingSize)")
+            }
+        }
+    }
     @MainActor static func renderAuditSizing(output: URL, app: NSApplication) throws {
         let limits = try CBORLimits(maxBytes: 2048, maxDepth: 2, maxItems: 64), id = Data(repeating: 3, count: 16)
         let runtime = try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(id), 2: .bytes(id), 3: .bytes(id),
@@ -183,8 +208,8 @@ struct RenderSetupPreview {
     @MainActor static func main() throws {
         let mode = CommandLine.arguments.dropFirst(2)
         guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--audit-only"])
-            || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) else {
-            fatalError("Supply a snapshot output directory and optional --audit-only, --recovery-only or --ordinary-setup-only")
+            || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) else {
+            fatalError("Supply a snapshot output directory and optional --audit-only, --recovery-only, --ordinary-setup-only or --main-window-only")
         }
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -194,12 +219,17 @@ struct RenderSetupPreview {
             try renderOrdinarySetup(output: output, app: app)
             return
         }
+        if mode.first == "--main-window-only" {
+            try renderMainWindow(output: output, app: app)
+            return
+        }
         if mode.first == "--audit-only" {
             try renderAudit(output: output, app: app)
             try renderAuditSizing(output: output, app: app)
             try renderAuditWaits(output: output, app: app)
             return
         }
+        if mode.isEmpty { try renderMainWindow(output: output, app: app) }
         try renderRecovery(output: output)
         if mode.first == "--recovery-only" { return }
         try renderOrdinarySetup(output: output, app: app)

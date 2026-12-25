@@ -3,14 +3,14 @@
 The Xcode target builds `Remozio.app` for macOS 26 and Apple Silicon.
 The product app is separate from the disposable packaging experiment.
 
-The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The menu can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
+The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
 
 Settings also define defaults for the command caller: I/O mode, disconnect behavior, readiness wait, connection backoff, control timeout, and retry intervals.
 The form reports invalid durations and contradictory backoff values.
 These preferences apply to new CLI invocations and carry no authority pins or installation identity.
 CLI integration is still in progress. These settings do not activate a command service or change approval expiry.
 
-The app shows an unconfigured state until protected metadata is available.
+The app asks the user to set it up until protected metadata is available.
 With protected service metadata, the Pair a phone sheet connects the local pairing channels.
 The sheet does not provision services or complete approval UI integration.
 
