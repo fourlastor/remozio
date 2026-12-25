@@ -5,6 +5,7 @@ import OSLog
 import Security
 import SQLite3
 import RemozioProtocol
+import Synchronization
 
 private final class AuthorityJournalLock {
     private let underlying = NSRecursiveLock()
@@ -64,6 +65,11 @@ public final class AuthorityJournal: @unchecked Sendable {
     private var commandPollIntervalMilliseconds: Int?
     private var commandRuntimeChecks: [Data: () throws -> Void] = [:]
     private var commandStreamChecks: [Data: () throws -> Void] = [:]
+
+    /// Phones that opened an approval connection since this process started. Display data only.
+    private let phoneConnections = Mutex(Set<DeliveryRecipient>())
+    var connectedPhones: Set<DeliveryRecipient> { phoneConnections.withLock { $0 } }
+    func recordConnection(of phone: DeliveryRecipient) { phoneConnections.withLock { _ = $0.insert(phone) } }
 
     /// Transfer exclusive ownership. The caller must not keep another user of this connection.
     public convenience init(database: sending JournalDatabase) {

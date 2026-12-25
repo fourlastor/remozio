@@ -2205,6 +2205,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             return Data([7])
         }
         XCTAssertEqual(result, Data([7]))
+        XCTAssertTrue(journal.connectedPhones.isEmpty)
         let discoveryRouting = try routing(), discoveryTime = now(120)
         let pending = try access.pendingRequestIDs(binding: binding) { requests, received in
             XCTAssertThrowsError(try journal.write { _ in XCTFail("Reentered discovery owner") }) {
@@ -2212,6 +2213,8 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             }
             return try requests.pendingDeliveryRequestIDs(binding: received, routing: discoveryRouting, now: discoveryTime)
         }
+        XCTAssertEqual(journal.connectedPhones,
+            [DeliveryRecipient(phoneID: binding.scope.phoneID, enrollmentEpoch: binding.scope.enrollmentEpoch)])
         XCTAssertEqual(pending, [payload.requestID])
         let stale = try AuthorityPeerBinding(scope: binding.scope, transportPublicKey: binding.transportPublicKey, revision: UUID())
         XCTAssertThrowsError(try access.requestFrame(binding: stale, requestID: payload.requestID) { _, _, _ in

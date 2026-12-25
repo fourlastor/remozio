@@ -25,6 +25,8 @@ private func phoneTitle(_ phoneID: Data, among rows: [Data], names: [Data: Strin
 }
 
 struct PairingPresentation {
+    /// The first approval connection from the phone after this Mac saved the pairing.
+    enum FirstConnection { case waiting, late, connected }
     var phase: MacPairingSessionPhase = .idle
     var invitationText: String?
     var invitationIsCredential = false
@@ -33,6 +35,8 @@ struct PairingPresentation {
     var comparisonMismatch = false
     var remainingSeconds: UInt64?
     var notice: String?
+    var phoneName: String?
+    var firstConnection = FirstConnection.waiting
     init() {}
     init(_ snapshot: MacPairingSessionSnapshot) {
         phase = snapshot.phase
@@ -53,7 +57,21 @@ struct PairingPresentation {
             .init(id: $0.id, title: phoneTitle($0.proposal.phone.scope.phoneID, among: phoneIDs, names: names))
         }
         comparisonCodePrefix = snapshot.comparisonCodePrefix
+        phoneName = snapshot.phoneName
         remainingSeconds = snapshot.remainingMilliseconds.map { ($0 + 999) / 1000 }
+    }
+}
+
+extension PairingPresentation {
+    var firstConnectionText: String {
+        switch (firstConnection, phoneName) {
+        case (.waiting, let name?): String(localized: "Waiting for \(name) to connect…")
+        case (.waiting, nil): String(localized: "Waiting for your phone to connect…")
+        case (.late, let name?): String(localized: "Open Remozio on \(name) to finish connecting.")
+        case (.late, nil): String(localized: "Open Remozio on your phone to finish connecting.")
+        case (.connected, let name?): String(localized: "\(name) is paired and connected.")
+        case (.connected, nil): String(localized: "Your phone is paired and connected.")
+        }
     }
 }
 
@@ -70,7 +88,8 @@ final class MacPairingControls {
     @ObservationIgnored private var rePairSheet: UUID?
     @ObservationIgnored private var predecessor: DeliveryRecipient?
     @ObservationIgnored private var unresolved = Set<DeliveryRecipient>()
-    deinit { polling?.cancel(); for job in jobs.values { job.cancel() }; session?.abort() }
+    @ObservationIgnored private var connectionWait: Task<Void, Never>?
+    deinit { polling?.cancel(); connectionWait?.cancel(); for job in jobs.values { job.cancel() }; session?.abort() }
 
     func startRePair(_ selection: PairedPhoneSelection, sheet: UUID) async {
         if session != nil { stop() }
@@ -126,7 +145,11 @@ final class MacPairingControls {
                         if current.phase == .waitingForBiometric, current.phoneProofAvailable,
                            self?.generation == id, self?.working == false {
                             self?.working = true
-                            do { self?.accept(try await next.commit(), id: id) }
+                            do {
+                                let saved = try await next.commit()
+                                self?.accept(saved, id: id)
+                                if let phone = saved.pairedPhone { self?.waitForFirstConnection(of: phone, id: id) }
+                            }
                             catch { self?.accept(await next.snapshot(), id: id) }
                             self?.working = false
                             return
@@ -142,6 +165,38 @@ final class MacPairingControls {
         } catch {
             presentation.phase = .unavailable
             presentation.notice = String(localized: "Set up this Mac’s protected services before pairing a phone.")
+        }
+    }
+    /// The phone connects by itself after pairing. The wait lasts until it connects or the sheet closes.
+    private func waitForFirstConnection(of phone: DeliveryRecipient, id: UUID) {
+        guard generation == id else { return }
+        connectionWait = Task { [weak self] in
+            var channel: AuthorityPairingChannel?
+            defer { channel?.abort() }
+            do {
+                try await FirstPhoneConnection.wait(for: phone, onLate: { self?.show(.late, id: id) }, read: {
+                    do {
+                        let current: AuthorityPairingChannel
+                        if let channel { current = channel } else {
+                            current = try AuthorityPairingChannel.forCurrentAccount()
+                            channel = current
+                            _ = try await current.start()
+                        }
+                        return try await current.pairedPhonesForManagement()
+                    } catch {
+                        channel?.abort(); channel = nil
+                        throw error
+                    }
+                })
+                self?.show(.connected, id: id)
+            } catch { /* Only closing the sheet ends the wait early. */ }
+        }
+    }
+    private func show(_ connection: PairingPresentation.FirstConnection, id: UUID) {
+        guard generation == id else { return }
+        presentation.firstConnection = connection
+        if connection == .connected || presentation.phase == .receiptSent {
+            AccessibilityNotification.Announcement(presentation.firstConnectionText).post()
         }
     }
     func select(_ candidate: Data) {
@@ -184,6 +239,7 @@ final class MacPairingControls {
     }
     func stop() {
         rePairSheet = nil
+        connectionWait?.cancel(); connectionWait = nil
         guard !closing else { return }
         generation = nil; closing = true
         presentation = PairingPresentation()
@@ -402,9 +458,12 @@ struct PairingSheetContent: View {
             if let seconds = state.remainingSeconds { Text("Expires in \(seconds) seconds").font(.callout).foregroundStyle(.primary) }
         case .committing:
             ProgressView("Saving the enrollment on this Mac…")
-        case .receiptSent:
-            Label("Enrollment saved on this Mac", systemImage: "checkmark.circle").font(.headline)
-            Text("The confirmation was sent to your phone. Check that the phone finishes setup before using approvals.")
+        case .receiptSent, .registeredOnMac where state.firstConnection == .connected:
+            switch state.firstConnection {
+            case .waiting: ProgressView(state.firstConnectionText)
+            case .late: Text(state.firstConnectionText).font(.headline)
+            case .connected: Label(state.firstConnectionText, systemImage: "checkmark.circle").font(.headline)
+            }
         case .registeredOnMac:
             Label("Enrollment saved on this Mac", systemImage: "checkmark.circle").font(.headline)
             Text("The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected.")

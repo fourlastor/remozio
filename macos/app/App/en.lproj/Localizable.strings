@@ -96,7 +96,12 @@
 "Set up this Mac’s protected services before pairing a phone." = "Set up this Mac’s protected services before pairing a phone.";
 "The Mac’s reply was lost. Enrollment may have been saved. Keep the phone’s incomplete setup record. Receipt recovery is still being connected." = "The Mac’s reply was lost. Enrollment may have been saved. Keep the phone’s incomplete setup record. Receipt recovery is still being connected.";
 "Confirm pairing code" = "Confirm pairing code";
-"The confirmation was sent to your phone. Check that the phone finishes setup before using approvals." = "The confirmation was sent to your phone. Check that the phone finishes setup before using approvals.";
+"Waiting for %@ to connect…" = "Waiting for %@ to connect…";
+"Waiting for your phone to connect…" = "Waiting for your phone to connect…";
+"Open Remozio on %@ to finish connecting." = "Open Remozio on %@ to finish connecting.";
+"Open Remozio on your phone to finish connecting." = "Open Remozio on your phone to finish connecting.";
+"%@ is paired and connected." = "%@ is paired and connected.";
+"Your phone is paired and connected." = "Your phone is paired and connected.";
 "The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected." = "The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected.";
 "This Mac" = "This Mac";
 "This setup expired." = "This setup expired.";
