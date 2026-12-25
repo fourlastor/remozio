@@ -68,12 +68,15 @@ final class AuthorityTransportAccess: Sendable {
         }, body: { try handler($0, binding, requestID) })
     }
 
+    /// A phone asks for its pending requests when it opens an approval connection.
     func pendingRequestIDs(binding: AuthorityPeerBinding,
                            handler: @Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding) throws -> [Data]) throws -> [Data] {
-        try journal.withValidatedRequests(validate: { transaction in
+        let ids = try journal.withValidatedRequests(validate: { transaction in
             try self.requireCurrent(transaction)
             try transaction.requireDirectApprovalBinding(binding)
         }, body: { try handler($0, binding) })
+        journal.recordConnection(of: DeliveryRecipient(phoneID: binding.scope.phoneID, enrollmentEpoch: binding.scope.enrollmentEpoch))
+        return ids
     }
 
     func exchangeRequest(binding: AuthorityPeerBinding, query: AuthorityRequestExchange.Query,

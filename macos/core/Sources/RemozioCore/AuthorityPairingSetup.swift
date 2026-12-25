@@ -470,7 +470,8 @@ final class AuthorityPairingSetupAccess: Sendable {
                 revocationAvailability: availability, gatewayRevocationHealth: health,
                 gatewayInconclusiveSinceUnixMillis: health == .grantAbandonmentInconclusive ? inconclusiveSince : nil,
                 repairNotices: notices, phonesRequiringNewPairing: restricted.sorted { $0.lexicographicallyPrecedes($1) },
-                phoneNames: includeRePairRestrictions ? tx.phoneNames(in: trust.enrollments) : [:])
+                phoneNames: includeRePairRestrictions ? tx.phoneNames(in: trust.enrollments) : [:],
+                connectedPhones: self.journal.connectedPhones.intersection(active.map(DeliveryRecipient.init)))
         }
     }
 

@@ -822,6 +822,10 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let paired = try await channel.pairedPhonesForManagement()
         let phone = try XCTUnwrap(paired.phones.first)
         XCTAssertEqual(paired.phoneNames, [phone.phoneID: "Pixel 11 Pro"])
+        XCTAssertTrue(paired.connectedPhones.isEmpty)
+        f.journal.recordConnection(of: phone)
+        let connected = try await channel.pairedPhonesForManagement()
+        XCTAssertEqual(connected.connectedPhones, [phone])
 
         let predecessor = try PairingReplacement(phoneID: phone.phoneID, epoch: phone.enrollmentEpoch)
         _ = try await channel.revokePhone(XCTUnwrap(paired.selection(for: phone)), authorization: authorization)
@@ -838,6 +842,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let renamed = try await channel.pairedPhonesForManagement()
         XCTAssertEqual(renamed.phones.map(\.phoneID), [phone.phoneID])
         XCTAssertEqual(renamed.phoneNames, [phone.phoneID: "Ada’s phone"])
+        XCTAssertTrue(renamed.connectedPhones.isEmpty, "The new enrollment did not connect yet")
         await channel.close()
     }
 
@@ -883,11 +888,11 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let snapshot = PairedPhoneSnapshot(macID: mac, accountID: account, revision: revision, phones: active,
                 rePairablePhones: revoked, revocationAvailability: .available, gatewayRevocationHealth: .grantAbandonmentInconclusive,
                 gatewayInconclusiveSinceUnixMillis: UInt64.max, repairNotices: notices, phonesRequiringNewPairing: restricted,
-                phoneNames: names)
+                phoneNames: names, connectedPhones: Set(active))
 
             let bytes = try snapshot.encode(includeRePair: true, includeRepairNotices: true, includeRePairRestrictions: true)
             XCTAssertLessThanOrEqual(bytes.count, 124_000)
-            if activeCount == 1024 { XCTAssertEqual(bytes.count, 122_954) }
+            if activeCount == 1024 { XCTAssertEqual(bytes.count, 123_981) }
             let decoded = try PairedPhoneSnapshot.decode(bytes, macID: mac, accountID: account, includeRePair: true,
                 includeRepairNotices: true, includeRePairRestrictions: true)
             XCTAssertEqual(decoded.revision, revision)
@@ -896,6 +901,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(decoded.phonesRequiringNewPairing, restricted)
             XCTAssertEqual(decoded.repairNotices, notices)
             XCTAssertEqual(decoded.phoneNames, names)
+            XCTAssertEqual(decoded.connectedPhones, Set(active))
             XCTAssertEqual(decoded.gatewayInconclusiveSinceUnixMillis, UInt64.max)
         }
     }

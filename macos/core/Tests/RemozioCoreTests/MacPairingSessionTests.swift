@@ -204,8 +204,9 @@ final class MacPairingSessionTests: XCTestCase {
     func testCompleteFlowCommitsTheConfirmedTranscriptAndSendsOneReceipt() async throws {
         let o = try Owner(); try await o.start(); try await o.prepareProof()
         let before = await o.session.snapshot()
-        XCTAssertNil(before.comparisonCodePrefix); XCTAssertTrue(before.phoneProofAvailable)
+        XCTAssertNil(before.comparisonCodePrefix); XCTAssertTrue(before.phoneProofAvailable); XCTAssertNil(before.pairedPhone)
         let after = try await o.session.commit(); XCTAssertEqual(after.phase, .receiptSent)
+        XCTAssertEqual(after.pairedPhone?.phoneID, after.selectedPhoneID); XCTAssertNotNil(after.pairedPhone)
         do { _ = try await o.session.commit(); XCTFail() } catch {}
         let commits = await o.root.commits, receipts = await o.transport.receipts
         XCTAssertEqual(commits, 1); XCTAssertEqual(receipts, 1); await o.session.close()

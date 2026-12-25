@@ -24,6 +24,9 @@ public struct MacPairingSessionSnapshot: Sendable {
     public let comparisonCodePrefix: String?
     public let remainingMilliseconds: UInt64?
     public let phoneProofAvailable: Bool
+    /// The new enrollment, after this Mac saved it.
+    public let pairedPhone: DeliveryRecipient?
+    public let phoneName: String?
 }
 
 protocol MacPairingRootControl: Sendable {
@@ -478,6 +481,9 @@ public actor MacPairingSession {
         return .init(phase: phase, invitation: v2 == nil ? invitation : nil, rePairInvitation: v2 == nil ? rePairInvitation : nil,
             invitationV2: phase == .waitingForPhone ? invitationV2 : nil,
             usesLoopbackOnlyV2: installedTransport != nil && v2 != nil && !installedLAN, candidates: candidates, selectedPhoneID: selected?.proposal.phone.scope.phoneID,
-            comparisonCodePrefix: comparisonCodePrefix, remainingMilliseconds: remaining, phoneProofAvailable: proof != nil && remaining != 0)
+            comparisonCodePrefix: comparisonCodePrefix, remainingMilliseconds: remaining, phoneProofAvailable: proof != nil && remaining != 0,
+            pairedPhone: phase == .receiptSent || phase == .registeredOnMac ? selected.map {
+                DeliveryRecipient(phoneID: $0.proposal.phone.scope.phoneID, enrollmentEpoch: $0.proposal.phone.scope.enrollmentEpoch)
+            } : nil, phoneName: selected?.proposal.phoneName)
     }
 }

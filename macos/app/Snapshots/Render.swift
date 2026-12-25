@@ -473,6 +473,10 @@ struct RenderSetupPreview {
             ("pairing-comparison-failed-light", MacPairingSessionPhase.comparisonFailed, false),
             ("pairing-expired-light", MacPairingSessionPhase.expired, false),
             ("pairing-lost-receipt-light", MacPairingSessionPhase.registeredOnMac, false),
+            ("pairing-connecting-light", MacPairingSessionPhase.receiptSent, false),
+            ("pairing-connection-late-light", MacPairingSessionPhase.receiptSent, false),
+            ("pairing-connected-light", MacPairingSessionPhase.receiptSent, false),
+            ("pairing-connected-dark", MacPairingSessionPhase.receiptSent, true),
         ] {
             var state = PairingPresentation()
             state.phase = phase
@@ -489,6 +493,8 @@ struct RenderSetupPreview {
             state.comparisonCodePrefix = phase == .comparing ? "37MRQ S9XSE 3EMYL" : nil
             state.comparisonMismatch = name == "pairing-code-mismatch-light"
             state.remainingSeconds = 42
+            state.phoneName = "Pixel 11 Pro"
+            state.firstConnection = name.contains("late") ? .late : name.contains("connected") ? .connected : .waiting
             state.phones = [.init(id: Data(repeating: 1, count: 16), title: "Pixel 11 Pro")]
             let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {})
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
