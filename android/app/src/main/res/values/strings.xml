@@ -12,14 +12,9 @@
     <string name="sample_command_notice">Static preview only. The times do not tick. This sample cannot run a command or approve a request.</string>
     <string name="show_exact_bytes">Show exact bytes</string>
     <string name="hide_exact_bytes">Hide exact bytes</string>
-    <string name="request_context">Host and account</string>
     <string name="mac_label">Mac</string>
-    <string name="host_label">Host</string>
-    <string name="account_label">Account</string>
-    <string name="invocation">Invocation</string>
     <string name="executable_label">Executable</string>
     <string name="directory_label">Working directory</string>
-    <string name="display_not_shell">Values use display escaping, not shell syntax. Arguments remain separate.</string>
     <string name="argument_index">Argument %1$d</string>
     <string name="target_credentials">Run as</string>
     <string name="uid_label">User ID</string>
@@ -85,7 +80,6 @@
     <string name="disconnect_terminate">If the caller disconnects after execution starts: terminate the command.</string>
     <string name="disconnect_continue">If the caller disconnects after execution starts: let the command continue.</string>
     <string name="requester">Requester observations</string>
-    <string name="requested_command">Requested command</string>
     <string name="linux_requester">Linux requester</string>
     <string name="linux_frontend_notice">These observations describe the submitting frontend. The requested command is shown separately above.</string>
     <string name="linux_frontend_path">Observed frontend path</string>
@@ -171,7 +165,6 @@
     <string name="status_late_observation">Observation started late. The target may expire sooner.</string>
     <string name="status_terminal_age">Final status recorded %1$s s after first observation</string>
     <string name="status_phone_decided">A phone decision was accepted for this request.</string>
-    <string name="request_status_title">Request status</string>
     <string name="request_notification_channel">Approval requests</string>
     <string name="request_notification_channel_description">Commands on your Macs that wait for your decision.</string>
     <string name="request_results_channel">Missed and finished requests</string>
@@ -411,7 +404,6 @@
     <string name="commands_reconnect">Reconnect</string>
     <string name="commands_certificate_recovery">This Mac’s connection certificate expired and could not be renewed.</string>
     <string name="command_biometric_legacy_recovery">Pair again to approve requests. This pairing uses an approval key from before the biometric security update.</string>
-    <string name="command_biometric_changed_recovery">Android disabled this approval key after a change to fingerprints or faces. This protects your Mac. Pair again to approve requests.</string>
     <string name="commands_pair_again">Pair again</string>
     <string name="pairing_certificate_recovery_intro">On the Mac, open Paired phones in Remozio. Revoke this phone, then choose Re-pair. Import the new invitation here.</string>
     <string name="commands_enrollment_unavailable">This pairing is no longer active. Return to the host list.</string>
@@ -621,7 +613,7 @@
     <string name="approval_question">Run this command as %1$s?</string>
     <string name="approval_alternate_program_name">The program starts with the name %1$s.</string>
     <string name="approval_different_program_name">The program starts with a different name.</string>
-    <string name="approval_unknown_target">the requested user</string>
+    <string name="approval_target_uid">user ID %1$s</string>
     <string name="approval_folder">in %1$s</string>
     <string name="approval_time_left">%1$s left</string>
     <string name="approval_age_warning">This request is %1$d seconds old. Approve only if you just ran this command.</string>
@@ -661,6 +653,9 @@
     <string name="approval_denied">Denied. The command did not run.</string>
     <string name="approval_expired">This request expired</string>
     <string name="approval_expired_detail">The command did not run. Run it again on your Mac if you still need it.</string>
+    <string name="approval_time_ran_out">The time to answer is over. Look at the terminal on your Mac to see the result.</string>
+    <string name="approval_another_waiting">Another request is waiting.</string>
+    <string name="approval_open_other">Leave this one and open it</string>
     <string name="approval_cancelled">This request was cancelled on your Mac.</string>
     <string name="approval_other_phone">Another phone already answered this request.</string>
     <string name="approval_not_sent">Your answer was not sent. Check the connection and try again.</string>

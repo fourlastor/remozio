@@ -61,9 +61,12 @@ internal fun approvalNeedsFullCommand(commandLines: Int, nameLines: Int = 0) = c
 internal fun approvalCapture(snapshot: CommandRequestSnapshot, outcome: ApprovalResult?) =
     snapshot.capture.takeIf { !snapshot.closed && outcome == ApprovalResult.PENDING }
 
-/** The outcome comes from signed status for the bound session. A completed write is insufficient. */
+/**
+ * The outcome comes from signed status for the bound session. A completed write is insufficient.
+ * [TIME_RAN_OUT] comes from the phone's own clock. The phone may have missed an answer that the Mac already accepted.
+ */
 internal enum class ApprovalResult {
-    PENDING, APPROVED, DENIED, EXPIRED, UNCONFIRMED, CANCELLED, OTHER_PHONE, UNAVAILABLE,
+    PENDING, APPROVED, DENIED, EXPIRED, TIME_RAN_OUT, UNCONFIRMED, CANCELLED, OTHER_PHONE, UNAVAILABLE,
 }
 
 internal fun approvalResult(
@@ -78,7 +81,7 @@ internal fun approvalResult(
         RequestPhase.QUEUED, RequestPhase.PRESENTED -> when {
             status.timing.authorizationRemainingUpperBoundMs != 0uL -> ApprovalResult.PENDING
             decisionMayHaveReachedMac -> ApprovalResult.UNCONFIRMED
-            else -> ApprovalResult.EXPIRED
+            else -> ApprovalResult.TIME_RAN_OUT
         }
         RequestPhase.AUTHORIZED, RequestPhase.EXECUTING, RequestPhase.SUCCEEDED, RequestPhase.FAILED ->
             if (decidingPhone == null) ApprovalResult.UNAVAILABLE else ApprovalResult.APPROVED
@@ -173,9 +176,10 @@ internal fun CommandRequestApproval(
         if (actions.enterActionStage() && outcome == ApprovalResult.PENDING) {
             view.performHapticFeedback(HapticFeedbackConstants.REJECT)
         }
-        if (actions.stage == CommandActionStage.AWAITING) {
+        val waiting = actions.stage
+        if (waiting == CommandActionStage.SENDING || waiting == CommandActionStage.AWAITING) {
             delay(5_000)
-            if (actions.stage == CommandActionStage.AWAITING) actions.stage = CommandActionStage.UNCERTAIN
+            if (actions.stage == waiting) actions.stage = CommandActionStage.UNCERTAIN
         }
     }
     ApprovalWindow(onClose, sending) {
@@ -191,13 +195,33 @@ internal fun CommandRequestApproval(
             active?.closed == true && !sending -> ApprovalMessageContent(
                 if (actions.decisionMayHaveReachedMac) R.string.approval_send_unknown else R.string.approval_load_failed, onClose,
             )
-            else -> ApprovalLoadingContent()
+            active == null || sending -> ApprovalLoadingContent()
+            else -> {
+                var attempt by remember { mutableIntStateOf(0) }
+                val timedOut by produceState(false, attempt) {
+                    value = false
+                    delay(5_000)
+                    value = true
+                }
+                if (timedOut) ApprovalMessageContent(R.string.approval_load_failed, onClose, onRetry = {
+                    approval.reconnect()
+                    attempt++
+                }) else ApprovalLoadingContent()
+            }
+        }
+        if (model.waiting != null) {
+            ApprovalAnnouncement(R.string.approval_another_waiting)
+            TextButton(onClick = onClose, enabled = actions.stage !in setOf(CommandActionStage.PREPARING,
+                CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)) {
+                Text(stringResource(R.string.approval_open_other))
+            }
         }
     }
 }
 
 @Composable
-internal fun ApprovalMacName(macName: String) {
+internal fun ApprovalMacName(label: String) {
+    val macName = remember(label) { ByteText.quoted(label.encodeToByteArray()).removeSurrounding("\"") }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(painterResource(R.drawable.ic_macs), contentDescription = null, modifier = Modifier.size(20.dp))
         Text(macName, style = MaterialTheme.typography.titleSmall)
@@ -287,7 +311,7 @@ internal fun ApprovalReview(
                     item {
                         val name = capture.target.observedName?.takeIf { it.isNotBlank() }
                             ?.let { ByteText.quoted(it.encodeToByteArray()).removeSurrounding("\"") }
-                            ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_unknown_target)
+                            ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_target_uid, capture.target.uid.toString())
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
                                 modifier = Modifier.semantics { heading() })
@@ -406,6 +430,7 @@ internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sendi
         ApprovalResult.APPROVED -> R.string.approval_approved
         ApprovalResult.DENIED -> R.string.approval_denied
         ApprovalResult.EXPIRED -> R.string.approval_expired
+        ApprovalResult.TIME_RAN_OUT -> R.string.approval_time_ran_out
         ApprovalResult.UNCONFIRMED -> R.string.approval_send_unknown
         ApprovalResult.CANCELLED -> R.string.approval_cancelled
         ApprovalResult.OTHER_PHONE -> R.string.approval_other_phone

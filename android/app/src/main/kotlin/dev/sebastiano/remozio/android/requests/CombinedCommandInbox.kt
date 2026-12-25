@@ -48,6 +48,10 @@ internal fun commandMacLabel(owner: StoredCommandOwner, owners: List<StoredComma
 internal fun commandAccountSuffix(owner: StoredCommandOwner, owners: List<StoredCommandOwner>): String =
     commandIdentitySuffix(owner.accountID, owners.filter { it.macID == owner.macID }.map { it.accountID }.distinct())
 
+/** Names the account only when the Mac name alone does not identify the request. */
+internal fun commandReviewAccountSuffix(owner: StoredCommandOwner, owners: List<StoredCommandOwner>): String? =
+    if (owners.filter { it.macID == owner.macID }.map { it.accountID }.distinct().size > 1) commandAccountSuffix(owner, owners) else null
+
 private fun commandIdentitySuffix(id: CborValue.Bytes, peers: List<CborValue.Bytes>): String {
     val full = commandIdentityText(id)
     val others = peers.filter { it != id }.map(::commandIdentityText)

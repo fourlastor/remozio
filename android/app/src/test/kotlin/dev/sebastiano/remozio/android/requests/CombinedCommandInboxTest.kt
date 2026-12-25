@@ -85,7 +85,12 @@ class CombinedCommandInboxTest {
             model.bind(target, one)
             peer.status(one.session)
             model.openFullCommand()
+            assertNull(model.waiting)
+            assertFalse(model.open(other, now))
+            assertSame(other, model.waiting)
+            assertSame(target, model.target)
             assertFalse(model.open(target, now))
+            assertNull(model.waiting)
             assertFalse(model.open(other, now))
             for (stage in listOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)) {
                 model.actions.stage = stage
@@ -95,6 +100,7 @@ class CombinedCommandInboxTest {
                 SigningPurpose.BIOMETRIC_AUTHORIZATION, byteArrayOf(1), ByteArray(64))
             model.actions.stage = CommandActionStage.UNCERTAIN
             assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+            model.reload()
             assertSame(one, model.request)
             assertTrue(model.fullCommandOpened)
 
@@ -111,6 +117,31 @@ class CombinedCommandInboxTest {
             assertNull(model.request)
             model.bind(other, two)
             assertSame(two, model.request)
+
+            // The user chooses the first request, then leaves the second one without an answer.
+            peer.status(two.session)
+            model.openFullCommand()
+            assertFalse(model.open(target, now))
+            assertTrue(model.openWaiting())
+            assertSame(target, model.target)
+            assertNull(model.request)
+            assertNull(model.waiting)
+            assertFalse(model.fullCommandOpened)
+            assertFalse(model.openWaiting())
+            model.bind(target, two)
+            assertNull(model.request)
+
+            // A retry drops a session that cannot recover, and the full review with it.
+            model.bind(target, one)
+            model.openFullCommand()
+            model.reload()
+            assertNull(model.request)
+            assertFalse(model.fullCommandOpened)
+
+            model.bind(target, one)
+            model.endReview()
+            assertFalse(model.open(other, now))
+            assertNull(model.waiting)
         } finally { peer.close(); job.cancelAndJoin() }
     }
 
@@ -124,6 +155,10 @@ class CombinedCommandInboxTest {
             assertEquals(3, rows.map { it.key }.toSet().size)
             rows.forEach { assertTrue(it.isCurrent(peers.map { p -> p.owner })) }
             assertEquals(2, peers.map { commandMacLabel(it.owner, peers.map { p -> p.owner }) }.toSet().size)
+            val owners = peers.map { it.owner }
+            assertEquals(commandAccountSuffix(peers[0].owner, owners), commandReviewAccountSuffix(peers[0].owner, owners))
+            assertNull(commandReviewAccountSuffix(peers[1].owner, owners))
+            assertEquals(commandAccountSuffix(peers[2].owner, owners), commandReviewAccountSuffix(peers[2].owner, owners))
             assertNotEquals(commandAccountSuffix(peers[0].owner, peers.map { it.owner }), commandAccountSuffix(peers[2].owner, peers.map { it.owner }))
         } finally { peers.forEach { it.close() }; jobs.forEach { it.cancelAndJoin() } }
     }

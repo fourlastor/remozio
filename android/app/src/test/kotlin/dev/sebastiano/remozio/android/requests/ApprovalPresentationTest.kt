@@ -36,7 +36,9 @@ class ApprovalPresentationTest {
     }
 
     @Test fun theUpperBoundCanExpireWhileMacStatusIsStillPending() {
-        assertEquals(ApprovalResult.EXPIRED, approvalResult(status(RequestPhase.PRESENTED, remaining = 0u), phone))
+        // The phone can miss a signed answer while it is offline, so its own clock never says that the command did not run.
+        assertEquals(ApprovalResult.TIME_RAN_OUT, approvalResult(status(RequestPhase.PRESENTED, remaining = 0u), phone))
+        assertEquals(ApprovalResult.TIME_RAN_OUT, approvalResult(status(RequestPhase.QUEUED, remaining = 0u), phone))
         assertEquals(ApprovalResult.UNCONFIRMED, approvalResult(status(RequestPhase.PRESENTED, remaining = 0u), phone,
             decisionMayHaveReachedMac = true))
         assertEquals(ApprovalResult.UNCONFIRMED, approvalResult(status(RequestPhase.QUEUED, remaining = 0u), phone,

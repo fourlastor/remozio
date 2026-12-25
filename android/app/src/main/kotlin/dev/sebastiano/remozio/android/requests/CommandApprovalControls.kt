@@ -70,7 +70,7 @@ internal fun commandActionAvailability(session: CommandRequestSession, record: S
 
 internal fun biometricRecoveryMessage(reason: BiometricRecoveryReason): Int = when (reason) {
     BiometricRecoveryReason.LEGACY_POLICY -> R.string.command_biometric_legacy_recovery
-    BiometricRecoveryReason.BIOMETRIC_CHANGED -> R.string.command_biometric_changed_recovery
+    BiometricRecoveryReason.BIOMETRIC_CHANGED -> R.string.approval_biometric_changed
 }
 
 internal enum class CommandActionStage { IDLE, PREPARING, BIOMETRIC, SENDING, AWAITING, UNAVAILABLE, UNCERTAIN, REFUSED }
@@ -199,6 +199,9 @@ internal fun CommandApprovalControls(
         var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
         val availability = commandActionAvailability(session, context.record, RequestElapsedClock::now)
 
+        fun biometricsMissing() = activity?.getSystemService(BiometricManager::class.java)
+            ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+
         fun stop() {
             attempts.invalidate()
             job?.cancel(); job = null
@@ -214,6 +217,8 @@ internal fun CommandApprovalControls(
             val observer = LifecycleEventObserver { _, event ->
                 foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                 if (event == Lifecycle.Event.ON_STOP) stop()
+                if (event == Lifecycle.Event.ON_RESUME && state.biometricFailure == CommandBiometricFailure.NOT_ENROLLED &&
+                    !biometricsMissing()) state.biometricFailure = null
             }
             lifecycle.addObserver(observer)
             onDispose { lifecycle.removeObserver(observer); stop() }
@@ -251,8 +256,7 @@ internal fun CommandApprovalControls(
                     state.lockedOutUntil > android.os.SystemClock.elapsedRealtime())) ||
                 context.connectionState.value != CommandConnectionState.CONNECTED ||
                 state.stage !in setOf(CommandActionStage.IDLE, CommandActionStage.UNAVAILABLE, CommandActionStage.REFUSED)) return
-            if (execute && activity.getSystemService(BiometricManager::class.java)
-                    ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
+            if (execute && biometricsMissing()) {
                 state.biometricFailed(CommandBiometricFailure.NOT_ENROLLED)
                 return
             }
@@ -364,8 +368,7 @@ internal fun CommandApprovalControls(
                             if (offerReconnect) TextButton(onClick = context.reconnect) { Text(stringResource(R.string.approval_try_again)) }
                         }
                         state.biometricRecovery?.let {
-                            ApprovalAnnouncement(if (it == BiometricRecoveryReason.BIOMETRIC_CHANGED) R.string.approval_biometric_changed
-                                else R.string.command_biometric_legacy_recovery)
+                            ApprovalAnnouncement(biometricRecoveryMessage(it))
                             context.onRepair?.let { repair ->
                                 TextButton(onClick = repair, enabled = foreground) { Text(stringResource(R.string.commands_pair_again)) }
                             }

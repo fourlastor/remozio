@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,7 +52,7 @@ class ApprovalActivity : ComponentActivity() {
                     if (repair.phase == PairingPhase.CLOSED && selected != null) {
                         key(selected) {
                             ApprovalRequest(app.foregroundCommands, selected, model, {
-                                if (model.target === selected) finish()
+                                if (model.target === selected && !model.openWaiting()) finish()
                             }) { request ->
                                 if (model.target === selected) {
                                     model.endReview()
@@ -69,9 +70,7 @@ class ApprovalActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         val target = CommandNotificationIntents.approvalTarget(intent)
-        if (target != null && model.open(target)) {
-            setIntent(intent)
-        }
+        if (target != null && model.open(target)) setIntent(intent)
         super.onNewIntent(intent)
     }
 
@@ -100,6 +99,9 @@ internal class ApprovalActivityModel : ViewModel() {
         private set
     var ended by mutableStateOf(false)
         private set
+    /** The user chose this request while another one was open. It opens when the user leaves that one. */
+    var waiting by mutableStateOf<CommandNotificationTarget?>(null)
+        private set
 
     var actions = CommandApprovalViewState()
         private set
@@ -107,9 +109,35 @@ internal class ApprovalActivityModel : ViewModel() {
         private set
 
     fun open(candidate: CommandNotificationTarget, clock: () -> ElapsedInstant = RequestElapsedClock::now): Boolean {
-        if (ended || target?.encode() == candidate.encode()) return false
+        if (ended) return false
+        if (target?.encode() == candidate.encode()) {
+            waiting = null
+            return false
+        }
+        if (mustKeepRequest(clock)) {
+            waiting = candidate
+            return false
+        }
+        show(candidate)
+        return true
+    }
+
+    /** Call only when the user leaves the current request, or when its result was shown. */
+    fun openWaiting(): Boolean {
+        val next = waiting ?: return false
+        if (ended) return false
+        show(next)
+        return true
+    }
+
+    /** Lets a new session for the same target replace one that cannot recover. An uncertain answer stays visible. */
+    fun reload() {
+        if (actions.stage != CommandActionStage.SENDING && !actions.decisionMayHaveReachedMac) resetRequest()
+    }
+
+    private fun mustKeepRequest(clock: () -> ElapsedInstant): Boolean {
         when (actions.stage) {
-            CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING -> return false
+            CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING -> return true
             else -> Unit
         }
         request?.let { current ->
@@ -118,12 +146,16 @@ internal class ApprovalActivityModel : ViewModel() {
                 approvalResult(it, current.connection.record.enrollment.phoneID.copyBytes(), actions.decisionMayHaveReachedMac)
             }
             if (outcome == ApprovalResult.PENDING || outcome == ApprovalResult.UNCONFIRMED ||
-                (outcome == null && (!snapshot.closed || actions.decisionMayHaveReachedMac))) return false
+                (outcome == null && (!snapshot.closed || actions.decisionMayHaveReachedMac))) return true
         }
+        return false
+    }
+
+    private fun show(next: CommandNotificationTarget) {
         resetRequest()
         actions = CommandApprovalViewState()
-        target = candidate
-        return true
+        waiting = null
+        target = next
     }
 
     fun bind(target: CommandNotificationTarget, candidate: ScopedCommandRequest) {
@@ -136,6 +168,7 @@ internal class ApprovalActivityModel : ViewModel() {
 
     fun endReview() {
         ended = true
+        waiting = null
         resetRequest()
     }
 
@@ -198,19 +231,22 @@ private fun ApprovalRequest(
             }
         }
         if (current) {
-            CommandRequestApproval(request.session, request.owner.label, approval, model, reviewState, onClose)
+            val accountSuffix = commandReviewAccountSuffix(request.owner, owners)
+            val macName = commandMacLabel(request.owner, owners) +
+                accountSuffix?.let { " · " + stringResource(R.string.commands_account_suffix, it) }.orEmpty()
+            CommandRequestApproval(request.session, macName, approval, model, reviewState, onClose)
         } else {
             val sending = model.actions.stage == CommandActionStage.SENDING
             ApprovalWindow(onClose = onClose, sending = sending) {
                 when {
                     sending || foreground == ForegroundCommandState.Stopped || foreground == ForegroundCommandState.Loading ->
                         ApprovalLoadingContent()
-                    foreground == ForegroundCommandState.Unavailable ->
-                        ApprovalMessageContent(R.string.approval_load_failed, onClose, runtime::refresh)
-                    else -> ApprovalMessageContent(
-                        if (model.actions.decisionMayHaveReachedMac) R.string.approval_send_unknown else R.string.approval_load_failed,
-                        onClose,
-                    )
+                    model.actions.decisionMayHaveReachedMac ->
+                        ApprovalMessageContent(R.string.approval_send_unknown, onClose)
+                    else -> ApprovalMessageContent(R.string.approval_load_failed, onClose, onRetry = {
+                        model.reload()
+                        runtime.refresh()
+                    })
                 }
             }
         }

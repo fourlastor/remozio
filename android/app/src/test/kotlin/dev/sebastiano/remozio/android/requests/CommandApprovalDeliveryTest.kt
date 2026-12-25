@@ -126,7 +126,7 @@ class CommandApprovalDeliveryTest {
         state.requireBiometricRecovery(previous, BiometricRecoveryReason.LEGACY_POLICY)
         assertNull(state.biometricRecovery)
         state.requireBiometricRecovery(current, BiometricRecoveryReason.BIOMETRIC_CHANGED)
-        assertEquals(R.string.command_biometric_changed_recovery, biometricRecoveryMessage(checkNotNull(state.biometricRecovery)))
+        assertEquals(R.string.approval_biometric_changed, biometricRecoveryMessage(checkNotNull(state.biometricRecovery)))
         assertEquals(R.string.command_biometric_legacy_recovery, biometricRecoveryMessage(BiometricRecoveryReason.LEGACY_POLICY))
     }
 
