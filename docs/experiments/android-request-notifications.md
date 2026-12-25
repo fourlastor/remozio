@@ -39,6 +39,7 @@ At the deadline, the job reads the signed status from the Mac:
 | The Mac does not answer, or no longer knows the request | "The time to answer is over. Remozio could not check the result." |
 
 - After no answer, the job tries again with increasing delays, up to eight attempts in about one hour. A later answer replaces the text or removes the notification.
+- Opening the request in the approval sheet ends the check. A request that only waits behind an open one does not count as opened.
 - A decision on this phone ends the check before the decision is sent. A signed result other than expiry also ends it.
 - WorkManager keeps an ended job for at least a day, so a restarted process does not start the check again.
 - A small private file records that a notification was posted. A retry therefore does not bring back one that the user dismissed.
