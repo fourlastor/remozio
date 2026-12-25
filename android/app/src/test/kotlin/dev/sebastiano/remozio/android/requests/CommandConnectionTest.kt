@@ -134,6 +134,30 @@ class CommandConnectionTest {
         }
     }
 
+    @Test fun aFailureIsReportedButACancelledAttemptIsNot() = runBlocking<Unit> {
+        val reports = mutableListOf<Pair<Boolean, String>>()
+        var opener: suspend () -> CommandConnectionWire = { throw java.io.IOException("192.0.2.1") }
+        CommandConnection(record, limits, { _, _ -> opener() }, { time }, dispatcher = Dispatchers.Unconfined,
+            onFailure = { wasOpen, failure -> reports += wasOpen to failure.javaClass.simpleName }).use { connection ->
+            assertFailsWith<java.io.IOException> { connection.run() }
+            opener = { withTimeout(1) { awaitCancellation() } }
+            assertFailsWith<java.io.IOException> { connection.run() }
+            opener = { object : CommandConnectionWire {
+                override suspend fun receive() { error("Synthetic loss") }
+                override suspend fun send(bytes: ByteArray) = Unit
+                override fun close() = Unit
+            } }
+            assertFailsWith<java.io.IOException> { connection.run() }
+            val expected = listOf(false to "IOException", false to "TimeoutCancellationException", true to "IllegalStateException")
+            assertEquals(expected, reports)
+            opener = { Wire() }
+            val running = launch { connection.run() }
+            withTimeout(5000) { connection.connectionState.first { it == CommandConnectionState.CONNECTED } }
+            running.cancelAndJoin()
+            assertEquals(expected, reports)
+        }
+    }
+
     @Test fun ordinaryCaptureWithAnExtraArgumentFitsTheProductionBudget() {
         val fields = (DeterministicCbor.decode(capture, bound) as CborValue.Fields).values
         val arguments = fields.getValue(2uL) as CborValue.ArrayValue
