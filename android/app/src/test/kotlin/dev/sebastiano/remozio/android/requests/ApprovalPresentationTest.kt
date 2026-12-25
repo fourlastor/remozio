@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
+import android.view.HapticFeedbackConstants
 import dev.remozio.phone.requests.RequestTiming
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.CborValue
@@ -8,6 +9,7 @@ import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.junit.Test
 
@@ -33,6 +35,14 @@ class ApprovalPresentationTest {
         assertEquals(ApprovalResult.DENIED, approvalResult(status(RequestPhase.DECLINED, RequestStatusReason.DECLINED, decidingPhone = phone), phone))
         assertEquals(ApprovalResult.OTHER_PHONE, approvalResult(status(RequestPhase.AUTHORIZED, decidingPhone = other), phone))
         assertEquals(ApprovalResult.OTHER_PHONE, approvalResult(status(RequestPhase.DECLINED, RequestStatusReason.DECLINED, decidingPhone = other), phone))
+    }
+
+    @Test fun theEndOfTheTimeVibratesOnceForBothClocks() {
+        assertEquals(HapticFeedbackConstants.REJECT, approvalFeedback(null, ApprovalResult.TIME_RAN_OUT))
+        assertNull(approvalFeedback(ApprovalResult.TIME_RAN_OUT, ApprovalResult.EXPIRED))
+        assertEquals(HapticFeedbackConstants.REJECT, approvalFeedback(null, ApprovalResult.EXPIRED))
+        assertEquals(HapticFeedbackConstants.CONFIRM, approvalFeedback(ApprovalResult.TIME_RAN_OUT, ApprovalResult.APPROVED))
+        assertNull(approvalFeedback(null, ApprovalResult.CANCELLED))
     }
 
     @Test fun theUpperBoundCanExpireWhileMacStatusIsStillPending() {
