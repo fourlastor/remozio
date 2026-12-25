@@ -23,6 +23,10 @@ final class GatewaySetupFormTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(settings.wake.maximumAttempts, 7); XCTAssertEqual(settings.wake.minimumEnrollmentIntervalMillis, 7)
         XCTAssertEqual(settings.wake.maximumLifetimeMillis, 7); XCTAssertEqual(settings.wake.maximumTTLSeconds, 7)
     }
+    func testTheDefaultWakeLifetimeCoversTheWholeApprovalTime() throws {
+        XCTAssertGreaterThanOrEqual(try GatewaySetupForm().serviceSettings().wake.maximumLifetimeMillis,
+            AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds)
+    }
     func testMalformedNumbersAndCrossFieldLimitsRefuse() throws {
         for field in GatewaySetupField.allCases {
             for text in ["", "-1", " 1", "1.5", "١", "18446744073709551616"] {

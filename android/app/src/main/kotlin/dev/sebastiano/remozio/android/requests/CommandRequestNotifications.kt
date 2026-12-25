@@ -164,7 +164,8 @@ internal class CommandRequestNotifications(
     }
 
     private companion object {
-        const val UNKNOWN_LIFETIME_MILLIS = 60_000L
+        /** The approval time limit of the Mac. It applies only when the signed status has no remaining time. */
+        const val UNKNOWN_LIFETIME_MILLIS = 300_000L
         /** Smaller corrections do not justify another post. */
         const val DEADLINE_TOLERANCE_MILLIS = 1_000uL
         const val MAXIMUM_WAIT_MILLIS = 3_600_000uL

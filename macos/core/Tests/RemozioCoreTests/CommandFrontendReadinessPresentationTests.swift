@@ -38,6 +38,23 @@ final class CommandFrontendReadinessPresentationTests: XCTestCase {
         XCTAssertEqual(CommandFrontendMain.readinessStatusMessage(.connecting), "Waiting for the command authority.")
     }
 
+    func testTheApprovalMessageNamesThePhoneAndTheTimeLimit() {
+        XCTAssertEqual(CommandFrontendMain.approvalWaitMessage, "Waiting for approval on your phone, for up to 5 minutes.")
+    }
+
+    func testAMessageIsOneLineAndAClosedReaderCausesNoSignal() throws {
+        var ends: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&ends), 0)
+        defer { close(ends[1]) }
+        CommandFrontendMain.write("Waiting.", to: ends[1])
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = read(ends[0], &bytes, bytes.count)
+        XCTAssertEqual(String(decoding: bytes.prefix(max(0, count)), as: UTF8.self), "Waiting.\n")
+        // Without the check, SIGPIPE ends this test process here.
+        close(ends[0])
+        CommandFrontendMain.write("Waiting.", to: ends[1])
+    }
+
     func testPermanentRejectionsCannotAcquireABusyExitStatus() {
         let reasons: [CommandAdmissionRejectionReason] = [.invalidRequest, .policyRejected, .capacityExceeded, .unsupported, .requesterExited]
         for reason in reasons {

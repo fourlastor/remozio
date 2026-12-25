@@ -75,6 +75,14 @@ final class AuthorityCommandStartupConfigurationTests: XCTestCase {
         }
     }
 
+    func testAPersonHasFiveMinutesToDecideByDefault() throws {
+        let base = try config()
+        let value = try AuthorityCommandStartupConfiguration(presence: base.presence, serviceName: base.serviceName,
+            policyPath: base.policyPath, environment: [], submissionLimits: base.submissionLimits, captureLimits: base.captureLimits)
+        XCTAssertEqual(value.approvalLifetimeMilliseconds, 300_000)
+        XCTAssertEqual(try AuthorityCommandStartupConfiguration.decode(value.canonicalBytes).approvalLifetimeMilliseconds, 300_000)
+    }
+
     func testCanonicalCompositionKeepsOriginalScopeAndExplicitModernProtocolSupport() throws {
         let value = try config(environment: [entry("Z"), entry("A")]), decoded = try AuthorityCommandStartupConfiguration.decode(value.canonicalBytes)
         XCTAssertEqual(decoded.canonicalBytes, value.canonicalBytes)

@@ -109,6 +109,16 @@ The protected Root configuration sets the proof requirement independently of the
 
 The extra signature proves possession of the enrolled decision key for the exact setup. It provides no hardware attestation or proof that the keys reside on the same device. The journal needs no format change. Historical enrollment records retain their original evidence. See [#847](https://github.com/rock3r/remozio/issues/847).
 
+## Time limit for an approval
+
+Seb decided on 13 December 2026 that a person has 5 minutes to decide. The time starts when the Mac receives the command. Nothing extends it, also not a biometric prompt that is open when the time ends.
+
+The value is a constant, `AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds`. There is no setting for it. The Mac signs the remaining time in each status. The countdown on the phone and the notification for a missed request use that signed time.
+
+After the Mac accepts the command, the CLI writes one line to stderr. It says that it waits for the phone, and for how long.
+
+The protected configuration stores the value during setup. An update keeps the stored value, and there is no migration, because no release has shipped. A test Mac with the earlier 60 seconds needs a new installation. See [#1207](https://github.com/rock3r/remozio/issues/1207).
+
 ## Test order and signing
 
 The user made an Android 17 Pixel available through LAN ADB. Prepare and run its app tests first, with the user performing biometric interactions. Do not change biometric enrollment or debugging configuration automatically.
