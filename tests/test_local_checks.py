@@ -9,7 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMON_TASKS = [":protocol-kotlin:jvmTest", ":phone-pairing:jvmTest", ":phone-enrollment:jvmTest", ":phone-core:test", ":phone-ui:jvmTest", ":dev-invitation:test"]
-ANDROID_TASKS = [":android-app:testDebugUnitTest", ":android-app:assembleDebug", ":android-app:lintDebug"]
+ANDROID_TASKS = [":android-app:testDebugUnitTest", ":android-app:assembleDebug", ":android-app:lintDebug", ":overlay-fixture:assembleDebug",
+                 ":overlay-fixture:lintDebug"]
 
 
 class LocalChecksTests(unittest.TestCase):
