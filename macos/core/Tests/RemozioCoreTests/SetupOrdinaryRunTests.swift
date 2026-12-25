@@ -183,7 +183,12 @@ final class SetupOrdinaryRunTests: XCTestCase {
         XCTAssertEqual(assertEachWriteInTheLastPhaseHasItsOwnFullCheck(host), 8)
     }
 
-    func testAChangedReleaseStopsTheLastPhaseAtTheNextCheckBeforeAnotherWrite() throws {
+    // Each check needs its own setup run. Three groups together cover every check, and no group is a slow test.
+    func testAChangedReleaseStopsTheLastPhaseAtTheNextCheckBeforeAnotherWriteGroup1() throws { try changeReleaseInTheLastPhase(from: 1) }
+    func testAChangedReleaseStopsTheLastPhaseAtTheNextCheckBeforeAnotherWriteGroup2() throws { try changeReleaseInTheLastPhase(from: 2) }
+    func testAChangedReleaseStopsTheLastPhaseAtTheNextCheckBeforeAnotherWriteGroup3() throws { try changeReleaseInTheLastPhase(from: 3) }
+
+    private func changeReleaseInTheLastPhase(from first: Int) throws {
         let total: Int
         do {
             let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
@@ -192,7 +197,7 @@ final class SetupOrdinaryRunTests: XCTestCase {
             total = host.checks.count { $0.span == "phase_4" }
         }
         XCTAssertGreaterThan(total, 9)
-        for index in 1...total {
+        for index in stride(from: first, through: total, by: 3) {
             let f = try Fixture(), host = try HostRecorder(f), owner = try f.openOwner(makeHostCheck: host.make)
             defer { try? owner.close() }
             var changed: HostRecorder.State?, position = 0
