@@ -30,6 +30,18 @@ fun interface ApprovalCarrierRoute {
     suspend fun open(parent: CoroutineScope): EncryptedRecordTransport
 }
 
+/** How far an attempt came. [AUTHENTICATION] covers pinned TLS and the protocol negotiation. */
+enum class ChannelConnectStage { DISCOVERY, CONNECTION, AUTHENTICATION }
+
+/** One failed route, for diagnostics. It holds type names only, because an error message can contain an address. */
+class ChannelConnectFailure internal constructor(val relay: Boolean, val stage: ChannelConnectStage, val error: String) {
+    override fun toString() = "${if (relay) "relay" else "direct"} route failed at ${stage.name}: $error"
+}
+
+/** The type names of a failure and its causes, without any message. */
+fun failureTypes(failure: Throwable): String =
+    generateSequence(failure) { it.cause }.take(4).joinToString(" < ") { it.javaClass.simpleName.ifEmpty { "Anonymous" } }
+
 /** Selects a route only after pinned TLS and protocol negotiation succeed. Never retries an application message. */
 class ApprovalChannelConnector(
     localKeys: Array<KeyManager>, peerPublicKey: ByteArray,
@@ -37,6 +49,7 @@ class ApprovalChannelConnector(
     requests: List<ChannelRequestCapability>, auditVersions: Set<ULong>,
     private val maximumPayloadBytes: Int, private val trustedMinimum: ULong = 1u,
     private val purpose: EnrolledChannelPurpose = EnrolledChannelPurpose.APPROVALS,
+    private val onRouteFailure: (ChannelConnectFailure) -> Unit = {},
 ) {
     private val keys = localKeys.copyOf()
     private val pin = peerPublicKey.copyOf()
@@ -44,17 +57,31 @@ class ApprovalChannelConnector(
     private val auditVersions = auditVersions.toSet()
 
     suspend fun connect(parent: CoroutineScope, direct: Flow<ApprovalCarrierRoute>, relay: ApprovalCarrierRoute?,
-                        directTimeoutMillis: Long = 3_000): NegotiatedTLSChannel =
-        directFirst(direct, relay, directTimeoutMillis, { open(parent, it) }, { it.close() })
+                        directTimeoutMillis: Long = 3_000): NegotiatedTLSChannel {
+        var stage = ChannelConnectStage.DISCOVERY
+        fun report(relayed: Boolean, error: String) = onRouteFailure(ChannelConnectFailure(relayed, stage, error))
+        return directFirst(direct, relay, directTimeoutMillis, { route ->
+            try { open(parent, route) { stage = it } }
+            catch (failure: Exception) {
+                // An inner timeout is also a CancellationException, but it is a failure of this route.
+                if (failure is CancellationException) currentCoroutineContext().ensureActive()
+                report(route === relay, failureTypes(failure))
+                stage = ChannelConnectStage.DISCOVERY
+                throw failure
+            }
+        }, { it.close() }, { error -> report(false, error); stage = ChannelConnectStage.DISCOVERY })
+    }
 
-    private suspend fun open(parent: CoroutineScope, route: ApprovalCarrierRoute): NegotiatedTLSChannel {
+    private suspend fun open(parent: CoroutineScope, route: ApprovalCarrierRoute, reached: (ChannelConnectStage) -> Unit): NegotiatedTLSChannel {
         var carrier: EncryptedRecordTransport? = null
         var engine: PinnedTLSClient? = null
         var session: TLSRecordSession? = null
         var channel: NegotiatedTLSChannel? = null
         try {
+            reached(ChannelConnectStage.CONNECTION)
             carrier = route.open(parent)
             currentCoroutineContext().ensureActive()
+            reached(ChannelConnectStage.AUTHENTICATION)
             engine = PinnedTLSClient(keys, pin, purpose.applicationProtocol, 1_048_576)
             session = TLSRecordSession(parent, engine, carrier)
             channel = NegotiatedTLSChannel.connect(session, scope, requests, auditVersions, maximumPayloadBytes, trustedMinimum, purpose = purpose)
@@ -74,23 +101,28 @@ class ApprovalChannelConnector(
 
 /** The opener releases failed attempts. The selector owns a successful result until it returns it. */
 internal suspend fun <R, T : Any> directFirst(direct: Flow<R>, relay: R?, timeoutMillis: Long,
-                                       open: suspend (R) -> T, release: suspend (T) -> Unit): T {
+                                       open: suspend (R) -> T, release: suspend (T) -> Unit,
+                                       onNoDirectRoute: (String) -> Unit = {}): T {
     require(timeoutMillis in 1..10_000)
     var selected: T? = null
     var transferred = false
+    var tried = false
+    var noRoute: String? = "Timeout"
     try {
         val result = withTimeoutOrNull(timeoutMillis) {
             try {
                 direct.take(8).mapNotNull { route ->
+                    tried = true
                     try { open(route).also { selected = it } }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { null }
-                }.firstOrNull()
+                }.firstOrNull().also { noRoute = if (tried) null else "NoRoute" }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { null }
+            catch (failure: Exception) { noRoute = failureTypes(failure); null }
         }
         currentCoroutineContext().ensureActive()
         if (result != null) { transferred = true; return result }
+        noRoute?.let(onNoDirectRoute)
     } finally {
         if (!transferred) selected?.let { withContext(NonCancellable) { release(it) } }
     }

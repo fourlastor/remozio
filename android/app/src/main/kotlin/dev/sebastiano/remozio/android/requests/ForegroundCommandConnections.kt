@@ -6,16 +6,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed interface ForegroundCommandState {
     data object Stopped : ForegroundCommandState
@@ -55,6 +57,11 @@ internal class ForegroundCommandConnections(
             mutableManualRetry.value = if (offered) current + recordID else current - recordID
         }
     }
+
+    private val networks = MutableStateFlow(0)
+
+    /** Ends the current wait of every failing peer. A connection that works keeps its transport. */
+    fun networkAvailable() { networks.update { it + 1 } }
 
     /** Also retries completed connections. Healthy peers keep their current transport and requests. */
     fun refresh() { changes.trySend(Unit) }
@@ -121,6 +128,8 @@ internal class ForegroundCommandConnections(
         var failingSince: Long? = null
         while (true) {
             var connected = false
+            // Read before the attempt: a network that arrives during it can be the one that works.
+            val network = networks.value
             supervisorScope {
                 val watcher = launch {
                     connection.connectionState.collect {
@@ -141,7 +150,8 @@ internal class ForegroundCommandConnections(
             val since = failingSince ?: now.also { failingSince = it }
             if (now - since >= COMMAND_MANUAL_RETRY_AFTER_MILLIS) manualRetry(recordID, true)
             failures++
-            delay(reconnectDelayMillis(failures))
+            val arrived = withTimeoutOrNull(reconnectDelayMillis(failures)) { networks.first { it != network } }
+            if (arrived != null) failures = 0
         }
     }
 }

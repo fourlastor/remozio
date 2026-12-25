@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
 import android.content.Context
+import android.util.Log
 import androidx.annotation.WorkerThread
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
@@ -47,7 +48,8 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
                     ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
                     capabilities, emptySet(), maximumPayloadBytes,
                     trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u,
-                    purpose = if (snapshot) EnrolledChannelPurpose.PENDING_SNAPSHOT else EnrolledChannelPurpose.APPROVALS)
+                    purpose = if (snapshot) EnrolledChannelPurpose.PENDING_SNAPSHOT else EnrolledChannelPurpose.APPROVALS,
+                    onRouteFailure = { Log.w("RemozioRequests", "Mac connection: $it") })
                 val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { parent -> RelayConnector().connect(parent, credential) } }
                 channel = connector.connect(scope, androidDirectRoutes(context, e.macID.copyBytes()), relay,
                     directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
@@ -66,7 +68,10 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
             clock = RequestElapsedClock::now, retired = retired, memoryBudget = memoryBudget,
             openSnapshot = { scope, enrollment -> openWire(scope, enrollment, true) },
             signRepairNotice = { reason -> AndroidDecisionIdentities.load(record).use { it.phoneRepairNotice(reason) } },
-            onDecision = onDecision)
+            onDecision = onDecision,
+            onFailure = { wasOpen, failure ->
+                Log.w("RemozioRequests", "Mac connection ${if (wasOpen) "ended" else "not opened"}: ${failureTypes(failure)}")
+            })
     } catch (failure: Throwable) { retired.close(); throw failure }
 }
 

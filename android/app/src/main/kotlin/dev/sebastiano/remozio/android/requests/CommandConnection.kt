@@ -52,6 +52,8 @@ internal class CommandConnection(
     private val signRepairNotice: ((PhoneRepairNoticeFrame.Reason) -> PhoneRepairNoticeFrame)? = null,
     /** The user decided on this phone. The Mac may still never receive or accept the decision. */
     private val onDecision: (CommandRequestSession) -> Unit = {},
+    /** For diagnostics only. The flag tells whether the connection was open before it failed. */
+    private val onFailure: (Boolean, Exception) -> Unit = { _, _ -> },
 ) : AutoCloseable {
     private val inbox = CommandRequestInbox(1, maximumRequests, memoryBudget)
     private val enrollment: CommandRequestEnrollment
@@ -154,11 +156,16 @@ internal class CommandConnection(
                 checkNotNull(candidate).receive()
                 ensureActive()
                 synchronized(monitor) { check(!closed && attempt === owner) }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: TransportCertificateRecoveryRequired) {
+            } catch (failure: TransportCertificateRecoveryRequired) {
                 needsRecovery = true
+                onFailure(candidate != null, failure)
                 throw failure
-            } catch (_: Exception) { throw IOException("Command connection unavailable") }
+            } catch (failure: Exception) {
+                // A handshake timeout is also a CancellationException. When nobody cancelled this attempt, it only failed.
+                if (failure is CancellationException) ensureActive()
+                onFailure(candidate != null, failure)
+                throw IOException("Command connection unavailable")
+            }
             finally {
                 try { candidate?.close() }
                 finally {
