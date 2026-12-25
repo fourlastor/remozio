@@ -286,7 +286,7 @@ private fun ApprovalCommand(command: String, fullCommand: String, style: TextSty
     val error = MaterialTheme.colorScheme.error
     val directoryColor = MaterialTheme.colorScheme.onSurfaceVariant
     val escaped = remember(command, fullCommand, error, directoryColor) {
-        val escapes = Regex("""\\(?:x[0-9a-f]{2}|u\{[0-9a-f]+}|[nrt"\\])""").findAll(fullCommand)
+        val escapes = Regex("""\\(?:x[0-9a-f]{2}|u\{[0-9a-f]+\}|[nrt"\\])""").findAll(fullCommand)
             .filter { it.value.last().code != 92 && it.value.last() != '"' }.toList()
         escapes.isNotEmpty() to buildAnnotatedString {
             append(command)
