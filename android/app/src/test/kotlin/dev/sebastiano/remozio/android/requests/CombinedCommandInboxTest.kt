@@ -339,6 +339,32 @@ class CombinedCommandInboxTest {
         } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
     }
 
+    @Test fun aShownRequestExpectsItsDeadlineAndASignedCancellationEndsIt() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        val expected=mutableListOf<Pair<String,ULong>>();val ended=mutableListOf<String>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { WakeNotificationResult.POSTED }, { true },
+            { target,deadline -> expected+=target.encode() to deadline }, { ended+=it.encode() })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            val session=peer.issue();peer.status(session);withTimeout(5000) { while(expected.size<1) yield() }
+            peer.status(session,2u,30_000u);withTimeout(5000) { while(expected.size<2) yield() }
+            assertEquals(listOf<ULong>(59_100u,30_100u),expected.map { it.second });assertTrue(ended.isEmpty())
+            peer.status(session,3u,null);withTimeout(5000) { while(ended.isEmpty()) yield() }
+            assertEquals(expected.first().first,ended.first())
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    @Test fun aRequestThatNeverAppearedExpectsNothing() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        var posts=0;var expected=0
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posts++;WakeNotificationResult.PERMISSION_DENIED }, { true }, { _,_ -> expected++ })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            peer.status(peer.issue());withTimeout(5000) { while(posts==0) yield() };repeat(20) { yield() }
+            assertEquals(0,expected)
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
     @Test fun localNotificationFailureDoesNotStopUpdatesAndRetirementCancelsAttempts() = runBlocking<Unit> {
         val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
         var posts=0;val cancelled=mutableListOf<CommandNotificationTarget>()

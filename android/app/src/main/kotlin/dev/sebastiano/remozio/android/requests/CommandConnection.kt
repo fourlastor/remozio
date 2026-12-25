@@ -28,6 +28,15 @@ internal interface CommandConnectionWire : AutoCloseable {
     }
 }
 
+/** What the Mac says about a request. [UNKNOWN]: it answered, but it no longer knows the request. */
+internal enum class RequestAnswer { EXPIRED, ENDED, PENDING, UNKNOWN, BUSY }
+
+private fun requestAnswer(phase: RequestPhase) = when (phase) {
+    RequestPhase.EXPIRED -> RequestAnswer.EXPIRED
+    RequestPhase.QUEUED, RequestPhase.PRESENTED -> RequestAnswer.PENDING
+    else -> RequestAnswer.ENDED
+}
+
 /** One trusted enrollment incarnation. The setup owner must close it before changing or removing trust. */
 internal class CommandConnection(
     val record: StoredPhoneEnrollment,
@@ -40,6 +49,8 @@ internal class CommandConnection(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val openSnapshot: (suspend (CoroutineScope, CommandRequestEnrollment) -> CommandConnectionWire)? = null,
     private val signRepairNotice: ((PhoneRepairNoticeFrame.Reason) -> PhoneRepairNoticeFrame)? = null,
+    /** The user decided on this phone. The Mac may still never receive or accept the decision. */
+    private val onDecision: (CommandRequestSession) -> Unit = {},
 ) : AutoCloseable {
     private val inbox = CommandRequestInbox(1, maximumRequests, memoryBudget)
     private val enrollment: CommandRequestEnrollment
@@ -79,7 +90,19 @@ internal class CommandConnection(
     }
 
     /** Returns false when foreground work owns or awaits the connection. No decision wire is published. */
-    suspend fun fetchSnapshot(timeoutMillis: Long = 30_000): Boolean {
+    suspend fun fetchSnapshot(timeoutMillis: Long = 30_000): Boolean = fetchSnapshot(timeoutMillis, null)
+
+    /** Reads what the Mac signed about one request, also after a restart of this process. Throws when the Mac is not reachable. */
+    suspend fun askStatus(requestID: CborValue.Bytes, digest: CborValue.Bytes, timeoutMillis: Long): RequestAnswer {
+        fun known() = enrollment.sessions().singleOrNull { it.identity.requestID == requestID && it.issuedRequestDigest == digest }
+            ?.snapshot(clock)?.status?.status?.phase?.let(::requestAnswer)
+        known()?.takeIf { it != RequestAnswer.PENDING }?.let { return it }
+        val query = CommandStatusQuery(requestID.copyBytes(), digest.copyBytes())
+        if (!fetchSnapshot(timeoutMillis, query)) return RequestAnswer.BUSY
+        return query.status?.phase?.let(::requestAnswer) ?: RequestAnswer.UNKNOWN
+    }
+
+    private suspend fun fetchSnapshot(timeoutMillis: Long, query: CommandStatusQuery?): Boolean {
         require(timeoutMillis in 1..60_000)
         currentCoroutineContext().ensureActive()
         val opener = checkNotNull(openSnapshot) { "Snapshot transport unavailable" }
@@ -89,11 +112,15 @@ internal class CommandConnection(
         }
         if (!acquired) return false
         try {
+            query?.let(enrollment::beginStatusQuery)
             withTimeout(timeoutMillis) { runAttempt(foreground = false, opener) }
             currentCoroutineContext().ensureActive()
             synchronized(monitor) { check(!closed) }
             return true
-        } finally { running.unlock() }
+        } finally {
+            query?.let(enrollment::endStatusQuery)
+            running.unlock()
+        }
     }
 
     private suspend fun runAttempt(foreground: Boolean,
@@ -181,6 +208,7 @@ internal class CommandConnection(
         sending.withLock {
             var writeStarted = false
             try {
+                if (enrollment.sessions().any { it === session }) onDecision(session)
                 val owner = synchronized(monitor) { check(!closed); checkNotNull(attempt?.takeIf { it.foreground }) }
                 val active = synchronized(monitor) { check(!closed && attempt === owner); checkNotNull(owner.wire) }
                 check(enrollment.sessions().any { it === session })

@@ -37,7 +37,9 @@ import dev.sebastiano.remozio.android.updates.applicationMacUpdateScheduling
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.protocol.UpdateSchedulingAction
+import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandRequestNotifications
+import dev.sebastiano.remozio.android.requests.MissedRequests
 import dev.sebastiano.remozio.android.requests.RequestElapsedClock
 import dev.sebastiano.remozio.android.requests.ForegroundCommandConnections
 import dev.sebastiano.remozio.android.requests.StoredCommandConnections
@@ -87,12 +89,24 @@ class RemozioApplication : Application() {
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
     private val notificationPublisher by lazy { AndroidWakeNotifications(this, 60_000) }
-    private val commandNotifications by lazy {
+    private val commandNotifications: CommandRequestNotifications by lazy {
         CommandRequestNotifications(RequestElapsedClock::now, { notice ->
             notificationPublisher.postRequest(notice).also {
                 if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
             }
-        }, notificationPublisher::cancelRequest)
+        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle)
+    }
+    internal val missedRequests: MissedRequests by lazy {
+        MissedRequests(
+            { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
+            enrollmentAccess,
+            ask = { target ->
+                commands.acquire(target.recordID).askStatus(target.requestID, target.digest,
+                    wakeWorkSettings.read().snapshotSeconds * 1000L)
+            },
+            jobs = AndroidMissedRequestWork(this, scope),
+            notices = AndroidMissedNotices(this, notificationPublisher),
+        )
     }
     internal val wakeHints by lazy {
         WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
@@ -105,7 +119,9 @@ class RemozioApplication : Application() {
             enrollmentAccess, pushClient, { ElapsedInstant(1, SystemClock.elapsedRealtime().toULong()) },
             // WakeHints limits its own alerts, because this first note is always silent.
             { recordID, _ -> wakeHints.received(recordID) },
-            wakeHints::finished, notifications::cancelRecord,
+            wakeHints::finished, { recordID ->
+                try { missedRequests.forgetRecord(recordID) } finally { notifications.cancelRecord(recordID) }
+            },
             admit = { generation, selected, active ->
                 wakeDemand.admit(generation, selected.enrollment.enrollmentTag, active.map { it.enrollment.enrollmentTag }.toSet())
             },
@@ -129,10 +145,11 @@ class RemozioApplication : Application() {
             enrollmentAccess = enrollmentAccess)
     }
     private val commandMemory = CommandMemoryBudget(8_388_608, 262_144)
-    internal val commands by lazy {
+    internal val commands: StoredCommandConnections by lazy {
         StoredCommandConnections(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
-            { androidCommandConnection(this, it, commandRequestLimits(), commandMemory).also { owner ->
+            { androidCommandConnection(this, it, commandRequestLimits(), commandMemory,
+                onDecision = { session -> missedRequests.settle(CommandNotificationTarget.from(it, session)) }).also { owner ->
                 commandNotifications.observe(CoroutineScope(scope.coroutineContext + Dispatchers.IO), owner)
             } }, enrollmentAccess,
         )

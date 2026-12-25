@@ -99,6 +99,26 @@ class CommandRequestInbox(private val maximumEnrollments: Int, private val maxim
     }
 }
 
+/**
+ * Asks for the status of one request that this process may no longer hold. The ID and digest come from local storage.
+ * An answer is signed by the enrolled Mac, but it creates no request and grants no action authority.
+ */
+class CommandStatusQuery(requestID: ByteArray, requestDigest: ByteArray) {
+    val requestID = CborValue.Bytes(requestID)
+    val requestDigest = CborValue.Bytes(requestDigest)
+    @Volatile var status: RequestStatusPayload? = null
+        private set
+
+    init { require(requestID.size == 16 && requestDigest.size == 32) }
+
+    internal fun answer(verified: RequestStatusPayload) {
+        if (requestDigest != CborValue.Bytes(verified.requestDigest)) return
+        val known = status
+        if (known == null || verified.revision > known.revision) status = verified
+    }
+    override fun toString() = "CommandStatusQuery(redacted)"
+}
+
 /** Holds requests for one trusted Mac/account incarnation. A replaced handle can never reopen. */
 class CommandRequestEnrollment internal constructor(
     macID: ByteArray, accountID: ByteArray, authorityKey: ByteArray,
@@ -111,6 +131,7 @@ class CommandRequestEnrollment internal constructor(
     private val authorityKey = authorityKey.copyOf()
     private val requests = linkedMapOf<CommandRequestIdentity, CommandRequestSession>()
     private var receiver: AutoCloseable? = null
+    private var statusQuery: CommandStatusQuery? = null
     private val publishedSessions = MutableStateFlow<List<CommandRequestSession>>(emptyList())
     val requestSessions = publishedSessions.asStateFlow()
     private val limited = MutableStateFlow(false)
@@ -214,6 +235,22 @@ class CommandRequestEnrollment internal constructor(
         require(frame.verify(authorityKey))
     }
 
+    /** The next snapshot also asks for this request. One query at a time; end it only after that snapshot finished. */
+    @Synchronized
+    fun beginStatusQuery(query: CommandStatusQuery) {
+        if (closed) reject(InboxRejection.CLOSED)
+        check(statusQuery == null)
+        statusQuery = query
+    }
+
+    @Synchronized
+    fun endStatusQuery(query: CommandStatusQuery) { if (statusQuery === query) statusQuery = null }
+
+    /** IDs whose signed status a snapshot must return, including a request that is no longer in memory. */
+    @Synchronized
+    internal fun snapshotStatusIDs(): List<ByteArray> =
+        (requests.keys.map { it.requestID } + listOfNotNull(statusQuery?.requestID)).distinct().map { it.copyBytes() }
+
     /** The identity check and state update share the enrollment monitor with replacement and removal. */
     @Synchronized
     internal fun deliver(owner: AutoCloseable, message: ApprovalMessage, receivedAt: ElapsedInstant,
@@ -254,10 +291,12 @@ class CommandRequestEnrollment internal constructor(
                 val key = CommandRequestIdentity(CborValue.Bytes(claim.macID), CborValue.Bytes(claim.accountID),
                     CborValue.Bytes(claim.requestID))
                 val session = requests[key]
+                val query = statusQuery?.takeIf { it.requestID == key.requestID }
                 if (session != null) session.observe(body, signature, receivedAt, clock)
                 else {
                     val digest = rejected[key.requestID]
                         ?: retired?.lookup(claim.requestID)?.let { CborValue.Bytes(it) }
+                        ?: query?.requestDigest
                     if (digest == null && !limited.value) reject(InboxRejection.UNKNOWN_REQUEST)
                     require(key.macID == macID && key.accountID == accountID)
                     if (digest != null) require(digest == CborValue.Bytes(claim.requestDigest))
@@ -265,6 +304,7 @@ class CommandRequestEnrollment internal constructor(
                         body, limits.status, limits.signing))
                     // Unowned statuses are authenticated but cannot create a request or grant action authority.
                 }
+                query?.answer(claim)
             }
             ApprovalMessageType.DECISION -> throw IllegalArgumentException("Unexpected inbound decision")
         }

@@ -52,7 +52,7 @@ class CommandSnapshotReceiver private constructor(
             val query = try {
                 val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
                 PendingRequestSnapshotFrame.Query(nonce, maximumFrames, maximumBytes,
-                    enrollment.sessions().map { it.identity.requestID.copyBytes() })
+                    enrollment.snapshotStatusIDs())
             } catch (failure: Exception) { channel.close(); throw failure }
             val snapshot = PendingSnapshotMessageChannel(channel, query)
             val receiver = CommandRequestReceiver.bind(enrollment, snapshot, phoneID, enrollmentEpoch,

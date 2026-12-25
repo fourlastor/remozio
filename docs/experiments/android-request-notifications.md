@@ -23,6 +23,32 @@ The notification has private visibility. A locked phone that hides sensitive not
 When the user lets Android show sensitive content on the lock screen, a locked phone shows the command. Private visibility cannot override that setting, and Android ignores the lock-screen visibility that an app sets on its channel. An API 37 emulator showed both.
 After a process restart, the app no longer knows which notifications the user dismissed. A request that is still pending can then alert again.
 
+## Missed requests
+
+A request that expires before the user handles it leaves one silent notification in the "Missed and finished requests" channel.
+It names the Mac but not the command, opens the Requests screen, and disappears after 12 hours.
+
+The phone usually has no open connection in the background, so its own clock cannot tell an expiry from a cancellation on the Mac or an answer from another phone.
+When the app shows a request, it also queues one WorkManager job for the signed deadline. The job stores the request target and the deadline, but no command.
+At the deadline, the job reads the signed status from the Mac:
+
+| Answer | Notification |
+|---|---|
+| Expired | "The request expired. The command did not run." |
+| Any other result | None |
+| The Mac does not answer, or no longer knows the request | "The time to answer is over. Remozio could not check the result." |
+
+- After no answer, the job tries again with increasing delays, up to eight attempts in about one hour. A later answer replaces the text or removes the notification.
+- A decision on this phone ends the check before the decision is sent. A signed result other than expiry also ends it.
+- WorkManager keeps an ended job for at least a day, so a restarted process does not start the check again.
+- A small private file records that a notification was posted. A retry therefore does not bring back one that the user dismissed.
+- Removing or replacing a pairing cancels its jobs and removes its notifications. Posting holds the same lock.
+- When the pairing cannot be read, the job tries again and shows nothing.
+
+An API 37 emulator started a stopped app process for a queued job, and the job posted its notification. This check used a synthetic pairing and a debug build without the hardware-key requirement, because the emulator has no secure key storage. The Mac could not answer, so only the third row was seen there. The other rows have unit tests only.
+
+Android can delay a job in Doze or when the app used its background time. An app that the user never opened gets no background time at all. After a forced stop, Android runs no job until the user opens the app. None of these delays was measured on a phone.
+
 ## Authenticated targets
 
 The connection observer posts a request notification only after it receives a signed pending status.
