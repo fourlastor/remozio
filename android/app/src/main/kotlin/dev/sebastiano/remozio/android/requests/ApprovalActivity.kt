@@ -14,6 +14,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
@@ -25,7 +27,9 @@ import kotlinx.coroutines.delay
 
 /** The launch intent is a lookup hint. Only the matching live session supplies command data. */
 class ApprovalActivity : ComponentActivity() {
-    private val model by lazy { ViewModelProvider(this)[ApprovalActivityModel::class.java] }
+    private val model by lazy { ViewModelProvider(this, viewModelFactory {
+        initializer { ApprovalActivityModel((application as RemozioApplication).missedRequests::settle) }
+    })[ApprovalActivityModel::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,7 +96,10 @@ internal fun protectApprovalWindow(window: Window): Boolean = try {
     false
 }
 
-internal class ApprovalActivityModel : ViewModel() {
+internal class ApprovalActivityModel(
+    /** The user sees this request, so it cannot become a missed one. */
+    private val onOpened: (CommandNotificationTarget) -> Unit,
+) : ViewModel() {
     var target by mutableStateOf<CommandNotificationTarget?>(null)
         private set
     var request by mutableStateOf<ScopedCommandRequest?>(null)
@@ -159,7 +166,10 @@ internal class ApprovalActivityModel : ViewModel() {
     }
 
     fun bind(target: CommandNotificationTarget, candidate: ScopedCommandRequest) {
-        if (!ended && this.target === target && request == null && target.matches(candidate)) request = candidate
+        if (!ended && this.target === target && request == null && target.matches(candidate)) {
+            request = candidate
+            onOpened(target)
+        }
     }
 
     fun openFullCommand() {

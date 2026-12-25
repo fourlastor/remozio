@@ -13,6 +13,7 @@ import dev.remozio.phone.requests.CommandMemoryBudget
 import dev.remozio.phone.requests.CommandRequestEnrollment
 import dev.remozio.phone.requests.CommandSnapshotReceiver
 import dev.remozio.phone.requests.CommandRequestReceiver
+import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.phone.transport.*
 import dev.remozio.protocol.ApprovalMessage
@@ -28,7 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Direct-first routing uses the same enrolled TLS pin and protocol scope on every path. */
 @WorkerThread
-internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrollment, limits: RequestLimits, memoryBudget: CommandMemoryBudget? = null): CommandConnection {
+internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrollment, limits: RequestLimits, memoryBudget: CommandMemoryBudget? = null,
+                                      onDecision: (CommandRequestSession) -> Unit = {}): CommandConnection {
     require(record.phase == EnrollmentPhase.ACTIVE)
     val retired = AndroidRetiredCommandRequests.open(context, record.enrollment)
     try {
@@ -63,7 +65,8 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
         return CommandConnection(record, limits, open = { scope, enrollment -> openWire(scope, enrollment, false) },
             clock = RequestElapsedClock::now, retired = retired, memoryBudget = memoryBudget,
             openSnapshot = { scope, enrollment -> openWire(scope, enrollment, true) },
-            signRepairNotice = { reason -> AndroidDecisionIdentities.load(record).use { it.phoneRepairNotice(reason) } })
+            signRepairNotice = { reason -> AndroidDecisionIdentities.load(record).use { it.phoneRepairNotice(reason) } },
+            onDecision = onDecision)
     } catch (failure: Throwable) { retired.close(); throw failure }
 }
 

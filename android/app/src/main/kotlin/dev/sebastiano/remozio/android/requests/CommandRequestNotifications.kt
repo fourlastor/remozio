@@ -29,6 +29,10 @@ internal class CommandRequestNotifications(
     private val post: (CommandRequestNotice) -> WakeNotificationResult,
     /** Returns false when the notification was no longer there. */
     private val cancel: (CommandNotificationTarget) -> Boolean,
+    /** A request was shown, or its deadline moved. The deadline uses [clock]. */
+    private val expect: (CommandNotificationTarget, ULong) -> Unit = { _, _ -> },
+    /** The Mac signed a result that is not an expiry. */
+    private val ended: (CommandNotificationTarget) -> Unit = {},
 ) {
     private class Pending(val target: CommandNotificationTarget, val text: CommandNotificationText,
                           val now: ULong, val deadline: ULong?, val certain: Boolean)
@@ -82,6 +86,8 @@ internal class CommandRequestNotifications(
             val known = attempts[key]?.deadline
             known == null || known > request.now
         }
+        sessions.filter { hasEnded(it) }.map { CommandNotificationTarget.from(ScopedCommandRequest(retained, it)) }
+            .filter { it.encode() in attempts }.forEach(ended)
         withdraw(connection) { it !in desired }
         forget()
         desired.mapNotNull { (key, request) ->
@@ -113,6 +119,7 @@ internal class CommandRequestNotifications(
             attempt.postedUntil = request.now + lifetime.toULong()
             attempt.posted = true; attempt.alerted = true
             attempt.postedDeadline = deadline; attempt.countdown = countdown
+            deadline?.let { expect(request.target, it) }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* Other signed updates remain observable after a local publication failure. */ }
     }
@@ -138,6 +145,9 @@ internal class CommandRequestNotifications(
         val excess = attempts.size - MAXIMUM_ATTEMPTS
         if (excess > 0) attempts.filterValues { it.owner == null }.keys.take(excess).forEach(attempts::remove)
     }
+
+    private fun hasEnded(session: CommandRequestSession) = session.snapshot(clock).status?.status?.phase
+        ?.let { it !in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED, RequestPhase.EXPIRED) } == true
 
     private fun pending(owner: StoredCommandOwner, session: CommandRequestSession): Pending? {
         // The sample precedes the tracker's own sample, so this deadline is never later than the signed one.
