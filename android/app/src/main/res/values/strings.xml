@@ -178,6 +178,7 @@
     <string name="request_notification_folder">in %1$s</string>
     <string name="request_notification_long_command">The command path is too long to show here. Open the request to see it.</string>
     <string name="request_notification_long_folder">The folder path is too long to show here.</string>
+    <string name="request_notification_review">Review</string>
     <string name="request_notification_public_title">Approval request</string>
     <string name="request_notification_public">Unlock to see the request.</string>
     <string name="request_missed_title">Missed request from %1$s</string>

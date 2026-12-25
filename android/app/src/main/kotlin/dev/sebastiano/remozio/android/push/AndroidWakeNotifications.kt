@@ -13,6 +13,7 @@ import dev.sebastiano.remozio.android.requests.CommandNotificationIntents
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
 import dev.sebastiano.remozio.android.requests.CommandRequestNotice
+import dev.sebastiano.remozio.android.requests.NotificationChoice
 import dev.sebastiano.remozio.android.R
 import dev.remozio.phone.push.PhoneWakeScheduler
 import dev.remozio.phone.push.PushWakeRouter
@@ -137,6 +138,9 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
                 .setContentTitle(context.getString(R.string.request_notification_public_title))
                 .setContentText(context.getString(R.string.request_notification_public))
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
+            .addAction(action(R.string.approval_deny, notice.target, NotificationChoice.DENY))
+            .addAction(if (text.showsWholeCommand) action(R.string.command_action_approve, notice.target, NotificationChoice.APPROVE)
+                else action(R.string.request_notification_review, notice.target, null))
             // The command must not leave this phone, for example to a watch.
             .setLocalOnly(true)
             .setOnlyAlertOnce(true).setSilent(!alert)
@@ -165,7 +169,15 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
     private fun builder(channel: String, open: Intent) = NotificationCompat.Builder(context, channel)
         .setSmallIcon(R.drawable.ic_launcher_monochrome)
         .setCategory(NotificationCompat.CATEGORY_STATUS)
-        .setContentIntent(PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        .setContentIntent(pending(open))
+    private fun pending(open: Intent) =
+        PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    /** An action only opens the approval sheet. On a locked phone Android asks for the unlock first. */
+    private fun action(label: Int, target: CommandNotificationTarget, choice: NotificationChoice?) =
+        NotificationCompat.Action.Builder(0, context.getString(label),
+            pending(CommandNotificationIntents.request(context, target, choice)))
+            .setAuthenticationRequired(true).setShowsUserInterface(true).setAllowGeneratedReplies(false).build()
     private fun inbox() = CommandNotificationIntents.inbox(context)
     private fun isBlocked(channel: String) =
         manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE

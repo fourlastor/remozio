@@ -75,6 +75,27 @@ internal fun biometricRecoveryMessage(reason: BiometricRecoveryReason): Int = wh
 
 internal enum class CommandActionStage { IDLE, PREPARING, BIOMETRIC, SENDING, AWAITING, UNAVAILABLE, UNCERTAIN, REFUSED }
 
+internal enum class ChoiceStep { WAIT, RUN, STOP_PROMPT, DROP }
+
+/** What to do now with an action that the user tapped on the notification. */
+internal fun notificationChoiceStep(
+    choice: NotificationChoice,
+    stage: CommandActionStage,
+    answered: Boolean,
+    mayChoose: Boolean,
+    availability: CommandActionAvailability,
+    requiresReview: Boolean,
+): ChoiceStep = when {
+    // An answer already exists. A second one could contradict it.
+    answered -> ChoiceStep.DROP
+    stage == CommandActionStage.PREPARING || stage == CommandActionStage.BIOMETRIC ->
+        if (choice == NotificationChoice.DENY) ChoiceStep.STOP_PROMPT else ChoiceStep.DROP
+    !mayChoose -> ChoiceStep.WAIT
+    choice == NotificationChoice.DENY -> if (availability.decline) ChoiceStep.RUN else ChoiceStep.WAIT
+    availability.execute && !requiresReview -> ChoiceStep.RUN
+    else -> ChoiceStep.WAIT
+}
+
 /** All state is in memory. Tickets reject work and callbacks from replaced or stopped views. */
 internal class CommandActionAttempt {
     private var ticket: Any? = null
@@ -180,6 +201,8 @@ internal fun CommandApprovalControls(
     promptContext: CommandPromptContext,
     requiresReview: Boolean = false,
     onReview: () -> Unit = {},
+    choice: NotificationChoice? = null,
+    takeChoice: () -> NotificationChoice? = { null },
     onClose: () -> Unit,
     content: @Composable (controls: @Composable () -> Unit) -> Unit,
 ) {
@@ -318,6 +341,18 @@ internal fun CommandApprovalControls(
         val busy = state.stage in setOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC,
             CommandActionStage.SENDING, CommandActionStage.AWAITING)
         val mayChoose = !busy && state.retained == null && foreground && unlocked() && connected
+        val step = choice?.let {
+            notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, availability, requiresReview)
+        }
+        LaunchedEffect(choice, step) {
+            when (step) {
+                // The prompt closes first. The next step then runs the Deny.
+                ChoiceStep.STOP_PROMPT -> stop()
+                ChoiceStep.DROP -> takeChoice()
+                ChoiceStep.RUN -> takeChoice()?.let { decide(it == NotificationChoice.APPROVE) }
+                ChoiceStep.WAIT, null -> Unit
+            }
+        }
         val lockout by produceState(state.lockedOutUntil > android.os.SystemClock.elapsedRealtime(), state.lockedOutUntil) {
             val remaining = state.lockedOutUntil - android.os.SystemClock.elapsedRealtime()
             value = remaining > 0
