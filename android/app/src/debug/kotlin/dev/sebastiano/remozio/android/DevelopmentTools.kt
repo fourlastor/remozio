@@ -41,7 +41,9 @@ import dev.sebastiano.remozio.android.requests.RequestStatusCard
 import dev.sebastiano.remozio.android.requests.approvalCommandLines
 import dev.sebastiano.remozio.android.requests.approvalDetails
 import dev.remozio.protocol.CborLimits
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapture
+import dev.remozio.protocol.DeterministicCbor
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
@@ -59,22 +61,25 @@ private enum class SampleScene(val label: Int) {
 }
 
 /** The screenshot activity displays only bundled sample data. */
-class ApprovalSheetPreviewActivity : ComponentActivity() {
+open class ApprovalSheetPreviewActivity : ComponentActivity() {
+    protected enum class Scene { SHORT, LONG, EXPIRED, DARK, LARGE_FONT }
+    protected open val scene = Scene.SHORT
+
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val scene = intent.getStringExtra("scene")
-        val expired = scene == "expired"
+        val expired = scene == Scene.EXPIRED
         val status = sampleStatus(if (expired) SampleScene.EXPIRED else SampleScene.PENDING)
         val bounds = CborLimits(8192, 16, 1024)
-        val capture = resources.openRawResource(R.raw.sample_command).use { CommandCapture(it.readBytes(), bounds) }
+        val sample = resources.openRawResource(R.raw.sample_command).use { it.readBytes() }
+        val capture = CommandCapture(if (scene == Scene.LONG) longSample(sample, bounds) else sample, bounds)
         val lines = approvalCommandLines(capture)
-        val displayed = if (scene == "long") lines + List(10) { "sample-argument-${it + 1}" } else lines
         setContent {
             val density = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(density.density, if (scene == "large") 2f else density.fontScale)) {
-                RemozioTheme(darkTheme = scene == "dark") {
+            val fontScale = if (scene == Scene.LARGE_FONT) 2f else density.fontScale
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
+                RemozioTheme(darkTheme = scene == Scene.DARK) {
                     val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
                     var full by remember { mutableStateOf(false) }
                     ModalBottomSheet(onDismissRequest = ::finish) {
@@ -83,7 +88,7 @@ class ApprovalSheetPreviewActivity : ComponentActivity() {
                             ApprovalMacName(stringResource(R.string.sample_mac))
                             if (expired) {
                                 ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
-                            } else ApprovalReview(capture, status, displayed, "", full, { full = true }) { needsReview, body ->
+                            } else ApprovalReview(capture, status, lines, "", full, { full = true }) { needsReview, body ->
                                 body {
                                     ApprovalDecisionButtons(
                                         showDeny = true, denyEnabled = false,
@@ -98,7 +103,19 @@ class ApprovalSheetPreviewActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun longSample(sample: ByteArray, limits: CborLimits): ByteArray {
+        val fields = (DeterministicCbor.decode(sample, limits) as CborValue.Fields).values
+        val arguments = (fields.getValue(2u) as CborValue.ArrayValue).values
+        val extra = List(10) { CborValue.Bytes("sample-argument-${it + 1}".encodeToByteArray()) }
+        return DeterministicCbor.encode(CborValue.Fields(fields + (2uL to CborValue.ArrayValue(arguments + extra))), limits)
+    }
 }
+
+class ApprovalSheetLongPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.LONG }
+class ApprovalSheetExpiredPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.EXPIRED }
+class ApprovalSheetDarkPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.DARK }
+class ApprovalSheetLargeFontPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.LARGE_FONT }
 
 @Composable
 internal fun DevelopmentTools() {
