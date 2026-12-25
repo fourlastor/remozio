@@ -87,9 +87,12 @@ internal fun notificationChoiceStep(
     mayChoose: Boolean,
     availability: CommandActionAvailability,
     requiresReview: Boolean,
+    /** The notification had room for the whole command. Otherwise its user approved something that they did not see. */
+    commandWasWhole: Boolean,
 ): ChoiceStep = when {
     // An answer already exists. A second one could contradict it.
     answered -> ChoiceStep.DROP
+    choice == NotificationChoice.APPROVE && !commandWasWhole -> ChoiceStep.DROP
     stage == CommandActionStage.PREPARING || stage == CommandActionStage.BIOMETRIC ->
         if (choice == NotificationChoice.DENY) ChoiceStep.STOP_PROMPT else ChoiceStep.DROP
     !mayChoose -> ChoiceStep.WAIT
@@ -218,7 +221,9 @@ internal fun CommandApprovalControls(
     requiresReview: Boolean = false,
     onReview: () -> Unit = {},
     choice: NotificationChoice? = null,
-    takeChoice: () -> NotificationChoice? = { null },
+    /** Without this, an Approve from the notification never runs. */
+    commandWasWhole: Boolean = false,
+    takeChoice: (checked: NotificationChoice) -> Boolean = { false },
     onClose: () -> Unit,
     content: @Composable (controls: @Composable () -> Unit) -> Unit,
 ) {
@@ -359,15 +364,16 @@ internal fun CommandApprovalControls(
             CommandActionStage.SENDING, CommandActionStage.AWAITING)
         val mayChoose = !busy && state.retained == null && foreground && unlocked() && connected
         val step = choice?.let {
-            notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, availability, requiresReview)
+            notificationChoiceStep(it, state.stage, state.retained != null, mayChoose, availability, requiresReview, commandWasWhole)
         }
-        LaunchedEffect(choice, step) {
+        // A newer choice restarts this effect with its own step.
+        if (choice != null && step != null) LaunchedEffect(choice, step) {
             when (step) {
                 // The prompt closes first. The next step then runs the Deny.
                 ChoiceStep.STOP_PROMPT -> stop()
-                ChoiceStep.DROP -> takeChoice()
-                ChoiceStep.RUN -> takeChoice()?.let { decide(it == NotificationChoice.APPROVE) }
-                ChoiceStep.WAIT, null -> Unit
+                ChoiceStep.DROP -> takeChoice(choice)
+                ChoiceStep.RUN -> if (takeChoice(choice)) decide(choice == NotificationChoice.APPROVE)
+                ChoiceStep.WAIT -> Unit
             }
         }
         val lockout by produceState(state.lockedOutUntil > android.os.SystemClock.elapsedRealtime(), state.lockedOutUntil) {

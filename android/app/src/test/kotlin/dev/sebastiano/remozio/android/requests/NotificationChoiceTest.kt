@@ -7,8 +7,9 @@ import org.junit.Test
 class NotificationChoiceTest {
     private val both = CommandActionAvailability(execute = true, decline = true)
     private fun step(choice: NotificationChoice, stage: CommandActionStage = CommandActionStage.IDLE, answered: Boolean = false,
-                     mayChoose: Boolean = true, availability: CommandActionAvailability = both, requiresReview: Boolean = false) =
-        notificationChoiceStep(choice, stage, answered, mayChoose, availability, requiresReview)
+                     mayChoose: Boolean = true, availability: CommandActionAvailability = both, requiresReview: Boolean = false,
+                     commandWasWhole: Boolean = true) =
+        notificationChoiceStep(choice, stage, answered, mayChoose, availability, requiresReview, commandWasWhole)
 
     @Test fun onlyTheTwoActionsCarryAChoiceAndAnOldIntentCarriesNone() {
         assertEquals(NotificationChoice.APPROVE, CommandNotificationIntents.approvalChoice(CommandNotificationIntents.APPROVE_REQUEST, 0))
@@ -33,6 +34,14 @@ class NotificationChoiceTest {
     @Test fun approveNeedsTheWholeCommandOnTheSheetAndDenyDoesNot() {
         assertEquals(ChoiceStep.WAIT, step(NotificationChoice.APPROVE, requiresReview = true))
         assertEquals(ChoiceStep.RUN, step(NotificationChoice.DENY, requiresReview = true))
+    }
+
+    @Test fun approveNeverRunsWhenTheNotificationDidNotShowTheWholeCommand() {
+        for (stage in CommandActionStage.entries) for (mayChoose in listOf(true, false)) for (requiresReview in listOf(true, false)) {
+            assertEquals(ChoiceStep.DROP, step(NotificationChoice.APPROVE, stage, mayChoose = mayChoose,
+                requiresReview = requiresReview, commandWasWhole = false))
+        }
+        assertEquals(ChoiceStep.RUN, step(NotificationChoice.DENY, commandWasWhole = false))
     }
 
     @Test fun denyClosesAnOpenPromptAndApproveDoesNotStartASecondOne() {
