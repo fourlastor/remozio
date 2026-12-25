@@ -8,6 +8,7 @@ import android.service.notification.StatusBarNotification
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.protocol.CborValue
+import dev.sebastiano.remozio.android.requests.ApprovalActivity
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
 import dev.sebastiano.remozio.android.requests.CommandNotificationText.Command
@@ -84,6 +85,24 @@ class RequestNotificationsTest {
         assertFalse(value.extras.getBoolean(Notification.EXTRA_SHOW_WHEN))
         post(notice(8, Command.Shortened(null, 12)))
         assertTrue(await("second") { rows -> rows.any { it.notification.text()?.endsWith("and 12 arguments") == true } }.isNotEmpty())
+    }
+
+    @Test fun theActionsNeedAnUnlockedPhoneAndOnlyAWholeCommandOffersApprove() {
+        post(notice(7)); post(notice(8, Command.Shortened("/bin/echo", 1)))
+        val rows = await("both") { rows -> rows.count { it.notification.actions?.size == 2 } == 2 }
+        val whole = rows.single { it.notification.text() == "/usr/bin/id -u" }.notification
+        val short = rows.single { it.notification.text() == "/bin/echo and 1 argument" }.notification
+        assertEquals(listOf("Deny", "Approve"), whole.actions.map { it.title.toString() })
+        assertEquals(listOf("Deny", "Review"), short.actions.map { it.title.toString() })
+        val actions = whole.actions + short.actions
+        assertTrue(actions.all { it.isAuthenticationRequired })
+        assertTrue(actions.all { it.actionIntent.isImmutable && it.actionIntent.isActivity && it.actionIntent.creatorPackage == context.packageName })
+        assertEquals("Review does the same as a tap on the notification", short.contentIntent, short.actions[1].actionIntent)
+        assertEquals("Every other intent is different", 5,
+            (actions.map { it.actionIntent } + whole.contentIntent + short.contentIntent).toSet().size)
+        assertNull("The lock screen version offers no action", whole.publicVersion.actions)
+        val approval = context.packageManager.getActivityInfo(android.content.ComponentName(context, ApprovalActivity::class.java), 0)
+        assertFalse("Another app cannot start it", approval.exported)
     }
 
     @Test fun aSummaryAppearsWithTheSecondRequestAndItsRemovalNeverTakesARequestAway() {

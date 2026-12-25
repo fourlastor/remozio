@@ -178,6 +178,7 @@
     <string name="request_notification_folder">in %1$s</string>
     <string name="request_notification_long_command">The command path is too long to show here. Open the request to see it.</string>
     <string name="request_notification_long_folder">The folder path is too long to show here.</string>
+    <string name="request_notification_review">Review</string>
     <string name="request_notification_public_title">Approval request</string>
     <string name="request_notification_public">Unlock to see the request.</string>
     <plurals name="request_notification_summary"><item quantity="one">%1$d approval request</item><item quantity="other">%1$d approval requests</item></plurals>

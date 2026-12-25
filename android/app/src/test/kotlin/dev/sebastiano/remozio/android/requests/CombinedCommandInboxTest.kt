@@ -77,29 +77,29 @@ class CombinedCommandInboxTest {
             val other = CommandNotificationTarget.from(two)
             val model = ApprovalActivityModel()
             val now = { ElapsedInstant(0, 100u) }
-            assertTrue(model.open(target, now))
-            assertTrue(model.open(other, now))
-            assertTrue(model.open(target, now))
+            assertTrue(model.open(target, clock = now))
+            assertTrue(model.open(other, clock = now))
+            assertTrue(model.open(target, clock = now))
             model.bind(target, two)
             assertNull(model.request)
             model.bind(target, one)
             peer.status(one.session)
             model.openFullCommand()
             assertNull(model.waiting)
-            assertFalse(model.open(other, now))
+            assertFalse(model.open(other, clock = now))
             assertSame(other, model.waiting)
             assertSame(target, model.target)
-            assertFalse(model.open(target, now))
+            assertFalse(model.open(target, clock = now))
             assertNull(model.waiting)
-            assertFalse(model.open(other, now))
+            assertFalse(model.open(other, clock = now))
             for (stage in listOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)) {
                 model.actions.stage = stage
-                assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+                assertFalse(model.open(other, clock = { ElapsedInstant(0, 60_100u) }))
             }
             model.actions.retained = ApprovalMessage(1u, ApprovalMessageType.DECISION,
                 SigningPurpose.BIOMETRIC_AUTHORIZATION, byteArrayOf(1), ByteArray(64))
             model.actions.stage = CommandActionStage.UNCERTAIN
-            assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+            assertFalse(model.open(other, clock = { ElapsedInstant(0, 60_100u) }))
             model.reload()
             assertSame(one, model.request)
             assertTrue(model.fullCommandOpened)
@@ -109,7 +109,7 @@ class CombinedCommandInboxTest {
             val outcome = approvalResult(checkNotNull(snapshot.status), id(101))
             assertEquals(ApprovalResult.CANCELLED, outcome)
             assertNull(approvalCapture(snapshot, outcome))
-            assertTrue(model.open(other, now))
+            assertTrue(model.open(other, clock = now))
             assertFalse(model.fullCommandOpened)
             assertNull(model.actions.retained)
             assertEquals(CommandActionStage.IDLE, model.actions.stage)
@@ -121,7 +121,7 @@ class CombinedCommandInboxTest {
             // The user chooses the first request, then leaves the second one without an answer.
             peer.status(two.session)
             model.openFullCommand()
-            assertFalse(model.open(target, now))
+            assertFalse(model.open(target, clock = now))
             assertTrue(model.openWaiting())
             assertSame(target, model.target)
             assertNull(model.request)
@@ -140,8 +140,60 @@ class CombinedCommandInboxTest {
 
             model.bind(target, one)
             model.endReview()
-            assertFalse(model.open(other, now))
+            assertFalse(model.open(other, clock = now))
             assertNull(model.waiting)
+        } finally { peer.close(); job.cancelAndJoin() }
+    }
+
+    @Test fun aNotificationChoiceBelongsToItsRequestAndRunsOnce() = runBlocking<Unit> {
+        val peer = Peer(1, 20, 100)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        try {
+            val one = ScopedCommandRequest(peer.owner, peer.issue(7))
+            val target = CommandNotificationTarget.from(one)
+            val other = CommandNotificationTarget.from(ScopedCommandRequest(peer.owner, peer.issue(9)))
+            val now = { ElapsedInstant(0, 100u) }
+            val model = ApprovalActivityModel()
+            assertTrue(model.open(target, NotificationChoice.APPROVE, now))
+            assertEquals(NotificationChoice.APPROVE, model.takeChoice())
+            assertNull(model.takeChoice())
+
+            // A tap on the notification body does not remove a choice. A new choice replaces the old one.
+            assertFalse(model.open(target, NotificationChoice.APPROVE, now))
+            assertFalse(model.open(target, clock = now))
+            assertEquals(NotificationChoice.APPROVE, model.choice)
+            assertFalse(model.open(target, NotificationChoice.DENY, now))
+            assertEquals(NotificationChoice.DENY, model.choice)
+            model.dropChoice()
+
+            // A choice for a waiting request never acts on the open one.
+            model.bind(target, one)
+            peer.status(one.session)
+            assertFalse(model.open(other, NotificationChoice.DENY, now))
+            assertFalse(model.open(other, clock = now))
+            assertNull(model.choice)
+            assertTrue(model.openWaiting())
+            assertSame(other, model.target)
+            assertEquals(NotificationChoice.DENY, model.choice)
+
+            // Another request does not inherit the choice.
+            assertTrue(model.open(target, clock = now))
+            assertNull(model.choice)
+
+            // After the user leaves, neither choice acts later.
+            model.bind(target, one)
+            assertFalse(model.open(target, NotificationChoice.APPROVE, now))
+            assertFalse(model.open(other, NotificationChoice.DENY, now))
+            model.dropChoice()
+            assertNull(model.choice)
+            assertTrue(model.openWaiting())
+            assertNull(model.choice)
+
+            assertFalse(model.open(other, NotificationChoice.DENY, now))
+            model.endReview()
+            assertNull(model.choice)
+            assertFalse(model.open(other, NotificationChoice.DENY, now))
+            assertNull(model.choice)
         } finally { peer.close(); job.cancelAndJoin() }
     }
 

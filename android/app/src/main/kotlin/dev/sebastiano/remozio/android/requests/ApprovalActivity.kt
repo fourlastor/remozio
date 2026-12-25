@@ -22,6 +22,7 @@ import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The launch intent is a lookup hint. Only the matching live session supplies command data. */
 class ApprovalActivity : ComponentActivity() {
@@ -30,22 +31,28 @@ class ApprovalActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as RemozioApplication
-        if (getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false) {
-            finish()
-            return
-        }
         val target = model.target ?: CommandNotificationTarget.decode(savedInstanceState?.getString(STATE_TARGET))
             ?: CommandNotificationIntents.approvalTarget(intent)
         if (target == null) {
             finish()
             return
         }
-        if (model.target == null) model.open(target)
+        // A restored activity already used its choice, or lost it with the process.
+        val choice = if (savedInstanceState == null) CommandNotificationIntents.approvalChoice(intent) else null
+        if (model.target == null) model.open(target, choice)
         enableEdgeToEdge()
         val protected = protectApprovalWindow(window)
         val pairing = ViewModelProvider(this, PairingViewModel.Factory(app))[PairingViewModel::class.java]
         setContent {
-            RemozioTheme {
+            // After an unlock from the notification, Android opens this activity before it reports the phone as unlocked.
+            val unlocked by produceState(!isDeviceLocked()) {
+                value = withTimeoutOrNull(UNLOCK_WAIT_MILLIS) {
+                    while (isDeviceLocked()) delay(50)
+                    true
+                } == true
+                if (!value) finish()
+            }
+            if (unlocked) RemozioTheme {
                 if (protected) {
                     val repair by pairing.state.collectAsStateWithLifecycle()
                     val selected = model.target
@@ -68,10 +75,18 @@ class ApprovalActivity : ComponentActivity() {
         }
     }
 
+    private fun isDeviceLocked() = getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
+
     override fun onNewIntent(intent: Intent) {
         val target = CommandNotificationIntents.approvalTarget(intent)
-        if (target != null && model.open(target)) setIntent(intent)
+        if (target != null && model.open(target, CommandNotificationIntents.approvalChoice(intent))) setIntent(intent)
         super.onNewIntent(intent)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // The user left. A choice must not act when they come back later.
+        if (!isChangingConfigurations) model.dropChoice()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -81,6 +96,7 @@ class ApprovalActivity : ComponentActivity() {
 
     private companion object {
         const val STATE_TARGET = "approval.target"
+        const val UNLOCK_WAIT_MILLIS = 10_000L
     }
 }
 
@@ -102,31 +118,47 @@ internal class ApprovalActivityModel : ViewModel() {
     /** The user chose this request while another one was open. It opens when the user leaves that one. */
     var waiting by mutableStateOf<CommandNotificationTarget?>(null)
         private set
+    private var waitingChoice: NotificationChoice? = null
+    /** The notification action for [target] that has not run yet. It runs at most once. */
+    var choice by mutableStateOf<NotificationChoice?>(null)
+        private set
 
     var actions = CommandApprovalViewState()
         private set
     var fullCommandOpened by mutableStateOf(false)
         private set
 
-    fun open(candidate: CommandNotificationTarget, clock: () -> ElapsedInstant = RequestElapsedClock::now): Boolean {
+    fun open(candidate: CommandNotificationTarget, choice: NotificationChoice? = null,
+             clock: () -> ElapsedInstant = RequestElapsedClock::now): Boolean {
         if (ended) return false
         if (target?.encode() == candidate.encode()) {
             waiting = null
+            waitingChoice = null
+            if (choice != null) this.choice = choice
             return false
         }
         if (mustKeepRequest(clock)) {
+            if (choice != null || waiting?.encode() != candidate.encode()) waitingChoice = choice
             waiting = candidate
             return false
         }
-        show(candidate)
+        show(candidate, choice)
         return true
     }
+
+    fun dropChoice() {
+        choice = null
+        waitingChoice = null
+    }
+
+    /** The choice counts as used even when the decision cannot start. The sheet then explains why. */
+    fun takeChoice(): NotificationChoice? = choice.also { choice = null }
 
     /** Call only when the user leaves the current request, or when its result was shown. */
     fun openWaiting(): Boolean {
         val next = waiting ?: return false
         if (ended) return false
-        show(next)
+        show(next, waitingChoice)
         return true
     }
 
@@ -151,10 +183,12 @@ internal class ApprovalActivityModel : ViewModel() {
         return false
     }
 
-    private fun show(next: CommandNotificationTarget) {
+    private fun show(next: CommandNotificationTarget, nextChoice: NotificationChoice?) {
         resetRequest()
         actions = CommandApprovalViewState()
         waiting = null
+        waitingChoice = null
+        choice = nextChoice
         target = next
     }
 
@@ -169,6 +203,7 @@ internal class ApprovalActivityModel : ViewModel() {
     fun endReview() {
         ended = true
         waiting = null
+        dropChoice()
         resetRequest()
     }
 

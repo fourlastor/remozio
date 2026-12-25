@@ -20,6 +20,9 @@ internal data class CommandNotificationText(
         data class Shortened(val executable: String?, val arguments: Int) : Command
     }
 
+    /** Approve is offered only when this text names the whole command. */
+    val showsWholeCommand get() = command is Command.Whole
+
     companion object {
         /** The limit for a whole command, from section 5.3 of the approval UX specification. */
         private const val WHOLE_COMMAND_LIMIT = 120

@@ -240,9 +240,16 @@ private fun ColumnScope.ApprovalPending(
 ) {
     val command = remember(capture) { ApprovalCommandText(capture.executable.path, capture.arguments) }
     val prompt = remember(session, macName, command) { CommandPromptContext.create(session.issuedRequestDigest, macName, command) }
+    LaunchedEffect(model.choice) {
+        // The notification showed the whole command, so the sheet shows it too and does not ask for a second review.
+        if (model.choice == NotificationChoice.APPROVE) {
+            if (CommandNotificationText.create(capture, macName).showsWholeCommand) model.openFullCommand() else model.dropChoice()
+        }
+    }
     ApprovalReview(capture, status, command, prompt.reference, model.fullCommandOpened, model::openFullCommand) { needsReview, body ->
         CommandApprovalControls(session, approval, status, model.actions, prompt,
-            requiresReview = needsReview, onReview = model::openFullCommand, onClose = onClose, content = body)
+            requiresReview = needsReview, onReview = model::openFullCommand, choice = model.choice, takeChoice = model::takeChoice,
+            onClose = onClose, content = body)
     }
 }
 
