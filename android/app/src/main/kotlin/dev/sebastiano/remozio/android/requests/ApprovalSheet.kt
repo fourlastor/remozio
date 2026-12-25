@@ -416,20 +416,23 @@ private fun ApprovalTiming(status: TrackedRequestStatus, initialAgeMs: Long) {
     }
 }
 
+/** The vibration for a new result. The Mac's signed expiry only confirms what the phone's own clock already announced. */
+internal fun approvalFeedback(previous: ApprovalResult?, outcome: ApprovalResult): Int? = when (outcome) {
+    ApprovalResult.APPROVED -> HapticFeedbackConstants.CONFIRM
+    ApprovalResult.EXPIRED -> if (previous == ApprovalResult.TIME_RAN_OUT) null else HapticFeedbackConstants.REJECT
+    ApprovalResult.TIME_RAN_OUT, ApprovalResult.UNCONFIRMED, ApprovalResult.UNAVAILABLE -> HapticFeedbackConstants.REJECT
+    else -> null
+}
+
 @Composable
 internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sending: Boolean = false) {
     val view = LocalView.current
     val confirmed = outcome == ApprovalResult.APPROVED || outcome == ApprovalResult.DENIED
-    var announced by rememberSaveable(outcome) { mutableStateOf(false) }
+    var announced by rememberSaveable { mutableStateOf<ApprovalResult?>(null) }
     LaunchedEffect(outcome) {
-        if (!announced) {
-            when (outcome) {
-                ApprovalResult.APPROVED -> view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ApprovalResult.EXPIRED, ApprovalResult.UNCONFIRMED, ApprovalResult.UNAVAILABLE ->
-                    view.performHapticFeedback(HapticFeedbackConstants.REJECT)
-                else -> Unit
-            }
-            announced = true
+        if (announced != outcome) {
+            approvalFeedback(announced, outcome)?.let(view::performHapticFeedback)
+            announced = outcome
         }
         if (confirmed) { delay(1_500); onClose() }
     }

@@ -10,7 +10,9 @@ import dev.remozio.protocol.RequestDeliveryResult
 import dev.remozio.protocol.SigningPurpose
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -28,25 +30,49 @@ class CommandApprovalDeliveryTest {
 
     @Test fun aKnownNotSentAnswerRequiresAnExplicitRetryOfTheSameSignature() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
-        state.deliver(state.attempts.begin(), approval) { throw CommandDecisionNotSent() }
+        state.deliver(state.attempts.begin(), approval) { _, _ -> throw CommandDecisionNotSent() }
         assertEquals(CommandActionStage.UNAVAILABLE, state.stage)
         assertSame(approval, state.retained)
         var retry: Pair<Any, ApprovalMessage>? = null
         state.retry(foreground = true, connected = { true }) { ticket, message -> retry = ticket to message }
         val (ticket, message) = checkNotNull(retry)
-        state.deliver(ticket, message) { assertSame(approval, it) }
+        state.deliver(ticket, message) { sent, _ -> assertSame(approval, sent) }
         assertEquals(CommandActionStage.AWAITING, state.stage)
         assertSame(approval, state.retained)
     }
 
     @Test fun aRetryThatDoesNotStartKeepsTheEarlierUncertainty() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
-        state.deliver(state.attempts.begin(), approval) { throw IOException("Writer failed") }
+        state.deliver(state.attempts.begin(), approval) { _, _ -> throw IOException("Writer failed") }
         assertEquals(CommandActionStage.UNCERTAIN, state.stage)
         assertSame(approval, state.retained)
-        state.deliver(state.attempts.begin(), approval) { throw CommandDecisionNotSent() }
+        state.deliver(state.attempts.begin(), approval) { _, _ -> throw CommandDecisionNotSent() }
         assertEquals(CommandActionStage.UNCERTAIN, state.stage)
         assertSame(approval, state.retained)
+    }
+
+    @Test fun onlyASendAfterAnUncertainOneAsksForANewConnection() = runBlocking<Unit> {
+        val state = CommandApprovalViewState(); val asked = mutableListOf<Boolean>()
+        state.deliver(state.attempts.begin(), approval) { _, again -> asked += again; throw CommandDecisionNotSent() }
+        state.deliver(state.attempts.begin(), approval) { _, again -> asked += again; throw IOException("Writer failed") }
+        state.deliver(state.attempts.begin(), approval) { _, again -> asked += again }
+        assertEquals(listOf(false, false, true), asked)
+    }
+
+    @Test fun aNewSendAndAStopEndEveryOpenSend() = runBlocking<Unit> {
+        val state = CommandApprovalViewState()
+        val ended = mutableListOf<String>()
+        fun open(name: String) = state.launchSend(this) {
+            try { awaitCancellation() } finally { ended += name }
+        }
+        open("first"); yield()
+        open("second"); yield()
+        assertEquals(listOf("first"), ended)
+        state.cancelSend(); yield()
+        assertEquals(listOf("first", "second"), ended)
+        open("third"); yield()
+        state.clear(); yield()
+        assertEquals(listOf("first", "second", "third"), ended)
     }
 
     @Test fun retryUsesAFreshTicketAndTheSameRetainedMessage() {
@@ -93,7 +119,7 @@ class CommandApprovalDeliveryTest {
         state.stage = CommandActionStage.UNCERTAIN
         state.retained = decline
 
-        state.deliver(stale, approval) { fail("A stale ticket reached the sender") }
+        state.deliver(stale, approval) { _, _ -> fail("A stale ticket reached the sender") }
         assertTrue(state.attempts.owns(current))
         assertSame(decline, state.retained)
         assertEquals(CommandActionStage.UNCERTAIN, state.stage)
@@ -102,7 +128,7 @@ class CommandApprovalDeliveryTest {
     @Test fun lateWriteCompletionCannotReplaceTheStageOfANewerTicket() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
         val first = state.attempts.begin()
-        state.deliver(first, approval) {
+        state.deliver(first, approval) { _, _ ->
             state.attempts.begin()
             state.stage = CommandActionStage.PREPARING
         }
@@ -113,7 +139,7 @@ class CommandApprovalDeliveryTest {
     @Test fun cancellationRetainsTheOriginalCarrierAndPropagates() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
         assertFailsWith<CancellationException> {
-            state.deliver(state.attempts.begin(), approval) { throw CancellationException() }
+            state.deliver(state.attempts.begin(), approval) { _, _ -> throw CancellationException() }
         }
         assertEquals(CommandActionStage.UNCERTAIN, state.stage)
         assertSame(approval, state.retained)
@@ -134,7 +160,7 @@ class CommandApprovalDeliveryTest {
         val state = CommandApprovalViewState()
         val reason = DecisionRefusalFrame.Reason.REQUEST_CHANGED
         val ticket = state.attempts.begin()
-        state.deliver(ticket, approval) { state.refuse(ticket, approval, reason) }
+        state.deliver(ticket, approval) { _, _ -> state.refuse(ticket, approval, reason) }
         assertEquals(CommandActionStage.REFUSED, state.stage)
         assertEquals(reason, state.refusal)
         assertNull(state.retained)
@@ -143,9 +169,9 @@ class CommandApprovalDeliveryTest {
     @Test fun lateRefusalForAnOlderAttemptCannotClearTheNewChoice() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
         val first = state.attempts.begin()
-        state.deliver(first, approval) {}
+        state.deliver(first, approval) { _, _ -> }
         val next = state.attempts.begin()
-        state.deliver(next, approval) {}
+        state.deliver(next, approval) { _, _ -> }
         state.refuse(first, approval, DecisionRefusalFrame.Reason.ACTION_UNAVAILABLE)
         assertEquals(CommandActionStage.AWAITING, state.stage)
         assertSame(approval, state.retained)
@@ -164,7 +190,7 @@ class CommandApprovalDeliveryTest {
 
     @Test fun anInvalidatedAttemptCannotPublishALateResult() = runBlocking<Unit> {
         val state = CommandApprovalViewState()
-        state.deliver(state.attempts.begin(), approval) { state.clear() }
+        state.deliver(state.attempts.begin(), approval) { _, _ -> state.clear() }
         assertEquals(CommandActionStage.IDLE, state.stage)
         assertNull(state.retained)
     }
