@@ -298,7 +298,8 @@ private fun ApprovalCommand(command: String, fullCommand: String, style: TextSty
     }
     if (escaped.first) Text(stringResource(R.string.approval_unusual_command), color = error)
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = MaterialTheme.shapes.medium) {
-        Text(escaped.second, style = style, modifier = Modifier.fillMaxWidth().padding(12.dp)
+        Text(escaped.second, style = style, color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.fillMaxWidth().padding(12.dp)
             .clearAndSetSemantics { contentDescription = description })
     }
 }

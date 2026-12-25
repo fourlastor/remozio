@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,13 +78,15 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
         val capture = CommandCapture(if (scene == Scene.LONG) longSample(sample, bounds) else sample, bounds)
         val lines = approvalCommandLines(capture)
         setContent {
-            val density = LocalDensity.current
-            val fontScale = if (scene == Scene.LARGE_FONT) 2f else density.fontScale
-            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
-                RemozioTheme(darkTheme = scene == Scene.DARK) {
-                    val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
-                    var full by remember { mutableStateOf(false) }
-                    ModalBottomSheet(onDismissRequest = ::finish) {
+            RemozioTheme(darkTheme = scene == Scene.DARK) {
+                val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
+                var full by remember { mutableStateOf(false) }
+                ModalBottomSheet(onDismissRequest = ::finish,
+                    sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
+                        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
+                    val density = LocalDensity.current
+                    val fontScale = if (scene == Scene.LARGE_FONT) 2f else density.fontScale
+                    CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
                         Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 24.dp, vertical = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             ApprovalMacName(stringResource(R.string.sample_mac))
