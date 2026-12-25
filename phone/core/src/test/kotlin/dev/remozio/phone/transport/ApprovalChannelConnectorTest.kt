@@ -41,6 +41,22 @@ class ApprovalChannelConnectorTest {
         assertFailsWith<IOException> { directFirst(emptyFlow<Int>(), null, 1000, { it }, { }) }
     }
 
+    @Test fun reportsWhyNoDirectRouteWasSelected(): Unit = runTest {
+        suspend fun reported(direct: Flow<Int>, open: suspend (Int) -> Int = { it }) = mutableListOf<String>().also { reasons ->
+            directFirst(direct, 99, 1000, open, { }, { reasons += it })
+        }
+        assertEquals(listOf("NoRoute"), reported(emptyFlow()))
+        assertEquals(listOf("Timeout"), reported(flow { awaitCancellation() }))
+        assertEquals(listOf("SecurityException"), reported(flow { throw SecurityException("192.0.2.1") }))
+        assertEquals(emptyList(), reported(flowOf(1)) { if (it == 1) throw IOException(); it }, "the opener reports its own failure")
+        assertEquals(emptyList(), reported(flowOf(1)))
+    }
+
+    @Test fun failureTypesHoldNoMessage() {
+        assertEquals("IOException < IllegalStateException",
+            failureTypes(IOException("192.0.2.1", IllegalStateException("synthetic-mac.local"))))
+    }
+
     @Test fun cancellationDoesNotAttemptRelay(): Unit = runTest {
         val opened = mutableListOf<Int>()
         val attempt = launch { directFirst(flowOf(1), 99, 1000, { opened += it; awaitCancellation() }, { _: Nothing -> }) }

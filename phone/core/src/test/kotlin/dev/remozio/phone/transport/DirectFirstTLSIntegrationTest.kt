@@ -30,6 +30,7 @@ class DirectFirstTLSIntegrationTest {
                 Peer(mac, phone).use { relay ->
                     val owner = SupervisorJob()
                     var relayOpened = false
+                    val failures = mutableListOf<ChannelConnectFailure>()
                     val allowCleanup = CompletableDeferred<Unit>()
                     val directClosed = CompletableDeferred<Unit>()
                     val stalled = object : EncryptedRecordTransport {
@@ -40,7 +41,7 @@ class DirectFirstTLSIntegrationTest {
                         override suspend fun awaitClosed() { allowCleanup.await() }
                     }
                     val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
-                        scope, emptyList(), emptySet(), 1024)
+                        scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
                     var channel: NegotiatedTLSChannel? = null
                     try {
                         channel = withTimeout(10_000) {
@@ -57,6 +58,9 @@ class DirectFirstTLSIntegrationTest {
                         }
                         assertNotNull(channel.negotiated)
                         assertEquals(mode != 0, relayOpened)
+                        assertEquals(if (mode == 0) emptyList() else listOf(false to ChannelConnectStage.AUTHENTICATION),
+                            failures.map { it.relay to it.stage })
+                        if (mode == 3) assertEquals("direct route failed at AUTHENTICATION: Timeout", failures.single().toString())
                     } finally {
                         allowCleanup.complete(Unit)
                         try { withTimeout(5_000) { channel?.closeAndJoin() } }
