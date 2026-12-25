@@ -34,13 +34,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.requests.ApprovalDecisionButtons
+import dev.sebastiano.remozio.android.requests.ApprovalCommandText
 import dev.sebastiano.remozio.android.requests.ApprovalMacName
 import dev.sebastiano.remozio.android.requests.ApprovalOutcome
 import dev.sebastiano.remozio.android.requests.ApprovalResult
 import dev.sebastiano.remozio.android.requests.ApprovalReview
 import dev.sebastiano.remozio.android.requests.ApprovalWindow
 import dev.sebastiano.remozio.android.requests.RequestStatusCard
-import dev.sebastiano.remozio.android.requests.approvalCommandLines
 import dev.sebastiano.remozio.android.requests.approvalDetails
 import dev.remozio.protocol.CborLimits
 import dev.remozio.protocol.CborValue
@@ -64,7 +64,7 @@ private enum class SampleScene(val label: Int) {
 
 /** The screenshot activity displays only bundled sample data. */
 open class ApprovalSheetPreviewActivity : ComponentActivity() {
-    protected enum class Scene { SHORT, LONG, EXPIRED, DARK, LARGE_FONT }
+    protected enum class Scene { SHORT, LONG, EXPIRED, DARK, LARGE_FONT, UNUSUAL }
     protected open val scene = Scene.SHORT
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -72,11 +72,12 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val expired = scene == Scene.EXPIRED
-        val status = sampleStatus(if (expired) SampleScene.EXPIRED else SampleScene.PENDING)
+        val status = sampleStatus(if (expired) SampleScene.EXPIRED else SampleScene.PENDING,
+            ageMs = if (scene == Scene.SHORT) 5_000uL else 24_000uL)
         val bounds = CborLimits(8192, 16, 1024)
         val sample = resources.openRawResource(R.raw.sample_command).use { it.readBytes() }
-        val capture = CommandCapture(if (scene == Scene.LONG) longSample(sample, bounds) else sample, bounds)
-        val lines = approvalCommandLines(capture)
+        val capture = CommandCapture(previewSample(sample, bounds), bounds)
+        val command = ApprovalCommandText(capture.executable.path, capture.arguments)
         setContent {
             RemozioTheme(darkTheme = scene == Scene.DARK) {
                 val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
@@ -92,7 +93,7 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
                             ApprovalMacName(stringResource(R.string.sample_mac))
                             if (expired) {
                                 ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
-                            } else ApprovalReview(capture, status, lines, "", full, { full = true }) { needsReview, body ->
+                            } else ApprovalReview(capture, status, command, "", full, { full = true }) { needsReview, body ->
                                 body {
                                     ApprovalDecisionButtons(
                                         showDeny = true, denyEnabled = false,
@@ -108,11 +109,21 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
         }
     }
 
-    private fun longSample(sample: ByteArray, limits: CborLimits): ByteArray {
+    private fun previewSample(sample: ByteArray, limits: CborLimits): ByteArray {
+        if (scene != Scene.SHORT && scene != Scene.LONG) return sample
+        fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
         val fields = (DeterministicCbor.decode(sample, limits) as CborValue.Fields).values
-        val arguments = (fields.getValue(2u) as CborValue.ArrayValue).values
-        val extra = List(10) { CborValue.Bytes("sample-argument-${it + 1}".encodeToByteArray()) }
-        return DeterministicCbor.encode(CborValue.Fields(fields + (2uL to CborValue.ArrayValue(arguments + extra))), limits)
+        val updated = if (scene == Scene.SHORT) {
+            val executable = (fields.getValue(1u) as CborValue.Fields).values
+            fields + mapOf(
+                1uL to CborValue.Fields(executable + (0uL to bytes("/usr/bin/id"))),
+                2uL to CborValue.ArrayValue(listOf(bytes("id"), bytes("-u"))),
+            )
+        } else {
+            val arguments = listOf(bytes("example-printf")) + List(10) { bytes("sample-argument-${it + 1}") }
+            fields + (2uL to CborValue.ArrayValue(arguments))
+        }
+        return DeterministicCbor.encode(CborValue.Fields(updated), limits)
     }
 }
 
@@ -120,6 +131,7 @@ class ApprovalSheetLongPreviewActivity : ApprovalSheetPreviewActivity() { overri
 class ApprovalSheetExpiredPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.EXPIRED }
 class ApprovalSheetDarkPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.DARK }
 class ApprovalSheetLargeFontPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.LARGE_FONT }
+class ApprovalSheetUnusualPreviewActivity : ApprovalSheetPreviewActivity() { override val scene = Scene.UNUSUAL }
 
 @Composable
 internal fun DevelopmentTools() {
@@ -161,7 +173,7 @@ internal fun DevelopmentTools() {
 }
 
 /** Static display fixtures. They never enter the verifier, tracker, or a transport. */
-private fun sampleStatus(scene: SampleScene): TrackedRequestStatus {
+private fun sampleStatus(scene: SampleScene, ageMs: ULong = 24_000uL): TrackedRequestStatus {
     val phase = when (scene) {
         SampleScene.EXPIRED -> RequestPhase.EXPIRED
         SampleScene.DISAPPEARED -> RequestPhase.CANCELLED
@@ -174,7 +186,7 @@ private fun sampleStatus(scene: SampleScene): TrackedRequestStatus {
         SampleScene.UNKNOWN -> RequestStatusReason.OUTCOME_UNAVAILABLE
         else -> RequestStatusReason.NONE
     }
-    val age = if (scene == SampleScene.ESTIMATE_PASSED) 70_000uL else 24_000uL
+    val age = if (scene == SampleScene.ESTIMATE_PASSED) 70_000uL else ageMs
     val remaining = if (phase.isTerminal) null else 36_000uL
     val estimate = if (scene == SampleScene.ESTIMATE_PASSED) 60_000uL else null
     val id = ByteArray(16) { 1 }

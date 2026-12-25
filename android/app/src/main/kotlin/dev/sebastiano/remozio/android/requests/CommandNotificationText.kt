@@ -36,21 +36,16 @@ internal data class CommandNotificationText(
             command(executable, arguments), path(folder))
 
         private fun command(executable: CborValue.Bytes, arguments: List<CborValue.Bytes>): Command {
-            val named = arguments.firstOrNull()?.let { isNameOf(it.copyBytes(), executable.copyBytes()) } ?: true
-            // A program can act on a different argv[0]. Count it, because the path does not show it.
-            val extra = if (named) arguments.drop(1) else arguments
-            val values = listOf(executable) + extra
+            val display = CommandDisplayArguments(executable, arguments)
+            val values = listOf(executable) + display.parameters
             // One byte gives at least a quarter of a character. This avoids formatting a very large command.
-            if (named && values.sumOf { it.copyBytes().size.toLong() } <= WHOLE_COMMAND_LIMIT * 4L) {
+            if (display.alternateName == null && values.sumOf { it.copyBytes().size.toLong() } <= WHOLE_COMMAND_LIMIT * 4L) {
                 val shown = values.map { commandArgumentText(it.copyBytes()) }
                 val text = shown.joinToString(" ")
                 if (text.length <= WHOLE_COMMAND_LIMIT && shown.none(::isUnusual)) return Command.Whole(text)
             }
-            return Command.Shortened(path(executable), extra.size)
+            return Command.Shortened(path(executable), display.count)
         }
-
-        private fun isNameOf(name: ByteArray, path: ByteArray) = name.contentEquals(path) ||
-            name.contentEquals(path.copyOfRange(path.lastIndexOf('/'.code.toByte()) + 1, path.size))
 
         private fun path(value: CborValue.Bytes): String? {
             val bytes = value.copyBytes()
@@ -69,6 +64,16 @@ internal data class CommandNotificationText(
         private fun isRightToLeft(text: String) = Bidi.requiresBidi(text.toCharArray(), 0, text.length)
         private fun isolated(text: String) = if (isRightToLeft(text)) "\u2066$text\u2069" else text
     }
+}
+
+/** A program can act on a name that differs from its executable path or file name. */
+internal class CommandDisplayArguments(executable: CborValue.Bytes, arguments: List<CborValue.Bytes>) {
+    val alternateName = arguments.firstOrNull()?.takeUnless { isNameOf(it.copyBytes(), executable.copyBytes()) }
+    val parameters = arguments.drop(1)
+    val count = parameters.size + if (alternateName == null) 0 else 1
+
+    private fun isNameOf(name: ByteArray, path: ByteArray) = name.contentEquals(path) ||
+        name.contentEquals(path.copyOfRange(path.lastIndexOf('/'.code.toByte()) + 1, path.size))
 }
 
 /** One argument as section 6.3 of the approval UX specification shows it. A plain argument needs no quotes. */

@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -42,6 +43,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.CommandRequestSnapshot
 import dev.remozio.phone.requests.TrackedRequestStatus
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapturePayload
 import dev.remozio.protocol.RequestPhase
 import dev.sebastiano.remozio.android.R
@@ -210,22 +212,26 @@ private fun ColumnScope.ApprovalPending(
     model: ApprovalActivityModel,
     onClose: () -> Unit,
 ) {
-    val lines = remember(capture) { approvalCommandLines(capture) }
-    val prompt = remember(session, macName, lines) { CommandPromptContext.create(session.issuedRequestDigest, macName, lines) }
-    ApprovalReview(capture, status, lines, prompt.reference, model.fullCommandOpened, model::openFullCommand) { needsReview, body ->
+    val command = remember(capture) { ApprovalCommandText(capture.executable.path, capture.arguments) }
+    val prompt = remember(session, macName, command) { CommandPromptContext.create(session.issuedRequestDigest, macName, command) }
+    ApprovalReview(capture, status, command, prompt.reference, model.fullCommandOpened, model::openFullCommand) { needsReview, body ->
         CommandApprovalControls(session, approval, status, model.actions, prompt,
             requiresReview = needsReview, onReview = model::openFullCommand, onClose = onClose, content = body)
     }
 }
 
-internal fun approvalCommandLines(capture: CommandCapturePayload) =
-    (listOf(capture.executable.path) + capture.arguments).map { commandArgumentText(it.copyBytes()) }
+internal class ApprovalCommandText(executable: CborValue.Bytes, arguments: List<CborValue.Bytes>) {
+    private val display = CommandDisplayArguments(executable, arguments)
+    val alternateName = display.alternateName?.let { ByteText.quoted(it.copyBytes()) }
+    val argumentCount = display.count
+    val lines = (listOf(executable) + display.parameters).map { commandArgumentText(it.copyBytes()) }
+}
 
 @Composable
 internal fun ApprovalReview(
     capture: CommandCapturePayload,
     status: TrackedRequestStatus,
-    lines: List<String>,
+    command: ApprovalCommandText,
     reference: String,
     fullCommand: Boolean,
     openFull: () -> Unit,
@@ -240,13 +246,14 @@ internal fun ApprovalReview(
         val measurer = rememberTextMeasurer()
         val density = LocalDensity.current
         val width = with(density) { (maxWidth - 24.dp).roundToPx() }.coerceAtLeast(1)
-        val joined = remember(lines) { lines.joinToString("\n") }
+        val joined = remember(command) { command.lines.joinToString("\n") }
         val text = remember(joined, font, width, measurer) {
             measurer.measure(joined, style = font, constraints = Constraints(maxWidth = width))
         }
         val long = approvalNeedsFullCommand(text.lineCount)
         val excerpt = if (long && !fullCommand) joined.take(text.getLineEnd(APPROVAL_COMMAND_LINES - 1, visibleEnd = true)) else joined
-        val commandDescription = stringResource(R.string.approval_command_description, lines.size - 1, excerpt)
+        val commandDescription = pluralStringResource(R.plurals.approval_command_description,
+            command.argumentCount, command.argumentCount, excerpt)
         val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
         val controlsScroll = density.fontScale >= 2 && height < 360.dp
         presentControls(long && !fullCommand) { controls ->
@@ -256,18 +263,23 @@ internal fun ApprovalReview(
                         val name = capture.target.observedName?.takeIf { it.isNotBlank() }
                             ?.let { ByteText.quoted(it.encodeToByteArray()).removeSurrounding("\"") }
                             ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_unknown_target)
-                        Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
-                            modifier = Modifier.semantics { heading() })
-                        ApprovalCommand(excerpt, joined, font, commandDescription)
-                        if (long && !fullCommand) {
-                            TextButton(onClick = openFull) {
-                                Text(stringResource(R.string.approval_show_full, lines.size - 1))
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
+                                modifier = Modifier.semantics { heading() })
+                            command.alternateName?.let { alternate ->
+                                Text(stringResource(R.string.approval_alternate_program_name, "\u2068$alternate\u2069"))
                             }
-                        }
-                        Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())))
-                        ApprovalTiming(status, initialAge)
-                        OutlinedButton(onClick = { details = !details }) {
-                            Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
+                            ApprovalCommand(excerpt, joined, font, commandDescription)
+                            if (long && !fullCommand) {
+                                TextButton(onClick = openFull) {
+                                    Text(pluralStringResource(R.plurals.approval_show_full, command.argumentCount, command.argumentCount))
+                                }
+                            }
+                            Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())))
+                            ApprovalTiming(status, initialAge)
+                            OutlinedButton(onClick = { details = !details }) {
+                                Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
+                            }
                         }
                     }
                     if (details) approvalDetails(capture, status, reference, technical, raw,
@@ -312,12 +324,6 @@ private fun ApprovalTiming(status: TrackedRequestStatus, initialAgeMs: Long) {
     if (remaining != null && !timing.clockUncertain) {
         val digits = "%d:%02d".format(java.util.Locale.ROOT, remaining / 60, remaining % 60)
         val seconds = stringResource(R.string.approval_time_left, digits)
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(seconds, fontWeight = if (remaining <= 10) FontWeight.Bold else FontWeight.Normal)
-            LinearProgressIndicator(progress = { if (first == 0L) 0f
-                else (checkNotNull(timing.authorizationRemainingUpperBoundMs).toDouble() / first.toDouble()).toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(2.dp))
-        }
         var last by rememberSaveable { mutableStateOf<Long?>(null) }
         var notice by rememberSaveable { mutableStateOf("") }
         LaunchedEffect(remaining, seconds) {
@@ -325,10 +331,16 @@ private fun ApprovalTiming(status: TrackedRequestStatus, initialAgeMs: Long) {
             if (previous != null && (previous > 30 && remaining <= 30 || previous > 10 && remaining <= 10)) notice = seconds
             last = remaining
         }
-        Spacer(Modifier.size(1.dp).semantics {
-            liveRegion = LiveRegionMode.Polite
-            contentDescription = notice
-        })
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(seconds, fontWeight = if (remaining <= 10) FontWeight.Bold else FontWeight.Normal)
+            LinearProgressIndicator(progress = { if (first == 0L) 0f
+                else (checkNotNull(timing.authorizationRemainingUpperBoundMs).toDouble() / first.toDouble()).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(2.dp))
+            Spacer(Modifier.size(1.dp).semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = notice
+            })
+        }
     }
     when {
         timing.clockUncertain -> ApprovalAnnouncement(R.string.approval_check_time)

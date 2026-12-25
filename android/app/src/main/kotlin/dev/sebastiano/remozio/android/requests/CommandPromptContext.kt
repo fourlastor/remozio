@@ -11,8 +11,9 @@ internal class CommandPromptContext private constructor(
     companion object {
         private const val LABEL_LIMIT = 36
 
-        fun create(requestDigest: CborValue.Bytes, host: String, lines: List<String>): CommandPromptContext {
-            val short = if (lines.sumOf { it.length.toLong() } + (lines.size - 1) <= LABEL_LIMIT &&
+        fun create(requestDigest: CborValue.Bytes, host: String, command: ApprovalCommandText): CommandPromptContext {
+            val lines = command.lines
+            val short = if (command.alternateName == null && lines.sumOf { it.length.toLong() } + (lines.size - 1) <= LABEL_LIMIT &&
                 lines.all { line -> line.all { it in ' '..'~' && it != '\\' } }) lines.joinToString(" ") else null
             return CommandPromptContext(commandIdentityText(requestDigest).take(12),
                 ByteText.quoted(host.encodeToByteArray()).removeSurrounding("\""), short)
