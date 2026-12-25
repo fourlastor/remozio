@@ -120,6 +120,7 @@ public enum CommandFrontendMain {
                 ?? CommandFrontendRelay(pipeSession: session)
             defer { do { try relay.close() } catch { report(EIO) } }
             try runtime.attach(session: session, terminal: terminal)
+            log(approvalWaitMessage)
             let outcome = try runLoop(relay: relay, runtime: runtime, settings: settings)
             // Restore while returning signal routes are still installed, before publishing the native result.
             try relay.close(); try runtime.close()
@@ -303,6 +304,10 @@ public enum CommandFrontendMain {
         }
     }
 
+    /// The CLI cannot read the protected value. Every installation uses this default.
+    static let approvalWaitMessage = "Waiting for approval on your phone, for up to "
+        + "\(AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds / 60_000) minutes."
+
     static func settingsExit(_ error: CommandFrontendCallerSettingsError, report: (String) -> Void) -> CommandFrontendExit {
         report("\(error.message) Review Command Caller in Remozio Settings.")
         return .status(EX_CONFIG)
@@ -335,12 +340,22 @@ public enum CommandFrontendMain {
         }
     }
 
-    private static func log(_ value: String) {
+    private static func log(_ value: String) { write(value, to: STDERR_FILENO) }
+
+    /// A message must not change what happens to the command. The runtime routes signals, so a write to a closed
+    /// pipe would cancel the command, and a write from a background job could repeat without an end.
+    static func write(_ value: String, to descriptor: Int32) {
+        var state = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+        if poll(&state, 1, 0) > 0, Int32(state.revents) & (POLLHUP | POLLERR) != 0 { return }
+        var blocked = sigset_t(), previous = sigset_t()
+        sigemptyset(&blocked); sigaddset(&blocked, SIGTTOU)
+        guard pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0 else { return }
+        defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
         let bytes = Data((value + "\n").utf8)
         bytes.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
-                let count = Darwin.write(STDERR_FILENO, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                let count = Darwin.write(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
                 if count > 0 { offset += count }
                 else if count < 0, errno == EINTR { continue }
                 else { break }
