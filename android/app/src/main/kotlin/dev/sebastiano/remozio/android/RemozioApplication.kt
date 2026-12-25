@@ -23,6 +23,7 @@ import dev.sebastiano.remozio.android.enrollment.AndroidEnrollmentStore
 import dev.sebastiano.remozio.android.enrollment.validatePairingKeys
 import dev.sebastiano.remozio.android.enrollment.AndroidRePairKeyCleanup
 import dev.sebastiano.remozio.android.transport.AndroidTransportLeaves
+import dev.sebastiano.remozio.android.transport.networkArrivals
 import dev.sebastiano.remozio.android.enrollment.StoredPairingHost
 import dev.sebastiano.remozio.android.enrollment.StoredMacReader
 import dev.sebastiano.remozio.android.enrollment.PairingReceiptRecovery
@@ -136,6 +137,7 @@ class RemozioApplication : Application() {
         scope.launch { pairing.reconcileRePairOnStartup() }
         scope.launch(Dispatchers.Main.immediate) {
             ProcessLifecycleOwner.get().lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch { networkArrivals(this@RemozioApplication).collect { foregroundCommands.networkAvailable() } }
                 foregroundCommands.runForeground()
             }
         }

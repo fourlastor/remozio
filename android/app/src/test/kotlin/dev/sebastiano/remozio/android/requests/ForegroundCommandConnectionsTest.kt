@@ -77,6 +77,47 @@ class ForegroundCommandConnectionsTest {
         first.connection!!.close()
     }
 
+    @Test fun aNetworkThatArrivesEndsTheWaitAndKeepsAWorkingConnection() = runBlocking<Unit> {
+        var attempts = 0; var fail = true; val delays = mutableListOf<Int>()
+        val first = owner(1) { attempts++; if (fail) error("Synthetic network failure"); Wire() }
+        var healthyOpens = 0; val healthy = Wire()
+        val second = owner(2) { healthyOpens++; healthy }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { delays += it; 60_000L }) { listOf(first, second) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready(); waitUntil { delays.size == 1 }
+            runtime.networkAvailable()
+            waitUntil { delays.size == 2 }
+            assertEquals(listOf(1, 1), delays, "the backoff starts again")
+            assertEquals(2, attempts)
+            fail = false; runtime.networkAvailable()
+            waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            runtime.networkAvailable(); repeat(20) { yield() }
+            assertEquals(3, attempts); assertEquals(1, healthyOpens); assertFalse(healthy.closed)
+        } finally { running.cancelAndJoin(); first.connection!!.close(); second.connection!!.close() }
+    }
+
+    @Test fun aNetworkThatArrivesDuringAFailingAttemptIsNotMissed() = runBlocking<Unit> {
+        var attempts = 0
+        lateinit var runtime: ForegroundCommandConnections
+        val first = owner(1) { if (++attempts == 1) { runtime.networkAvailable(); error("Synthetic network failure") }; Wire() }
+        runtime = ForegroundCommandConnections(reconnectDelayMillis = { 60_000L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try { waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED } }
+        finally { running.cancelAndJoin(); first.connection!!.close() }
+        assertEquals(2, attempts)
+    }
+
+    @Test fun aTimeoutInsideAnAttemptDoesNotEndTheRetries() = runBlocking<Unit> {
+        var attempts = 0
+        val first = owner(1) { if (++attempts == 1) withTimeout(1) { awaitCancellation() }; Wire() }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try { waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED } }
+        finally { running.cancelAndJoin(); first.connection!!.close() }
+        assertEquals(2, attempts)
+    }
+
     @Test fun reconnectBackoffDoublesToFifteenSeconds() {
         assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L), (1..6).map(::commandReconnectDelayMillis))
     }
