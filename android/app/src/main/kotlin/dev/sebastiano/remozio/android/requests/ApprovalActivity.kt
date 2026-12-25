@@ -158,8 +158,15 @@ internal class ApprovalActivityModel(
         waitingChoice = null
     }
 
-    /** The choice counts as used even when the decision cannot start. The sheet then explains why. */
-    fun takeChoice(): NotificationChoice? = choice.also { choice = null }
+    /**
+     * Uses up [checked], also when its decision cannot start. The sheet then explains why.
+     * Returns false and keeps a newer choice, because nobody checked that one yet.
+     */
+    fun takeChoice(checked: NotificationChoice): Boolean {
+        if (choice != checked) return false
+        choice = null
+        return true
+    }
 
     /** Call only when the user leaves the current request, or when its result was shown. */
     fun openWaiting(): Boolean {
