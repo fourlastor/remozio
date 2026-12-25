@@ -24,7 +24,7 @@ else
     export REMOZIO_LINUX_PAIR_TOOL
     set -- "$@" :phone-core:linuxPairToolTest
 fi
-./gradlew "$@" :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug
+./gradlew "$@" :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug :overlay-fixture:assembleDebug :overlay-fixture:lintDebug
 if [ "$host" = Darwin ]; then
     ./scripts/build-ios-app.sh
     ./scripts/test-ios-app.sh

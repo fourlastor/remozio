@@ -1,0 +1,68 @@
+package dev.sebastiano.remozio.android.enrollment
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import dev.sebastiano.remozio.android.MainActivity
+import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.RemozioTheme
+import org.junit.Assert.*
+import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+/**
+ * The live comparison window with a synthetic code. The second test needs a build with
+ * `-PremozioRefuseOverlayProtection=true`, where Android refuses to hide overlays.
+ */
+class PairingComparisonProtectionTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    private val code = "37MRQ S9XSE 3EMYL 7QA8F"
+    private var compared = 0
+    private var closed = 0
+    private val canHideOverlays get() =
+        ui.activity.checkSelfPermission(Manifest.permission.HIDE_OVERLAY_WINDOWS) == PackageManager.PERMISSION_GRANTED
+
+    @Test fun aProtectedWindowOffersTheComparison() {
+        assumeTrue("This build cannot hide overlays", canHideOverlays)
+        show()
+        ui.onNodeWithText(text(R.string.pairing_setup_match)).assertIsEnabled().performClick()
+        ui.waitForIdle()
+        assertEquals(1, compared)
+        ui.onNodeWithText(text(R.string.pairing_setup_protection_unavailable)).assertDoesNotExist()
+    }
+
+    @Test fun anUnprotectedWindowOffersOnlyToClose() {
+        assumeFalse("This build can hide overlays", canHideOverlays)
+        show()
+        ui.onNodeWithText(text(R.string.pairing_setup_protection_unavailable)).assertExists()
+        ui.onNodeWithText(text(R.string.pairing_setup_match)).assertDoesNotExist()
+        for (group in code.split(' ')) assertEquals(0, ui.onAllNodesWithText(group, substring = true).fetchSemanticsNodes().size)
+        ui.onNodeWithText(text(R.string.pairing_biometric_cancel)).performClick()
+        ui.waitForIdle()
+        assertEquals(1, closed)
+        assertEquals(0, compared)
+    }
+
+    private fun text(id: Int) = ui.activity.getString(id)
+
+    private fun show() {
+        val state = PairingScreenState(phase = PairingPhase.COMPARING, phoneSuffix = "C4D8E012", comparisonCode = code,
+            expiresElapsedMillis = SystemClock.elapsedRealtime() + 60_000)
+        ui.runOnUiThread {
+            ui.activity.setContent {
+                RemozioTheme {
+                    PairingSetupSurface(state, onConnect = { false }, onCompare = { compared++ }, onExpire = {}, onClose = { closed++ })
+                }
+            }
+        }
+        ui.waitForIdle()
+    }
+}

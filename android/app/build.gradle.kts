@@ -43,6 +43,14 @@ android {
     }
 }
 
+// Builds a debug app that cannot hide overlays, to show what the protected windows do then. The release build ignores it.
+if (providers.gradleProperty("remozioRefuseOverlayProtection").orNull == "true") {
+    androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+        variant.sources.manifests.addStaticManifestFile("src/debugOverlayRefused/AndroidManifest.xml")
+        variant.outputs.forEach { it.versionName.set("$releaseVersion-overlay-refused") }
+    }
+}
+
 kotlin { jvmToolchain(21) }
 
 dependencies {

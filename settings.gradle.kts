@@ -17,6 +17,8 @@ rootProject.name = "remozio"
 // so the app, the one project lint analyzes, comes first.
 include(":android-app")
 project(":android-app").projectDir = file("android/app")
+include(":overlay-fixture")
+project(":overlay-fixture").projectDir = file("android/overlay-fixture")
 include(":protocol-kotlin")
 project(":protocol-kotlin").projectDir = file("protocol/kotlin")
 include(":phone-pairing")

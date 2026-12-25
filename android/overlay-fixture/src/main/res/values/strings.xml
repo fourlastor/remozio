@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Overlay test</string>
+    <string name="description">Test tool for Remozio. It draws one labeled band over other apps. The band takes no touches and reads nothing.</string>
+    <string name="allow">Allow display over other apps</string>
+    <string name="show">Show the overlay</string>
+    <string name="hide">Hide the overlay</string>
+    <string name="overlay">TEST OVERLAY\nFrom the app “Overlay test”</string>
+</resources>

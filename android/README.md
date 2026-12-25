@@ -263,6 +263,7 @@ The permission flow follows [Android's Compose guidance](https://developer.andro
 The [biometric key component](../docs/android-biometric-keys.md) creates and inspects hardware-backed keys that require authorization for each use.
 The [command signer](../docs/android-command-biometrics.md) opens a native biometric prompt bound to the request.
 Pairing registers the biometric key. The live inspector uses this key when the user approves a command. The debug probe uses a separate alias.
+The [overlay checks](../docs/experiments/android-overlay-checks.md) show on a phone that the request and the pairing comparison hide windows of other apps.
 
 The [command connection owner](../docs/android-command-connection.md) connects the enrolled Android identity, relay, pinned TLS, request inbox, and outgoing decision checks.
 The application runs these connections for its foreground inbox. Installed Mac and Pixel testing is pending.
