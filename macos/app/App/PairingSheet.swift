@@ -344,14 +344,12 @@ struct PairingSheetContent: View {
                 if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
             }.font(.title2).accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    content
-                    if let notice = state.notice {
-                        Text(notice).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
+            // Without a scroll view, the sheet takes the height of each step, so nothing is hidden.
+            VStack(alignment: .leading, spacing: 16) {
+                content
+                if let notice = state.notice { Text(notice).foregroundStyle(.primary) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
             HStack {
                 Spacer()
                 Button(isFinished ? String(localized: "Close") : String(localized: "Cancel")) {
@@ -363,7 +361,7 @@ struct PairingSheetContent: View {
                 }
             }
         }
-        .padding(24).frame(minWidth: 440, idealWidth: 520, maxWidth: 600, minHeight: 460, idealHeight: 620)
+        .padding(24).frame(width: 520).frame(minHeight: 240).fixedSize(horizontal: false, vertical: true)
         .onChange(of: state.invitationText) { _, _ in clearCopiedCredential() }
         .onChange(of: state.phase) { _, phase in
             if phase != .waitingForPhone { clearCopiedCredential() }
@@ -412,7 +410,7 @@ struct PairingSheetContent: View {
                 }.font(.headline)
                 Text("Keep the phone and Mac on the same network for this setup.").foregroundStyle(.primary)
                 if let image = qr(text) {
-                    HStack { Spacer(); Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 220, height: 220).padding(16).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                    HStack { Spacer(); Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 200, height: 200).padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
                         .accessibilityLabel(Text("Pairing invitation for this Mac")); Spacer() }
                 }
                 Button("Copy pairing text") {
