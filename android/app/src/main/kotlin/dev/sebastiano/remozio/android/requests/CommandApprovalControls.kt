@@ -35,6 +35,7 @@ import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -50,9 +51,10 @@ internal class CommandApprovalContext(
     val reconnect: () -> Unit,
     val onRepair: (() -> Unit)?,
     val reportRepair: suspend (BiometricRecoveryReason) -> Unit,
-    val sendWithRefusal: suspend (ApprovalMessage, ((DecisionRefusalFrame.Reason, () -> Boolean) -> Unit)?) -> Unit,
+    /** With `again`, an earlier send of this message may be lost, so its connection is replaced first. */
+    val sendWithRefusal: suspend (ApprovalMessage, again: Boolean, ((DecisionRefusalFrame.Reason, () -> Boolean) -> Unit)?) -> Unit,
 ) {
-    suspend fun send(message: ApprovalMessage) = sendWithRefusal(message, null)
+    suspend fun send(message: ApprovalMessage) = sendWithRefusal(message, false, null)
 }
 
 internal data class CommandActionAvailability(val execute: Boolean, val decline: Boolean)
@@ -109,6 +111,19 @@ internal class CommandApprovalViewState {
     var stage by mutableStateOf(CommandActionStage.IDLE)
     private var announcedStage = CommandActionStage.IDLE
     var retained by mutableStateOf<ApprovalMessage?>(null)
+    private var openSend: Job? = null
+
+    /** At most one send is open, so [cancelSend] always ends every send. */
+    fun launchSend(scope: CoroutineScope, send: suspend CoroutineScope.() -> Unit) {
+        cancelSend()
+        openSend = scope.launch(block = send)
+    }
+
+    fun cancelSend() {
+        openSend?.cancel()
+        openSend = null
+    }
+
     val decisionMayHaveReachedMac: Boolean
         get() = retained != null && when (stage) {
             CommandActionStage.SENDING, CommandActionStage.AWAITING, CommandActionStage.UNCERTAIN -> true
@@ -137,6 +152,7 @@ internal class CommandApprovalViewState {
 
     fun clear() {
         attempts.invalidate()
+        cancelSend()
         retained = null
         refusal = null
         biometricRecovery = null
@@ -167,14 +183,14 @@ internal class CommandApprovalViewState {
         deliver(attempts.begin(), message)
     }
 
-    suspend fun deliver(ticket: Any, message: ApprovalMessage, send: suspend (ApprovalMessage) -> Unit) {
+    suspend fun deliver(ticket: Any, message: ApprovalMessage, send: suspend (ApprovalMessage, again: Boolean) -> Unit) {
         if (!attempts.owns(ticket)) return
         val previouslyUncertain = stage == CommandActionStage.UNCERTAIN
         retained = message
         refusal = null
         stage = CommandActionStage.SENDING
         try {
-            send(message)
+            send(message, previouslyUncertain)
             if (attempts.owns(ticket) && retained === message) stage = CommandActionStage.AWAITING
         } catch (_: CommandDecisionNotSent) {
             if (!attempts.owns(ticket) || retained !== message) return
@@ -227,6 +243,7 @@ internal fun CommandApprovalControls(
 
         fun stop() {
             attempts.invalidate()
+            state.cancelSend()
             job?.cancel(); job = null
             repairJob?.cancel(); repairJob = null
             prompt?.close(); prompt = null
@@ -249,9 +266,9 @@ internal fun CommandApprovalControls(
 
         fun deliver(ticket: Any, message: ApprovalMessage) {
             if (!attempts.owns(ticket)) return
-            job = scope.launch {
-                state.deliver(ticket, message) { decision ->
-                    sender(decision) { reason, isCurrent ->
+            state.launchSend(scope) {
+                state.deliver(ticket, message) { decision, again ->
+                    sender(decision, again) { reason, isCurrent ->
                         scope.launch {
                             if (foreground && isCurrent()) state.refuse(ticket, decision, reason)
                         }

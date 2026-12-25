@@ -104,7 +104,7 @@ class NotificationChoiceFlowTest {
             record.enrollment.accountID, record.enrollment.label, connection), session)
         val target = CommandNotificationTarget.from(request)
         val model = ApprovalActivityModel {}
-        val approval = CommandApprovalContext(record, limits, state, {}, null, {}) { message, _ -> sent += message }
+        val approval = CommandApprovalContext(record, limits, state, {}, null, {}) { message, _, _ -> sent += message }
         ui.runOnUiThread {
             assertTrue(model.open(target, choice))
             model.bind(target, request)

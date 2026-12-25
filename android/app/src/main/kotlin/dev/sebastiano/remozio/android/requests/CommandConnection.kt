@@ -10,6 +10,7 @@ import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -61,8 +62,12 @@ internal class CommandConnection(
     private class Attempt(val foreground: Boolean, val job: Job) {
         var wire: CommandConnectionWire? = null
         var repairNoticeSent = false
+        /** A lost network can accept a write and never deliver it. */
+        var writeStarted = false
     }
     private var attempt: Attempt? = null
+    /** The foreground attempt that can send. Each attempt is a new object, so a waiter cannot miss a quick replacement. */
+    private val live = MutableStateFlow<Attempt?>(null)
     private var foregroundWaiters = 0
     private val state = MutableStateFlow(CommandConnectionState.DISCONNECTED)
     val connectionState = state.asStateFlow()
@@ -141,7 +146,10 @@ internal class CommandConnection(
                 synchronized(monitor) {
                     check(!closed && attempt === owner)
                     owner.wire = checkNotNull(candidate)
-                    if (foreground) state.value = CommandConnectionState.CONNECTED
+                    if (foreground) {
+                        state.value = CommandConnectionState.CONNECTED
+                        live.value = owner
+                    }
                 }
                 checkNotNull(candidate).receive()
                 ensureActive()
@@ -157,6 +165,7 @@ internal class CommandConnection(
                     synchronized(monitor) {
                         if (attempt === owner) {
                             attempt = null
+                            live.value = null
                             if (!closed && foreground) {
                                 state.value = if (needsRecovery) CommandConnectionState.RECOVERY_REQUIRED
                                     else CommandConnectionState.DISCONNECTED
@@ -170,9 +179,23 @@ internal class CommandConnection(
 
     fun approval(session: CommandRequestSession, onRepair: (() -> Unit)? = null, reconnect: () -> Unit = {}) =
         CommandApprovalContext(record, limits, connectionState, reconnect, onRepair,
-            reportRepair = { reportPhoneRepair(session, it) }) { message, onRefusal ->
-            send(session, message, onRefusal)
+            reportRepair = { reportPhoneRepair(session, it) }) { message, again, onRefusal ->
+            if (again) sendAgain(session, message, reconnect, onRefusal = onRefusal)
+            else send(session, message, onRefusal)
         }
+
+    /**
+     * Sends a retained message whose earlier send may be lost. A connection that already carried a write can be dead
+     * without a visible failure, so it is replaced first. The Mac accepts a decision once, so a second copy is safe.
+     */
+    internal suspend fun sendAgain(session: CommandRequestSession, message: ApprovalMessage, reconnect: () -> Unit,
+                                   timeoutMillis: Long = 15_000,
+                                   onRefusal: ((DecisionRefusalFrame.Reason, () -> Boolean) -> Unit)? = null) {
+        val suspect = synchronized(monitor) { attempt?.takeIf { it.foreground && it.writeStarted } }
+        if (suspect != null) reconnect()
+        withTimeoutOrNull(timeoutMillis) { live.first { it != null && it !== suspect } } ?: throw CommandDecisionNotSent()
+        send(session, message, onRefusal)
+    }
 
     /** Reports only on the current foreground wire. A local recovery prompt does not depend on delivery. */
     internal suspend fun reportPhoneRepair(session: CommandRequestSession, reason: BiometricRecoveryReason) {
@@ -194,6 +217,7 @@ internal class CommandConnection(
                     check(notice.scope == scope && notice.reason == claim && notice.verify(e.decisionKey.publicKey.copyBytes()))
                     ensureActive()
                     synchronized(monitor) { check(!closed && attempt === owner && owner.wire === wire) }
+                    synchronized(monitor) { owner.writeStarted = true }
                     wire.sendPhoneRepairNotice(notice)
                     owner.repairNoticeSent = true
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -208,7 +232,10 @@ internal class CommandConnection(
         sending.withLock {
             var writeStarted = false
             try {
-                if (enrollment.sessions().any { it === session }) onDecision(session)
+                if (enrollment.sessions().any { it === session }) {
+                    // A local notification must not stop a decision.
+                    try { onDecision(session) } catch (_: Exception) { }
+                }
                 val owner = synchronized(monitor) { check(!closed); checkNotNull(attempt?.takeIf { it.foreground }) }
                 val active = synchronized(monitor) { check(!closed && attempt === owner); checkNotNull(owner.wire) }
                 check(enrollment.sessions().any { it === session })
@@ -230,7 +257,10 @@ internal class CommandConnection(
                 }
                 val bytes = message.encode(limits.body.maxBytes)
                 ensureActive()
-                synchronized(monitor) { check(!closed && attempt === owner && owner.wire === active) }
+                synchronized(monitor) {
+                    check(!closed && attempt === owner && owner.wire === active)
+                    owner.writeStarted = true
+                }
                 writeStarted = true
                 fun isCurrent() = synchronized(monitor) { !closed && attempt === owner && owner.wire === active }
                 if (onRefusal == null) active.send(bytes)
@@ -253,6 +283,7 @@ internal class CommandConnection(
             if (closed) return
             closed = true
             state.value = CommandConnectionState.CLOSED
+            live.value = null
             attempt.also { attempt = null }
         }
         resources?.job?.cancel()
