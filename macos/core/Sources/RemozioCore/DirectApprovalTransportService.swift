@@ -48,6 +48,22 @@ public actor DirectApprovalTransportService {
 
     public var state: DirectHostState { get async { await host.state } }
 
+    /// Fetches trust now instead of at the next periodic refresh, and waits until the listener accepts this phone.
+    /// This grants no trust: Root alone decides which phones the snapshot lists. False means the limit passed first.
+    /// The refresh belongs to the feed, so the limit or a cancelled caller never cancels an authority call.
+    @discardableResult
+    public func waitUntilAccepting(_ scope: ChannelScope, timeoutMilliseconds: UInt64) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(min(timeoutMilliseconds, 60_000))))
+        while started, !closed {
+            if await host.accepts(scope) { return true }
+            guard ContinuousClock.now < deadline else { return false }
+            // A refresh that was already running can hold a snapshot from before the pairing, so ask again.
+            if !(await host.trusts(scope)) { await feed.scheduleRefresh() }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
+
     public func start() async throws {
         guard !started, !closed else { throw DirectHostError.stopped }
         started = true

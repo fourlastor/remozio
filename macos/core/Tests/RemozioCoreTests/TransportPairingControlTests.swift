@@ -66,9 +66,11 @@ final class PairingControlIngressFixture: TransportPairingIngress, @unchecked Se
     func close() { lock.withLock { closed = true; for task in tasks { task.cancel() } } }
     func closeAndWait() async { close(); let tasks = lock.withLock { self.tasks }; for task in tasks { await task.value } }
     func owner(_ configuration: TransportPairingControlConfiguration,
-               rePairAdmission: TransportRePairAdmission = TransportRePairAdmission()) -> TransportPairingSetupOwner {
+               rePairAdmission: TransportRePairAdmission = TransportRePairAdmission(),
+               awaitAcceptance: TransportPairingSetupOwner.AwaitAcceptance? = nil) -> TransportPairingSetupOwner {
         .init(configuration: configuration, rePairAdmission: rePairAdmission,
-            factory: { [self] _, event, handler in prepare(event: event, handler: handler); return self })
+            factory: { [self] _, event, handler in prepare(event: event, handler: handler); return self },
+            awaitAcceptance: awaitAcceptance)
     }
 }
 actor PairingControlPeerFixture: TransportPairingPeer {
@@ -294,6 +296,48 @@ final class TransportPairingControlTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(driver.counts("stage"), 1); XCTAssertEqual(driver.counts("receipt"), 1)
         let sent = await peer.receipts; XCTAssertEqual(sent, [receipt])
         await owner.closeAndWait(); await client.close()
+    }
+    func testReceiptWaitsUntilTheDirectListenerAcceptsTheNewPhone() async throws {
+        let f = try TransportPairingFixture(), ingress = PairingControlIngressFixture()
+        let asked = Mutex<[(ChannelScope, UInt64)]>([]), gate = AsyncStream<Void>.makeStream()
+        let owner = ingress.owner(f.configuration, awaitAcceptance: { scope, limit in
+            asked.withLock { $0.append((scope, limit)) }
+            for await _ in gate.stream {}
+        })
+        let id = try await readyCandidate(f, ingress, owner), receipt = try f.receipt()
+        let delivery = Task { try await owner.deliverReceipt(candidateID: id.candidate, signature: receipt) }
+        try await until { asked.withLock { $0.count } == 1 }
+        let early = await id.peer.receipts; XCTAssertTrue(early.isEmpty)
+        let request = try XCTUnwrap(asked.withLock { $0.first })
+        XCTAssertEqual(request.0, f.proposal.phone.scope)
+        XCTAssertEqual(request.1, 2000)
+        gate.continuation.finish(); try await delivery.value
+        let sent = await id.peer.receipts; XCTAssertEqual(sent, [receipt])
+        await owner.closeAndWait()
+    }
+    func testClosedSetupSendsNoReceiptAfterTheAcceptanceWait() async throws {
+        let f = try TransportPairingFixture(), ingress = PairingControlIngressFixture()
+        let waiting = Mutex(false), gate = AsyncStream<Void>.makeStream()
+        let owner = ingress.owner(f.configuration, awaitAcceptance: { _, _ in
+            waiting.withLock { $0 = true }
+            for await _ in gate.stream {}
+        })
+        let id = try await readyCandidate(f, ingress, owner), receipt = try f.receipt()
+        let delivery = Task { try await owner.deliverReceipt(candidateID: id.candidate, signature: receipt) }
+        try await until { waiting.withLock { $0 } }
+        await owner.closeAndWait(); gate.continuation.finish()
+        do { try await delivery.value; XCTFail("Closed setup reported a sent receipt") } catch {}
+        let sent = await id.peer.receipts; XCTAssertTrue(sent.isEmpty)
+    }
+    private func readyCandidate(_ f: TransportPairingFixture, _ ingress: PairingControlIngressFixture,
+                                _ owner: TransportPairingSetupOwner) async throws -> (candidate: Data, peer: PairingControlPeerFixture) {
+        _ = try await owner.begin(f.invitation)
+        let peer = PairingControlPeerFixture(f.proposal, proof: try f.proof()); ingress.accept(peer)
+        try await until { try await !owner.snapshot().candidates.isEmpty }
+        let snapshot = try await owner.snapshot(), id = try XCTUnwrap(snapshot.candidates.first?.id)
+        try await owner.stage(candidateID: id, transcript: f.transcript)
+        try await until { try await owner.snapshot().candidates.first?.phase == .proofReady }
+        return (id, peer)
     }
     func testRePairListenerRejectsOrdinaryAndForeignPredecessorCandidates() async throws {
         let f = try TransportPairingFixture(rePair: true)

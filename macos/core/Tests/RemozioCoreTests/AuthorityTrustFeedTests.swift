@@ -803,6 +803,46 @@ final class AuthorityTrustFeedTests: XCTestCase, @unchecked Sendable {
         let state = await service.state; XCTAssertEqual(state, .stopped)
         do { try await service.start(); XCTFail("Closed service restarted") } catch { }
     }
+    /// The feed's periodic refresh is 60 seconds here, so only an immediate refresh can pass.
+    func testNewPhoneIsAcceptedWithoutThePeriodicRefresh() async throws {
+        let driver = try Driver(trust(empty: true)), listeners = Listeners(), host = host(listeners)
+        let service = DirectApprovalTransportService(feed: feed(driver), host: host)
+        try await service.start()
+        XCTAssertTrue(listeners.values.isEmpty)
+        let enrolled = try trust(), scope = enrolled.peers[0].scope
+        try driver.replace(enrolled)
+        let accepted = Mutex(false)
+        let waiting = Task {
+            let value = await service.waitUntilAccepting(scope, timeoutMilliseconds: 10_000)
+            accepted.withLock { $0 = true }
+            return value
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while listeners.generation == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let generation = try XCTUnwrap(listeners.generation)
+        // The key alone is not enough: the new listener must accept connections too.
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(accepted.withLock { $0 })
+        await host.changed(.ready(port: 999), generation: generation)
+        let result = await waiting.value; XCTAssertTrue(result)
+        XCTAssertEqual(listeners.values.count, 1)
+        await service.close()
+    }
+    func testAcceptanceWaitEndsAtItsLimitAndKeepsTheAuthorityConnection() async throws {
+        let current = try trust(), driver = try Driver(current), listeners = Listeners(), host = host(listeners), feed = feed(driver)
+        let service = DirectApprovalTransportService(feed: feed, host: host)
+        try await service.start()
+        let unknown = try ChannelScope(macID: mac, accountID: account,
+            phoneID: Data(repeating: 7, count: 16), enrollmentEpoch: Data(repeating: 8, count: 16))
+        let result = await service.waitUntilAccepting(unknown, timeoutMilliseconds: 150)
+        XCTAssertFalse(result)
+        try await feed.validatePeer(current.peers[0], revision: current.revision)
+        XCTAssertEqual(driver.closeCount, 0); XCTAssertEqual(listeners.values.count, 1)
+        XCTAssertFalse(try XCTUnwrap(listeners.values.first).isClosed)
+        await service.close()
+        let closed = await service.waitUntilAccepting(unknown, timeoutMilliseconds: 60_000)
+        XCTAssertFalse(closed)
+    }
     func testServiceCloseBeforeStartNeverOpensListener() async throws {
         let listeners = Listeners(), host = host(listeners), feed = feed(try Driver(trust()))
         let service = DirectApprovalTransportService(feed: feed, host: host)

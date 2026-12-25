@@ -50,6 +50,8 @@ The negotiated receive path rejects a frame header above the decision carrier bo
 
 The default refresh interval is five seconds. The default deadline for each network write is 30 seconds. Both have constructor settings. Root IPC retains its separate operation deadlines and bounded wait queue. EOF, cancellation, stale sessions, malformed messages, and failed writes close the channel. Custom transport handlers retain control.
 
+A new pairing does not wait for the periodic trust refresh. Before Transport sends the receipt to the phone, it fetches trust from Root and waits until the listener accepts the new key. The wait ends after two seconds at most, and then the receipt goes out anyway: the pairing is already committed.
+
 The loop resends eligible retained requests during refresh. A write is not proof that the phone retained an owner. Resending lets an inbox retry after capacity becomes available. Android authenticates duplicates before reusing the owner; it preserves the original timing and status. Current presence still controls new request delivery. It cannot suppress status queries or outcomes for known requests.
 
 ## Android reconnect

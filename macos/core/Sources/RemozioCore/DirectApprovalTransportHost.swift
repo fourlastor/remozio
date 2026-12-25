@@ -1,4 +1,5 @@
 import Foundation
+import RemozioProtocol
 import Security
 import Synchronization
 
@@ -129,6 +130,13 @@ public actor DirectApprovalTransportHost {
         guard !closed else { throw DirectHostError.stopped }
         enabled = true
         if listener == nil { try open() }
+    }
+    /// True when the current trust snapshot lists this phone. Its listener may still be starting.
+    func trusts(_ scope: ChannelScope) -> Bool { trust?.peers.contains { $0.scope == scope } == true }
+    /// True when the listener that carries this phone's key accepts connections.
+    func accepts(_ scope: ChannelScope) -> Bool {
+        guard case .ready = state else { return false }
+        return trusts(scope)
     }
     public func stop() { enabled = false; invalidate(); state = .stopped }
     public func close() { stop(); authority?.invalidate(); trust = nil; closed = true }

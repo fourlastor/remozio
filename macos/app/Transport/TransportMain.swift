@@ -91,6 +91,7 @@ struct TransportMain {
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
             requestRefreshMilliseconds: configuration.refreshMilliseconds)
+        try pairingListener?.holdReceipts(until: service)
         var pushRelay: Task<Void, Never>?
         do {
             try termination.checkCancellation()

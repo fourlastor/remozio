@@ -61,6 +61,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
             requestRefreshMilliseconds: configuration.refreshMilliseconds)
+        try pairing.holdReceipts(until: service)
         try verifyCurrent()
         self.init(operations: .init(startDirect: { try await service.start() }, startPairing: { try pairing.start() },
             directState: { await service.state }, updateRelay: { try await relay?.update($0) },
