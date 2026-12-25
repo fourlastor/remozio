@@ -203,19 +203,26 @@ public final class MacSetupServiceControls {
     public private(set) var operation: MacSetupServiceOperation?
     public private(set) var notice: MacSetupServiceNotice?
     @ObservationIgnored private let driver: any MacSetupServiceDriver
+    @ObservationIgnored private var inspection: Task<Void, Never>?
     public convenience init() { self.init(driver: NativeMacSetupServiceDriver()) }
     init(driver: any MacSetupServiceDriver) { self.driver = driver }
 
     public func refresh() async {
         guard operation == nil else { return }
         operation = .inspecting
-        defer { operation = nil }
-        do {
-            state = try await driver.inspect()
-            if state == .enabled || state == .requiresApproval || notice == .inspectionFailed { notice = nil }
-        } catch { state = .unavailable; notice = .inspectionFailed }
+        let work = Task {
+            defer { operation = nil }
+            do {
+                state = try await driver.inspect()
+                if state == .enabled || state == .requiresApproval || notice == .inspectionFailed { notice = nil }
+            } catch { state = .unavailable; notice = .inspectionFailed }
+        }
+        inspection = work
+        await work.value
     }
+    /// Waits for a running inspection, so that a click during it is not lost.
     public func enable() async {
+        while operation == .inspecting, let inspection { await inspection.value }
         guard operation == nil else { return }
         operation = .registering; notice = nil
         defer { operation = nil }

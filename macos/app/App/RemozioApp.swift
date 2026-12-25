@@ -8,7 +8,16 @@ struct RemozioApp: App {
     @State private var presence = PresenceControls()
     @State private var login = MacLoginItemControls()
     @State private var setup = MacSetupServiceControls()
+    @State private var sheets = MainWindowSheets(Self.previewsAccountSetup ? .setup : nil)
     @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
+
+    private static var previewsAccountSetup: Bool {
+        #if DEBUG
+        CommandLine.arguments.contains("--preview-account-setup")
+        #else
+        false
+        #endif
+    }
 
     private var menuBarVisibility: Binding<Bool> {
         Binding(get: { applicationDelegate.allowsPreferenceWrites && showMenuBarExtra }, set: { visible in
@@ -20,11 +29,12 @@ struct RemozioApp: App {
 
     var body: some Scene {
         Window("Remozio", id: "main") {
-            SetupOverview(presence: presence, setup: setup, recovery: applicationDelegate.recovery)
+            MainWindow(presence: presence, setup: setup, recovery: applicationDelegate.recovery, sheets: sheets)
                 .task { presence.start() }
+                .windowFullScreenBehavior(.disabled)
         }
-        .defaultSize(width: 600, height: 440)
-        .windowResizability(.contentMinSize)
+        .windowResizability(.contentSize)
+        .commands { MainWindowCommands(presence: presence, setup: setup, sheets: sheets) }
 
         MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: menuBarVisibility) {
             RemozioMenu(presence: presence)
@@ -72,6 +82,9 @@ final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         }
     }
+
+    /// By default, an app with one main window quits when that window closes. The menu bar entry must stay.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if termination == .uninstallCompleted { return .terminateNow }
@@ -198,115 +211,126 @@ private struct CommandCallerSettingsForm: View {
     }
 }
 
-private struct SetupOverview: View {
+private struct MainWindowCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    let presence: PresenceControls
+    let setup: MacSetupServiceControls
+    let sheets: MainWindowSheets
+
+    var body: some Commands {
+        CommandMenu("Phones") { items(.phones) }
+        CommandMenu("Setup") { items(.setup) }
+    }
+
+    private func items(_ group: MainWindowMenuItems.Group) -> some View {
+        MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled,
+            groups: [group], beforeOpening: { openWindow(id: "main") })
+    }
+}
+
+private struct MainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
     let presence: PresenceControls
     let setup: MacSetupServiceControls
-    @State private var showingSetupPreview = false
-    @State private var showingPairing = false
-    @State private var rePairControls = MacPairingControls()
-    @State private var showingPairedPhones = false
-    @State private var gatewayRevocationStatus: GatewayRevocationStatus?
-    @State private var gatewayStatusUnavailable = false
     let recovery: MacSetupRecoveryControls
-    @State private var showingAuditUpgrade = false
-    @State private var showingSetupRecovery = false
-    @State private var showingAccountSetup = {
-        #if DEBUG
-        CommandLine.arguments.contains("--preview-account-setup")
-        #else
-        false
-        #endif
-    }()
+    @Bindable var sheets: MainWindowSheets
+    @State private var rePairControls = MacPairingControls()
+    @State private var setupChecked = false
+    @State private var phones: PairedPhoneSnapshot?
+    @State private var phonesUnavailable = false
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Remozio").font(.largeTitle).accessibilityAddTraits(.isHeader)
-                    Text("Approvals from your Macs, on your Android devices.")
-                        .font(.title3).foregroundStyle(.secondary)
-                }
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Label(presence.status != nil ? "This Mac’s authority is connected" : presence.configured ? "This Mac’s authority is unavailable" : "This Mac is not configured", systemImage: "macbook.and.iphone")
-                            .font(.headline)
-                        Divider()
-                        SetupServiceSection(controls: setup)
-                        if presence.status != nil {
-                            if let gatewayRevocationStatus {
-                                GatewayRevocationWarning(status: gatewayRevocationStatus)
-                            }
-                            if gatewayStatusUnavailable {
-                                Text("Gateway delivery status unavailable.").foregroundStyle(.secondary)
-                            }
-                        }
-                        if setup.state == .enabled {
-                            Button("Set up command approvals…") { showingAccountSetup = true }
-                            Button("Audit history setup…") { showingAuditUpgrade = true }
-                            Button("Setup recovery…") { showingSetupRecovery = true }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                }
-                HStack(spacing: 12) {
-                    Button("Pair a phone…") { showingPairing = true }
-                    Button("Paired phones…") { showingPairedPhones = true }
-                    Button("Import setup file…") { showingSetupPreview = true }
-                }
-                HStack {
+        MainWindowContent(state: state, notificationsMayBeLate: presence.status != nil && lateNotifications, onAction: perform)
+            .toolbar {
+                Menu("More", systemImage: "ellipsis") {
+                    MainWindowMenuItems(sheets: sheets, connected: presence.status != nil, setupEnabled: setup.state == .enabled)
+                    Divider()
                     SettingsLink()
-                    Spacer()
-                    Text("Development build").font(.caption).foregroundStyle(.secondary)
+                }
+                .menuIndicator(.hidden)
+            }
+            .task { await refreshSetup() }
+            .onChange(of: scenePhase) { _, next in
+                if next == .active { Task { await refreshSetup() } }
+            }
+            .onChange(of: presence.status?.binding) {
+                phones = nil
+                phonesUnavailable = false
+            }
+            .task(id: phonesBinding) {
+                guard let binding = phonesBinding else { return }
+                while !Task.isCancelled {
+                    do {
+                        let current = try await readPhones(binding)
+                        guard !Task.isCancelled, phonesBinding == binding else { return }
+                        phones = current
+                        phonesUnavailable = false
+                    } catch {
+                        guard !Task.isCancelled, phonesBinding == binding else { return }
+                        phones = nil
+                        phonesUnavailable = true
+                    }
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
                 }
             }
-            .padding(28)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .frame(minWidth: 440, minHeight: 340)
-        .onChange(of: presence.status?.binding) {
-            gatewayRevocationStatus = nil
-            gatewayStatusUnavailable = false
-        }
-        .task(id: gatewayStatusBinding) {
-            guard let binding = gatewayStatusBinding else { return }
-            while !Task.isCancelled {
-                do {
-                    let status = try await readGatewayStatus(binding)
-                    guard !Task.isCancelled, gatewayStatusBinding == binding else { return }
-                    gatewayRevocationStatus = status
-                    gatewayStatusUnavailable = false
-                } catch {
-                    guard !Task.isCancelled, gatewayStatusBinding == binding else { return }
-                    gatewayStatusUnavailable = true
+            .sheet(item: $sheets.current) { sheet in
+                switch sheet {
+                case .pairing: PairingSheet()
+                case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
+                case .setup: OrdinarySetupSheet { AccountSetupSheet() }
+                case .auditHistory: AuditUpgradeSheet()
+                case .recovery: SetupRecoverySheet(controls: recovery)
+                case .importSetup:
+                    SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
                 }
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
-        }
-        .sheet(isPresented: $showingPairing) { PairingSheet() }
-        .sheet(isPresented: $showingPairedPhones) { PairedPhonesSheet(rePairControls: rePairControls) }
-        .sheet(isPresented: $showingSetupPreview) {
-            SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
-        }
-        .sheet(isPresented: $showingAccountSetup) { OrdinarySetupSheet { AccountSetupSheet() } }
-        .sheet(isPresented: $showingAuditUpgrade) { AuditUpgradeSheet() }
-        .sheet(isPresented: $showingSetupRecovery) { SetupRecoverySheet(controls: recovery) }
     }
 
-    private var gatewayStatusBinding: AuthorityPresenceBinding? {
-        guard scenePhase == .active, !showingPairing, !showingPairedPhones else { return nil }
+    private var state: MainWindowState {
+        .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
+            configured: presence.checked ? presence.configured : nil, destination: presence.status?.routing.destination,
+            phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
+    }
+
+    private var lateNotifications: Bool {
+        guard let phones else { return false }
+        return !phones.phones.isEmpty && phones.gatewayRevocationStatus.health != .clear
+    }
+
+    private func perform(_ action: MainWindowState.Action) {
+        switch action {
+        case .setUp:
+            Task {
+                if setup.state != .enabled { await setup.enable() }
+                if setup.state == .enabled { sheets.open(.setup) }
+            }
+        case .openSystemSettings: setup.openSettings()
+        case .tryAgain: Task { await refreshSetup() }
+        case .checkSetup: sheets.open(.setup)
+        case .pairPhone: sheets.open(.pairing)
+        case .showPhones: sheets.open(.pairedPhones)
+        }
+    }
+
+    private func refreshSetup() async {
+        await setup.refresh()
+        setupChecked = true
+    }
+
+    /// A sheet can use the same connection, so the window does not read while one is open.
+    private var phonesBinding: AuthorityPresenceBinding? {
+        guard scenePhase == .active, sheets.current == nil else { return nil }
         return presence.status?.binding
     }
 
-    private func readGatewayStatus(_ binding: AuthorityPresenceBinding) async throws -> GatewayRevocationStatus {
+    private func readPhones(_ binding: AuthorityPresenceBinding) async throws -> PairedPhoneSnapshot {
         let channel = try AuthorityPairingChannel.forCurrentAccount()
         defer { channel.abort() }
         let context = try await channel.start()
         guard context.macID == binding.macID, context.accountID == binding.accountID else {
             throw AuthorityPairingChannelError.wrongAccount
         }
-        return try await channel.gatewayRevocationStatus()
+        return try await channel.pairedPhonesForManagement()
     }
 }
 
@@ -371,66 +395,6 @@ private struct LoginItemSettingsSection: View {
         case .requiresApproval: Text("Waiting for your approval in Login Items settings.")
         case .notFound: Text("macOS could not find the login item.")
         case .unknown: Text("Login status is unavailable. Refresh to try again.")
-        }
-    }
-}
-
-private struct SetupServiceSection: View {
-    @Environment(\.scenePhase) private var scenePhase
-    let controls: MacSetupServiceControls
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Mac setup service").font(.headline)
-            statusText.foregroundStyle(.secondary)
-            if let operation = controls.operation {
-                switch operation {
-                case .inspecting: ProgressView("Checking setup service…")
-                case .registering: ProgressView("Enabling setup service…")
-                }
-            }
-            HStack {
-                if controls.state == .notRegistered {
-                    Button("Enable setup service") { Task { await controls.enable() } }
-                        .buttonStyle(.borderedProminent)
-                }
-                if controls.state == .requiresApproval {
-                    Button("Approve in System Settings…") { controls.openSettings() }
-                        .buttonStyle(.borderedProminent)
-                }
-                Button("Refresh setup status") { Task { await controls.refresh() } }
-            }
-            .disabled(controls.operation != nil)
-            if let notice = controls.notice {
-                switch notice {
-                case .inspectionFailed:
-                    Label("Could not check the setup service. Refresh to try again.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                case .registrationFailed:
-                    Label("Could not finish enabling the setup service. Review its current status before trying again.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                }
-            }
-        }
-        .task { await controls.refresh() }
-        .onChange(of: scenePhase) { _, next in
-            if next == .active { Task { await controls.refresh() } }
-        }
-    }
-    private var statusText: Text {
-        switch controls.state {
-        case .requiresInstallation:
-            Text("Install Remozio with its package, then open the installed app.")
-        case .notRegistered:
-            Text("Enable the setup service to continue setting up this Mac. macOS requires administrator approval.")
-        case .requiresApproval:
-            Text("Approve Remozio in Login Items & Extensions, then return here.")
-        case .enabled:
-            Text("macOS allows the setup service to run. Prepare command approvals for this account.")
-        case .notFound:
-            Text("macOS could not find the setup service. Reinstall Remozio with its package.")
-        case .unavailable:
-            Text("The setup service status is unavailable. Refresh to try again.")
         }
     }
 }

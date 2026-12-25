@@ -1,7 +1,7 @@
 # Audit history setup in the Mac app
 
-The main window shows an "Audit history setup…" button when the setup service is enabled.
-The button opens an optional panel.
+The Setup menu has an "Audit history setup…" item. It is available when the setup service is enabled.
+The item opens an optional panel.
 The existing command setup, pairing and setup file import routes do not change.
 The panel reads saved progress before it enables an explicit upgrade or resume action.
 A read never requests administrator rights.

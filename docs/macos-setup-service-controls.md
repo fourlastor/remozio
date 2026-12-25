@@ -9,7 +9,7 @@ This step does not register the approval service or grant command access.
 flowchart TD
     A[Open the installed app] --> B[Check protected placement and signed release]
     B --> C[Read macOS registration status]
-    C -->|Not registered| D[User selects Enable setup service]
+    C -->|Not registered| D[User selects Set up]
     D --> E[macOS registration and administrator approval]
     E --> C
     C -->|Approval required| F[User opens System Settings]
@@ -51,15 +51,15 @@ An absent or unavailable registration retains its failure notice.
 | State | App behavior |
 | --- | --- |
 | Package required | Explain how to open the installed app. |
-| Not registered | Offer Enable setup service and explain administrator approval. |
+| Not registered | Offer Set up. After macOS allows the service, open the setup sheet. |
 | Approval required | Offer System Settings and retain the pending state. |
-| Enabled | Report macOS permission to run; do not claim runtime health. |
+| Enabled | Offer setup, or the paired phones when the approval service answers. Do not claim that the approval service runs before it answers. |
 | Not found | Explain package reinstallation. |
-| Unavailable | Show a refresh action and any current operation error. |
+| Unavailable | Say that the check failed and offer Try again. |
 
 Returning from System Settings refreshes status.
 Refreshing never grants access or repeats registration.
-The existing pairing and setup-file controls remain available.
+Setup file import stays available in the Setup menu. Pairing is available when the approval service answers.
 
 ## Evidence and remaining work
 
