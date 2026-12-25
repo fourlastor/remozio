@@ -35,6 +35,8 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                 fun id(value: Int, size: Int = 16) = CborValue.Bytes(ByteArray(size) { value.toByte() })
                 return CommandNotificationTarget(id(n),id(20),id(100),id(5),id(7),id(8,32))
             }
+            fun notice(target: CommandNotificationTarget) = CommandRequestNotice(target, CommandNotificationText(0u, "root", "Studio",
+                CommandNotificationText.Command.Whole("/usr/bin/id -u"), "/synthetic"), 30_000, countdown = true, update = false, alert = true)
             val a = target(1); val b = target(2)
             val callbacks = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) {
@@ -61,9 +63,9 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                 pb = PendingIntent.getActivity(this@NotificationNavigationProbeActivity,0,CommandNotificationIntents.request(this@NotificationNavigationProbeActivity,b),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 check(pa != pb)
                 stage = "publish-first"
-                check(notifications.postRequest(a,30_000) == WakeNotificationResult.POSTED)
+                check(notifications.postRequest(notice(a)) == WakeNotificationResult.POSTED)
                 stage = "publish-second"
-                check(notifications.postRequest(b,30_000) == WakeNotificationResult.POSTED)
+                check(notifications.postRequest(notice(b)) == WakeNotificationResult.POSTED)
                 stage = "await-publication"
                 withTimeout(5_000) {
                     while (true) {

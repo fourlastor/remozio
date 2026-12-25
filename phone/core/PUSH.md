@@ -31,7 +31,7 @@ The router samples the supplied clock under the same lock as receipt processing.
 
 ## Android adapter
 
-`AndroidPushWakeReceiver` samples elapsed realtime and posts through `AndroidWakeNotifications` before returning fetch demand. Notifications contain generic text only. An immutable explicit intent opens the app without request details or actions. One notification per enrollment replaces earlier hints. Silent updates do not alert again inside the configured interval.
+`AndroidPushWakeReceiver` samples elapsed realtime and posts through `AndroidWakeNotifications` before returning fetch demand. A wake gives generic text only. An immutable explicit intent opens the app without request details or actions. One notification per enrollment replaces earlier hints. Silent updates do not alert again inside the configured interval.
 
 The adapter reports missing permission, disabled notifications, disabled channels, and platform failures. `POSTED` means Android accepted the call; it does not prove visibility or reading. Notification timeout is not request expiry. Removing an enrollment cancels its generic notification.
 

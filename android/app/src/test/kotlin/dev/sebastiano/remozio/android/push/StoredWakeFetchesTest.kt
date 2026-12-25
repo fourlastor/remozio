@@ -19,6 +19,7 @@ class StoredWakeFetchesTest {
         val record = wakeTestRecord(1).also { archive.activate(it) }
         val mutex = Mutex()
         var receives = 0; var closes = 0
+        val finished = mutableListOf<dev.remozio.protocol.CborValue.Bytes>()
         var receive: suspend () -> Unit = {}
         val bounds = CborLimits(65_536, 32, 8192)
         val limits = RequestLimits(bounds, bounds, bounds, bounds)
@@ -28,7 +29,7 @@ class StoredWakeFetchesTest {
                 openSnapshot = { _, _ -> wire { receives++; receive() } })
         }, mutex, Dispatchers.Unconfined)
         val fetches = StoredWakeFetches(archive::open, mutex, client.owner, demand,
-            connections::acquire, { 1000 }, Dispatchers.Unconfined)
+            connections::acquire, { 1000 }, Dispatchers.Unconfined, onComplete = { assertTrue(mutex.isLocked); finished += it })
         val generation get() = assertNotNull(client.owner.generation())
         val tag get() = record.enrollmentTag
         fun mark() = demand.admit(generation, tag, archive.active().map { it.enrollment.enrollmentTag }.toSet())
@@ -44,6 +45,7 @@ class StoredWakeFetchesTest {
         val f = Fixture(); f.mark()
         assertEquals(WakeFetchResult.COMPLETE, f.fetches.fetch(f.generation, f.tag)); assertTrue(f.pending().isEmpty())
         assertEquals(WakeFetchResult.COMPLETE, f.fetches.fetch(f.generation, f.tag)); assertEquals(1, f.receives); assertEquals(1, f.closes)
+        assertEquals(listOf(f.record.recordID), f.finished)
     }
     @Test fun newWakeDuringFetchSurvivesOldCompletionAndItsGuardFetchesAgain() = runBlocking {
         val f = Fixture(); f.mark(); val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
@@ -52,6 +54,7 @@ class StoredWakeFetchesTest {
         assertEquals(WakeFetchResult.RETRY, f.fetches.fetch(f.generation, f.tag))
         release.complete(Unit)
         assertEquals(WakeFetchResult.RETRY, first.await())
+        assertTrue(f.finished.isEmpty(), "A newer wake still needs its own fetch")
         assertEquals(WakeFetchResult.COMPLETE, f.fetches.fetch(f.generation, f.tag))
         assertEquals(2, f.receives); assertTrue(f.pending().isEmpty())
     }
@@ -65,7 +68,7 @@ class StoredWakeFetchesTest {
         assertEquals(WakeFetchResult.RETRY, f.fetches.fetch(f.generation, f.tag)); assertEquals(1, f.pending().size)
         f.receive = { f.disk.failure = true }
         assertEquals(WakeFetchResult.RETRY, f.fetches.fetch(f.generation, f.tag)); f.disk.failure = false
-        assertEquals(1, f.pending().size)
+        assertEquals(1, f.pending().size); assertTrue(f.finished.isEmpty())
         f.receive = {}; assertEquals(WakeFetchResult.COMPLETE, f.fetches.fetch(f.generation, f.tag))
     }
     @Test fun foregroundOwnershipDefersFetchAndRetainsDemand() = runBlocking {

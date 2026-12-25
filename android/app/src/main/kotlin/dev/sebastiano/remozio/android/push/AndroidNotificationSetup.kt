@@ -13,12 +13,23 @@ import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 
 internal object RequestNotificationChannel {
-    const val ID = "pending_requests_v1"
+    /** Requests that wait for a decision. */
+    const val ID = "approval_requests"
+    /** Silent notes: the app is loading a request, or a request ended. */
+    const val RESULTS_ID = "request_results"
+    private const val RETIRED_ID = "pending_requests_v1"
+
     fun ensure(context: Context, manager: NotificationManager) {
-        manager.createNotificationChannel(NotificationChannel(ID,
-            context.getString(R.string.request_notification_channel), NotificationManager.IMPORTANCE_HIGH).apply {
-            description = context.getString(R.string.request_notification_channel_description)
-        })
+        manager.deleteNotificationChannel(RETIRED_ID)
+        fun channel(id: String, name: Int, description: Int, importance: Int) =
+            NotificationChannel(id, context.getString(name), importance).apply {
+                this.description = context.getString(description)
+            }
+        manager.createNotificationChannels(listOf(
+            channel(ID, R.string.request_notification_channel, R.string.request_notification_channel_description,
+                NotificationManager.IMPORTANCE_HIGH),
+            channel(RESULTS_ID, R.string.request_results_channel, R.string.request_results_channel_description,
+                NotificationManager.IMPORTANCE_LOW)))
     }
 }
 

@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
 import dev.remozio.phone.enrollment.*
+import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
 import java.io.File
@@ -17,8 +18,9 @@ class CombinedCommandInboxTest {
     private val limits = RequestLimits(bounds, bounds, bounds, bounds)
     private fun id(n: Int, size: Int = 16) = ByteArray(size) { n.toByte() }
     private fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-    private inner class Peer(recordID: Int, macID: Int, accountID: Int) : AutoCloseable {
-        private val authority = pair()
+    private inner class Peer(recordID: Int, macID: Int, accountID: Int, private val authority: java.security.KeyPair = pair()) : AutoCloseable {
+        /** The same pairing after its connection was replaced. */
+        fun reconnected() = Peer(record.enrollment.recordID.copyBytes()[0].toInt(), mac[0].toInt(), account[0].toInt(), authority)
         private val mac = id(macID); private val account = id(accountID)
         var opens = 0
         private lateinit var enrollment: CommandRequestEnrollment
@@ -239,25 +241,26 @@ class CombinedCommandInboxTest {
 
     @Test fun onlySignedPendingStatusPostsAnAlertAndTerminalStatusCancelsIt() = runBlocking<Unit> {
         val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
-        val posted=mutableListOf<Pair<CommandNotificationTarget,Long>>();val cancelled=mutableListOf<CommandNotificationTarget>()
-        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { t,l->posted+=t to l }, { cancelled+=it })
+        val posted=mutableListOf<CommandRequestNotice>();val cancelled=mutableListOf<CommandNotificationTarget>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posted+=it;WakeNotificationResult.POSTED }, { cancelled+=it;true })
         val observing=alerts.observe(this,peer.connection)
         try {
             val session=peer.issue();repeat(10) { yield() };assertTrue(posted.isEmpty())
             peer.status(session)
             withTimeout(5000) { while(posted.isEmpty()) yield() }
-            assertEquals(59_000L,posted.single().second)
-            val row=observeCommandInbox(listOf(peer.owner)).first().single();assertTrue(posted.single().first.matches(row))
+            assertEquals(59_000L,posted.single().lifetimeMillis);assertTrue(posted.single().countdown);assertFalse(posted.single().update)
+            assertEquals("Synthetic Mac",posted.single().text.mac)
+            val row=observeCommandInbox(listOf(peer.owner)).first().single();assertTrue(posted.single().target.matches(row))
             peer.status(session,2u,null)
             withTimeout(5000) { while(cancelled.isEmpty()) yield() }
-            assertEquals(posted.single().first.encode(),cancelled.single().encode())
+            assertEquals(posted.single().target.encode(),cancelled.single().encode())
         } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
     }
 
     @Test fun localNotificationFailureDoesNotStopUpdatesAndRetirementCancelsAttempts() = runBlocking<Unit> {
         val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
         var posts=0;val cancelled=mutableListOf<CommandNotificationTarget>()
-        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { _,_->posts++;if(posts==1) error("Synthetic publisher failure") }, { cancelled+=it })
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posts++;assertFalse(it.update);if(posts==1) error("Synthetic publisher failure");WakeNotificationResult.POSTED }, { cancelled+=it;true })
         val observing=alerts.observe(this,peer.connection)
         try {
             val session=peer.issue();peer.status(session)
@@ -269,4 +272,109 @@ class CombinedCommandInboxTest {
         } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
     }
 
+    @Test fun oneRequestAlertsOnceAndLaterPostsOnlyMoveItsDeadlineEarlier() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        val posted=mutableListOf<CommandRequestNotice>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posted+=it;WakeNotificationResult.POSTED }, { true })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            val session=peer.issue();peer.status(session)
+            withTimeout(5000) { while(posted.size<1) yield() }
+            // A change under one second gives no new post.
+            peer.status(session,2u,58_500u);repeat(20) { yield() };assertEquals(1,posted.size)
+            peer.status(session,3u,30_000u)
+            withTimeout(5000) { while(posted.size<2) yield() }
+            assertEquals(listOf(false,true),posted.map { it.update })
+            assertEquals(listOf(59_000L,30_000L),posted.map { it.lifetimeMillis })
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    @Test fun aRefusedPostIsNotAnAlertSoTheNextUpdateAlerts() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        val updates=mutableListOf<Boolean>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, {
+            updates+=it.update;if(updates.size==1) WakeNotificationResult.PERMISSION_DENIED else WakeNotificationResult.POSTED }, { true })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            val session=peer.issue();peer.status(session);withTimeout(5000) { while(updates.size<1) yield() }
+            peer.status(session,2u,58_900u);withTimeout(5000) { while(updates.size<2) yield() }
+            assertEquals(listOf(false,false),updates)
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    @Test fun anUncertainClockRemovesTheCountdownInASilentUpdate() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        var now=ElapsedInstant(0,100u);val posted=mutableListOf<CommandRequestNotice>()
+        val alerts=CommandRequestNotifications({ now }, { posted+=it;WakeNotificationResult.POSTED }, { true })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            val session=peer.issue();peer.status(session);withTimeout(5000) { while(posted.size<1) yield() }
+            now=ElapsedInstant(1,100u);peer.status(session,2u,58_900u);withTimeout(5000) { while(posted.size<2) yield() }
+            assertEquals(listOf(true,false),posted.map { it.countdown });assertTrue(posted.last().update)
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    @Test fun aRequestThatRunsOutOfTimeIsCancelledWithoutANewStatus() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        val start=System.nanoTime();val posted=mutableListOf<CommandRequestNotice>();val cancelled=mutableListOf<CommandNotificationTarget>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u+((System.nanoTime()-start)/1_000_000).toULong()) },
+            { posted+=it;WakeNotificationResult.POSTED }, { cancelled+=it;true })
+        val observing=alerts.observe(this,peer.connection)
+        try {
+            val session=peer.issue();peer.status(session,remaining=300u)
+            withTimeout(5000) { while(cancelled.isEmpty()) delay(10) }
+            assertEquals(1,posted.size);assertEquals(posted.single().target.encode(),cancelled.single().encode())
+            assertFalse(session.closed.value)
+        } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    /** Shows one request, closes its connection after [shownMillis], and offers the same request on a new connection. */
+    private fun reconnect(stillShown: Boolean, shownMillis: ULong = 5_000u, check: (first: List<CommandRequestNotice>, all: List<CommandRequestNotice>) -> Unit) = runBlocking<Unit> {
+        val old=Peer(1,20,100);val next=old.reconnected();var now=ElapsedInstant(0,100u)
+        val jobs=listOf(old,next).map { launch(start=CoroutineStart.UNDISPATCHED) { it.connection.run() } }
+        val posted=mutableListOf<CommandRequestNotice>()
+        val alerts=CommandRequestNotifications({ now }, { posted+=it;WakeNotificationResult.POSTED }, { stillShown })
+        val first=alerts.observe(this,old.connection);var second: Job?=null
+        try {
+            old.status(old.issue(),remaining=40_000u);withTimeout(5000) { while(posted.isEmpty()) yield() }
+            val before=posted.toList();now=ElapsedInstant(0,100u+shownMillis)
+            old.close();withTimeout(5000) { first.join() }
+            second=alerts.observe(this,next.connection);next.status(next.issue());next.status(next.issue(9))
+            withTimeout(5000) { while(posted.none { it.target.requestID.copyBytes()[0].toInt()==9 }) yield() }
+            repeat(20) { yield() };check(before,posted)
+        } finally { old.close();next.close();first.cancelAndJoin();second?.cancelAndJoin();jobs.forEach { it.cancelAndJoin() } }
+    }
+    private fun List<CommandRequestNotice>.of(request: Int)=filter { it.target.requestID.copyBytes()[0].toInt()==request }
+
+    @Test fun aReconnectShowsTheSameRequestAgainWithoutASecondAlert() = reconnect(stillShown=true) { first, all ->
+        assertEquals(listOf(true),first.map { it.alert })
+        assertEquals(first.single().target.encode(),all.of(7).last().target.encode())
+        assertEquals(listOf(true,false),all.of(7).map { it.alert });assertEquals(listOf(false,false),all.of(7).map { it.update })
+        // The new connection claims 54 seconds. The earlier deadline stays.
+        assertEquals(35_000L,all.of(7).last().lifetimeMillis)
+        assertEquals(listOf(true),all.of(9).map { it.alert })
+    }
+
+    @Test fun aDismissedRequestStaysAwayAfterAReconnect() = reconnect(stillShown=false) { _, all ->
+        assertEquals(1,all.of(7).size);assertEquals(listOf(true),all.of(9).map { it.alert })
+    }
+
+    @Test fun aRequestThatAndroidHasNotListedYetIsNotTakenForDismissed() = reconnect(stillShown=false,shownMillis=500u) { _, all ->
+        assertEquals(listOf(true,false),all.of(7).map { it.alert })
+    }
+
+    @Test fun anOldConnectionDoesNotRemoveARequestThatItsSuccessorShows() = runBlocking<Unit> {
+        val old=Peer(1,20,100);val next=old.reconnected()
+        val jobs=listOf(old,next).map { launch(start=CoroutineStart.UNDISPATCHED) { it.connection.run() } }
+        val posted=mutableListOf<CommandRequestNotice>();val cancelled=mutableListOf<CommandNotificationTarget>()
+        val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posted+=it;WakeNotificationResult.POSTED }, { cancelled+=it;true })
+        val first=alerts.observe(this,old.connection);val second=alerts.observe(this,next.connection)
+        try {
+            old.status(old.issue());withTimeout(5000) { while(posted.isEmpty()) yield() }
+            next.status(next.issue(),remaining=30_000u);withTimeout(5000) { while(posted.size<2) yield() }
+            assertEquals(listOf(true,false),posted.map { it.alert })
+            old.close();withTimeout(5000) { first.join() };assertTrue(cancelled.isEmpty())
+            next.close();withTimeout(5000) { second.join() };assertEquals(1,cancelled.size)
+        } finally { old.close();next.close();first.cancelAndJoin();second.cancelAndJoin();jobs.forEach { it.cancelAndJoin() } }
+    }
 }

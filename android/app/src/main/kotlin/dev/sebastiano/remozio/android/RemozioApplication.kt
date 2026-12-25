@@ -31,6 +31,7 @@ import dev.sebastiano.remozio.android.updates.MacUpdateSchedulingConnection
 import dev.sebastiano.remozio.android.updates.androidMacUpdateProgressConnections
 import dev.sebastiano.remozio.android.updates.androidMacUpdateSchedulingConnections
 import dev.sebastiano.remozio.android.updates.applicationMacUpdateScheduling
+import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.protocol.UpdateSchedulingAction
 import dev.sebastiano.remozio.android.requests.CommandRequestNotifications
@@ -76,7 +77,7 @@ class RemozioApplication : Application() {
         StoredWakeFetches(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, wakeDemand, { commands.acquire(it) },
-            { wakeWorkSettings.read().snapshotSeconds * 1000L },
+            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = { wakeHints.finished(it) },
         )
     }
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
@@ -84,15 +85,24 @@ class RemozioApplication : Application() {
     } }
     private val notificationPublisher by lazy { AndroidWakeNotifications(this, 60_000) }
     private val commandNotifications by lazy {
-        CommandRequestNotifications(RequestElapsedClock::now,
-            { target, timeout -> notificationPublisher.postRequest(target, timeout) }, notificationPublisher::cancelRequest)
+        CommandRequestNotifications(RequestElapsedClock::now, { notice ->
+            notificationPublisher.postRequest(notice).also {
+                if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
+            }
+        }, notificationPublisher::cancelRequest)
+    }
+    internal val wakeHints by lazy {
+        WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
+            notificationPublisher::clearHints)
     }
     internal val wakeNotifications by lazy {
         val notifications = notificationPublisher
         StoredWakeNotifications(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, { ElapsedInstant(1, SystemClock.elapsedRealtime().toULong()) },
-            notifications::postForRecord, notifications::cancelRecord,
+            // WakeHints limits its own alerts, because this first note is always silent.
+            { recordID, _ -> wakeHints.received(recordID) },
+            wakeHints::finished, notifications::cancelRecord,
             admit = { generation, selected, active ->
                 wakeDemand.admit(generation, selected.enrollment.enrollmentTag, active.map { it.enrollment.enrollmentTag }.toSet())
             },
@@ -100,6 +110,7 @@ class RemozioApplication : Application() {
     }
     override fun onCreate() {
         super.onCreate()
+        scope.launch { AndroidNotificationSetup(this@RemozioApplication).prepare() }
         pushClient.restore()
         wakeWork.start(scope)
         pushRegistrationWork.start(scope)

@@ -178,9 +178,22 @@
     <string name="sample_status_title">Sample request status</string>
     <string name="request_status_title">Request status</string>
     <string name="status_details_unavailable">Request details are unavailable.</string>
-    <string name="request_notification_channel">Request notifications</string>
-    <string name="request_notification_channel_description">Generic notifications to check requests from your Macs.</string>
-    <string name="request_notification_generic">Requests may be waiting. Open Remozio to check.</string>
+    <string name="request_notification_channel">Approval requests</string>
+    <string name="request_notification_channel_description">Commands on your Macs that wait for your decision.</string>
+    <string name="request_results_channel">Missed and finished requests</string>
+    <string name="request_results_channel_description">Silent notes while a request loads and after it ends.</string>
+    <string name="request_notification_checking">Checking for a request from your Mac…</string>
+    <string name="request_notification_generic_title">A Mac needs your approval</string>
+    <string name="request_notification_generic">Open Remozio to see the request.</string>
+    <string name="request_notification_title">Run as %1$s on %2$s?</string>
+    <string name="request_notification_title_uid">Run as user %1$s on %2$s?</string>
+    <plurals name="request_notification_arguments"><item quantity="one">and %1$d argument</item><item quantity="other">and %1$d arguments</item></plurals>
+    <string name="request_notification_folder">in %1$s</string>
+    <string name="request_notification_long_command">The command path is too long to show here. Open the request to see it.</string>
+    <string name="request_notification_long_folder">The folder path is too long to show here.</string>
+    <string name="request_notification_public_title">Approval request</string>
+    <string name="request_notification_public">Unlock to see the request.</string>
+    <plurals name="request_notification_summary"><item quantity="one">%1$d approval request</item><item quantity="other">%1$d approval requests</item></plurals>
     <string name="update_notification_channel">App updates</string>
     <string name="update_confirmation_ready">Tap to confirm the Remozio update.</string>
     <string name="update_needs_attention">Open Remozio to check the pending update.</string>
