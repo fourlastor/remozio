@@ -74,23 +74,43 @@ class CombinedCommandInboxTest {
             val one = ScopedCommandRequest(peer.owner, peer.issue(7))
             val two = ScopedCommandRequest(peer.owner, peer.issue(9))
             val target = CommandNotificationTarget.from(one)
+            val other = CommandNotificationTarget.from(two)
             val model = ApprovalActivityModel()
+            val now = { ElapsedInstant(0, 100u) }
+            assertTrue(model.open(target, now))
+            assertTrue(model.open(other, now))
+            assertTrue(model.open(target, now))
             model.bind(target, two)
             assertNull(model.request)
             model.bind(target, one)
+            peer.status(one.session)
             model.openFullCommand()
-            model.bind(CommandNotificationTarget.from(two), two)
+            assertFalse(model.open(target, now))
+            assertFalse(model.open(other, now))
+            for (stage in listOf(CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING)) {
+                model.actions.stage = stage
+                assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
+            }
+            model.actions.retained = ApprovalMessage(1u, ApprovalMessageType.DECISION,
+                SigningPurpose.BIOMETRIC_AUTHORIZATION, byteArrayOf(1), ByteArray(64))
+            model.actions.stage = CommandActionStage.UNCERTAIN
+            assertFalse(model.open(other) { ElapsedInstant(0, 60_100u) })
             assertSame(one, model.request)
             assertTrue(model.fullCommandOpened)
 
-            val next = ApprovalActivityModel()
-            next.bind(CommandNotificationTarget.from(two), two)
-            assertFalse(next.fullCommandOpened)
-            peer.status(one.session, remaining = null)
-            val snapshot = one.session.snapshot { ElapsedInstant(0, 100u) }
+            peer.status(one.session, revision = 2u, remaining = null)
+            val snapshot = one.session.snapshot(now)
             val outcome = approvalResult(checkNotNull(snapshot.status), id(101))
             assertEquals(ApprovalResult.CANCELLED, outcome)
             assertNull(approvalCapture(snapshot, outcome))
+            assertTrue(model.open(other, now))
+            assertFalse(model.fullCommandOpened)
+            assertNull(model.actions.retained)
+            assertEquals(CommandActionStage.IDLE, model.actions.stage)
+            model.bind(target, one)
+            assertNull(model.request)
+            model.bind(other, two)
+            assertSame(two, model.request)
         } finally { peer.close(); job.cancelAndJoin() }
     }
 

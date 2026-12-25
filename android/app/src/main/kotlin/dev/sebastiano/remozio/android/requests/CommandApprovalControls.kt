@@ -86,7 +86,13 @@ internal class CommandActionAttempt {
 internal class CommandApprovalViewState {
     val attempts = CommandActionAttempt()
     var stage by mutableStateOf(CommandActionStage.IDLE)
+    private var announcedStage = CommandActionStage.IDLE
     var retained by mutableStateOf<ApprovalMessage?>(null)
+    val decisionMayHaveReachedMac: Boolean
+        get() = retained != null && when (stage) {
+            CommandActionStage.SENDING, CommandActionStage.AWAITING, CommandActionStage.UNCERTAIN -> true
+            else -> false
+        }
     var biometricRecovery by mutableStateOf<BiometricRecoveryReason?>(null)
         private set
 
@@ -116,6 +122,15 @@ internal class CommandApprovalViewState {
         biometricFailure = null
         lockedOutUntil = 0L
         stage = CommandActionStage.IDLE
+        announcedStage = CommandActionStage.IDLE
+    }
+
+    fun enterActionStage(): Boolean {
+        val next = stage
+        if (next == announcedStage) return false
+        announcedStage = next
+        return next == CommandActionStage.REFUSED || next == CommandActionStage.UNAVAILABLE ||
+            next == CommandActionStage.UNCERTAIN
     }
 
     fun refuse(ticket: Any, message: ApprovalMessage, reason: DecisionRefusalFrame.Reason) {

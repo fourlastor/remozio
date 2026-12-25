@@ -1,22 +1,44 @@
 package dev.sebastiano.remozio.android
 
 import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.platform.LocalContext
 import dev.remozio.phone.requests.RequestTiming
 import dev.remozio.phone.requests.TrackedRequestStatus
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import dev.sebastiano.remozio.android.requests.ApprovalDecisionButtons
+import dev.sebastiano.remozio.android.requests.ApprovalMacName
+import dev.sebastiano.remozio.android.requests.ApprovalOutcome
+import dev.sebastiano.remozio.android.requests.ApprovalResult
+import dev.sebastiano.remozio.android.requests.ApprovalReview
 import dev.sebastiano.remozio.android.requests.ApprovalWindow
 import dev.sebastiano.remozio.android.requests.RequestStatusCard
+import dev.sebastiano.remozio.android.requests.approvalCommandLines
 import dev.sebastiano.remozio.android.requests.approvalDetails
 import dev.remozio.protocol.CborLimits
 import dev.remozio.protocol.CommandCapture
@@ -34,6 +56,48 @@ private enum class SampleScene(val label: Int) {
     DISAPPEARED(R.string.open_sample_disappeared),
     UNKNOWN(R.string.open_sample_unknown),
     CLOCK_UNCERTAIN(R.string.open_sample_clock),
+}
+
+/** The screenshot activity displays only bundled sample data. */
+class ApprovalSheetPreviewActivity : ComponentActivity() {
+    @OptIn(ExperimentalMaterial3Api::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val scene = intent.getStringExtra("scene")
+        val expired = scene == "expired"
+        val status = sampleStatus(if (expired) SampleScene.EXPIRED else SampleScene.PENDING)
+        val bounds = CborLimits(8192, 16, 1024)
+        val capture = resources.openRawResource(R.raw.sample_command).use { CommandCapture(it.readBytes(), bounds) }
+        val lines = approvalCommandLines(capture)
+        val displayed = if (scene == "long") lines + List(10) { "sample-argument-${it + 1}" } else lines
+        setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, if (scene == "large") 2f else density.fontScale)) {
+                RemozioTheme(darkTheme = scene == "dark") {
+                    val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
+                    var full by remember { mutableStateOf(false) }
+                    ModalBottomSheet(onDismissRequest = ::finish) {
+                        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 24.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            ApprovalMacName(stringResource(R.string.sample_mac))
+                            if (expired) {
+                                ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
+                            } else ApprovalReview(capture, status, displayed, "", full, { full = true }) { needsReview, body ->
+                                body {
+                                    ApprovalDecisionButtons(
+                                        showDeny = true, denyEnabled = false,
+                                        approveLabel = if (needsReview) R.string.approval_review_full else R.string.command_action_approve,
+                                        approveEnabled = needsReview, onDeny = {}, onApprove = { full = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

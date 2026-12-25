@@ -79,7 +79,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                     try {
                         stage = "second-tap"
                         pb.send(); second.await()
-                        check(initial.intent.dataString == a.encode())
+                        check(initial.intent.dataString == b.encode())
                         check(ViewModelProvider(initial)[ApprovalActivityModel::class.java] === model)
                         check(model.request == null)
                     } finally {
@@ -91,7 +91,7 @@ class NotificationNavigationProbeActivity : ComponentActivity() {
                 withTimeout(5_000) {
                     while (manager.activeNotifications.any { it.notification.contentIntent == pa || it.notification.contentIntent == pb }) delay(20)
                 }
-                Log.i(TAG,"{\"probe\":\"notification-navigation-v2\",\"success\":true,\"distinctPendingIntents\":true,\"sameApprovalActivity\":true,\"sameViewModel\":true,\"unsignedTargetsRejected\":true,\"publishedNotifications\":2,\"clearedNotifications\":true}")
+                Log.i(TAG,"{\"probe\":\"notification-navigation-v2\",\"success\":true,\"distinctPendingIntents\":true,\"sameApprovalActivity\":true,\"sameViewModel\":true,\"unloadedTargetReplaced\":true,\"unsignedTargetsRejected\":true,\"publishedNotifications\":2,\"clearedNotifications\":true}")
                 // Keep the approval activity rejection visible for one settled native capture.
                 delay(8_000)
             } catch (failure: Exception) {

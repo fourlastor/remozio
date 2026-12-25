@@ -36,7 +36,12 @@ class ApprovalPresentationTest {
 
     @Test fun theUpperBoundCanExpireWhileMacStatusIsStillPending() {
         assertEquals(ApprovalResult.EXPIRED, approvalResult(status(RequestPhase.PRESENTED, remaining = 0u), phone))
-        assertEquals(ApprovalResult.EXPIRED, approvalResult(status(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED), phone))
+        assertEquals(ApprovalResult.UNCONFIRMED, approvalResult(status(RequestPhase.PRESENTED, remaining = 0u), phone,
+            decisionMayHaveReachedMac = true))
+        assertEquals(ApprovalResult.UNCONFIRMED, approvalResult(status(RequestPhase.QUEUED, remaining = 0u), phone,
+            decisionMayHaveReachedMac = true))
+        assertEquals(ApprovalResult.EXPIRED, approvalResult(status(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED), phone,
+            decisionMayHaveReachedMac = true))
     }
 
     @Test fun theRenderedLineCountControlsFullReview() {

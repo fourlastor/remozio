@@ -9,9 +9,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.remozio.phone.requests.ElapsedInstant
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.RemozioTheme
@@ -22,6 +24,8 @@ import kotlinx.coroutines.delay
 
 /** The launch intent is a lookup hint. Only the matching live session supplies command data. */
 class ApprovalActivity : ComponentActivity() {
+    private val model by lazy { ViewModelProvider(this)[ApprovalActivityModel::class.java] }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as RemozioApplication
@@ -29,12 +33,13 @@ class ApprovalActivity : ComponentActivity() {
             finish()
             return
         }
-        val model = ViewModelProvider(this)[ApprovalActivityModel::class.java]
-        val target = CommandNotificationIntents.approvalTarget(intent)
+        val target = model.target ?: CommandNotificationTarget.decode(savedInstanceState?.getString(STATE_TARGET))
+            ?: CommandNotificationIntents.approvalTarget(intent)
         if (target == null) {
             finish()
             return
         }
+        if (model.target == null) model.open(target)
         enableEdgeToEdge()
         val protected = protectApprovalWindow(window)
         val pairing = ViewModelProvider(this, PairingViewModel.Factory(app))[PairingViewModel::class.java]
@@ -42,10 +47,17 @@ class ApprovalActivity : ComponentActivity() {
             RemozioTheme {
                 if (protected) {
                     val repair by pairing.state.collectAsStateWithLifecycle()
-                    if (repair.phase == PairingPhase.CLOSED) {
-                        ApprovalRequest(app.foregroundCommands, target, model, ::finish) { request ->
-                            model.endReview()
-                            pairing.openRecovery(request.owner.recordID)
+                    val selected = model.target
+                    if (repair.phase == PairingPhase.CLOSED && selected != null) {
+                        key(selected) {
+                            ApprovalRequest(app.foregroundCommands, selected, model, {
+                                if (model.target === selected) finish()
+                            }) { request ->
+                                if (model.target === selected) {
+                                    model.endReview()
+                                    pairing.openRecovery(request.owner.recordID)
+                                }
+                            }
                         }
                     } else PairingSetupSheet(pairing, this)
                 } else ApprovalWindow(onClose = ::finish) {
@@ -56,8 +68,20 @@ class ApprovalActivity : ComponentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) {
-        // A new tap can foreground this task. The original intent still identifies this request.
+        val target = CommandNotificationIntents.approvalTarget(intent)
+        if (target != null && model.open(target)) {
+            setIntent(intent)
+        }
         super.onNewIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        model.target?.let { outState.putString(STATE_TARGET, it.encode()) }
+    }
+
+    private companion object {
+        const val STATE_TARGET = "approval.target"
     }
 }
 
@@ -70,17 +94,40 @@ internal fun protectApprovalWindow(window: Window): Boolean = try {
 }
 
 internal class ApprovalActivityModel : ViewModel() {
+    var target by mutableStateOf<CommandNotificationTarget?>(null)
+        private set
     var request by mutableStateOf<ScopedCommandRequest?>(null)
         private set
     var ended by mutableStateOf(false)
         private set
 
-    val actions = CommandApprovalViewState()
+    var actions = CommandApprovalViewState()
+        private set
     var fullCommandOpened by mutableStateOf(false)
         private set
 
+    fun open(candidate: CommandNotificationTarget, clock: () -> ElapsedInstant = RequestElapsedClock::now): Boolean {
+        if (ended || target?.encode() == candidate.encode()) return false
+        when (actions.stage) {
+            CommandActionStage.PREPARING, CommandActionStage.BIOMETRIC, CommandActionStage.SENDING -> return false
+            else -> Unit
+        }
+        request?.let { current ->
+            val snapshot = current.session.snapshot(clock)
+            val outcome = snapshot.status?.let {
+                approvalResult(it, current.connection.record.enrollment.phoneID.copyBytes(), actions.decisionMayHaveReachedMac)
+            }
+            if (outcome == ApprovalResult.PENDING || outcome == ApprovalResult.UNCONFIRMED ||
+                (outcome == null && (!snapshot.closed || actions.decisionMayHaveReachedMac))) return false
+        }
+        resetRequest()
+        actions = CommandApprovalViewState()
+        target = candidate
+        return true
+    }
+
     fun bind(target: CommandNotificationTarget, candidate: ScopedCommandRequest) {
-        if (!ended && request == null && target.matches(candidate)) request = candidate
+        if (!ended && this.target === target && request == null && target.matches(candidate)) request = candidate
     }
 
     fun openFullCommand() {
@@ -89,6 +136,10 @@ internal class ApprovalActivityModel : ViewModel() {
 
     fun endReview() {
         ended = true
+        resetRequest()
+    }
+
+    private fun resetRequest() {
         request = null
         fullCommandOpened = false
         actions.clear()
@@ -118,6 +169,7 @@ private fun ApprovalRequest(
     }
 
     val request = model.request
+    val reviewState = rememberSaveableStateHolder()
     if (request == null) {
         var attempt by remember { mutableIntStateOf(0) }
         var loading by remember { mutableStateOf(false) }
@@ -145,9 +197,22 @@ private fun ApprovalRequest(
                 runtime.reconnect(request.connection)
             }
         }
-        if (current) CommandRequestApproval(request.session, request.owner.label, approval, model, onClose)
-        else ApprovalWindow(onClose = onClose) {
-            ApprovalMessageContent(R.string.approval_load_failed, onClose)
+        if (current) {
+            CommandRequestApproval(request.session, request.owner.label, approval, model, reviewState, onClose)
+        } else {
+            val sending = model.actions.stage == CommandActionStage.SENDING
+            ApprovalWindow(onClose = onClose, sending = sending) {
+                when {
+                    sending || foreground == ForegroundCommandState.Stopped || foreground == ForegroundCommandState.Loading ->
+                        ApprovalLoadingContent()
+                    foreground == ForegroundCommandState.Unavailable ->
+                        ApprovalMessageContent(R.string.approval_load_failed, onClose, runtime::refresh)
+                    else -> ApprovalMessageContent(
+                        if (model.actions.decisionMayHaveReachedMac) R.string.approval_send_unknown else R.string.approval_load_failed,
+                        onClose,
+                    )
+                }
+            }
         }
     }
 }

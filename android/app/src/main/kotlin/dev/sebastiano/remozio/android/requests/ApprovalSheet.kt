@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,16 +59,23 @@ internal fun approvalCapture(snapshot: CommandRequestSnapshot, outcome: Approval
 
 /** The outcome comes from signed status for the bound session. A completed write is insufficient. */
 internal enum class ApprovalResult {
-    PENDING, APPROVED, DENIED, EXPIRED, CANCELLED, OTHER_PHONE, UNAVAILABLE,
+    PENDING, APPROVED, DENIED, EXPIRED, UNCONFIRMED, CANCELLED, OTHER_PHONE, UNAVAILABLE,
 }
 
-internal fun approvalResult(status: TrackedRequestStatus, phoneID: ByteArray): ApprovalResult {
+internal fun approvalResult(
+    status: TrackedRequestStatus,
+    phoneID: ByteArray,
+    decisionMayHaveReachedMac: Boolean = false,
+): ApprovalResult {
     val signed = status.status
     val decidingPhone = signed.decisionPhoneID
     if (decidingPhone != null && !decidingPhone.contentEquals(phoneID)) return ApprovalResult.OTHER_PHONE
     return when (signed.phase) {
-        RequestPhase.QUEUED, RequestPhase.PRESENTED ->
-            if (status.timing.authorizationRemainingUpperBoundMs == 0uL) ApprovalResult.EXPIRED else ApprovalResult.PENDING
+        RequestPhase.QUEUED, RequestPhase.PRESENTED -> when {
+            status.timing.authorizationRemainingUpperBoundMs != 0uL -> ApprovalResult.PENDING
+            decisionMayHaveReachedMac -> ApprovalResult.UNCONFIRMED
+            else -> ApprovalResult.EXPIRED
+        }
         RequestPhase.AUTHORIZED, RequestPhase.EXECUTING, RequestPhase.SUCCEEDED, RequestPhase.FAILED ->
             if (decidingPhone == null) ApprovalResult.UNAVAILABLE else ApprovalResult.APPROVED
         RequestPhase.DECLINED -> if (decidingPhone == null) ApprovalResult.UNAVAILABLE else ApprovalResult.DENIED
@@ -131,6 +139,7 @@ internal fun CommandRequestApproval(
     macName: String,
     approval: CommandApprovalContext,
     model: ApprovalActivityModel,
+    reviewState: SaveableStateHolder,
     onClose: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -150,27 +159,44 @@ internal fun CommandRequestApproval(
     }
     val active = snapshot
     val status = active?.status
-    val outcome = status?.let { approvalResult(it, approval.record.enrollment.phoneID.copyBytes()) }
-    val sending = model.actions.stage == CommandActionStage.SENDING
-    LaunchedEffect(model.actions.stage) {
-        if (model.actions.stage == CommandActionStage.AWAITING) {
+    val actions = model.actions
+    val outcome = status?.let {
+        approvalResult(it, approval.record.enrollment.phoneID.copyBytes(), actions.decisionMayHaveReachedMac)
+    }
+    val sending = actions.stage == CommandActionStage.SENDING
+    val view = LocalView.current
+    LaunchedEffect(actions.stage) {
+        if (actions.enterActionStage() && outcome == ApprovalResult.PENDING) {
+            view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+        }
+        if (actions.stage == CommandActionStage.AWAITING) {
             delay(5_000)
-            if (model.actions.stage == CommandActionStage.AWAITING) model.actions.stage = CommandActionStage.UNCERTAIN
+            if (actions.stage == CommandActionStage.AWAITING) actions.stage = CommandActionStage.UNCERTAIN
         }
     }
     ApprovalWindow(onClose, sending) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(painterResource(R.drawable.ic_macs), contentDescription = null, modifier = Modifier.size(20.dp))
-            Text(macName, style = MaterialTheme.typography.titleSmall)
-        }
+        ApprovalMacName(macName)
         val capture = active?.let { approvalCapture(it, outcome) }
         when {
-            outcome == ApprovalResult.PENDING && status != null && capture != null ->
-                ApprovalPending(session, capture, status, macName, approval, model, onClose)
-            outcome != null && outcome != ApprovalResult.PENDING -> ApprovalOutcome(outcome, onClose)
-            active?.closed == true -> ApprovalMessageContent(R.string.approval_load_failed, onClose)
+            outcome == ApprovalResult.PENDING && status != null && capture != null -> {
+                reviewState.SaveableStateProvider("review") {
+                    ApprovalPending(session, capture, status, macName, approval, model, onClose)
+                }
+            }
+            outcome != null && outcome != ApprovalResult.PENDING -> ApprovalOutcome(outcome, onClose, sending)
+            active?.closed == true && !sending -> ApprovalMessageContent(
+                if (actions.decisionMayHaveReachedMac) R.string.approval_send_unknown else R.string.approval_load_failed, onClose,
+            )
             else -> ApprovalLoadingContent()
         }
+    }
+}
+
+@Composable
+internal fun ApprovalMacName(macName: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(painterResource(R.drawable.ic_macs), contentDescription = null, modifier = Modifier.size(20.dp))
+        Text(macName, style = MaterialTheme.typography.titleSmall)
     }
 }
 
@@ -184,13 +210,28 @@ private fun ColumnScope.ApprovalPending(
     model: ApprovalActivityModel,
     onClose: () -> Unit,
 ) {
-    val command = remember(capture) {
-        listOf(capture.executable.path) + capture.arguments
-    }
-    val lines = remember(command) { command.map { commandArgumentText(it.copyBytes()) } }
+    val lines = remember(capture) { approvalCommandLines(capture) }
     val prompt = remember(session, macName, lines) { CommandPromptContext.create(session.issuedRequestDigest, macName, lines) }
+    ApprovalReview(capture, status, lines, prompt.reference, model.fullCommandOpened, model::openFullCommand) { needsReview, body ->
+        CommandApprovalControls(session, approval, status, model.actions, prompt,
+            requiresReview = needsReview, onReview = model::openFullCommand, onClose = onClose, content = body)
+    }
+}
+
+internal fun approvalCommandLines(capture: CommandCapturePayload) =
+    (listOf(capture.executable.path) + capture.arguments).map { commandArgumentText(it.copyBytes()) }
+
+@Composable
+internal fun ApprovalReview(
+    capture: CommandCapturePayload,
+    status: TrackedRequestStatus,
+    lines: List<String>,
+    reference: String,
+    fullCommand: Boolean,
+    openFull: () -> Unit,
+    presentControls: @Composable (needsReview: Boolean, body: @Composable (controls: @Composable () -> Unit) -> Unit) -> Unit,
+) {
     var details by rememberSaveable { mutableStateOf(false) }
-    var fullCommand by rememberSaveable { mutableStateOf(false) }
     var technical by rememberSaveable { mutableStateOf(false) }
     var raw by rememberSaveable { mutableStateOf(false) }
     val initialAge = rememberSaveable { status.timing.ageLowerBoundMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong() }
@@ -205,12 +246,10 @@ private fun ColumnScope.ApprovalPending(
         }
         val long = approvalNeedsFullCommand(text.lineCount)
         val excerpt = if (long && !fullCommand) joined.take(text.getLineEnd(APPROVAL_COMMAND_LINES - 1, visibleEnd = true)) else joined
-        val openFull = { model.openFullCommand(); fullCommand = true }
         val commandDescription = stringResource(R.string.approval_command_description, lines.size - 1, excerpt)
         val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
         val controlsScroll = density.fontScale >= 2 && height < 360.dp
-        CommandApprovalControls(session, approval, status, model.actions, prompt,
-            requiresReview = long && !model.fullCommandOpened, onReview = openFull, onClose = onClose) { controls ->
+        presentControls(long && !fullCommand) { controls ->
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
@@ -231,7 +270,7 @@ private fun ColumnScope.ApprovalPending(
                             Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
                         }
                     }
-                    if (details) approvalDetails(capture, status, prompt.reference, technical, raw,
+                    if (details) approvalDetails(capture, status, reference, technical, raw,
                         onTechnical = { technical = !technical; if (!technical) raw = false },
                         onRaw = { raw = !raw })
                     if (controlsScroll) item { controls() }
@@ -245,11 +284,14 @@ private fun ColumnScope.ApprovalPending(
 @Composable
 private fun ApprovalCommand(command: String, fullCommand: String, style: TextStyle, description: String) {
     val error = MaterialTheme.colorScheme.error
-    val escaped = remember(command, fullCommand, error) {
+    val directoryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val escaped = remember(command, fullCommand, error, directoryColor) {
         val escapes = Regex("""\\(?:x[0-9a-f]{2}|u\{[0-9a-f]+}|[nrt"\\])""").findAll(fullCommand)
             .filter { it.value.last().code != 92 && it.value.last() != '"' }.toList()
         escapes.isNotEmpty() to buildAnnotatedString {
             append(command)
+            val directoryEnd = (fullCommand.substringBefore('\n').lastIndexOf('/') + 1).coerceAtMost(command.length)
+            if (directoryEnd > 0) addStyle(SpanStyle(color = directoryColor), 0, directoryEnd)
             escapes.filter { it.range.last < command.length }.forEach { addStyle(SpanStyle(color = error, textDecoration = TextDecoration.Underline),
                 it.range.first, it.range.last + 1) }
         }
@@ -295,7 +337,7 @@ private fun ApprovalTiming(status: TrackedRequestStatus, initialAgeMs: Long) {
 }
 
 @Composable
-private fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit) {
+internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sending: Boolean = false) {
     val view = LocalView.current
     val confirmed = outcome == ApprovalResult.APPROVED || outcome == ApprovalResult.DENIED
     var announced by rememberSaveable(outcome) { mutableStateOf(false) }
@@ -303,7 +345,8 @@ private fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit) {
         if (!announced) {
             when (outcome) {
                 ApprovalResult.APPROVED -> view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ApprovalResult.EXPIRED, ApprovalResult.UNAVAILABLE -> view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                ApprovalResult.EXPIRED, ApprovalResult.UNCONFIRMED, ApprovalResult.UNAVAILABLE ->
+                    view.performHapticFeedback(HapticFeedbackConstants.REJECT)
                 else -> Unit
             }
             announced = true
@@ -314,6 +357,7 @@ private fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit) {
         ApprovalResult.APPROVED -> R.string.approval_approved
         ApprovalResult.DENIED -> R.string.approval_denied
         ApprovalResult.EXPIRED -> R.string.approval_expired
+        ApprovalResult.UNCONFIRMED -> R.string.approval_send_unknown
         ApprovalResult.CANCELLED -> R.string.approval_cancelled
         ApprovalResult.OTHER_PHONE -> R.string.approval_other_phone
         ApprovalResult.PENDING, ApprovalResult.UNAVAILABLE -> R.string.approval_load_failed
@@ -325,7 +369,7 @@ private fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit) {
         ApprovalAnnouncement(label)
     } else ApprovalAnnouncement(label)
     if (outcome == ApprovalResult.EXPIRED) Text(stringResource(R.string.approval_expired_detail))
-    if (!confirmed) ApprovalCloseButton(onClose)
+    if (!confirmed && !sending) ApprovalCloseButton(onClose)
 }
 
 @Composable
