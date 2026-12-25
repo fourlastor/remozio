@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 
+/** The approval time limit of the Mac. The phone uses it only when it does not know the signed time that is left. */
+internal const val APPROVAL_TIME_LIMIT_MILLIS = 300_000L
+
 /** One notification to publish. An [update] must not bring back a dismissed notification. */
 internal class CommandRequestNotice(
     val target: CommandNotificationTarget,
@@ -108,7 +111,7 @@ internal class CommandRequestNotifications(
         val shown = attempt.postedDeadline
         val earlier = shown != null && deadline != null && shown - deadline >= DEADLINE_TOLERANCE_MILLIS
         if (attempt.posted && countdown == attempt.countdown && !earlier && (shown == null) == (deadline == null)) return
-        val lifetime = if (deadline == null) UNKNOWN_LIFETIME_MILLIS
+        val lifetime = if (deadline == null) APPROVAL_TIME_LIMIT_MILLIS
             else (deadline - request.now).coerceIn(1uL, Long.MAX_VALUE.toULong()).toLong()
         job.ensureActive()
         try {
@@ -164,8 +167,6 @@ internal class CommandRequestNotifications(
     }
 
     private companion object {
-        /** The approval time limit of the Mac. It applies only when the signed status has no remaining time. */
-        const val UNKNOWN_LIFETIME_MILLIS = 300_000L
         /** Smaller corrections do not justify another post. */
         const val DEADLINE_TOLERANCE_MILLIS = 1_000uL
         const val MAXIMUM_WAIT_MILLIS = 3_600_000uL

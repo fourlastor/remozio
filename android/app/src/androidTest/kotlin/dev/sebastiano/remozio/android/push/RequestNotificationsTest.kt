@@ -32,7 +32,7 @@ class RequestNotificationsTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext.applicationContext
     private val manager = context.getSystemService(NotificationManager::class.java)
-    private val publisher = AndroidWakeNotifications(context, 60_000)
+    private val publisher = AndroidWakeNotifications(context)
     private val record = id(1)
 
     private fun id(value: Int, size: Int = 16) = CborValue.Bytes(ByteArray(size) { value.toByte() })
@@ -125,10 +125,18 @@ class RequestNotificationsTest {
         await("one request") { rows -> rows.size == 2 && rows.map { it.notification.title() }.toSet() == left }
         SystemClock.sleep(500); assertEquals(2, posted().size)
         // A new process does not know the old summary, and still keeps a new request.
-        val restarted = AndroidWakeNotifications(context, 60_000)
+        val restarted = AndroidWakeNotifications(context)
         restarted.postRequest(notice(9)); await("restarted") { it.size == 3 }
         restarted.cancelRequest(notice(9).target); publisher.cancelRequest(notice(7).target)
         await("none") { it.isEmpty() }
+    }
+
+    @Test fun aGenericAlertStaysForTheWholeApprovalTimeAndTheSilentNoteForAMinute() {
+        assertEquals(WakeNotificationResult.POSTED, publisher.postChecking(record))
+        assertEquals(60_000L, await("note") { it.size == 1 }.single().notification.timeoutAfter)
+        assertEquals(WakeNotificationResult.POSTED, publisher.postGeneric(record, true))
+        val alert = await("alert") { rows -> rows.singleOrNull()?.notification?.channelId == RequestNotificationChannel.ID }.single()
+        assertEquals(300_000L, alert.notification.timeoutAfter)
     }
 
     @Test fun anUpdateDoesNotBringBackADismissedRequest() {

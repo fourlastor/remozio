@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import dev.sebastiano.remozio.android.requests.APPROVAL_TIME_LIMIT_MILLIS
 import dev.sebastiano.remozio.android.requests.CommandNotificationIntents
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
@@ -27,7 +28,7 @@ import dev.remozio.protocol.CborValue
  * A push supplies only generic hints. Request text comes from an authenticated session.
  * A locked phone shows the generic public version of every notification that names a request.
  */
-class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long) {
+class AndroidWakeNotifications(context: Context) {
     private val context = context.applicationContext
     private val manager = requireNotNull(this.context.getSystemService(NotificationManager::class.java))
     private val group = RequestNotificationGroup(::showSummary, { manager.cancel(SUMMARY_TAG, NOTIFICATION_ID) }) {
@@ -36,8 +37,6 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
 
     /** Requests that [cancelRecord] removed. Their connection asks for them later, and the user did not dismiss them. */
     private val removedWithRecord = mutableSetOf<String>()
-
-    init { require(timeoutMillis in 1..86_400_000) }
 
     fun post(enrollment: WakeEnrollment, alert: Boolean): WakeNotificationResult = postGeneric(tag(enrollment), alert)
 
@@ -48,7 +47,7 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(context.getString(R.string.request_notification_checking))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true).setSilent(true).setTimeoutAfter(timeoutMillis).build())
+            .setAutoCancel(true).setSilent(true).setTimeoutAfter(CHECKING_LIFETIME_MILLIS).build())
     }
 
     /** Replaces the silent note after a slow or failed fetch. */
@@ -63,12 +62,13 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
         manager.cancel(recordTag(recordID), NOTIFICATION_ID)
     }
 
+    /** The app does not know the request, so the alert stays for as long as a request can be open. */
     private fun postGeneric(tag: String, alert: Boolean) = publish {
         manager.notify(tag, NOTIFICATION_ID, builder(RequestNotificationChannel.ID, inbox())
             .setContentTitle(context.getString(R.string.request_notification_generic_title))
             .setContentText(context.getString(R.string.request_notification_generic))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true).setOnlyAlertOnce(!alert).setSilent(!alert).setTimeoutAfter(timeoutMillis).build())
+            .setAutoCancel(true).setOnlyAlertOnce(!alert).setSilent(!alert).setTimeoutAfter(APPROVAL_TIME_LIMIT_MILLIS).build())
     }
 
     /** Request posts and removals are ordered, so removing an old summary cannot remove a newer request. */
@@ -238,6 +238,7 @@ class AndroidWakeNotifications(context: Context, private val timeoutMillis: Long
 
     private companion object {
         const val NOTIFICATION_ID = 1
+        const val CHECKING_LIFETIME_MILLIS = 60_000L
         const val MISSED_LIFETIME_MILLIS = 43_200_000L
         const val GROUP = "remozio.requests"
         const val SUMMARY_TAG = "remozio.wake.requests"
