@@ -620,6 +620,7 @@
     <string name="approval_unprotected">Remozio can\'t show this request safely on this phone.</string>
     <string name="approval_question">Run this command as %1$s?</string>
     <string name="approval_alternate_program_name">The program starts with the name %1$s.</string>
+    <string name="approval_different_program_name">The program starts with a different name.</string>
     <string name="approval_unknown_target">the requested user</string>
     <string name="approval_folder">in %1$s</string>
     <string name="approval_time_left">%1$s left</string>

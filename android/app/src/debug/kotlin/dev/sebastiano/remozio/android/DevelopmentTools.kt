@@ -110,18 +110,22 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
     }
 
     private fun previewSample(sample: ByteArray, limits: CborLimits): ByteArray {
-        if (scene != Scene.SHORT && scene != Scene.LONG) return sample
+        if (scene != Scene.SHORT && scene != Scene.LONG && scene != Scene.UNUSUAL) return sample
         fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
         val fields = (DeterministicCbor.decode(sample, limits) as CborValue.Fields).values
-        val updated = if (scene == Scene.SHORT) {
-            val executable = (fields.getValue(1u) as CborValue.Fields).values
-            fields + mapOf(
-                1uL to CborValue.Fields(executable + (0uL to bytes("/usr/bin/id"))),
-                2uL to CborValue.ArrayValue(listOf(bytes("id"), bytes("-u"))),
-            )
-        } else {
-            val arguments = listOf(bytes("example-printf")) + List(10) { bytes("sample-argument-${it + 1}") }
-            fields + (2uL to CborValue.ArrayValue(arguments))
+        val updated = when (scene) {
+            Scene.SHORT -> {
+                val executable = (fields.getValue(1u) as CborValue.Fields).values
+                fields + mapOf(
+                    1uL to CborValue.Fields(executable + (0uL to bytes("/usr/bin/id"))),
+                    2uL to CborValue.ArrayValue(listOf(bytes("id"), bytes("-u"))),
+                )
+            }
+            Scene.LONG -> {
+                val alternate = ("sample program name " + "alternate ".repeat(48)).trimEnd()
+                fields + (2uL to CborValue.ArrayValue(listOf(bytes(alternate), bytes("sample"))))
+            }
+            else -> fields + (2uL to CborValue.ArrayValue(listOf(bytes("sample\u202Ename"), bytes("sample"))))
         }
         return DeterministicCbor.encode(CborValue.Fields(updated), limits)
     }

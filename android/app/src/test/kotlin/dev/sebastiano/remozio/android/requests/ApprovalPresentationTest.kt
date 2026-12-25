@@ -2,6 +2,7 @@ package dev.sebastiano.remozio.android.requests
 
 import dev.remozio.phone.requests.RequestTiming
 import dev.remozio.phone.requests.TrackedRequestStatus
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
@@ -47,5 +48,19 @@ class ApprovalPresentationTest {
     @Test fun theRenderedLineCountControlsFullReview() {
         assertFalse(approvalNeedsFullCommand(8))
         assertTrue(approvalNeedsFullCommand(9))
+    }
+
+    @Test fun aLongAlternateNameCanRequireFullReview() {
+        assertFalse(approvalNeedsFullCommand(commandLines = 2, nameLines = 6))
+        assertTrue(approvalNeedsFullCommand(commandLines = 2, nameLines = 7))
+    }
+
+    @Test fun aHiddenCharacterInTheAlternateNameShowsTheWarning() {
+        fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
+        val command = ApprovalCommandText(bytes("/usr/bin/id"), listOf(bytes("id\u202e"), bytes("-u")))
+        assertEquals("\"id\\u{202e}\"", command.alternateName)
+        assertTrue(command.commandEscapes.isEmpty())
+        assertTrue(command.hasUnusualCharacters)
+        assertFalse(ApprovalCommandText(bytes("/usr/bin/id"), listOf(bytes("alternate"), bytes("-u"))).hasUnusualCharacters)
     }
 }

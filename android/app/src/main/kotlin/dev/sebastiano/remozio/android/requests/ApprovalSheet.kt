@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -23,6 +24,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -54,7 +56,7 @@ import kotlinx.coroutines.launch
 
 internal const val APPROVAL_COMMAND_LINES = 8
 
-internal fun approvalNeedsFullCommand(measuredLineCount: Int) = measuredLineCount > APPROVAL_COMMAND_LINES
+internal fun approvalNeedsFullCommand(commandLines: Int, nameLines: Int = 0) = commandLines + nameLines > APPROVAL_COMMAND_LINES
 
 internal fun approvalCapture(snapshot: CommandRequestSnapshot, outcome: ApprovalResult?) =
     snapshot.capture.takeIf { !snapshot.closed && outcome == ApprovalResult.PENDING }
@@ -225,7 +227,16 @@ internal class ApprovalCommandText(executable: CborValue.Bytes, arguments: List<
     val alternateName = display.alternateName?.let { ByteText.quoted(it.copyBytes()) }
     val argumentCount = display.count
     val lines = (listOf(executable) + display.parameters).map { commandArgumentText(it.copyBytes()) }
+    val command = lines.joinToString("\n")
+    val commandEscapes = approvalEscapes(command)
+    val hasUnusualCharacters = commandEscapes.isNotEmpty() || alternateName?.let { approvalEscapes(it).isNotEmpty() } == true
 }
+
+private val APPROVAL_ESCAPE = Regex("""\\(?:x[0-9a-f]{2}|u\{[0-9a-f]+\}|[nrt"\\])""")
+
+private fun approvalEscapes(text: String): List<IntRange> = APPROVAL_ESCAPE.findAll(text)
+    .filter { it.value.last() != '\\' && it.value.last() != '"' }
+    .map { it.range }.toList()
 
 @Composable
 internal fun ApprovalReview(
@@ -243,20 +254,34 @@ internal fun ApprovalReview(
     val initialAge = rememberSaveable { status.timing.ageLowerBoundMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val font = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
+        val nameStyle = MaterialTheme.typography.bodyLarge
         val measurer = rememberTextMeasurer()
         val density = LocalDensity.current
-        val width = with(density) { (maxWidth - 24.dp).roundToPx() }.coerceAtLeast(1)
-        val joined = remember(command) { command.lines.joinToString("\n") }
-        val text = remember(joined, font, width, measurer) {
-            measurer.measure(joined, style = font, constraints = Constraints(maxWidth = width))
+        val commandWidth = (constraints.maxWidth - with(density) { 2 * 12.dp.roundToPx() }).coerceAtLeast(1)
+        val nameWidth = constraints.maxWidth.coerceAtLeast(1)
+        val alternateLabel = command.alternateName?.let { stringResource(R.string.approval_alternate_program_name, "\u2068$it\u2069") }
+        val commandLayout = remember(command, font, commandWidth, measurer) {
+            measurer.measure(command.command, style = font, maxLines = APPROVAL_COMMAND_LINES + 1,
+                constraints = Constraints(maxWidth = commandWidth))
         }
-        val long = approvalNeedsFullCommand(text.lineCount)
-        val excerpt = if (long && !fullCommand) joined.take(text.getLineEnd(APPROVAL_COMMAND_LINES - 1, visibleEnd = true)) else joined
+        val nameLines = remember(alternateLabel, nameStyle, nameWidth, measurer) {
+            alternateLabel?.let {
+                measurer.measure(it, style = nameStyle, maxLines = APPROVAL_COMMAND_LINES + 1,
+                    constraints = Constraints(maxWidth = nameWidth)).lineCount
+            } ?: 0
+        }
+        val needsReview = !fullCommand && approvalNeedsFullCommand(commandLayout.lineCount, nameLines)
+        val excerpt = if (!fullCommand && approvalNeedsFullCommand(commandLayout.lineCount)) {
+            command.command.take(commandLayout.getLineEnd(APPROVAL_COMMAND_LINES - 1, visibleEnd = true))
+        } else command.command
+        val nameDescription = alternateLabel?.let {
+            if (needsReview) stringResource(R.string.approval_different_program_name) else it
+        }
         val commandDescription = pluralStringResource(R.plurals.approval_command_description,
-            command.argumentCount, command.argumentCount, excerpt)
+            command.argumentCount, command.argumentCount, if (nameDescription == null) excerpt else "$excerpt\n$nameDescription")
         val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
         val controlsScroll = density.fontScale >= 2 && height < 360.dp
-        presentControls(long && !fullCommand) { controls ->
+        presentControls(needsReview) { controls ->
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
@@ -266,11 +291,21 @@ internal fun ApprovalReview(
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
                                 modifier = Modifier.semantics { heading() })
-                            command.alternateName?.let { alternate ->
-                                Text(stringResource(R.string.approval_alternate_program_name, "\u2068$alternate\u2069"))
+                            val errorColor = MaterialTheme.colorScheme.error
+                            if (command.hasUnusualCharacters) {
+                                Text(stringResource(R.string.approval_unusual_command), color = errorColor)
                             }
-                            ApprovalCommand(excerpt, joined, font, commandDescription)
-                            if (long && !fullCommand) {
+                            ApprovalCommand(excerpt, command, font, commandDescription)
+                            if (nameDescription != null) {
+                                val markedName = remember(nameDescription, errorColor) {
+                                    buildAnnotatedString {
+                                        append(nameDescription)
+                                        markApprovalEscapes(approvalEscapes(nameDescription), errorColor)
+                                    }
+                                }
+                                Text(markedName, style = nameStyle, modifier = Modifier.fillMaxWidth().clearAndSetSemantics {})
+                            }
+                            if (needsReview) {
                                 TextButton(onClick = openFull) {
                                     Text(pluralStringResource(R.plurals.approval_show_full, command.argumentCount, command.argumentCount))
                                 }
@@ -294,26 +329,27 @@ internal fun ApprovalReview(
 }
 
 @Composable
-private fun ApprovalCommand(command: String, fullCommand: String, style: TextStyle, description: String) {
+private fun ApprovalCommand(excerpt: String, command: ApprovalCommandText, style: TextStyle, description: String) {
     val error = MaterialTheme.colorScheme.error
     val directoryColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val escaped = remember(command, fullCommand, error, directoryColor) {
-        val escapes = Regex("""\\(?:x[0-9a-f]{2}|u\{[0-9a-f]+\}|[nrt"\\])""").findAll(fullCommand)
-            .filter { it.value.last().code != 92 && it.value.last() != '"' }.toList()
-        escapes.isNotEmpty() to buildAnnotatedString {
-            append(command)
-            val directoryEnd = (fullCommand.substringBefore('\n').lastIndexOf('/') + 1).coerceAtMost(command.length)
+    val escaped = remember(excerpt, command, error, directoryColor) {
+        buildAnnotatedString {
+            append(excerpt)
+            val directoryEnd = (command.lines.first().lastIndexOf('/') + 1).coerceAtMost(excerpt.length)
             if (directoryEnd > 0) addStyle(SpanStyle(color = directoryColor), 0, directoryEnd)
-            escapes.filter { it.range.last < command.length }.forEach { addStyle(SpanStyle(color = error, textDecoration = TextDecoration.Underline),
-                it.range.first, it.range.last + 1) }
+            markApprovalEscapes(command.commandEscapes.filter { it.last < excerpt.length }, error)
         }
     }
-    if (escaped.first) Text(stringResource(R.string.approval_unusual_command), color = error)
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = MaterialTheme.shapes.medium) {
-        Text(escaped.second, style = style, color = MaterialTheme.colorScheme.onSurface,
+        Text(escaped, style = style, color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.fillMaxWidth().padding(12.dp)
             .clearAndSetSemantics { contentDescription = description })
     }
+}
+
+private fun AnnotatedString.Builder.markApprovalEscapes(ranges: List<IntRange>, color: Color) {
+    val style = SpanStyle(color = color, textDecoration = TextDecoration.Underline)
+    ranges.forEach { addStyle(style, it.first, it.last + 1) }
 }
 
 @Composable
