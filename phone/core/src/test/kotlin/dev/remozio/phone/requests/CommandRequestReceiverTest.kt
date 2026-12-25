@@ -832,6 +832,17 @@ class CommandRequestReceiverTest {
             enrollment.close()
         }
     }
+    @Test fun aLiveRequestWithAnotherDigestDoesNotAnswerAStatusQuery() = runBlocking<Unit> {
+        val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope())
+        wire.snapshotReply(listOf(mac.issued(), mac.status()))
+        val stale = mac.query(id(9, 32))
+        enrollment.beginStatusQuery(stale); snapshot(enrollment, wire).run(); enrollment.endStatusQuery(stale)
+        assertNull(stale.status); assertEquals(1, enrollment.sessions().size)
+        val exact = mac.query(); val again = Wire(scope()); again.snapshotReply(listOf(mac.status()))
+        enrollment.beginStatusQuery(exact); snapshot(enrollment, again).run()
+        assertEquals(RequestPhase.PRESENTED, exact.status?.phase)
+        enrollment.close()
+    }
     @Test fun aMacThatNoLongerKnowsTheRequestCompletesTheSnapshotWithoutAnAnswer() = runBlocking<Unit> {
         val mac = Mac(); val enrollment = mac.enroll(); val wire = Wire(scope()); val query = mac.query()
         wire.snapshotReply(emptyList())
