@@ -60,8 +60,8 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
     }
     StoredMacSurface(state, onRetry = { retry++ }, onOpen = onOpen, onRemove = { mac ->
         when {
-            mac.setupIncomplete && mac.canAbandonRePair -> app.pairing.abandonAmbiguousRePair(mac.recordID, mac.revision)
-            mac.setupIncomplete && !mac.rePair -> app.pairing.discardOrdinarySetup(mac.recordID, mac.revision)
+            mac.setupIncomplete && mac.rePair -> app.pairing.abandonAmbiguousRePair(mac.recordID, mac.revision)
+            mac.setupIncomplete -> app.pairing.discardOrdinarySetup(mac.recordID, mac.revision)
             else -> app.pairing.remove(mac.recordID, mac.revision)
         }
     }, status = { mac ->
@@ -82,7 +82,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onRetry: () -> Unit, onO
     var removalError by remember { mutableStateOf<Int?>(null) }
     val receiptStates = remember { mutableMapOf<CborValue.Bytes, MutableState<ReceiptCheckState>>() }
     removal?.let { mac ->
-        val abandonRePair = mac.setupIncomplete && mac.canAbandonRePair
+        val abandonRePair = mac.setupIncomplete && mac.rePair
         val discardSetup = mac.setupIncomplete && !mac.rePair
         val title = when {
             abandonRePair -> R.string.macs_abandon_repair
@@ -161,12 +161,8 @@ internal fun StoredMacSurface(state: MacInventoryState, onRetry: () -> Unit, onO
                                 receiptStates.getOrPut(mac.recordID) { mutableStateOf(ReceiptCheckState.IDLE) }
                             }
                             receipt(mac, receiptState)
-                            if (mac.canAbandonRePair) {
-                                TextButton(onClick = { removal = mac }) { Text(stringResource(R.string.macs_abandon_repair)) }
-                            } else if (!mac.rePair) {
-                                TextButton(enabled = receiptState.value != ReceiptCheckState.CHECKING, onClick = { removal = mac }) {
-                                    Text(stringResource(R.string.macs_discard_setup))
-                                }
+                            TextButton(enabled = receiptState.value != ReceiptCheckState.CHECKING, onClick = { removal = mac }) {
+                                Text(stringResource(if (mac.rePair) R.string.macs_abandon_repair else R.string.macs_discard_setup))
                             }
                         } else {
                             FlowRow(Modifier.offset(x = (-12).dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

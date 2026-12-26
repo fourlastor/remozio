@@ -458,7 +458,7 @@
     <string name="pairing_setup_already_paired">This phone is already paired with this Mac. To pair again, open Paired phones on your Mac and revoke this phone. Then choose Re-pair on the Mac and scan the new code.</string>
     <string name="pairing_setup_open_macs">Open Your Macs</string>
     <string name="pairing_repair_connect">Re-pair</string>
-    <string name="pairing_repair_pending">Check the pending setup in Your Macs. To use a new phone ID, start a new pairing on the Mac. The pending setup stays available for recovery.</string>
+    <string name="pairing_repair_pending">Check the pending setup in Your Macs. To use a new phone ID, start a new pairing on the Mac. The pending setup stays available for recovery. If that Mac is gone, abandon the pending setup in Your Macs.</string>
     <string name="pairing_repair_unavailable">This invitation does not match an eligible pairing on this phone.</string>
     <string name="pairing_repair_new_pairing_guidance">If Setup on your Mac says this phone needs a new pairing, open Your Macs on your phone and choose Remove from this phone for this Mac. Then use Pair a Mac.</string>
     <string name="macs_remove_local">Remove from this phone</string>
@@ -468,7 +468,7 @@
     <string name="macs_remove_local_failed">Could not remove the selected pairing. Check the current list and try again.</string>
     <string name="macs_remove_local_pairing_pending">Finish or cancel the current pairing before removing this Mac.</string>
     <string name="macs_abandon_repair">Abandon re-pair on this phone</string>
-    <string name="macs_abandon_repair_description">Discard the pending re-pair and its keys for %1$s? If the Mac completed setup, an extra phone may still appear in Paired phones. Revoke that phone on the Mac.</string>
+    <string name="macs_abandon_repair_description">If your Mac is available, check the pairing first. Discard the pending re-pair and its keys for %1$s? If the Mac completed setup, an extra phone may still appear in Paired phones. Revoke that phone on the Mac.</string>
     <string name="macs_abandon_repair_failed">Could not finish local re-pair cleanup. Check the current list and try again.</string>
     <string name="pairing_setup_phone">Phone ID: %1$s</string>
     <string name="pairing_setup_compare">Compare the three groups. They match only if every character is the same.</string>

@@ -448,9 +448,9 @@ internal class StoredPairingHost(
                 checkNotNull(openExisting()).use { store ->
                     val snapshot = store.snapshot()
                     require(snapshot.revision == expectedRevision && recordID !in liveRePairs)
-                    require(preparedLeases[recordID].isNullOrEmpty())
                     val row = snapshot.entries.single { it.enrollment.recordID == recordID }
-                    require(snapshot.canAbandonAmbiguousRePair(row))
+                    require(row.canAbandonAmbiguousRePair)
+                    if (!preparedLeases[recordID].isNullOrEmpty()) throw PairingRecoveryInProgress()
                     invalidateLocked(setOf(recordID))
                     val next = store.abandonAmbiguousRePair(recordID, expectedRevision)
                     val removed = next.entries.single { it.enrollment.recordID == recordID }
