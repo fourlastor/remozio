@@ -473,7 +473,7 @@
     <string name="macs_abandon_repair_description">Discard the pending re-pair and its keys for %1$s? If the Mac completed setup, an extra phone may still appear in Paired phones. Revoke that phone on the Mac.</string>
     <string name="macs_abandon_repair_failed">Could not finish local re-pair cleanup. Check the current list and try again.</string>
     <string name="pairing_setup_phone">Phone ID: %1$s</string>
-    <string name="pairing_setup_compare">Compare all four groups with the code on your Mac. Continue only if every character matches.</string>
+    <string name="pairing_setup_compare">Compare the first three groups with your Mac. Continue only if every character matches. Then type the last group on your Mac.</string>
     <string name="pairing_setup_clock_advisory">Check that automatic date and time are on for your phone and Mac.</string>
     <plurals name="pairing_setup_remaining">
         <item quantity="one">Estimated time left: %1$d second</item>
@@ -482,7 +482,7 @@
     <string name="pairing_setup_match">Codes match · use biometrics</string>
     <string name="pairing_setup_mismatch">Codes do not match</string>
     <string name="pairing_setup_preparing">Confirm pairing with your biometrics.</string>
-    <string name="pairing_setup_submitting">Waiting for your Mac to confirm registration…</string>
+    <string name="pairing_setup_submitting">If your Mac still asks for the last group, type it there. Waiting for your Mac…</string>
     <string name="pairing_setup_complete">This Mac is paired. Open it from Your Macs to see its requests.</string>
     <string name="pairing_setup_incomplete">Could not confirm pairing or finish cleanup. Return to Your Macs to check the saved state. Keep incomplete setup records.</string>
     <string name="pairing_setup_biometric_missing">Pairing needs a fingerprint or face unlock on this phone. Set one up in Android settings, then come back and pair again.</string>

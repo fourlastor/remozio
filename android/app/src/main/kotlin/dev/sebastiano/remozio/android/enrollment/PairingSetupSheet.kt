@@ -137,7 +137,8 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
         key(needsProtection) {
             if (maxWidth >= 600.dp) {
                 Dialog(onDismissRequest = onClose,
-                    properties = DialogProperties(securePolicy = capturePolicy, usePlatformDefaultWidth = false)) {
+                    properties = DialogProperties(securePolicy = capturePolicy, usePlatformDefaultWidth = false,
+                        dismissOnClickOutside = !state.phase.keepsSheetOpen)) {
                     Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(24.dp), shape = MaterialTheme.shapes.extraLarge) {
                         timedContent(Modifier.padding(24.dp))
                     }
@@ -146,7 +147,9 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                 ModalBottomSheet(onDismissRequest = onClose,
                     sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-                    properties = ModalBottomSheetProperties(securePolicy = capturePolicy)) {
+                    sheetGesturesEnabled = !state.phase.keepsSheetOpen,
+                    properties = ModalBottomSheetProperties(securePolicy = capturePolicy,
+                        shouldDismissOnClickOutside = !state.phase.keepsSheetOpen)) {
                     timedContent(Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp))
                 }
             }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -39,6 +40,14 @@ class PairingComparisonProtectionTest {
         ui.onNodeWithText(text(R.string.pairing_setup_protection_unavailable)).assertDoesNotExist()
     }
 
+    @Test fun theCodeStaysWhileTheMacCanStillAskForTheLastGroup() {
+        assumeTrue("This build cannot hide overlays", canHideOverlays)
+        show(PairingPhase.SUBMITTING)
+        for (group in code.split(' ')) ui.onNodeWithText(group, substring = true).assertIsDisplayed()
+        ui.onNodeWithText(text(R.string.pairing_setup_submitting)).assertIsDisplayed()
+        ui.onNodeWithText(text(R.string.pairing_setup_match)).assertDoesNotExist()
+    }
+
     @Test fun anUnprotectedWindowOffersOnlyToClose() {
         assumeFalse("This build can hide overlays", canHideOverlays)
         show()
@@ -53,8 +62,8 @@ class PairingComparisonProtectionTest {
 
     private fun text(id: Int) = ui.activity.getString(id)
 
-    private fun show() {
-        val state = PairingScreenState(phase = PairingPhase.COMPARING, phoneSuffix = "C4D8E012", comparisonCode = code,
+    private fun show(phase: PairingPhase = PairingPhase.COMPARING) {
+        val state = PairingScreenState(phase = phase, phoneSuffix = "C4D8E012", comparisonCode = code,
             expiresElapsedMillis = SystemClock.elapsedRealtime() + 60_000)
         ui.runOnUiThread {
             ui.activity.setContent {

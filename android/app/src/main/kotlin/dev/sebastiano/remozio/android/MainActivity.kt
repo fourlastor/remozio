@@ -122,6 +122,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             activity.startActivity(CommandNotificationIntents.request(activity, CommandNotificationTarget.from(request)))
         }
     }
+    // Back goes to the requests first. A screen inside a tab handles Back before this one.
+    BackHandler(enabled = destination != 0) { destination = 0 }
     RemozioNavigation(destination, { destination = it }) {
         when (destination) {
             1 -> MacsScreen(pairing, navigation)

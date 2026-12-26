@@ -10,9 +10,20 @@ import org.junit.Test
 
 class PairingWindowProtectionTest {
     @Test fun onlyLiveComparisonPhasesRequireProtectedWindows() {
-        assertEquals(setOf(PairingPhase.COMPARING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC),
+        assertEquals(setOf(PairingPhase.COMPARING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING),
             PairingPhase.entries.filter { requiresPairingWindowProtection(it, preview = false) }.toSet())
         assertTrue(PairingPhase.entries.none { requiresPairingWindowProtection(it, preview = true) })
+    }
+
+    @Test fun theCodeStaysProtectedAndTheSheetStaysOpenUntilTheMacAnswers() {
+        for (phase in PairingPhase.entries.filter { it.displaysComparison }) {
+            assertTrue(requiresPairingWindowProtection(phase, preview = false))
+            assertTrue(phase.keepsSheetOpen)
+        }
+        assertTrue(PairingPhase.CONNECTING.keepsSheetOpen)
+        for (phase in listOf(PairingPhase.INPUT, PairingPhase.COMPLETE, PairingPhase.FAILED, PairingPhase.EXPIRED)) {
+            assertFalse(phase.keepsSheetOpen)
+        }
     }
 
     @Test fun aSignerCannotLaunchAPromptBeforeWindowProtectionSucceeds() {
