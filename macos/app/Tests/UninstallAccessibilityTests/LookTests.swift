@@ -6,7 +6,10 @@ import XCTest
 @MainActor
 final class LookTests: XCTestCase {
     private let states: [MainWindowState] = [.checking, .needsInstallation, .needsReinstallation, .needsSetup, .settingUp, .setupFailed,
-        .needsSystemApproval, .setupUnavailable, .notRunning, .checkingPhones, .phonesUnavailable, .noPhone, .needsNewPairing,
+        .needsSystemApproval, .setupUnavailable, .notRunning,
+        .services(.conflicting), .services(.turnedOff), .services(.notLoaded(startFailed: false)), .services(.notLoaded(startFailed: true)),
+        .services(.keepsStopping(.code(78))), .services(.keepsStopping(nil)), .services(.notAnswering), .services(.starting),
+        .checkingPhones, .phonesUnavailable, .noPhone, .needsNewPairing,
         .ready(phones: 1, name: "Pixel 11 Pro"), .ready(phones: 1), .ready(phones: 2), .readyOnThisMac]
 
     func testOnlyAWorkingMacSaysReady() {

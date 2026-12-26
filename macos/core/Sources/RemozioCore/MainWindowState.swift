@@ -3,12 +3,12 @@ public enum MainWindowState: Equatable, Sendable {
     case checking
     case needsInstallation, needsReinstallation
     case needsSetup, settingUp, setupFailed, needsSystemApproval, setupUnavailable
-    case notRunning
+    case notRunning, services(MacServiceProblem)
     case checkingPhones, phonesUnavailable, noPhone, needsNewPairing
     /// `name` is the name of the only phone, when it has one.
     case ready(phones: Int, name: String? = nil), readyOnThisMac
 
-    public enum Action: Equatable, Sendable { case setUp, openSystemSettings, tryAgain, checkSetup, pairPhone, showPhones }
+    public enum Action: Equatable, Sendable { case setUp, openSystemSettings, tryAgain, checkSetup, startServices, pairPhone, showPhones }
 
     /// What the app knows about the paired phones. `usable` leaves out phones that must be paired again.
     public struct Phones: Equatable, Sendable {
@@ -32,10 +32,12 @@ public enum MainWindowState: Equatable, Sendable {
 
     /// A nil `service` or `configured` means that the app did not read it yet.
     public init(service: MacSetupServiceState?, operation: MacSetupServiceOperation?, notice: MacSetupServiceNotice?,
-         configured: Bool?, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
+         configured: Bool?, problem: MacServiceProblem? = nil, destination: RequestDestination?, phones: Phones?, phonesUnavailable: Bool) {
         // A running approval service is the result that counts. The setup service is only the way to get there.
         if let destination {
-            if let phones {
+            // The approval service can answer while the service that reaches the phones is down.
+            if let problem { self = .services(problem) }
+            else if let phones {
                 if phones.usable > 0 { self = destination == .localMac ? .readyOnThisMac : .ready(phones: phones.usable, name: phones.name) }
                 else { self = phones.needNewPairing > 0 ? .needsNewPairing : .noPhone }
             } else { self = phonesUnavailable ? .phonesUnavailable : .checkingPhones }
@@ -48,7 +50,7 @@ public enum MainWindowState: Equatable, Sendable {
         case .notFound: .needsReinstallation
         case .notRegistered: notice == .registrationFailed ? .setupFailed : .needsSetup
         case .requiresApproval: .needsSystemApproval
-        case .enabled: configured ? .notRunning : .needsSetup
+        case .enabled: !configured ? .needsSetup : problem.map { .services($0) } ?? .notRunning
         case .unavailable: .setupUnavailable
         }
     }
@@ -58,13 +60,16 @@ public enum MainWindowState: Equatable, Sendable {
         case .needsSetup, .setupFailed: .setUp
         case .needsSystemApproval: .openSystemSettings
         case .setupUnavailable: .tryAgain
-        case .notRunning: .checkSetup
+        case .services(.notLoaded): .startServices
+        case .services(.turnedOff): .openSystemSettings
+        case .notRunning, .services(.keepsStopping), .services(.notAnswering): .checkSetup
         case .noPhone: .pairPhone
         case .needsNewPairing: .showPhones
         case .checking, .needsInstallation, .needsReinstallation, .settingUp, .checkingPhones, .phonesUnavailable,
+             .services(.starting), .services(.conflicting),
              .ready, .readyOnThisMac: nil
         }
     }
 
-    public var working: Bool { self == .checking || self == .settingUp || self == .checkingPhones }
+    public var working: Bool { self == .checking || self == .settingUp || self == .checkingPhones || self == .services(.starting) }
 }

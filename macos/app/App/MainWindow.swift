@@ -13,7 +13,13 @@ extension MainWindowState {
         case .setupFailed: String(localized: "The setup could not start")
         case .needsSystemApproval: String(localized: "Allow Remozio in System Settings")
         case .setupUnavailable: String(localized: "Could not check this Mac")
-        case .notRunning: String(localized: "Remozio is not running")
+        case .notRunning, .services(.notLoaded(startFailed: false)): String(localized: "Remozio is not running")
+        case .services(.notLoaded(startFailed: true)): String(localized: "Remozio did not start")
+        case .services(.starting): String(localized: "Waiting for Remozio…")
+        case .services(.turnedOff): String(localized: "Remozio is turned off")
+        case .services(.keepsStopping): String(localized: "Remozio keeps stopping")
+        case .services(.notAnswering): String(localized: "Remozio does not answer")
+        case .services(.conflicting): String(localized: "Another program blocks Remozio")
         case .checkingPhones: String(localized: "Checking your phones…")
         case .phonesUnavailable: String(localized: "Could not check your phones")
         case .noPhone: String(localized: "No phone paired yet")
@@ -32,6 +38,16 @@ extension MainWindowState {
         case .needsSystemApproval: String(localized: "macOS needs your permission before the setup can continue.")
         case .setupUnavailable: String(localized: "Try again.")
         case .notRunning: String(localized: "You cannot approve commands now. Check the setup.")
+        case .services(.notLoaded(startFailed: false)): String(localized: "An administrator can start it again.")
+        case .services(.notLoaded(startFailed: true)): String(localized: "Try again.")
+        case .services(.turnedOff): String(localized: "Allow it in System Settings, in Login Items & Extensions.")
+        case .services(.keepsStopping(.code(let code)?)):
+            String(localized: "macOS starts it again, but it stops each time. Exit code: \(String(code)).")
+        case .services(.keepsStopping(.signal(let signal)?)):
+            String(localized: "macOS starts it again, but it stops each time. Signal: \(String(signal)).")
+        case .services(.keepsStopping(nil)): String(localized: "macOS starts it again, but it stops each time.")
+        case .services(.notAnswering): String(localized: "It is running, but this app cannot connect to it.")
+        case .services(.conflicting): String(localized: "It uses the name of a Remozio service. Install Remozio again with its package.")
         case .phonesUnavailable: String(localized: "Remozio is running.")
         case .noPhone: String(localized: "Pair a phone to approve commands on it.")
         case .needsNewPairing: String(localized: "Until then, it cannot approve commands.")
@@ -39,7 +55,7 @@ extension MainWindowState {
         case .ready(phones: 1, name: nil): String(localized: "Commands that you start with remozio sudo ask on your phone.")
         case .ready(let phones, _): String(localized: "Commands that you start with remozio sudo ask on your \(phones) phones.")
         case .readyOnThisMac: String(localized: "New requests stay on this Mac.")
-        case .checking, .settingUp, .checkingPhones: nil
+        case .checking, .settingUp, .checkingPhones, .services(.starting): nil
         }
     }
 }
@@ -51,6 +67,7 @@ extension MainWindowState.Action {
         case .openSystemSettings: "Open System Settings…"
         case .tryAgain: "Try again"
         case .checkSetup: "Check the setup…"
+        case .startServices: "Start again…"
         case .pairPhone: "Pair a phone…"
         case .showPhones: "Paired phones…"
         }

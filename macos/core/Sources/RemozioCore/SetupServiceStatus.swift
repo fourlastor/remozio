@@ -6,12 +6,17 @@ import RemozioProtocol
 enum SetupServiceStatus {
     enum Service: UInt64, CaseIterable, Sendable {
         case authority = 1, transport, gateway
+
+        var role: AuthorityCodeRole {
+            switch self {
+            case .authority: .authority
+            case .transport: .transport
+            case .gateway: .notificationGateway
+            }
+        }
     }
 
-    enum Exit: Equatable, Sendable {
-        case code(UInt64)
-        case signal(UInt64)
-    }
+    typealias Exit = MacServiceExit
 
     enum State: Equatable, Sendable {
         case notLoaded
@@ -23,6 +28,8 @@ enum SetupServiceStatus {
         case stopped(lastExit: Exit?)
         /// The label is loaded with a program, account or settings that differ from the registered job.
         case conflicting
+        /// launchd or the process could not be read, for example because the process ended during the read.
+        case unknown
     }
 
     struct Observation: Equatable, Sendable {
@@ -147,6 +154,7 @@ enum SetupServiceStatusWire {
         case .running(let milliseconds, let exit): fields(3, milliseconds: milliseconds, exit)
         case .stopped(let exit): fields(4, exit)
         case .conflicting: fields(5)
+        case .unknown: fields(6)
         }
     }
 
@@ -171,6 +179,7 @@ enum SetupServiceStatusWire {
         case 3: state = .running(milliseconds: numbers[2], lastExit: exit)
         case 4: state = .stopped(lastExit: exit)
         case 5: state = .conflicting
+        case 6: state = .unknown
         default: throw invalid
         }
         return .init(service: service, state: state)

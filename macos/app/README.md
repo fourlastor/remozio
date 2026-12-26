@@ -3,7 +3,7 @@
 The Xcode target builds `Remozio.app` for macOS 26 and Apple Silicon.
 The product app is separate from the disposable packaging experiment.
 
-The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
+The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. When the services of a completed setup do not work, the window says why. It offers **Start again…** only when macOS does not hold a service, because a start cannot fix the other causes. The start asks for an administrator and loads only the missing services. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
 
 Settings also define defaults for the command caller: I/O mode, disconnect behavior, readiness wait, connection backoff, control timeout, and retry intervals.
 The form reports invalid durations and contradictory backoff values.

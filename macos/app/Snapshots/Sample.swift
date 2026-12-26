@@ -140,7 +140,7 @@ final class SampleModel {
         case .progress:
             approved = true; setupNotice = .unavailable; main = .needsSetup
         case .service:
-            finishSetup(); main = .notRunning; presence.available = false
+            finishSetup(); main = .services(.notLoaded(startFailed: false)); presence.available = false
             presence.headline = "Mac service unavailable"; presence.detail = "Reconnect to read this Mac’s current state."
         case .network, .comparison, .expired, .reply, .connection: finishSetup()
         case .ready, .waiting:
@@ -238,6 +238,12 @@ final class SampleModel {
         prompt = nil
         let answer = promptAnswer; promptAnswer = nil
         answer?(allowed)
+    }
+
+    /// The installed app asks for the administrator password first.
+    func startServices() {
+        main = .services(.starting)
+        launch { [self] in await wait(3); if !Task.isCancelled { finishSetup() } }
     }
 
     // MARK: Pairing
