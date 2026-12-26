@@ -38,6 +38,11 @@ class AuditSettingsAccessibilityTest {
                 saveNodes.any { it.role == "android.widget.Button" && (it.path == action.path || it.path.startsWith("${action.path}/")) }
         })
         assertEquals(original, AuditWorkSettings(activity).read())
+        // Back goes to the requests first. Only the next Back leaves the app.
+        Espresso.pressBackUnconditionally()
+        ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.audit_settings_save)).fetchSemanticsNodes().isEmpty() }
+        assertEquals(Lifecycle.State.RESUMED, ui.activityRule.scenario.state)
+        assertEquals(original, AuditWorkSettings(app).read())
         Espresso.pressBackUnconditionally()
         ui.waitUntil(5_000) { ui.activityRule.scenario.state != Lifecycle.State.RESUMED }
         assertEquals(original, AuditWorkSettings(app).read())
