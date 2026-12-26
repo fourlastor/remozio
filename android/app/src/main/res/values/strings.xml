@@ -141,6 +141,7 @@
     <string name="zero_bytes">Zero bytes</string>
     <string name="identity_value">Device %1$s · inode %2$s</string>
     <string name="status_presented">Waiting for your answer</string>
+    <string name="status_time_ran_out">Time ran out</string>
     <string name="status_authorized">Approved</string>
     <string name="status_executing">Approved. The command is running.</string>
     <string name="status_succeeded">Approved. The command finished.</string>

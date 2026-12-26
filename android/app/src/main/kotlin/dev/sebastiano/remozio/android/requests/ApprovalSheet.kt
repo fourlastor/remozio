@@ -313,7 +313,8 @@ internal fun ApprovalReview(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
-    val headerScrolls = height < 480.dp
+    // The caller controls the names, so a long one must not take the room of the answers.
+    val headerScrolls = height < 480.dp || approvalHeaderScrolls(requester.name, capture.target.observedName, macName)
     val controlsScroll = approvalAnswersScroll(height.value, density.fontScale)
     presentControls { controls ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -324,6 +325,7 @@ internal fun ApprovalReview(
                     Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (headerScrolls) ApprovalHeader(capture, requester, status, macName)
+                        ApprovalRequesterWarnings(requester)
                         ApprovalTimingNotices(status, initialAge)
                         if (command.hasUnusualCharacters) {
                             Text(stringResource(R.string.approval_unusual_command), color = MaterialTheme.colorScheme.error)
@@ -360,6 +362,10 @@ internal fun ApprovalReview(
 /** The answers stay in place, so that Deny is always one touch away. They scroll only when no room for the command would be left. */
 internal fun approvalAnswersScroll(heightDp: Float, fontScale: Float) = heightDp / fontScale < 180f
 
+/** Names have no useful limit, and an escaped character is up to ten characters long. Long names scroll with the command, in full. */
+internal fun approvalHeaderScrolls(vararg names: String?) =
+    names.sumOf { name -> name?.let { ByteText.quoted(it.encodeToByteArray()).length } ?: 0 } > 80
+
 /**
  * Android can break a line after a slash. Then "rm -r /private/tmp" can look like "rm -r /" at the end of a line.
  * A word joiner after each slash prevents that. It has no width, and the Mac's own text never contains one unescaped.
@@ -380,13 +386,18 @@ private fun ApprovalHeader(capture: CommandCapturePayload, requester: ApprovalRe
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.approval_wants, user, mac), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (requester.folder != null) Text(stringResource(R.string.approval_requester_folder, requester.folder.ifEmpty { "/" }),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            if (requester.developerUnknown) Text(stringResource(R.string.approval_developer_unknown),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
         ApprovalTimeLeft(status, Modifier.padding(top = 2.dp))
     }
+}
+
+/** These scroll with the command. The caller controls the folder, so it can be very long. */
+@Composable
+private fun ApprovalRequesterWarnings(requester: ApprovalRequester) {
+    val style = MaterialTheme.typography.bodySmall
+    val color = MaterialTheme.colorScheme.error
+    if (requester.folder != null) Text(stringResource(R.string.approval_requester_folder, requester.folder.ifEmpty { "/" }), style = style, color = color)
+    if (requester.developerUnknown) Text(stringResource(R.string.approval_developer_unknown), style = style, color = color)
 }
 
 /** The first letter of the program. The Mac does not send an icon. */

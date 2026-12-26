@@ -61,7 +61,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     val visibleOwners = owners.filter { filter == null || commandIdentityText(it.recordID) == filter }
     // The list shows a Mac only when the phone does not know what waits on it.
     val unsettled = visibleOwners.filterNot { key(it.recordID) { it.connection?.let { connection -> isSettled(connection) } ?: false } }
-    val sections = orderedInbox(requests) { it.session.snapshot(RequestElapsedClock::now).status }
+    val sections = rememberInboxSections(requests) { it.session.snapshot(RequestElapsedClock::now).status }
     LaunchedEffect(owners, state, received, route.pending, route.selected) {
         if (state is ForegroundCommandState.Ready && owners.none { commandIdentityText(it.recordID) == filter }) filter = null
     }

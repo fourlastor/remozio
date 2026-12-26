@@ -11,6 +11,7 @@ Remozio looks calm and exact, and takes only the space that it needs. The comman
 - The approval sheet shows who asks, the command, the folder, the time left and the two answers. Everything else is behind **Details**. The environment and other technical facts are one step further.
 - The request list shows what waits first, on the bright surface. Finished requests are quiet and below.
 - The list says "Nothing is waiting." only when every Mac is connected. Otherwise it names the Mac, its state and one action, below the requests that wait.
+- A request whose time ran out says "Time ran out" and is below the requests that the user can still answer.
 - A result uses the words on the buttons: Approved, Denied.
 - The sheet is as tall as its content. It is never a full screen by default.
 - Pairing shows one main button. The other way to pair is behind a text button.

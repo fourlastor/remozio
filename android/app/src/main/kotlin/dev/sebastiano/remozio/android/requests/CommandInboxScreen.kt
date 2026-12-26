@@ -74,8 +74,9 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
             val state by connection.connectionState.collectAsState()
             // Without a connection the phone does not know what waits.
             if (requests.isEmpty() && state == CommandConnectionState.CONNECTED) Text(stringResource(R.string.commands_empty), Modifier.padding(horizontal = Side))
+            val sections = rememberInboxSections(requests) { it.snapshot(RequestElapsedClock::now).status }
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                itemsIndexed(orderedInbox(requests) { it.snapshot(RequestElapsedClock::now).status }.let { it.waiting + it.finished }, key = { _, session -> session.identity.requestID.copyBytes().joinToString("") { "%02x".format(it) } }) { index, session ->
+                itemsIndexed(sections.waiting + sections.finished, key = { _, session -> session.identity.requestID.copyBytes().joinToString("") { "%02x".format(it) } }) { index, session ->
                     CommandRequestRow(session, stringResource(R.string.commands_request_number, index + 1), mac.label,
                         connection.record.enrollment.phoneID, onOpen = { navigation.show(ScopedCommandRequest(checkNotNull(selectedOwner), session)) },
                         denying = CommandNotificationTarget.from(connection.record, session).encode() in denying)
@@ -112,7 +113,7 @@ internal fun CommandRequestRow(session: CommandRequestSession, title: String, ma
                 } else {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        if (status != null) RequestTimeLeft(status)
+                        if (status != null && !timeRanOut(status)) RequestTimeLeft(status)
                     }
                     accountName?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     if (status != null) RequestStatusSummary(status, denying) else Text(stringResource(R.string.commands_waiting_status))

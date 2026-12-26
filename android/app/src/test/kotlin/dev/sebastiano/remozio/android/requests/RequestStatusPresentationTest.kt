@@ -31,16 +31,20 @@ class RequestStatusPresentationTest {
     @Test fun aDenialOnItsWayNeverReplacesASignedResult() {
         val pending = snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE)
         assertEquals(R.string.approval_denying, requestSummaryHeadline(pending, denying = true))
-        assertEquals(statusHeadlineResource(pending), requestSummaryHeadline(pending, denying = false))
+        assertEquals(R.string.status_time_ran_out, requestSummaryHeadline(pending, denying = false))
         for (result in listOf(snapshot(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT),
             snapshot(RequestPhase.DECLINED, RequestStatusReason.DECLINED))) {
             assertEquals(statusHeadlineResource(result), requestSummaryHeadline(result, denying = true))
         }
     }
 
-    @Test fun aRequestThatThePhoneCanAnswerSaysSo() {
+    @Test fun aRequestSaysThatItWaitsForTheUserUntilItsTimeRunsOut() {
         for (phase in listOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) {
-            assertEquals(R.string.status_presented, statusHeadlineResource(snapshot(phase, RequestStatusReason.NONE)))
+            val status = snapshot(phase, RequestStatusReason.NONE).status
+            fun left(remaining: ULong) = TrackedRequestStatus(status, RequestTiming(1_000u, remaining, null, false))
+            assertEquals(R.string.status_presented, requestSummaryHeadline(left(9_000u), denying = false))
+            assertEquals(R.string.status_time_ran_out, requestSummaryHeadline(left(0u), denying = false))
+            assertEquals(R.string.approval_denying, requestSummaryHeadline(left(0u), denying = true))
         }
     }
 
@@ -123,8 +127,9 @@ class RequestStatusPresentationTest {
         }
         fun denied(age: ULong) = snapshot(RequestPhase.DECLINED, RequestStatusReason.DECLINED, age = age)
         val old = denied(900_000u); val recent = denied(80_000u); val soon = waiting(9_000u); val later = waiting(200_000u)
-        val sections = orderedInbox(listOf(old, later, recent, null, soon)) { it }
-        assertEquals(listOf(soon, later, null), sections.waiting)
+        val ranOut = waiting(0u)
+        val sections = orderedInbox(listOf(old, ranOut, later, recent, null, soon)) { it }
+        assertEquals(listOf(soon, later, null, ranOut), sections.waiting)
         assertEquals(listOf(recent, old), sections.finished)
     }
 }

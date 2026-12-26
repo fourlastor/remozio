@@ -106,10 +106,16 @@ internal fun RequestStatusCard(snapshot: TrackedRequestStatus) {
     }
 }
 
+/** The phone's own clock says that the time to answer is over, and the Mac did not send a result yet. */
+internal fun timeRanOut(snapshot: TrackedRequestStatus) =
+    snapshot.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED) && snapshot.timing.authorizationRemainingUpperBoundMs == 0uL
+
 /** A denial on its way replaces only the wait for a decision. Every signed result wins. */
-internal fun requestSummaryHeadline(snapshot: TrackedRequestStatus, denying: Boolean): Int =
-    if (denying && snapshot.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) R.string.approval_denying
-    else statusHeadlineResource(snapshot)
+internal fun requestSummaryHeadline(snapshot: TrackedRequestStatus, denying: Boolean): Int = when {
+    denying && snapshot.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED) -> R.string.approval_denying
+    timeRanOut(snapshot) -> R.string.status_time_ran_out
+    else -> statusHeadlineResource(snapshot)
+}
 
 /** Wall-clock times of a finished request. The real times are these or earlier, because the delivery delay is unknown. */
 internal class FinishedRequestTimes(val ended: Long, val firstSeen: Long)
@@ -172,7 +178,7 @@ internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boole
     Text(stringResource(requestSummaryHeadline(snapshot, denying)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     val note = when {
         timing.clockUncertain -> R.string.status_clock_uncertain
-        timing.authorizationRemainingUpperBoundMs == 0uL -> R.string.status_authorization_elapsed
+        timeRanOut(snapshot) -> R.string.approval_time_ran_out
         timing.estimatedTargetRemainingMs == 0uL -> R.string.status_estimate_elapsed
         snapshot.status.lateObservation -> R.string.status_late_observation
         else -> null

@@ -1,13 +1,22 @@
 package dev.sebastiano.remozio.android.requests
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
 
 internal fun commandIdentityText(id: CborValue.Bytes) = id.copyBytes().joinToString("") { "%02x".format(it) }
 
@@ -60,13 +69,29 @@ private fun commandIdentitySuffix(id: CborValue.Bytes, peers: List<CborValue.Byt
     return full.take(length)
 }
 
-internal class CommandInboxSections<T>(val waiting: List<T>, val finished: List<T>)
+internal data class CommandInboxSections<T>(val waiting: List<T>, val finished: List<T>)
 
-/** What waits comes first, and the shortest time left is on top. Finished requests follow, with the newest first. */
+/** The order also changes when only time passes, because a Mac that is away sends no result. */
+@Composable
+internal fun <T> rememberInboxSections(requests: List<T>, status: (T) -> TrackedRequestStatus?): CommandInboxSections<T> {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val latest by produceState<CommandInboxSections<T>?>(null, requests, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) { value = orderedInbox(requests, status); delay(1_000) }
+        }
+    }
+    return remember(requests, latest) { orderedInbox(requests, status) }
+}
+
+/**
+ * What waits comes first, and the shortest time left is on top. A request whose time ran out needs no answer, so it follows them.
+ * Finished requests are last, with the newest first.
+ */
 internal fun <T> orderedInbox(requests: List<T>, status: (T) -> TrackedRequestStatus?): CommandInboxSections<T> {
     val (finished, waiting) = requests.map { it to status(it) }.partition { it.second?.status?.phase?.isTerminal == true }
     return CommandInboxSections(
-        waiting.sortedBy { it.second?.timing?.authorizationRemainingUpperBoundMs ?: ULong.MAX_VALUE }.map { it.first },
+        waiting.sortedWith(compareBy({ (_, value) -> value != null && timeRanOut(value) },
+            { it.second?.timing?.authorizationRemainingUpperBoundMs ?: ULong.MAX_VALUE })).map { it.first },
         finished.sortedBy { (_, value) ->
             val age = checkNotNull(value).timing.ageLowerBoundMs
             age - minOf(age, value.status.terminalAgeMs ?: 0u)
