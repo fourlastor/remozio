@@ -446,6 +446,19 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(try wakes(relay).isEmpty)
     }
 
+    func testARepeatedWakeDoesNotCoverAnEndAfterItsFirstAttempt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        _ = try openRequest(journal)
+        let next = try XCTUnwrap(wakes(relay).first)
+        try relay.result(PushRelayWorkResult(workID: next.workID, status: 0, retryAfter: nil, body: Data()))
+        try cancel(journal, shown)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        XCTAssertNotEqual(recall[0].workID, next.workID, "The relay can answer the repeat without a new push")
+    }
+
     func testAWakeThatLeftBeforeTheEndDoesNotCoverIt() throws {
         let (journal, relay) = try activeRelay(); defer { relay.close() }
         let shown = try openRequest(journal)

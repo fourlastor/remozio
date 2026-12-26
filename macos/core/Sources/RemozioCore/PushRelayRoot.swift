@@ -67,7 +67,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         var oneShot = false
         /// The relay may have received it, also when no answer came back.
         var attempted = false
-        /// The recall that the current attempt of this wake answers.
+        /// The recall that this wake answers.
         var recall: UUID?
         func isDue(at wallNow: UInt64) -> Bool { notBefore <= wallNow && leasedUntil <= wallNow }
     }
@@ -231,7 +231,7 @@ public final class PushRelayRoot: @unchecked Sendable {
             current.recalls = current.recalls.filter { $0.value.delivery.deadlineMilliseconds > now.milliseconds }
             return current.recalls.filter { phone, recall in
                 !current.items.values.contains {
-                    if case .wake(_, phone) = $0.kind { $0.leasedUntil == 0 || $0.recall == recall.id } else { false }
+                    if case .wake(_, phone) = $0.kind { !$0.attempted || $0.recall == recall.id } else { false }
                 }
             }.values.map(\.delivery)
         }
@@ -308,8 +308,9 @@ public final class PushRelayRoot: @unchecked Sendable {
             for id in current.order where batch.count < Self.maximumBatch {
                 guard var item = current.items[id], item.isDue(at: wallNow) else { continue }
                 item.leasedUntil = wallNow + Self.leaseMilliseconds
+                // A repeat has the same request ID. The relay may answer it without a new push, so only the first attempt counts.
+                if !item.attempted, case .wake(_, let phone) = item.kind { item.recall = current.recalls[phone]?.id }
                 item.attempted = true
-                if case .wake(_, let phone) = item.kind { item.recall = current.recalls[phone]?.id }
                 current.items[id] = item
                 if case .info = item.kind { current.infoRequested = false }
                 var fields = item.fields
