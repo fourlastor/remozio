@@ -232,6 +232,8 @@ public actor AuthorityPairingChannel {
     }
 
     private func pairedPhoneManagementSnapshot(maximumVersion: UInt64) async throws -> PairedPhoneSnapshot {
+        // Root drops the commit result agreement on every phone management hello.
+        usesCommitResult = false
         guard case .version(let version) = try await perform(.versionedPhoneManagementHello(maximumVersion)),
               (1...maximumVersion).contains(version) else { throw AuthorityPairingChannelError.unsupportedVersion }
         managesPhones = true
@@ -285,6 +287,7 @@ public actor AuthorityPairingChannel {
     }
 
     func negotiateExpiredRePairList() async throws {
+        usesCommitResult = false
         guard case .version(2) = try await perform(.versionedPhoneManagementHello(2)) else {
             throw AuthorityPairingChannelError.unsupportedVersion
         }
@@ -351,6 +354,7 @@ public actor AuthorityPairingChannel {
 
     func requirePhoneManagement() async throws {
         if managesPhones { return }
+        usesCommitResult = false
         guard case .version(1) = try await perform(.phoneManagementHello) else {
             throw AuthorityPairingChannelError.unsupportedVersion
         }
@@ -405,7 +409,9 @@ public actor AuthorityPairingChannel {
         catch AuthorityPairingChannelError.closed { throw AuthorityPairingChannelError.setupDiscoveryUnavailable }
         // Version 2 has no setup hello. Older Authorities can close the connection on this probe.
         switch compatibility {
-        case .version(2): return nil
+        case .version(2):
+            managesPhones = true
+            return nil
         case .version(let maximum) where (3...commitResultVersion).contains(maximum):
             let negotiation: InstalledPairingNegotiation?
             switch try await perform(.setupHello) {
@@ -415,6 +421,9 @@ public actor AuthorityPairingChannel {
                     requiresDecisionProof: version >= 4)
             default: throw AuthorityPairingChannelError.invalidMessage
             }
+            // This hello also covers phone management. A second hello before the commit would make Root
+            // drop the commit result agreement, and Root would then refuse every re-pair.
+            managesPhones = true
             usesCommitResult = maximum == commitResultVersion
             return negotiation
         default: throw AuthorityPairingChannelError.unsupportedVersion

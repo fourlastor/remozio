@@ -2053,6 +2053,48 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         try f.assertCheckpoint()
     }
 
+    func testRePairKeepsTheCommitResultAgreementAcrossTheEligibilityCheck() async throws {
+        let f = try Fixture(v2ActivationEnabled: false), pending = try await revokeSelectionForV2(f)
+        let driver = try ClientDriver(f), root = client(f, driver: driver)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        driver.endpoint.attachInstalledPairing(to: owners)
+        defer { root.abort(); withExtendedLifetime(owners) {} }
+        let records = try f.records(), biometric = P256.Signing.PrivateKey()
+        _ = try await root.start()
+        _ = try await root.negotiateInstalledPairing()
+        // The pairing session repeats this check just before it stages a re-pair.
+        let eligible = try await root.canRePair(pending)
+        XCTAssertTrue(eligible)
+        let transcript = try await root.stage(rePairProposal(f, predecessor: pending.predecessor, biometric: biometric),
+                                              authorization: authorization)
+        let proof = try biometric.signature(for: transcript.signingInput(purpose: .phoneBiometric)).rawRepresentation
+        let receipt = try await root.commit(confirmedDigest: transcript.digest(), biometricProof: proof, authorization: authorization)
+        XCTAssertTrue(try transcript.verify(signature: receipt, publicKey: f.authority.publicKey.x963Representation, purpose: .macCommit))
+        XCTAssertEqual(driver.resultSends.value, 1)
+        XCTAssertEqual(try f.records(), records + 1)
+        try f.assertCheckpoint()
+    }
+
+    func testPhoneListAfterNegotiationFallsBackToThePlainCommitReply() async throws {
+        let f = try Fixture(v2ActivationEnabled: false), driver = try ClientDriver(f), root = client(f, driver: driver)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        driver.endpoint.attachInstalledPairing(to: owners)
+        defer { root.abort(); withExtendedLifetime(owners) {} }
+        _ = try await root.start()
+        _ = try await root.negotiateInstalledPairing()
+        _ = try await root.pairedPhonesForManagement()
+        let transcript = try await root.stage(f.proposal(), authorization: authorization)
+        _ = try await root.commit(confirmedDigest: transcript.digest(), biometricProof: proof(transcript, f), authorization: authorization)
+        XCTAssertEqual(driver.resultSends.value, 0)
+        XCTAssertEqual(driver.commitSends.value, 1)
+        XCTAssertEqual(try f.records(), 1)
+    }
+
+    func testRefusalReasonNamesTheCaseWithoutItsValues() {
+        XCTAssertEqual(AuthorityPairingXPCEndpoint.reason(AuthorityPairingSetupError.unavailable), "AuthorityPairingSetupError.unavailable")
+        XCTAssertEqual(AuthorityPairingXPCEndpoint.reason(JournalDatabaseError.storage(11)), "JournalDatabaseError.storage")
+    }
+
     func testClientAcceptsOnlyTheBoundPreWriteExpiry() async throws {
         let f = try Fixture(v2ActivationEnabled: false), driver = try ClientDriver(f), root = client(f, driver: driver)
         let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)

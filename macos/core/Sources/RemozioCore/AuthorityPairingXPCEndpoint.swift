@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioProtocol
 import Security
 import Synchronization
@@ -78,6 +79,16 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         }
         deinit { close() }
     }
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "pairing")
+
+    /// The error's type and case only. Associated values can hold data that must not reach the log.
+    static func reason(_ error: any Error) -> String {
+        let mirror = Mirror(reflecting: error)
+        let type = String(describing: Swift.type(of: error))
+        guard mirror.displayStyle == .enum else { return type }
+        return type + "." + (mirror.children.first?.label ?? String(describing: error))
+    }
+
     private var expiryTimer: DispatchSourceTimer?
     private weak var owners: AuthorityMaintenancePairingOwners?
     private var rendezvous: AuthorityPairingRendezvous?
@@ -439,13 +450,18 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         }
         catch { close(); reply(false) }
     }
-    private func respond(_ reply: @escaping @Sendable (Data?) -> Void, _ body: () throws -> Data?) {
+    private func respond(_ reply: @escaping @Sendable (Data?) -> Void, operation: StaticString = #function,
+                         _ body: () throws -> Data?) {
         do {
             let completed = try work(body)
             defer { completed.completion.close() }
             send { reply(completed.value) }
         }
-        catch { close(); reply(nil) }
+        catch {
+            // The reply carries no reason, so this line is the only record of why Root refused.
+            Self.logger.error("pairing_refused operation=\(String(describing: operation), privacy: .public) reason=\(Self.reason(error), privacy: .public)")
+            close(); reply(nil)
+        }
     }
     private func work<T>(handshake: Bool = false, _ body: () throws -> T) throws -> (value: T, completion: Completion) {
         // Native checks stay on the original exported invocation stack.
@@ -527,6 +543,7 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                 if let v2Window { try access.expireV2WindowIfDue(v2Window) }
                 if let attempt, try access.isExpired(attempt) { clearAttempt() }
             } catch {
+                Self.logger.notice("pairing_attempt_dropped reason=\(Self.reason(error), privacy: .public)")
                 closeV2Window()
                 clearAttempt()
             }
