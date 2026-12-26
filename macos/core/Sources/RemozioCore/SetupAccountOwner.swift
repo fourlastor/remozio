@@ -71,6 +71,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private let setupReplyWork = SetupOwnerAsyncWork()
     private let retainedStatus = SetupRetainedInvocationStatus.Reader()
     private let phaseStatus = SetupPhaseStatus.Reader()
+    private let inspectService: (InstalledAccountJobManifest) throws -> SetupServiceStatus.State
     private let setupRunAdmission = SetupRunAdmission()
     private var retainedApplicabilityRelease: SignedReleaseEvidence?
     private var retainedQuiescenceTask: Task<Void, Never>?
@@ -123,10 +124,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
          verifyAccountStartup: @escaping (Data, Data) throws -> Void = { _, _ in },
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect,
          auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
         try self.init(machines: .scoped(openMachine), expectedReleaseDigest: expectedReleaseDigest, resume: resume, verifyHost: verifyHost,
             accountCodePolicy: accountCodePolicy, pairingPolicy: pairingPolicy, lookupAccount: lookupAccount, prepareAccount: prepareAccount, prepareServices: prepareServices, prepareRuntime: prepareRuntime, activationOperations: activationOperations, releaseActivity: releaseActivity, gatewayJournalOperation: gatewayJournalOperation, gatewayActivationOperation: gatewayActivationOperation, gatewaySettingsOperation: gatewaySettingsOperation, importedGatewayOperation: importedGatewayOperation, verifyAccountStartup: verifyAccountStartup,
-            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, auditUpgradeCleanup: auditUpgradeCleanup)
+            makeRuntimeHostCheck: makeRuntimeHostCheck, runtimeFilePreparation: runtimeFilePreparation, inspectService: inspectService, auditUpgradeCleanup: auditUpgradeCleanup)
     }
     // Logical endpoint fixtures retain actual protected storage. They do not prove production lease lifetime.
     convenience init(machine: PreparationIntentStore, expectedReleaseDigest: Data,
@@ -160,7 +162,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
          importedGatewayOperation: GatewaySetupImportedRuntimeOperations?, verifyAccountStartup: @escaping (Data, Data) throws -> Void,
          makeRuntimeHostCheck: (() -> RuntimeHostCheck)? = nil,
          runtimeFilePreparation: RuntimeFilePreparation? = nil,
+         inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect,
          auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner = .init()) throws {
+        self.inspectService = inspectService
         self.makeRuntimeHostCheck = makeRuntimeHostCheck
         self.runtimeFilePreparation = runtimeFilePreparation
         self.verifyAccountStartup = verifyAccountStartup
@@ -749,6 +753,28 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func setupPhaseObservation(authenticatedPeer: XPCPeerCredentials) -> SetupPhaseStatus.Observation? {
         guard getpid() == processID, let account = try? lookupAccount(authenticatedPeer.userID) else { return nil }
         return phaseStatus.read(peer: authenticatedPeer, owner: account)
+    }
+
+    /// Reads only the services registered for the authenticated peer's own account. Another account, an unfinished
+    /// setup and busy setup work all answer nil. It never waits for the owner lock or borrows an admission.
+    func serviceStatus(authenticatedPeer: XPCPeerCredentials) -> [SetupServiceStatus.Observation]? {
+        guard getpid() == processID, lock.try() else { return nil }
+        let jobs: [(SetupServiceStatus.Service, InstalledAccountJobManifest)]?
+        do { defer { lock.unlock() }; jobs = try? registeredServices(callerUID: authenticatedPeer.userID) }
+        // launchd is read after the lock and the store are released, so a slow reply cannot hold up setup work.
+        return try? jobs?.map { .init(service: $0, state: try inspectService($1)) }
+    }
+    private func registeredServices(callerUID: uid_t) throws -> [(SetupServiceStatus.Service, InstalledAccountJobManifest)]? {
+        guard !closing, asynchronousWork.isIdle else { return nil }
+        return try withMachine { machine in
+            guard let account = try machine.accountPreparation(ownerUID: callerUID) else { return nil }
+            try verifyEnrollment(account, callerUID: callerUID, machine: machine)
+            let runtime = try machine.runtimeActivation(accountID: account.accountID)
+            guard runtime.jobsRegistered, let plan = runtime.plan else { return nil }
+            let gateway = try machine.gatewayRuntimeActivation(accountID: account.accountID)
+            return try [(.authority, plan.authorityJob), (.transport, plan.transportJob)]
+                + (gateway.jobRegistered ? gateway.plan.map { [(.gateway, try $0.gatewayJob)] } ?? [] : [])
+        }
     }
 
     func retainedInvocationState() throws -> SetupRetainedInvocationReservation.State? {

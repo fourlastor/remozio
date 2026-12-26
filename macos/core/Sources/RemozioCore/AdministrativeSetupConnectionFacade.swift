@@ -30,6 +30,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     private let status: (XPCPeerCredentials) -> SetupRetainedInvocationStatus
     private let statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)?
     private let phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)?
+    private let serviceStatus: ((XPCPeerCredentials) -> [SetupServiceStatus.Observation]?)?
     private let check: () -> SetupAccountOwner.StatusLaneCheck
     private let touch: () -> Void
     private let helloRefused: (SetupProgressDiagnostics.HelloRefusal, (any Error)?) -> Void
@@ -48,6 +49,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          status: @escaping (XPCPeerCredentials) -> SetupRetainedInvocationStatus,
          statusV3: ((XPCPeerCredentials) -> SetupRetainedStatusProjection)? = nil,
          phaseStatus: ((XPCPeerCredentials) -> SetupPhaseStatus.Observation?)? = nil,
+         serviceStatus: ((XPCPeerCredentials) -> [SetupServiceStatus.Observation]?)? = nil,
          check: @escaping () -> SetupAccountOwner.StatusLaneCheck = { .verified }, touch: @escaping () -> Void = {},
          now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }, normalAllowed: @escaping () -> Bool = { true },
          openRecovery: ((_ close: @escaping @Sendable () -> Void) throws -> any SetupRecoveryEndpoint)? = nil,
@@ -58,7 +60,7 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
          invalidate: @escaping () -> Void) {
         self.helloRefused = helloRefused
         self.verify = verify; self.select = select; self.openNormal = openNormal; self.status = status; self.statusV3 = statusV3
-        self.phaseStatus = phaseStatus
+        self.phaseStatus = phaseStatus; self.serviceStatus = serviceStatus
         self.openRecovery = openRecovery; self.checkRecoveryOpening = checkRecoveryOpening
         self.recoveryAllowed = recoveryAllowed; self.onRecoveryHandshake = onRecoveryHandshake
         self.uninstall = uninstall
@@ -105,8 +107,9 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         // Installation and configuration drift are checked when status is selected, then at most every
         // `checkInterval` on this connection, so repeated status calls cannot keep mutations waiting on the owner lock.
         let phase = try? SetupPhaseStatusWire.Request.decode(request)
-        let versioned = phase == nil ? try? SetupRetainedStatusV3Wire.Request.decode(request) : nil
-        guard checkInstallation(), phase == nil || phaseStatus != nil,
+        let service = phase == nil ? try? SetupServiceStatusWire.Request.decode(request) : nil
+        let versioned = phase == nil && service == nil ? try? SetupRetainedStatusV3Wire.Request.decode(request) : nil
+        guard checkInstallation(), phase == nil || phaseStatus != nil, service == nil || serviceStatus != nil,
               versioned == nil || statusV3 != nil else { close(); reply(nil); return }
         let admitted = lock.withLock { () -> Bool in
             guard !statusInFlight else { return false }
@@ -127,6 +130,8 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
             let bytes: Data
             if let phase, let phaseStatus {
                 bytes = try SetupPhaseStatusWire.reply(phase, phaseStatus(peer))
+            } else if let service, let serviceStatus {
+                bytes = try SetupServiceStatusWire.reply(service, serviceStatus(peer))
             } else if let versioned, let statusV3 {
                 // Both versions share the installation check. The projection itself only reads published evidence.
                 bytes = try SetupRetainedStatusV3Wire.reply(versioned, statusV3(peer))

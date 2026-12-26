@@ -98,6 +98,7 @@ actor MacSetupRecoveryChannel {
     private let lane: MacSetupRecoveryLane
     private let statusV3: Bool
     private let supportsPhaseStatus: Bool
+    private let supportsServiceStatus: Bool
     private let driver: any MacSetupRecoveryChannelDriver
     private let scheduleTimeout: ScheduleTimeout
     private let verifyAccount: @Sendable () throws -> Void
@@ -124,6 +125,7 @@ actor MacSetupRecoveryChannel {
         self.init(lane: lane, driver: NativeMacSetupRecoveryChannelDriver(lane: lane, policy: policy),
             statusV3: SetupRetainedStatusV3Wire.supports(verifiedRelease),
             supportsPhaseStatus: SetupPhaseStatusWire.supports(verifiedRelease),
+            supportsServiceStatus: SetupServiceStatusWire.supports(verifiedRelease),
             verifyAccount: {
                 guard getpid() == pid, getuid() == uid, geteuid() == uid else {
                     throw AdministrativeSetupChannelError.wrongAccount
@@ -136,7 +138,7 @@ actor MacSetupRecoveryChannel {
     }
 
     init(lane: MacSetupRecoveryLane, driver: any MacSetupRecoveryChannelDriver, statusV3: Bool = false,
-         supportsPhaseStatus: Bool = false,
+         supportsPhaseStatus: Bool = false, supportsServiceStatus: Bool = false,
          scheduleTimeout: @escaping ScheduleTimeout = { delay, expire in
              Task {
                  do { try await Task.sleep(for: delay) } catch { return }
@@ -146,6 +148,7 @@ actor MacSetupRecoveryChannel {
         self.lane = lane
         self.statusV3 = statusV3
         self.supportsPhaseStatus = supportsPhaseStatus
+        self.supportsServiceStatus = supportsServiceStatus
         self.driver = driver
         self.scheduleTimeout = scheduleTimeout
         self.verifyAccount = verifyAccount
@@ -181,6 +184,22 @@ actor MacSetupRecoveryChannel {
             throw AdministrativeSetupChannelError.invalidMessage
         }
         let value = try SetupPhaseStatusWire.decodeReply(data, matching: request)
+        diagnostic.succeededIfSlow()
+        return value
+    }
+
+    /// Returns nil when Setup has nothing to report for this account or is busy.
+    func readServiceStatus() async throws -> [SetupServiceStatus.Observation]? {
+        guard lane == .status, state == .new else { throw AdministrativeSetupChannelError.closed }
+        guard supportsServiceStatus else { throw AdministrativeSetupChannelError.unsupportedVersion }
+        state = .opening
+        defer { close() }
+        let request = try SetupServiceStatusWire.Request(requestID: AccountPreparationIntent.randomID())
+        let diagnostic = SetupProgressDiagnostics(.status, phase: .serviceStatus)
+        guard case .progress(let data) = try await invoke(.status(request.bytes), opening: true), let data else {
+            throw AdministrativeSetupChannelError.invalidMessage
+        }
+        let value = try SetupServiceStatusWire.decodeReply(data, matching: request)
         diagnostic.succeededIfSlow()
         return value
     }
