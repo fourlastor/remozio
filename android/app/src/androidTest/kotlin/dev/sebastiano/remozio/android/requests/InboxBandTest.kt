@@ -30,6 +30,16 @@ class InboxBandTest {
         }
     }
 
+    @Test fun aFinishedRequestDoesNotShortenTheWait() {
+        show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000, finished = true)))
+        waitFor(text(R.string.commands_finished))
+        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        rule.waitUntil(5_000) {
+            neverSaysThatNothingWaits()
+            rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
     @Test fun aHeldRequestIsInTheFirstFrame() {
         val owner = mac(1, "Studio Mac", waiting = true)
         rule.waitUntil(5_000) { checkNotNull(owner.connection).requests.value.isNotEmpty() }
@@ -67,9 +77,10 @@ class InboxBandTest {
         rule.onNodeWithText(text(R.string.commands_disconnected)).assertIsDisplayed()
     }
 
-    private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true, lateMillis: Long = 0): StoredCommandOwner {
+    private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true, lateMillis: Long = 0,
+        finished: Boolean = false): StoredCommandOwner {
         var owner: StoredCommandOwner? = null
-        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis) }
+        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis, finished) }
         return checkNotNull(owner)
     }
     private fun show(owners: List<StoredCommandOwner>, manualRetry: Set<CborValue.Bytes> = emptySet()) = rule.runOnUiThread {

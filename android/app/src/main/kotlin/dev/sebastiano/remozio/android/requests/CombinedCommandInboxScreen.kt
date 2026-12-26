@@ -72,12 +72,12 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     // The first frame already has the requests that the phone holds, so it never claims that nothing waits.
     val received = key(requestFlow) { requestFlow.collectAsStateWithLifecycle(remember { currentCommandInbox(owners) }).value }
     val requests = received.filter { it.isCurrent(owners) }
-    val links = owners.associateWith { owner -> key(owner.recordID) { macLink(owner, owner.recordID in manualRetry) } }
-    val unsettled = owners.filter { links.getValue(it) != MacLink.CONNECTED }
     val sections = rememberInboxSections(requests) { it.session.snapshot(RequestElapsedClock::now).status }
     fun isDenying(request: ScopedCommandRequest) = CommandNotificationTarget.from(request).encode() in denying
     val answerable = rememberAnswerable(sections.waiting, denying, ::isDenying)
     val (open, others) = sections.waiting.partition { it.key in answerable }
+    val links = owners.associateWith { owner -> key(owner.recordID) { macLink(owner, owner.recordID in manualRetry, open.any { it.owner.recordID == owner.recordID }) } }
+    val unsettled = owners.filter { links.getValue(it) != MacLink.CONNECTED }
     val unchecked = others.any { it.session.snapshot(RequestElapsedClock::now).status == null }
     val routes = owners.map { owner -> key(owner.recordID) { routing(owner.recordID) } }
     val headline = when {
@@ -153,17 +153,16 @@ internal enum class MacLink(val headline: InboxHeadline) {
 }
 
 @Composable
-private fun macLink(owner: StoredCommandOwner, offerRetry: Boolean): MacLink {
+private fun macLink(owner: StoredCommandOwner, offerRetry: Boolean, asks: Boolean): MacLink {
     val connection = owner.connection ?: return MacLink.UNAVAILABLE
     val state by connection.connectionState.collectAsStateWithLifecycle()
     val limited by connection.capacityLimited.collectAsStateWithLifecycle()
     val settled by connection.settled.collectAsStateWithLifecycle()
-    val requests by connection.requests.collectAsStateWithLifecycle()
     return when (state) {
         CommandConnectionState.CONNECTED -> when {
             limited -> MacLink.INCOMPLETE
-            // The Mac sends its waiting requests just after the connection opens.
-            settled || requests.isNotEmpty() -> MacLink.CONNECTED
+            // The Mac sends its waiting requests just after the connection opens. When one already asks, the band shows it.
+            settled || asks -> MacLink.CONNECTED
             else -> MacLink.CONNECTING
         }
         CommandConnectionState.CONNECTING -> MacLink.CONNECTING

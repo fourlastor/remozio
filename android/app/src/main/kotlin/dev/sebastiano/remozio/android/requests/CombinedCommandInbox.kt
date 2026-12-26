@@ -37,12 +37,12 @@ internal class ScopedCommandRequest(val owner: StoredCommandOwner, val session: 
     override fun toString() = "ScopedCommandRequest(redacted)"
 }
 
-/** This projection only observes authenticated owners. It never opens, closes or retries a connection. */
-@OptIn(ExperimentalCoroutinesApi::class)
 /** What [observeCommandInbox] reports first, without waiting for it. */
 internal fun currentCommandInbox(owners: List<StoredCommandOwner>): List<ScopedCommandRequest> =
     owners.flatMap { owner -> owner.connection?.requests?.value.orEmpty().map { ScopedCommandRequest(owner, it) } }
 
+/** This projection only observes authenticated owners. It never opens, closes or retries a connection. */
+@OptIn(ExperimentalCoroutinesApi::class)
 internal fun observeCommandInbox(owners: List<StoredCommandOwner>): Flow<List<ScopedCommandRequest>> {
     val connected = owners.filter { it.connection != null }
     if (connected.isEmpty()) return flowOf(emptyList())

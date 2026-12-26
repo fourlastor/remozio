@@ -61,8 +61,11 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
             }
         }
     }
-    /** [waiting]: the Mac sends one request, [lateMillis] after the connection opened. [reachable]: the Mac answers at all. */
-    internal fun peer(n: Int, mac: Int, account: Int, label: String, waiting: Boolean = true, reachable: Boolean = true, lateMillis: Long = 0): StoredCommandOwner {
+    /**
+     * [waiting]: the Mac sends one request, [lateMillis] after the connection opened. [reachable]: the Mac answers at all.
+     * [finished]: the phone already holds a request that ended. */
+    internal fun peer(n: Int, mac: Int, account: Int, label: String, waiting: Boolean = true, reachable: Boolean = true, lateMillis: Long = 0,
+        finished: Boolean = false): StoredCommandOwner {
         val bounds = CborLimits(32768, 32, 4096)
         fun id(value: Int, length: Int = 16) = ByteArray(length) { value.toByte() }
         fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
@@ -82,16 +85,19 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
         val connection = CommandConnection(StoredPhoneEnrollment(enrollment, EnrollmentPhase.ACTIVE), RequestLimits(bounds, bounds, bounds, bounds), { _, requests ->
             if (!reachable) throw IOException("This preview Mac never answers")
             val actions = listOf(CapturedAction(ActionChoice.DECLINE, ActionScope.CurrentRequest), CapturedAction(ActionChoice.EXECUTE, ActionScope.CurrentRequest))
-            val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(mac), id(account), id(7), id(8, 32), emptySet(),
-                1u, 60001u, resources.openRawResource(R.raw.sample_command).use { it.readBytes() }, actions, bounds, bounds)
-            val body = request.encode(bounds)
-            fun deliver() {
+            fun deliver(requestID: Int = 7, ended: Boolean = false) {
+                val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(mac), id(account), id(requestID), id(8, 32), emptySet(),
+                    1u, 60001u, resources.openRawResource(R.raw.sample_command).use { it.readBytes() }, actions, bounds, bounds)
+                val body = request.encode(bounds)
                 val session = requests.accept(body, sign(body, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
-                val status = RequestStatusPayload(id(mac), id(account), id(7), request.requestDigest(bounds, bounds), request.challenge, 1u,
-                    RequestPhase.PRESENTED, RequestStatusReason.NONE, id(20), 1000u, 59000u, null, false, null, null).encode(bounds)
+                val status = RequestStatusPayload(id(mac), id(account), id(requestID), request.requestDigest(bounds, bounds), request.challenge, 1u,
+                    if (ended) RequestPhase.CANCELLED else RequestPhase.PRESENTED,
+                    if (ended) RequestStatusReason.USER_CANCELLED else RequestStatusReason.NONE,
+                    id(20), 1000u, if (ended) null else 59000u, null, false, if (ended) 1000u else null, null).encode(bounds)
                 session.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS),
                     RequestElapsedClock.now(), RequestElapsedClock::now)
             }
+            if (finished) deliver(requestID = 9, ended = true)
             if (waiting && lateMillis == 0L) deliver()
             object : CommandConnectionWire {
                 override suspend fun receive() {
