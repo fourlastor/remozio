@@ -123,6 +123,7 @@ public final class AdministrativeSetupXPCListener: NSObject, NSXPCListenerDelega
             status: { routing.status($0) },
             statusV3: statusApplicabilityReader(available: nativeRecoveryContext?.supportsStatusApplicability == true, routing: routing),
             phaseStatus: nativeRecoveryContext?.supportsPhaseStatus == true ? { routing.setupPhaseStatus($0) } : nil,
+            serviceStatus: nativeRecoveryContext?.supportsServiceStatus == true ? { routing.serviceStatus($0) } : nil,
             check: { routing.checkStatus() },
             touch: { [weak registry] in registry?.touch(id) },
             normalAllowed: { routing.allowsNormal },

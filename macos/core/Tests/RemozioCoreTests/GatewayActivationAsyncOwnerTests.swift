@@ -58,7 +58,8 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
         let backend: Backend
         let owner: SetupAccountOwner
         let settings = try! GatewayRuntimeActivationSettings(wakePollMilliseconds: 2000, wakeTimeoutMilliseconds: 6000)
-        init(hasBackend: Bool = true) throws {
+        init(hasBackend: Bool = true,
+             inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
             let f = try GatewayJournalSetupExchangeTests.Fixture(); fixture = f
             try f.retainCompletion(.decode(f.initialize())); try f.runtime.machine.close()
             let a = try ReleaseActivityFixture(); activity = a
@@ -67,7 +68,7 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
                 resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 releaseActivity: a.open(), gatewayJournalOperation: backend.journalOperation,
-                gatewayActivationOperation: hasBackend ? backend.operation : nil)
+                gatewayActivationOperation: hasBackend ? backend.operation : nil, inspectService: inspectService)
         }
         deinit { try? owner.close() }
         func read() throws -> SetupGatewayActivationProgress { try XCTUnwrap(owner.gatewayActivationProgress(callerUID: getuid())) }
