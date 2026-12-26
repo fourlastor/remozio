@@ -12,6 +12,7 @@ struct SetupProgressDiagnostics {
     enum Phase: String {
         case capability, open, handshake, reply, enrollment, runtime, activation
         case phaseStatus = "phase_status"
+        case serviceStatus = "service_status"
         case waitForRun = "wait_for_run"
         case serviceAccounts = "service_accounts"
         case serviceScope = "service_scope"
