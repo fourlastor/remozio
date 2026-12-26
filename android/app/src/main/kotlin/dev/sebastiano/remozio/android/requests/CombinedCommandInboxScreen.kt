@@ -1,7 +1,12 @@
 package dev.sebastiano.remozio.android.requests
 
+import dev.sebastiano.remozio.android.ui.alignLabelToStart
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -18,6 +23,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
+import dev.sebastiano.remozio.android.ui.Side
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandInboxNavigation,
@@ -50,11 +59,16 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
         if (route.showAllScopes) { filter = null; navigation.allScopesShown() }
     }
     val visibleOwners = owners.filter { filter == null || commandIdentityText(it.recordID) == filter }
+    // The list shows a Mac only when the phone does not know what waits on it.
+    val unsettled = visibleOwners.filterNot { key(it.recordID) { it.connection?.let { connection -> isSettled(connection) } ?: false } }
+    val sections = orderedInbox(requests) { it.session.snapshot(RequestElapsedClock::now).status }
     LaunchedEffect(owners, state, received, route.pending, route.selected) {
         if (state is ForegroundCommandState.Ready && owners.none { commandIdentityText(it.recordID) == filter }) filter = null
     }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        val twoPanes = maxWidth >= 840.dp
+        Column(Modifier.widthIn(max = if (twoPanes) 1200.dp else 720.dp).fillMaxSize().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.nav_requests), style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.semantics { heading() })
             notificationWarning()
@@ -77,65 +91,89 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 TextButton(onClick = navigation::cancelPending) { Text(stringResource(R.string.commands_keep_browsing)) }
             }
             if (route.unavailable) Text(stringResource(R.string.commands_notification_unavailable))
+            }
             when (state) {
-                ForegroundCommandState.Loading, ForegroundCommandState.Stopped -> {
+                ForegroundCommandState.Loading, ForegroundCommandState.Stopped -> Column(Modifier.padding(horizontal = Side)) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text(stringResource(R.string.macs_loading))
+                    Text(stringResource(R.string.macs_loading), Modifier.padding(top = 8.dp))
                 }
-                ForegroundCommandState.Unavailable -> {
+                ForegroundCommandState.Unavailable -> Column(Modifier.padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.commands_storage_unavailable))
                     OutlinedButton(onClick = onRetry) { Text(stringResource(R.string.macs_retry)) }
                 }
-                is ForegroundCommandState.Ready -> LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (owners.isEmpty()) item {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(stringResource(R.string.no_macs_paired), style = MaterialTheme.typography.titleLarge)
-                            Text(stringResource(R.string.pairing_empty_description))
-                            Button(onClick = onPair) { Text(stringResource(R.string.pairing_setup_title)) }
-                        }
-                    } else {
-                        if (requests.isEmpty()) item { Text(stringResource(R.string.commands_empty)) }
-                        items(requests, key = { it.key }) { request ->
-                            val macName = commandMacLabel(request.owner, owners)
-                            CommandRequestRow(request.session, macName, macName, request.connection.record.enrollment.phoneID,
-                                onOpen = { navigation.show(request) },
-                                accountName = stringResource(R.string.commands_account_suffix, commandAccountSuffix(request.owner, owners)),
-                                denying = CommandNotificationTarget.from(request).encode() in denying)
-                        }
-                        item { Text(stringResource(R.string.commands_connections), style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.padding(top = 12.dp).semantics { heading() }) }
-                        items(visibleOwners, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
-                            CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry)
-                        }
+                is ForegroundCommandState.Ready -> {
+                    fun LazyListScope.rows(rows: List<ScopedCommandRequest>) = items(rows, key = { it.key }) { request ->
+                        val macName = commandMacLabel(request.owner, owners)
+                        CommandRequestRow(request.session, macName, macName, request.connection.record.enrollment.phoneID,
+                            onOpen = { navigation.show(request) },
+                            accountName = commandReviewAccountSuffix(request.owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) },
+                            denying = CommandNotificationTarget.from(request).encode() in denying)
                     }
+                    val waitingItems: LazyListScope.() -> Unit = {
+                        if (owners.isEmpty()) item {
+                            Column(Modifier.padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(stringResource(R.string.no_macs_paired), style = MaterialTheme.typography.titleLarge)
+                                Text(stringResource(R.string.pairing_empty_description))
+                                Button(onClick = onPair) { Text(stringResource(R.string.pairing_setup_title)) }
+                            }
+                        }
+                        items(unsettled, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
+                            CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry,
+                                onlyTask = unsettled.size == 1 && sections.waiting.isEmpty())
+                        }
+                        if (owners.isNotEmpty() && unsettled.isEmpty() && sections.waiting.isEmpty()) item {
+                            Text(stringResource(R.string.commands_empty), Modifier.padding(horizontal = Side), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        rows(sections.waiting)
+                    }
+                    val space = Arrangement.spacedBy(8.dp)
+                    val end = PaddingValues(bottom = 16.dp)
+                    if (twoPanes && sections.finished.isNotEmpty()) Row(Modifier.weight(1f)) {
+                        LazyColumn(Modifier.weight(.64f).fillMaxHeight(), contentPadding = end, verticalArrangement = space, content = waitingItems)
+                        LazyColumn(Modifier.weight(.36f).fillMaxHeight(), contentPadding = end, verticalArrangement = space, content = { rows(sections.finished) })
+                    } else LazyColumn(Modifier.weight(1f), contentPadding = end, verticalArrangement = space) { waitingItems(); rows(sections.finished) }
                 }
             }
         }
     }
 }
 
+/** Connected, and every request fits. */
+@Composable
+private fun isSettled(connection: CommandConnection): Boolean {
+    val state by connection.connectionState.collectAsStateWithLifecycle()
+    val limited by connection.capacityLimited.collectAsStateWithLifecycle()
+    return state == CommandConnectionState.CONNECTED && !limited
+}
+
+/** [onlyTask]: nothing else on the screen needs the user, so the action is the filled button. */
 @Composable
 private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, onRetry: () -> Unit,
-    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, offerRetry: Boolean) {
+    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, offerRetry: Boolean, onlyTask: Boolean) {
     val connection = owner.connection
-    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val action: @Composable (Int, () -> Unit) -> Unit = { label, onClick ->
+        if (onlyTask) Button(onClick, Modifier.padding(top = 8.dp)) { Text(stringResource(label)) }
+        else TextButton(onClick, Modifier.alignLabelToStart()) { Text(stringResource(label)) }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Side, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(commandMacLabel(owner, owners), style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.commands_account_suffix, commandAccountSuffix(owner, owners)), style = MaterialTheme.typography.bodySmall)
+        commandReviewAccountSuffix(owner, owners)?.let {
+            Text(stringResource(R.string.commands_account_suffix, it), style = MaterialTheme.typography.bodySmall)
+        }
         if (connection == null) {
             Text(stringResource(R.string.commands_storage_unavailable))
-            TextButton(onClick = onRetry) { Text(stringResource(R.string.macs_retry)) }
+            action(R.string.macs_retry, onRetry)
         } else {
             val state by connection.connectionState.collectAsStateWithLifecycle()
             val limited by connection.capacityLimited.collectAsStateWithLifecycle()
-            Text(stringResource(commandConnectionLabel(state, offerRetry)))
+            val broken = state == CommandConnectionState.RECOVERY_REQUIRED
+            Text(stringResource(commandConnectionLabel(state, offerRetry)),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = if (broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
             if (limited) Text(stringResource(R.string.commands_capacity))
-            if (state == CommandConnectionState.RECOVERY_REQUIRED) {
-                if (onRepair != null) TextButton(onClick = { onRepair(owner.recordID) }) {
-                    Text(stringResource(R.string.commands_pair_again))
-                }
-            } else if (showsCommandReconnect(state, offerRetry, limited)) {
-                TextButton(onClick = { onReconnect(connection) }) { Text(stringResource(R.string.commands_reconnect)) }
-            }
+            if (broken) {
+                if (onRepair != null) action(R.string.commands_pair_again) { onRepair(owner.recordID) }
+            } else if (showsCommandReconnect(state, offerRetry, limited)) action(R.string.commands_reconnect) { onReconnect(connection) }
         }
     }
 }

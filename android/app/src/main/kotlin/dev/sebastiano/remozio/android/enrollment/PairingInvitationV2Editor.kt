@@ -20,6 +20,7 @@ internal fun isLegacyPairingInvitation(text: String): Boolean = runCatching {
 internal class PairingInvitationV2Editor(
     context: Context,
     private val onLegacyInvitation: ((String) -> Unit)? = null,
+    private val onUnreadable: (Boolean) -> Unit = {},
     private val onInvitation: (PairingInvitationV2?) -> Unit,
 ) : EditText(context) {
     init {
@@ -42,6 +43,7 @@ internal class PairingInvitationV2Editor(
                 clearing = true
                 try { value.clear() } finally { clearing = false }
             }
+            onUnreadable(oversized || (value.isNotBlank() && invitation == null && legacy == null))
             onInvitation(invitation)
             if (legacy != null) onLegacyInvitation?.invoke(legacy)
         }

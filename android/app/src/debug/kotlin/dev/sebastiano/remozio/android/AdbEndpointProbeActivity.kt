@@ -27,6 +27,7 @@ import java.net.NetworkInterface
 import kotlinx.coroutines.*
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Debug-only feasibility probe. It cannot enable debugging, pair a host, or send an ADB command. */
 class AdbEndpointProbeActivity : ComponentActivity() {

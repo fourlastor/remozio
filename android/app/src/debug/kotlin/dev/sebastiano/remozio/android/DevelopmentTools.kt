@@ -36,12 +36,14 @@ import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.requests.ApprovalDecisionButtons
 import dev.sebastiano.remozio.android.requests.ApprovalCommandText
 import dev.sebastiano.remozio.android.requests.ApprovalMacName
+import dev.sebastiano.remozio.android.requests.ApprovalMargins
 import dev.sebastiano.remozio.android.requests.ApprovalOutcome
 import dev.sebastiano.remozio.android.requests.ApprovalResult
 import dev.sebastiano.remozio.android.requests.ApprovalReview
 import dev.sebastiano.remozio.android.requests.ApprovalWindow
 import dev.sebastiano.remozio.android.requests.RequestStatusCard
 import dev.sebastiano.remozio.android.requests.approvalDetails
+import dev.sebastiano.remozio.android.requests.approvalRequester
 import dev.remozio.protocol.CborLimits
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapture
@@ -49,6 +51,7 @@ import dev.remozio.protocol.DeterministicCbor
 import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 private enum class SampleScene(val label: Int) {
     PENDING(R.string.open_sample_command),
@@ -82,18 +85,18 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
             RemozioTheme(darkTheme = scene == Scene.DARK) {
                 val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
                 var shown by remember { mutableStateOf(false) }
-                ModalBottomSheet(onDismissRequest = ::finish,
+                ModalBottomSheet(onDismissRequest = ::finish, dragHandle = null,
                     sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
                     val density = LocalDensity.current
                     val fontScale = if (scene == Scene.LARGE_FONT) 2f else density.fontScale
                     CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
-                        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 24.dp, vertical = 16.dp),
+                        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(top = 18.dp, bottom = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            ApprovalMacName(stringResource(R.string.sample_mac))
-                            if (expired) {
+                            if (expired) ApprovalMargins {
+                                ApprovalMacName(stringResource(R.string.sample_mac))
                                 ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
-                            } else ApprovalReview(capture, status, command, "", shown, { shown = true }) { body ->
+                            } else ApprovalReview(capture, status, stringResource(R.string.sample_mac), command, "", shown, { shown = true }) { body ->
                                 body {
                                     ApprovalDecisionButtons(
                                         showDeny = true, denyEnabled = false,
@@ -169,7 +172,7 @@ internal fun DevelopmentTools() {
     ApprovalWindow(onClose = { scene = null }) {
         androidx.compose.foundation.lazy.LazyColumn {
             item { Text(stringResource(R.string.sample_command_notice)) }
-            if (capture != null) approvalDetails(capture, status, "", technical = true, raw = false,
+            if (capture != null) approvalDetails(capture, approvalRequester(capture), status, "", technical = true, raw = false,
                 onTechnical = {}, onRaw = {})
             else item { RequestStatusCard(status) }
         }

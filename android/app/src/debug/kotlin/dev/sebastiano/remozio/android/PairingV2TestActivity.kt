@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModelProvider
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingViewModel
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Debug-only entrance for the v2 setup flow. Accepts no invitation through its intent. */
 class PairingV2TestActivity : ComponentActivity() {

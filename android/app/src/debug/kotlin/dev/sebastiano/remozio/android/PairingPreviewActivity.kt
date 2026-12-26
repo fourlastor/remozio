@@ -12,6 +12,7 @@ import androidx.compose.material3.Surface
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.enrollment.PairingScreenState
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSurface
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Debug display fixtures. This activity never constructs a setup owner, reads storage, or creates keys. */
 class PairingPreviewActivity : ComponentActivity() {

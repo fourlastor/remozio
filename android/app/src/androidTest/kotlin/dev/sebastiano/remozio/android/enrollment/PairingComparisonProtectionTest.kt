@@ -12,12 +12,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
-import dev.sebastiano.remozio.android.RemozioTheme
 import org.junit.Assert.*
 import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /**
  * The live comparison window with a synthetic code. The second test needs a build with

@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -8,6 +9,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -15,6 +17,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -33,6 +36,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 internal class AuditSelection(val scope: CachedAuditScope, val archive: CachedAuditArchive,
                              val loaded: CachedAuditContent.Loaded, val event: AuditEventMetadata)
@@ -262,14 +267,17 @@ private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEv
                     is AuditRow.Gap -> AuditGapNotice(row.value)
                     is AuditRow.Event -> {
                         val event = row.value
-                        Card(onClick = { onEvent(event) }, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(stringResource(auditLabel(event.kind)), style = MaterialTheme.typography.titleMedium)
-                                Text(stringResource(auditLabel(event.category)))
-                                AuditField(R.string.audit_outcome, stringResource(auditLabel(event.outcome)))
-                                AuditField(R.string.audit_sequence, event.sequence.toString())
-                                AuditField(R.string.audit_event_time, auditTime(event.eventTimeMs))
-                                Text(stringResource(R.string.audit_event_details), style = MaterialTheme.typography.labelLarge)
+                        Column(Modifier.fillMaxWidth().clickable(role = Role.Button) { onEvent(event) }) {
+                            HorizontalDivider()
+                            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(stringResource(auditLabel(event.kind)), style = MaterialTheme.typography.titleMedium)
+                                    Text(listOfNotNull(stringResource(auditLabel(event.outcome)), auditTime(event.eventTimeMs)).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text(stringResource(R.string.audit_event_details), style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }

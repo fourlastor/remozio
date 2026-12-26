@@ -14,7 +14,6 @@ import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
 import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.biometrics.CommandBiometricFailure
 import java.security.KeyPairGenerator
 import java.security.Signature
@@ -27,6 +26,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /**
  * The real sheet with a signed synthetic request. The answer goes to a list, not to a Mac.

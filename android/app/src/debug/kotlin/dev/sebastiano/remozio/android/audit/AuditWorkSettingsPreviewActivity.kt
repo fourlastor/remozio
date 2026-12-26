@@ -25,7 +25,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Static display models. Does not read preferences, save settings, open keys or start synchronization. */
 open class AuditWorkSettingsPreviewActivity : ComponentActivity() {

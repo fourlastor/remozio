@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
 import dev.remozio.phone.requests.CommandRequestSession
+import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
@@ -57,4 +58,17 @@ private fun commandIdentitySuffix(id: CborValue.Bytes, peers: List<CborValue.Byt
     val others = peers.filter { it != id }.map(::commandIdentityText)
     val length = (8..full.length).first { length -> others.none { it.take(length) == full.take(length) } }
     return full.take(length)
+}
+
+internal class CommandInboxSections<T>(val waiting: List<T>, val finished: List<T>)
+
+/** What waits comes first, and the shortest time left is on top. Finished requests follow, with the newest first. */
+internal fun <T> orderedInbox(requests: List<T>, status: (T) -> TrackedRequestStatus?): CommandInboxSections<T> {
+    val (finished, waiting) = requests.map { it to status(it) }.partition { it.second?.status?.phase?.isTerminal == true }
+    return CommandInboxSections(
+        waiting.sortedBy { it.second?.timing?.authorizationRemainingUpperBoundMs ?: ULong.MAX_VALUE }.map { it.first },
+        finished.sortedBy { (_, value) ->
+            val age = checkNotNull(value).timing.ageLowerBoundMs
+            age - minOf(age, value.status.terminalAgeMs ?: 0u)
+        }.map { it.first })
 }

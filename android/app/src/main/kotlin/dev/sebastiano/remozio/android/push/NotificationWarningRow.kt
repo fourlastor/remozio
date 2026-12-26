@@ -14,7 +14,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -26,6 +25,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.TextButton
 
 /** What the request warning offers. Every value except NONE means requests cannot appear as notifications. */
 internal enum class NotificationWarning { NONE, PERMISSION, APP_SETTINGS, CHANNEL_SETTINGS }

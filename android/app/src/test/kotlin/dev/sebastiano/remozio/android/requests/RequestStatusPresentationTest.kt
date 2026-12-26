@@ -110,4 +110,15 @@ class RequestStatusPresentationTest {
         assertEquals("18446744073709551", seconds(ULong.MAX_VALUE))
         assertEquals("18446744073709552", secondsCeiling(ULong.MAX_VALUE))
     }
+
+    @Test fun whatWaitsComesFirstAndTheNewestResultFollows() {
+        fun waiting(left: ULong) = snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE).let {
+            TrackedRequestStatus(it.status, RequestTiming(1_000u, left, null, false))
+        }
+        fun denied(age: ULong) = snapshot(RequestPhase.DECLINED, RequestStatusReason.DECLINED, age = age)
+        val old = denied(900_000u); val recent = denied(80_000u); val soon = waiting(9_000u); val later = waiting(200_000u)
+        val sections = orderedInbox(listOf(old, later, recent, null, soon)) { it }
+        assertEquals(listOf(soon, later, null), sections.waiting)
+        assertEquals(listOf(recent, old), sections.finished)
+    }
 }

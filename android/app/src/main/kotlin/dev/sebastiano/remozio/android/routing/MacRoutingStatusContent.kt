@@ -2,9 +2,9 @@ package dev.sebastiano.remozio.android.routing
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.offset
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +28,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import dev.sebastiano.remozio.android.ui.TextButton
 
 /** Observes the application owner. Navigation never starts another routing connection. */
 @Composable
@@ -41,7 +42,7 @@ internal fun MacRoutingStatusContent(recordID: CborValue.Bytes) {
     } }
     if (connection == null) {
         Text(stringResource(if (foreground is ForegroundRoutingState.Loading || foreground is ForegroundRoutingState.Stopped)
-            R.string.routing_checking else R.string.routing_unavailable), style = MaterialTheme.typography.titleMedium)
+            R.string.routing_checking else R.string.routing_unavailable), style = MaterialTheme.typography.bodyLarge)
         Text(stringResource(R.string.routing_no_current_state))
         TextButton(onClick = app.foregroundRouting::refresh) { Text(stringResource(R.string.routing_refresh)) }
         return
@@ -99,18 +100,18 @@ internal fun RoutingStatusContent(model: MacRoutingDisplay, working: Boolean, re
         MacRoutingAvailability.OFFLINE -> R.string.routing_offline
         MacRoutingAvailability.INCOMPATIBLE -> R.string.routing_incompatible
         MacRoutingAvailability.CLOSED -> R.string.routing_unavailable
-    }), style = MaterialTheme.typography.titleMedium)
+    }), style = MaterialTheme.typography.bodyLarge)
     model.currentMode?.let { Text(stringResource(R.string.routing_current_mode, stringResource(modeLabel(it))),
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     model.lastKnownMode?.let { Text(stringResource(R.string.routing_last_known_mode, stringResource(modeLabel(it)))) }
     model.destination?.let { Text(stringResource(if (it == RoutingStatusDestination.PHONES) R.string.routing_to_phones else R.string.routing_to_mac)) }
-    model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodyMedium) }
+    model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     if (model.detectionLimited) Text(stringResource(R.string.routing_detection_limited))
     model.sampleAgeMilliseconds?.let { age ->
         val seconds = age / 1000 + if (age % 1000 == 0L) 0 else 1
         Text(if (age < 1000) stringResource(R.string.routing_just_checked)
             else pluralStringResource(R.plurals.routing_verified_age, seconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), seconds),
-            style = MaterialTheme.typography.bodySmall)
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (model.currentMode == null) Text(stringResource(R.string.routing_no_current_state))
     val action = when {
@@ -123,7 +124,7 @@ internal fun RoutingStatusContent(model: MacRoutingDisplay, working: Boolean, re
         else -> null
     }
     action?.let { Text(stringResource(it), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(Modifier.offset(x = (-12).dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(enabled = model.canSetAway && !working && !refreshing, onClick = onSetAway) { Text(stringResource(R.string.routing_set_away)) }
         TextButton(enabled = !working && !refreshing, onClick = onRefresh) {
             Text(stringResource(if (refreshing) R.string.routing_checking else R.string.routing_refresh))

@@ -23,7 +23,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.phone.audit.*
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.protocol.*
@@ -31,6 +30,7 @@ import kotlinx.coroutines.flow.collect
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Disposable signed in-memory display data. No enrollment, files, Android Keystore or network operation. */
 open class AuditPreviewActivity : ComponentActivity() {

@@ -1,16 +1,14 @@
 package dev.sebastiano.remozio.android.requests
 
+import androidx.compose.foundation.layout.FlowRow
 import dev.remozio.phone.requests.TrackedRequestStatus
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +31,7 @@ import java.text.DateFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Date
+import dev.sebastiano.remozio.android.ui.TextButton
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
@@ -81,8 +80,8 @@ internal fun RequestStatusCard(snapshot: TrackedRequestStatus) {
     val status = snapshot.status
     val timing = snapshot.timing
     val headline = statusHeadlineResource(snapshot)
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(headline), style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
             Text(stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs)))
@@ -141,37 +140,22 @@ internal fun finishedRequestNotes(snapshot: TrackedRequestStatus, phoneID: ByteA
     }
 }
 
-/** One line with the result, the Mac and the time. [identity] and the other facts are behind Details. */
+/** The result, the Mac and the time. The audit log keeps every other fact. [identity] tells equal names apart. */
 @Composable
 internal fun FinishedRequestSummary(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>) {
-    var details by rememberSaveable { mutableStateOf(false) }
-    val timing = snapshot.timing
     // The age grows with the clock, so the times are taken once and do not move.
-    val times = remember(snapshot.status.revision, timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
-    val result = stringResource(statusHeadlineResource(snapshot))
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (times == null) stringResource(R.string.commands_finished_without_time, result, macName)
-                else stringResource(R.string.commands_finished, result, macName, requestTime(times.ended)),
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
-            TextButton(onClick = { details = !details }) {
-                Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
-            }
-        }
-        if (details) {
-            val facts = buildList {
-                addAll(identity)
-                finishedRequestNotes(snapshot, phoneID).forEach { add(stringResource(it)) }
-                add(if (times == null) stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs))
-                    else stringResource(R.string.status_first_seen, requestTime(times.firstSeen)))
-                snapshot.status.terminalAgeMs?.let { add(stringResource(R.string.status_terminal_age, seconds(it))) }
-                if (timing.clockUncertain) add(stringResource(R.string.status_clock_uncertain))
-                if (timing.deliveryDelayUnknown) add(stringResource(R.string.status_delivery_unknown))
-            }
-            facts.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
-        }
+    val times = remember(snapshot.status.revision, snapshot.timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
+    val denied = snapshot.status.phase == RequestPhase.DECLINED
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Text(stringResource(if (denied) R.string.approval_denied else statusHeadlineResource(snapshot)),
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    // At large text sizes the time moves below the name.
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text((listOf(macName) + identity).joinToString(" · "), color = quiet, style = MaterialTheme.typography.bodySmall)
+        if (times != null) Text(requestTime(times.ended), color = quiet, style = MaterialTheme.typography.bodySmall)
     }
+    finishedRequestNotes(snapshot, phoneID).filter { it != R.string.status_phone_decided && it != R.string.approval_denied }
+        .forEach { Text(stringResource(it), color = quiet, style = MaterialTheme.typography.bodySmall) }
 }
 
 @Composable
@@ -181,29 +165,19 @@ private fun requestTime(millis: Long): String {
         android.text.format.DateFormat.getTimeFormat(context), android.text.format.DateFormat.getMediumDateFormat(context))
 }
 
-/** List summary of a request that did not finish. The approval sheet keeps the complete signed timing. */
+/** List summary of a request that did not finish. The approval sheet keeps the complete signed timing under its technical details. */
 @Composable
 internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boolean = false) {
-    val status = snapshot.status
     val timing = snapshot.timing
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(requestSummaryHeadline(snapshot, denying)), style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        Text(stringResource(R.string.status_age_lower_bound, seconds(timing.ageLowerBoundMs)), style = MaterialTheme.typography.bodySmall)
-        if (timing.clockUncertain) Text(stringResource(R.string.status_clock_uncertain), style = MaterialTheme.typography.bodySmall)
-        if (timing.deliveryDelayUnknown) Text(stringResource(R.string.status_delivery_unknown), style = MaterialTheme.typography.bodySmall)
-        timing.authorizationRemainingUpperBoundMs?.let { remaining ->
-            Text(if (remaining == 0uL) stringResource(R.string.status_authorization_elapsed)
-                else stringResource(R.string.status_authorization_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
-        }
-        timing.estimatedTargetRemainingMs?.let { remaining ->
-            Text(if (remaining == 0uL) stringResource(R.string.status_estimate_elapsed)
-                else stringResource(R.string.status_estimate_remaining, secondsCeiling(remaining)), style = MaterialTheme.typography.bodySmall)
-            Text(stringResource(R.string.status_estimate_explanation), style = MaterialTheme.typography.bodySmall)
-        }
-        if (status.lateObservation) Text(stringResource(R.string.status_late_observation), style = MaterialTheme.typography.bodySmall)
-        if (status.decisionPhoneID != null) Text(stringResource(R.string.status_phone_decided), style = MaterialTheme.typography.bodySmall)
+    Text(stringResource(requestSummaryHeadline(snapshot, denying)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    val note = when {
+        timing.clockUncertain -> R.string.status_clock_uncertain
+        timing.authorizationRemainingUpperBoundMs == 0uL -> R.string.status_authorization_elapsed
+        timing.estimatedTargetRemainingMs == 0uL -> R.string.status_estimate_elapsed
+        snapshot.status.lateObservation -> R.string.status_late_observation
+        else -> null
     }
+    if (note != null) Text(stringResource(note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 internal fun seconds(milliseconds: ULong): String = (milliseconds / 1000u).toString()

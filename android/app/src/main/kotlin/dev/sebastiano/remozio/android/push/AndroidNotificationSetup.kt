@@ -63,7 +63,7 @@ internal class AndroidNotificationSetup(context: Context) {
             val open = PendingIntent.getActivity(app, 1, Intent(app, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = NotificationCompat.Builder(app, RequestNotificationChannel.ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(app.getString(R.string.notification_test_title))
                 .setContentText(app.getString(R.string.notification_test_body))
                 .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)

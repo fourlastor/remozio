@@ -15,9 +15,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.R
 import kotlinx.coroutines.delay
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Debug-only routes render the actual cards. They create no enrollment or provider configuration. */
 open class RegistrationLayoutPreviewActivity : ComponentActivity() {

@@ -18,11 +18,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -41,9 +38,12 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import dev.sebastiano.remozio.android.RemozioApplication
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun UpdateStatusCard() {
@@ -77,69 +77,67 @@ internal fun UpdateStatusCard() {
     if (showSettings) UpdateSettingsDialog(state.preferences,
         onDismiss = { showSettings = false },
         onSave = { host.setPreferences(it); showSettings = false })
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.app_updates), style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.semantics { heading() })
-            state.installedVersion?.let { Text(stringResource(R.string.update_installed_version, it)) }
-            Text(stringResource(when {
-                state.busy -> R.string.update_working
-                state.readyVersion != null && state.record?.phase?.terminal != false -> R.string.update_ready
-                else -> when (state.record?.phase) {
-                    UpdatePhase.RESERVED, UpdatePhase.BOUND -> R.string.update_recovering
-                    UpdatePhase.INTENT, UpdatePhase.UNKNOWN -> R.string.update_outcome_unknown
-                    UpdatePhase.SUBMITTED -> R.string.update_submitted
-                    UpdatePhase.AWAITING_USER -> R.string.update_awaiting_confirmation
-                    UpdatePhase.SUCCESS -> R.string.update_succeeded
-                    UpdatePhase.FAILURE -> R.string.update_failed
-                    UpdatePhase.ABANDONED -> R.string.update_abandoned
-                    null -> R.string.update_none_staged
-                }
-            }), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            state.readyVersion?.let { Text(stringResource(R.string.update_ready_version, it)) }
-            if (state.error != null) Text(stringResource(when (state.error) {
-                UpdateHostError.RELEASE_CHECK -> R.string.update_check_error
-                UpdateHostError.VERIFICATION -> R.string.update_download_error
-                else -> R.string.update_operation_error
-            }), color = MaterialTheme.colorScheme.error)
-            val canDownload = !state.busy && state.readyVersion == null && !state.cleanupRequired && state.record?.phase?.terminal != false
-            state.offered?.let { release ->
-                Text(stringResource(R.string.update_release_available, release.versionName, Formatter.formatShortFileSize(context, release.size)))
-                Button(onClick = { host.download() }, enabled = canDownload) { Text(stringResource(R.string.update_download)) }
+    Section {
+        Text(stringResource(R.string.app_updates), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { heading() })
+        state.installedVersion?.let { Text(stringResource(R.string.update_installed_version, it)) }
+        Text(stringResource(when {
+            state.busy -> R.string.update_working
+            state.readyVersion != null && state.record?.phase?.terminal != false -> R.string.update_ready
+            else -> when (state.record?.phase) {
+                UpdatePhase.RESERVED, UpdatePhase.BOUND -> R.string.update_recovering
+                UpdatePhase.INTENT, UpdatePhase.UNKNOWN -> R.string.update_outcome_unknown
+                UpdatePhase.SUBMITTED -> R.string.update_submitted
+                UpdatePhase.AWAITING_USER -> R.string.update_awaiting_confirmation
+                UpdatePhase.SUCCESS -> R.string.update_succeeded
+                UpdatePhase.FAILURE -> R.string.update_failed
+                UpdatePhase.ABANDONED -> R.string.update_abandoned
+                null -> R.string.update_none_staged
             }
-            if (state.checked && state.offered == null) Text(stringResource(R.string.update_no_newer_release))
-            if (state.downloading) {
-                Button(onClick = { host.cancelDownload() }) { Text(stringResource(R.string.update_cancel_download)) }
-            }
-            TextButton(onClick = { host.checkForUpdates() }, enabled = canDownload) { Text(stringResource(R.string.update_check_now)) }
-            TextButton(onClick = { showSettings = true }, enabled = !state.busy) { Text(stringResource(R.string.update_settings)) }
-            if (confirmationError || state.record?.phase == UpdatePhase.AWAITING_USER && !state.confirmationAvailable) {
-                Text(stringResource(R.string.update_confirmation_unavailable))
-            }
-            if (state.cleanupRequired) {
-                Text(stringResource(R.string.update_cleanup_needed))
-                Button(onClick = { host.retryCleanup() }, enabled = !state.busy) { Text(stringResource(R.string.update_retry_cleanup)) }
-            } else if (state.readyVersion != null && state.record?.phase?.terminal != false) {
-                if (state.permissionRequired) {
-                    Text(stringResource(R.string.update_permission_explanation))
-                    Button(onClick = {
-                        permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
-                    }, enabled = !state.busy) { Text(stringResource(R.string.update_allow_installation)) }
-                } else {
-                    Button(onClick = { openConfirmation = true; host.install() }, enabled = !state.busy) {
-                        Text(stringResource(R.string.update_install))
-                    }
-                }
-                TextButton(onClick = { host.discard() }, enabled = !state.busy) { Text(stringResource(R.string.update_discard)) }
-            }
-            if (state.confirmationAvailable) {
-                Button(onClick = { confirmationError = false; openConfirmation = true }, enabled = !state.busy) {
-                    Text(stringResource(R.string.update_open_confirmation))
+        }), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        state.readyVersion?.let { Text(stringResource(R.string.update_ready_version, it)) }
+        if (state.error != null) Text(stringResource(when (state.error) {
+            UpdateHostError.RELEASE_CHECK -> R.string.update_check_error
+            UpdateHostError.VERIFICATION -> R.string.update_download_error
+            else -> R.string.update_operation_error
+        }), color = MaterialTheme.colorScheme.error)
+        val canDownload = !state.busy && state.readyVersion == null && !state.cleanupRequired && state.record?.phase?.terminal != false
+        state.offered?.let { release ->
+            Text(stringResource(R.string.update_release_available, release.versionName, Formatter.formatShortFileSize(context, release.size)))
+            Button(onClick = { host.download() }, enabled = canDownload) { Text(stringResource(R.string.update_download)) }
+        }
+        if (state.checked && state.offered == null) Text(stringResource(R.string.update_no_newer_release))
+        if (state.downloading) {
+            Button(onClick = { host.cancelDownload() }) { Text(stringResource(R.string.update_cancel_download)) }
+        }
+        TextButton(onClick = { host.checkForUpdates() }, enabled = canDownload) { Text(stringResource(R.string.update_check_now)) }
+        TextButton(onClick = { showSettings = true }, enabled = !state.busy) { Text(stringResource(R.string.update_settings)) }
+        if (confirmationError || state.record?.phase == UpdatePhase.AWAITING_USER && !state.confirmationAvailable) {
+            Text(stringResource(R.string.update_confirmation_unavailable))
+        }
+        if (state.cleanupRequired) {
+            Text(stringResource(R.string.update_cleanup_needed))
+            Button(onClick = { host.retryCleanup() }, enabled = !state.busy) { Text(stringResource(R.string.update_retry_cleanup)) }
+        } else if (state.readyVersion != null && state.record?.phase?.terminal != false) {
+            if (state.permissionRequired) {
+                Text(stringResource(R.string.update_permission_explanation))
+                Button(onClick = {
+                    permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
+                }, enabled = !state.busy) { Text(stringResource(R.string.update_allow_installation)) }
+            } else {
+                Button(onClick = { openConfirmation = true; host.install() }, enabled = !state.busy) {
+                    Text(stringResource(R.string.update_install))
                 }
             }
-            if (state.record != null || state.error != null) {
-                TextButton(onClick = { host.refresh() }, enabled = !state.busy) { Text(stringResource(R.string.update_refresh_status)) }
+            TextButton(onClick = { host.discard() }, enabled = !state.busy) { Text(stringResource(R.string.update_discard)) }
+        }
+        if (state.confirmationAvailable) {
+            Button(onClick = { confirmationError = false; openConfirmation = true }, enabled = !state.busy) {
+                Text(stringResource(R.string.update_open_confirmation))
             }
+        }
+        if (state.record != null || state.error != null) {
+            TextButton(onClick = { host.refresh() }, enabled = !state.busy) { Text(stringResource(R.string.update_refresh_status)) }
         }
     }
 }

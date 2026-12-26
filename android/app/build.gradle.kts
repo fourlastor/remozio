@@ -30,11 +30,21 @@ android {
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
+        // The real screens with invented data. It has no network permission and none of the app's services.
+        create("sample") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".sample"
+            matchingFallbacks += "debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
+    }
+    sourceSets.getByName("sample") {
+        kotlin.directories += "src/debug/kotlin"
+        res.directories += "src/debug/res"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -49,6 +59,11 @@ if (providers.gradleProperty("remozioRefuseOverlayProtection").orNull == "true")
         variant.sources.manifests.addStaticManifestFile("src/debugOverlayRefused/AndroidManifest.xml")
         variant.outputs.forEach { it.versionName.set("$releaseVersion-overlay-refused") }
     }
+}
+
+// The tests run against the debug build. The sample adds no code that they could reach.
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("sample")) {
+    it.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = false
 }
 
 kotlin { jvmToolchain(21) }
