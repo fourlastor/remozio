@@ -154,7 +154,7 @@ struct SetupFilePreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Import setup file").font(.title2).accessibilityAddTraits(.isHeader)
+                Text("Import setup file").sheetTitle()
                 Text("Review shared configuration exported from another Mac.")
                     .foregroundStyle(Color.primary.opacity(0.8))
             }

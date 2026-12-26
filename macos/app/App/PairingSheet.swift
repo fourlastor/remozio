@@ -345,7 +345,7 @@ struct PairingSheetContent: View {
             Group {
                 if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
-            }.font(.title2).accessibilityAddTraits(.isHeader)
+            }.sheetTitle()
                 // The title takes the first focus, so a stray Space or Return does not press Cancel. Tab still reaches Cancel.
                 .focusable().focused($titleFocused).focusEffectDisabled()
             // Without a scroll view, the sheet takes the height of each step, so nothing is hidden.
@@ -353,6 +353,7 @@ struct PairingSheetContent: View {
                 content
                 if let notice = state.notice { Text(notice).foregroundStyle(.primary) }
             }.frame(maxWidth: .infinity, alignment: .leading)
+            .progressViewStyle(InlineProgressStyle())
             Spacer(minLength: 0)
             HStack {
                 Spacer()
@@ -361,7 +362,7 @@ struct PairingSheetContent: View {
                     onClose()
                 }.keyboardShortcut(.cancelAction)
                 if state.phase == .comparing {
-                    Button("Confirm pairing code", action: submitComparison).buttonStyle(.borderedProminent).disabled(!canConfirmComparison)
+                    Button("Confirm pairing code", action: submitComparison).mainAction().disabled(!canConfirmComparison)
                 }
             }
         }
@@ -447,11 +448,16 @@ struct PairingSheetContent: View {
             if state.phones.isEmpty { Text("Waiting for your phone…").foregroundStyle(.primary) }
         case .authorizing:
             ProgressView("Waiting for macOS authorization…")
-            Text("macOS verifies administrator access before this Mac can enroll the phone.").foregroundStyle(.primary)
+            Text("An administrator must allow a new phone.").foregroundStyle(.primary)
         case .comparing:
-            Text("Compare the first three groups with your phone.").font(.headline)
+            Text("Type the last five characters").font(.headline)
+            Text("Your phone shows this code and five more characters. The code must be the same on both.")
             if let code = state.comparisonCodePrefix {
-                Text(verbatim: code).font(.title.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Text(verbatim: code).font(Look.code(22)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    // VoiceOver reads each character, because the user compares them one by one.
+                    .speechSpellsOutCharacters()
+                Divider()
                 SecureField("Last five characters from your phone", text: $enteredGroup)
                     .focused($codeFocused)
                     .disabled(working)
@@ -465,7 +471,7 @@ struct PairingSheetContent: View {
             ProgressView("Confirm with biometrics on your phone…")
             if let seconds = state.remainingSeconds { Text("Expires in \(seconds) seconds").font(.callout).foregroundStyle(.primary) }
         case .committing:
-            ProgressView("Saving the enrollment on this Mac…")
+            ProgressView("Saving the phone on this Mac…")
         case .receiptSent, .registeredOnMac where state.firstConnection == .connected:
             switch state.firstConnection {
             case .waiting: ProgressView(state.firstConnectionText)
@@ -473,20 +479,20 @@ struct PairingSheetContent: View {
             case .connected: Label(state.firstConnectionText, systemImage: "checkmark.circle").font(.headline)
             }
         case .registeredOnMac:
-            Label("Enrollment saved on this Mac", systemImage: "checkmark.circle").font(.headline)
-            Text("The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected.")
+            Label("The phone is saved on this Mac", systemImage: "checkmark.circle").font(.headline)
+            Text("The reply to your phone was lost. On the phone, open Macs and choose Check pairing.")
         case .outcomeUnknown:
-            Label("Check the phone before trying again", systemImage: "exclamationmark.triangle").font(.headline)
-            Text("The Mac’s reply was lost. Enrollment may have been saved. Keep the phone’s incomplete setup record. Receipt recovery is still being connected.")
+            Label("Check your phone first", systemImage: "exclamationmark.triangle").font(.headline)
+            Text("The reply was lost, so the phone may already be paired. On the phone, open Macs and choose Check pairing.")
         case .comparisonFailed:
             Text("The codes do not match.").font(.headline).accessibilityAddTraits(.isHeader)
             Text("Someone might be intercepting pairing. Close this sheet and start again.")
         case .expired:
-            Text("This setup expired.").font(.headline)
-            Text("Close this sheet and start pairing again. No new enrollment was confirmed here.")
+            Text("Pairing took too long").font(.headline)
+            Text("Close this sheet and start again. No new phone was confirmed here.")
         case .unavailableInterface:
-            Text("The network interface for pairing is unavailable.").font(.headline)
-            Text("Check that this Mac is connected on the configured network, then close this sheet and try again.")
+            Text("Pairing has no network").font(.headline)
+            Text("Connect this Mac to its usual network, then close this sheet and try again.")
         case .newPairingRequired:
             Text("This phone needs a new pairing.").font(.headline)
             NewPhonePairingInstructions()
@@ -501,6 +507,19 @@ struct PairingSheetContent: View {
               let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
+}
+
+/// The part of the pairing channel that the paired phones sheet uses.
+protocol PairedPhonesChannel: Sendable {
+    func open() async throws
+    func pairedPhonesForManagement() async throws -> PairedPhoneSnapshot
+    func revokePhone(_ selection: PairedPhoneSelection) async throws -> PhoneRevocationStatus
+    func revocationStatus(_ selection: PairedPhoneSelection) async throws -> PhoneRevocationStatus
+    func abort()
+}
+
+extension AuthorityPairingChannel: PairedPhonesChannel {
+    func open() async throws { _ = try await start() }
 }
 
 extension AuthorityPairingChannel {
@@ -560,13 +579,14 @@ struct PairedPhonesSheet: View {
         let title: String
     }
 
-    let rePairControls: MacPairingControls
+    private let rePairSheet: (UUID, PairedPhoneSelection, String) -> AnyView
+    private let openChannel: @MainActor () throws -> any PairedPhonesChannel
     @Environment(\.dismiss) private var dismiss
     @State private var rePairRequest: RePairRequest?
-    @State private var channel: AuthorityPairingChannel?
+    @State private var channel: (any PairedPhonesChannel)?
     @State private var snapshot: PairedPhoneSnapshot?
     @State private var confirmation: Confirmation?
-    @State private var expiredRePairs = MacExpiredRePairControls(openChannel: AuthorityPairingChannel.forCurrentAccount)
+    @State private var expiredRePairs: MacExpiredRePairControls
     @State private var discardConfirmation: DiscardConfirmation?
     @State private var showingDiscardConfirmation = false
     @State private var unconfirmed: PairedPhoneSelection?
@@ -575,9 +595,24 @@ struct PairedPhonesSheet: View {
     @State private var notice: String?
     @State private var refreshError: String?
 
+    init(rePairControls: MacPairingControls) {
+        self.init(openChannel: AuthorityPairingChannel.forCurrentAccount,
+            expiredRePairs: MacExpiredRePairControls(openChannel: AuthorityPairingChannel.forCurrentAccount),
+            rePairSheet: { id, selection, title in
+                AnyView(RePairSheet(controls: rePairControls, requestID: id, selection: selection, phoneTitle: title))
+            })
+    }
+
+    init(openChannel: @escaping @MainActor () throws -> any PairedPhonesChannel, expiredRePairs: MacExpiredRePairControls,
+         rePairSheet: @escaping (UUID, PairedPhoneSelection, String) -> AnyView) {
+        self.openChannel = openChannel
+        self.rePairSheet = rePairSheet
+        _expiredRePairs = State(initialValue: expiredRePairs)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Paired phones").font(.title2).accessibilityAddTraits(.isHeader)
+            Text("Paired phones").sheetTitle()
             if let snapshot {
                 switch snapshot.revocationAvailability {
                 case .available: EmptyView()
@@ -670,8 +705,7 @@ struct PairedPhonesSheet: View {
             expiredRePairs.cancel()
         }
         .sheet(item: $rePairRequest, onDismiss: { run { await refresh() } }) { request in
-            RePairSheet(controls: rePairControls, requestID: request.id, selection: request.selection,
-                phoneTitle: request.title)
+            rePairSheet(request.id, request.selection, request.title)
         }
         .alert("Revoke this phone?", isPresented: $showingConfirmation, presenting: confirmation) { item in
             Button("Cancel", role: .cancel) {}
@@ -767,11 +801,11 @@ struct PairedPhonesSheet: View {
         }
     }
 
-    private func connect() async throws -> AuthorityPairingChannel {
+    private func connect() async throws -> any PairedPhonesChannel {
         channel?.abort()
-        let next = try AuthorityPairingChannel.forCurrentAccount()
+        let next = try openChannel()
         channel = next
-        _ = try await next.start()
+        try await next.open()
         return next
     }
 

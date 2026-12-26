@@ -3,25 +3,43 @@ import RemozioCore
 import SwiftUI
 
 extension MainWindowState {
-    var text: String {
+    var title: String {
         switch self {
         case .checking: String(localized: "Checking this Mac…")
-        case .needsInstallation: String(localized: "Install Remozio with its package, then open the installed app.")
-        case .needsReinstallation: String(localized: "Part of Remozio is missing. Install it again with its package.")
-        case .needsSetup: String(localized: "Set up Remozio to start.")
+        case .needsInstallation: String(localized: "Remozio is not installed")
+        case .needsReinstallation: String(localized: "Part of Remozio is missing")
+        case .needsSetup: String(localized: "Not set up yet")
         case .settingUp: String(localized: "Starting the setup…")
-        case .setupFailed: String(localized: "The setup could not start. Try again.")
-        case .needsSystemApproval: String(localized: "Allow Remozio in System Settings to continue.")
-        case .setupUnavailable: String(localized: "Remozio could not check this Mac.")
-        case .notRunning: String(localized: "Remozio is not running. Check the setup.")
+        case .setupFailed: String(localized: "The setup could not start")
+        case .needsSystemApproval: String(localized: "Allow Remozio in System Settings")
+        case .setupUnavailable: String(localized: "Could not check this Mac")
+        case .notRunning: String(localized: "Remozio is not running")
         case .checkingPhones: String(localized: "Checking your phones…")
-        case .phonesUnavailable: String(localized: "Remozio is running, but it could not check your phones.")
-        case .noPhone: String(localized: "No phone paired yet.")
-        case .needsNewPairing: String(localized: "Pair your phone again to approve commands.")
-        case .ready(phones: 1, name: let name?): String(localized: "Ready. Approvals go to \(name).")
-        case .ready(phones: 1, name: nil): String(localized: "Ready. Approvals go to your phone.")
-        case .ready(let phones, _): String(localized: "Ready. Approvals go to your \(phones) phones.")
-        case .readyOnThisMac: String(localized: "Ready. New requests stay on this Mac.")
+        case .phonesUnavailable: String(localized: "Could not check your phones")
+        case .noPhone: String(localized: "No phone paired yet")
+        case .needsNewPairing: String(localized: "Pair your phone again")
+        case .ready, .readyOnThisMac: String(localized: "Ready")
+        }
+    }
+
+    /// What it means for the user, or what to do now.
+    var detail: String? {
+        switch self {
+        case .needsInstallation: String(localized: "Install it with its package, then open the installed app.")
+        case .needsReinstallation: String(localized: "Install it again with its package.")
+        case .needsSetup: String(localized: "Set up Remozio to start.")
+        case .setupFailed: String(localized: "Try again.")
+        case .needsSystemApproval: String(localized: "macOS needs your permission before the setup can continue.")
+        case .setupUnavailable: String(localized: "Try again.")
+        case .notRunning: String(localized: "You cannot approve commands now. Check the setup.")
+        case .phonesUnavailable: String(localized: "Remozio is running.")
+        case .noPhone: String(localized: "Pair a phone to approve commands on it.")
+        case .needsNewPairing: String(localized: "Until then, it cannot approve commands.")
+        case .ready(phones: 1, name: let name?): String(localized: "Commands that you start with remozio sudo ask on \(name).")
+        case .ready(phones: 1, name: nil): String(localized: "Commands that you start with remozio sudo ask on your phone.")
+        case .ready(let phones, _): String(localized: "Commands that you start with remozio sudo ask on your \(phones) phones.")
+        case .readyOnThisMac: String(localized: "New requests stay on this Mac.")
+        case .checking, .settingUp, .checkingPhones: nil
         }
     }
 }
@@ -45,27 +63,32 @@ struct MainWindowContent: View {
     let onAction: (MainWindowState.Action) -> Void
 
     var body: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "hand.raised")
-                .font(.system(size: 44)).foregroundStyle(.tint).accessibilityHidden(true)
-            VStack(spacing: 8) {
-                Text(state.text).font(.title3).accessibilityAddTraits(.isHeader)
-                if notificationsMayBeLate {
-                    Text("Notifications may be late.").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                RemozioTile()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(state.title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    if let detail = state.detail { Text(detail) }
+                    if notificationsMayBeLate {
+                        Text("Notifications may be late.").foregroundStyle(.secondary)
+                    }
                 }
+                .frame(minHeight: 36, alignment: .center)
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if state.working { ProgressView().controlSize(.small).accessibilityHidden(true) }
             }
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
+            .padding(20)
             if let action = state.action {
-                Button(action.title) { onAction(action) }
-                    .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-            } else if state.working {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Divider()
+                HStack {
+                    Spacer()
+                    Button(action.title) { onAction(action) }.mainAction().keyboardShortcut(.defaultAction)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
             }
         }
-        .padding(32)
         .frame(width: 420)
-        .frame(minHeight: 230)
     }
 }
 

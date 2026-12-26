@@ -114,7 +114,7 @@ struct GatewaySetupContent: View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Push notifications").font(.title2).accessibilityAddTraits(.isHeader)
+                    Text("Push notifications").sheetTitle()
                     Text("Let this Mac wake paired phones when an approval needs your attention.")
                         .foregroundStyle(.secondary)
                     if !loaded {

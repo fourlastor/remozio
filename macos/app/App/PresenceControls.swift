@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Observation
@@ -104,20 +105,43 @@ final class PresenceControls {
     }
 }
 
+/// What the request delivery controls show. The real values come only from `PresenceControls`.
+struct PresenceDisplay {
+    var headline: String
+    var detail: String
+    var available: Bool
+    var changing = false
+    var notice: String?
+}
+
+extension PresenceControls {
+    var display: PresenceDisplay {
+        .init(headline: headline, detail: detail, available: status != nil, changing: changing, notice: notice)
+    }
+}
+
 struct PresenceSettingsSection: View {
-    let controls: PresenceControls
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+
+    init(controls: PresenceControls) { self.init(display: controls.display, setMode: controls.setMode) }
+    init(display: PresenceDisplay, setMode: @escaping @MainActor (RoutingMode) async -> Void) {
+        self.display = display
+        self.setMode = setMode
+    }
+
     var body: some View {
         Section("Request delivery") {
-            Text(controls.headline).font(.headline)
-            Text(controls.detail).foregroundStyle(.secondary)
+            Text(display.headline).font(.headline)
+            Text(display.detail).foregroundStyle(.secondary)
             HStack {
                 ForEach([RoutingMode.automatic, .present, .away], id: \.rawValue) { mode in
-                    Button(title(mode)) { Task { await controls.setMode(mode) } }
-                        .disabled(controls.status == nil || controls.changing)
+                    Button(title(mode)) { Task { await setMode(mode) } }
+                        .disabled(!display.available || display.changing)
                 }
             }
-            if let notice = controls.notice { Text(notice).foregroundStyle(.secondary) }
-            if controls.status != nil {
+            if let notice = display.notice { Text(notice).foregroundStyle(.secondary) }
+            if display.available {
                 Text("Automatic and Present can only be set on this Mac.")
                     .foregroundStyle(.secondary)
             }
@@ -125,5 +149,33 @@ struct PresenceSettingsSection: View {
     }
     private func title(_ mode: RoutingMode) -> String {
         switch mode { case .automatic: String(localized: "Automatic"); case .present: String(localized: "Present"); case .away: String(localized: "Away") }
+    }
+}
+
+struct RemozioMenu: View {
+    @Environment(\.openWindow) private var openWindow
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+
+    var body: some View {
+        Text(display.headline)
+        if display.available {
+            Button("Automatic") { Task { await setMode(.automatic) } }
+                .disabled(display.changing)
+            Button("Present") { Task { await setMode(.present) } }
+                .disabled(display.changing)
+            Button("Away") { Task { await setMode(.away) } }
+                .disabled(display.changing)
+        }
+        if let notice = display.notice { Text(notice) }
+        Divider()
+        Button("Open Remozio") {
+            openWindow(id: "main")
+            NSApplication.shared.activate()
+        }
+        SettingsLink()
+        Divider()
+        Button("Quit Remozio") { NSApplication.shared.terminate(nil) }
+            .keyboardShortcut("q")
     }
 }

@@ -211,6 +211,7 @@ struct RenderSetupPreview {
     }
 
     @MainActor static func main() throws {
+        if SampleMode.isRequested(bundleIdentifier: Bundle.main.bundleIdentifier) { return SampleApp.main() }
         let mode = CommandLine.arguments.dropFirst(2)
         guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--audit-only"])
             || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) else {

@@ -48,7 +48,7 @@ struct SetupRecoveryContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Setup recovery").font(.title2).accessibilityAddTraits(.isHeader)
+            Text("Setup recovery").sheetTitle()
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     if status == .reading { ProgressView("Reading saved setup…") }
