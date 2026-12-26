@@ -385,7 +385,7 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         }
         return (journal, relay)
     }
-    private func cancel(_ journal: AuthorityJournal, _ request: Data, _ reason: RequestStatusReason = .cancelled) throws {
+    private func cancel(_ journal: AuthorityJournal, _ request: Data, _ reason: PendingRequestRetirement = .cancelled) throws {
         _ = try journal.withRequests { [clock] in
             try $0.retirePending(requestID: request, reason: reason, now: clock.now(), receiptTimeMs: nil)
         }
