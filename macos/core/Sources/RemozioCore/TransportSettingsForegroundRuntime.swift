@@ -12,6 +12,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
         let closePairing: @Sendable () async -> Void
         let closeRelay: @Sendable () async -> Void
         let closeDirect: @Sendable () async -> Void
+        var directStop: @Sendable () async -> any Error = { DirectHostError.authorityUnavailable }
     }
     private final class State: Sendable {
         struct Value { var retired = false; var cleanup: Task<Void, Never>? }
@@ -66,7 +67,8 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
         self.init(operations: .init(startDirect: { try await service.start() }, startPairing: { try pairing.start() },
             directState: { await service.state }, updateRelay: { try await relay?.update($0) },
             retirePairing: { pairing.close() }, closePairing: { await pairing.closeAndWait() },
-            closeRelay: { await relay?.close() }, closeDirect: { await service.closeAndWait() }),
+            closeRelay: { await relay?.close() }, closeDirect: { await service.closeAndWait() },
+            directStop: { await service.stop }),
             verifyCurrent: verifyCurrent, verifyPolling: verifyPolling, report: report)
     }
     /// Owned operations preserve the native lifecycle without simulating dedicated-account admission.
@@ -101,7 +103,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
         if previous != current { report(current); previous = current }
         try await operations.updateRelay(current); try requireLive()
         switch current {
-        case .stopped, .authorityUnavailable, .failed: throw DirectHostError.authorityUnavailable
+        case .stopped, .authorityUnavailable, .failed: throw await operations.directStop()
         case .noEligiblePhones, .starting, .ready: break
         }
     }

@@ -958,7 +958,19 @@ final class AuthorityTrustFeedTests: XCTestCase, @unchecked Sendable {
         active.cancel()
         do { try await active.value; XCTFail("A silent authority was accepted") } catch AuthorityXPCError.timedOut { }
         XCTAssertTrue(try XCTUnwrap(listeners.values.last).isClosed)
+        let failure = await feed.failure; XCTAssertEqual(failure, .timedOut)
         await feed.closeAndWait(); await host.close()
+    }
+    func testServiceNamesTheAuthorityFailureThatStoppedIt() async throws {
+        let trust = try trust(), driver = try Driver(trust), host = host(Listeners())
+        let feed = AuthorityTrustFeed(macID: mac, accountID: account,
+            factory: { AuthorityXPCChannel(driver: driver, timeoutMilliseconds: 200, onClose: $0) })
+        let service = DirectApprovalTransportService(feed: feed, host: host)
+        try await service.start(); driver.holdSnapshot()
+        do { try await feed.refresh(); XCTFail("A silent authority was accepted") } catch AuthorityXPCError.timedOut { }
+        let state = await service.state, stop = await service.stop
+        XCTAssertEqual(state, .authorityUnavailable); XCTAssertEqual(stop, .authority(.timedOut))
+        await service.closeAndWait()
     }
     func testCapacityRejectsExtraWorkAndDenialKeepsConnection() async throws {
         let trust = try trust(), driver = try Driver(trust), feed = feed(driver, maximumWaiting: 0), host = host(Listeners())

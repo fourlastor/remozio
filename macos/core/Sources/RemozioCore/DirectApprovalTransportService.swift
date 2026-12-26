@@ -2,6 +2,9 @@ import Foundation
 import Security
 import RemozioProtocol
 
+/// Why a transport incarnation ended, for the service log. It holds no request, phone or key data.
+public enum DirectTransportStop: Error, Equatable { case closed, listenerFailed, authority(AuthorityXPCError) }
+
 /// Owns one transport incarnation. Authority reconnection requires a new service instance.
 public actor DirectApprovalTransportService {
     private let feed: AuthorityTrustFeed
@@ -47,6 +50,17 @@ public actor DirectApprovalTransportService {
     }
 
     public var state: DirectHostState { get async { await host.state } }
+    /// Read this only after `state` shows that the service cannot continue.
+    public var stop: DirectTransportStop {
+        get async {
+            if let failure = await feed.failure { return .authority(failure) }
+            switch await host.state {
+            case .failed: return .listenerFailed
+            case .authorityUnavailable: return .authority(.closed)
+            default: return .closed
+            }
+        }
+    }
 
     /// Fetches trust now instead of at the next periodic refresh, and waits until the listener accepts this phone.
     /// This grants no trust: Root alone decides which phones the snapshot lists. False means the limit passed first.
