@@ -88,12 +88,13 @@ internal class CommandRequestNotifications(
 
     /**
      * After a complete snapshot. An earlier process of the app can leave a request on the screen that has ended since.
-     * This process knows nothing about it, and the snapshot names every request that is still open.
+     * This process never showed it, and the snapshot names every request that is still open. It ended, so nobody missed it.
      */
     fun removeLeftovers(connection: CommandConnection): Unit = synchronized(attempts) {
         if (connection.capacityLimited.value) return@synchronized
-        val named = connection.requests.value.map { CommandNotificationTarget.from(connection.record, it).encode() }.toSet()
-        shown(connection.record.enrollment.recordID).filter { it.encode() !in named && it.encode() !in attempts }.forEach { cancel(it) }
+        val named = connection.requests.value.filterNot(::hasEnded).map { CommandNotificationTarget.from(connection.record, it).encode() }.toSet()
+        shown(connection.record.enrollment.recordID).filter { it.encode() !in named && it.encode() !in attempts }
+            .forEach { try { ended(it) } finally { cancel(it) } }
     }
 
     /** Returns the time until the next request expires. */

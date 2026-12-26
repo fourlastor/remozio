@@ -428,7 +428,35 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         let failed = try openRequest(journal)
         try relay.result(PushRelayWorkResult(workID: XCTUnwrap(wakes(relay).first).workID, status: 0, retryAfter: nil, body: Data()))
         try cancel(journal, failed)
-        clock.advance(PushRelayRoot.failureBackoffMilliseconds / 4)
+        XCTAssertEqual(try wakes(relay).count, 1, "Without an answer, the relay may still have sent the wake")
+    }
+
+    func testAnEndedRequestIsNotForgottenWithTheWakeThatWouldHaveCoveredIt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        let next = try openRequest(journal)
+        try relay.reconcile()
+        try cancel(journal, shown)
+        try relay.reconcile()
+        try cancel(journal, next)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        try relay.result(reply(recall[0], 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty)
+    }
+
+    func testAWakeThatLeftBeforeTheEndDoesNotCoverIt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        _ = try openRequest(journal)
+        let next = try XCTUnwrap(wakes(relay).first)
+        try cancel(journal, shown)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        try relay.result(reply(next, 200, sent))
+        try relay.result(reply(recall[0], 200, sent))
         XCTAssertTrue(try wakes(relay).isEmpty)
     }
 

@@ -452,12 +452,15 @@ class CombinedCommandInboxTest {
         val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
         try {
             val open=CommandNotificationTarget.from(ScopedCommandRequest(peer.owner,peer.issue(7)))
+            // This one ended while the snapshot was on its way.
+            val late=peer.issue(11);peer.status(late,2u,null);val lateTarget=CommandNotificationTarget.from(ScopedCommandRequest(peer.owner,late))
             val over=CommandNotificationTarget(open.recordID,open.macID,open.accountID,open.epoch,CborValue.Bytes(id(9)),open.digest)
-            val cancelled=mutableListOf<String>();val asked=mutableListOf<CborValue.Bytes>()
+            val cancelled=mutableListOf<String>();val settled=mutableListOf<String>();val asked=mutableListOf<CborValue.Bytes>()
             val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { WakeNotificationResult.POSTED }, { cancelled+=it.encode();true },
-                shown={ asked+=it;listOf(open,over) })
+                ended={ settled+=it.encode() },shown={ asked+=it;listOf(open,over,lateTarget) })
             alerts.removeLeftovers(peer.connection)
-            assertEquals(listOf(peer.owner.recordID),asked);assertEquals(listOf(over.encode()),cancelled)
+            assertEquals(listOf(peer.owner.recordID),asked);assertEquals(listOf(over.encode(),lateTarget.encode()),cancelled)
+            assertEquals(cancelled,settled)
         } finally { peer.close();job.cancelAndJoin() }
     }
 

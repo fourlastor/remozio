@@ -23,6 +23,8 @@ internal class WakeHints(
     private val clear: (CborValue.Bytes) -> Unit,
     /** Whether a request of this Mac is on the screen. The wake can then mean that this request has ended. */
     private val showsRequest: (CborValue.Bytes) -> Boolean = { false },
+    /** Whether the open app still has its connection to this Mac. */
+    private val connected: (CborValue.Bytes) -> Boolean = { false },
     private val waitMillis: Long = 5_000,
     /** The user already has something to look at, so the fetch gets more time before an alert that may be wrong. */
     private val shownRequestWaitMillis: Long = 20_000,
@@ -33,6 +35,8 @@ internal class WakeHints(
     private val quiet = mutableSetOf<CborValue.Bytes>()
     private val alerted = mutableMapOf<CborValue.Bytes, Long>()
     private val requests = mutableMapOf<CborValue.Bytes, Long>()
+    private val ends = mutableMapOf<CborValue.Bytes, Long>()
+    private val explained = mutableSetOf<CborValue.Bytes>()
 
     init { require(waitMillis > 0 && shownRequestWaitMillis >= waitMillis && alertIntervalMillis > 0 && requestCoversWakeMillis > 0) }
 
@@ -42,7 +46,10 @@ internal class WakeHints(
         val request = requests.remove(recordID)
         if (request != null && clock() - request < requestCoversWakeMillis) return WakeNotificationResult.POSTED
         waiting.value += recordID
-        if (showsRequest(recordID)) {
+        val end = ends.remove(recordID)
+        val ended = end != null && clock() - end < requestCoversWakeMillis
+        if (ended) explained += recordID else explained -= recordID
+        if (ended || showsRequest(recordID)) {
             quiet += recordID
             return WakeNotificationResult.POSTED
         }
@@ -51,11 +58,15 @@ internal class WakeHints(
     }
 
     /**
-     * A request alerted the user, or a live connection reported that it ended without this phone. The Mac sends one
-     * wake for each. This answers the wake that waits, or else the next one.
+     * A live connection reported that a request ended without this phone. The Mac usually sends a wake for that. The
+     * next wake can also belong to a new request, so it still alerts when this connection is gone after the long wait.
      */
     @Synchronized
-    fun requestCovered(recordID: CborValue.Bytes) {
+    fun requestEnded(recordID: CborValue.Bytes) { ends[recordID] = clock() }
+
+    /** A request alerted the user. It answers the wake that waits, or else the next one. */
+    @Synchronized
+    fun requestAlerted(recordID: CborValue.Bytes) {
         if (recordID in waiting.value || recordID in alerted) finished(recordID) else requests[recordID] = clock()
     }
 
@@ -64,6 +75,7 @@ internal class WakeHints(
     fun finished(recordID: CborValue.Bytes) {
         waiting.value -= recordID
         quiet -= recordID
+        explained -= recordID
         alerted.remove(recordID)
         clear(recordID)
     }
@@ -94,6 +106,8 @@ internal class WakeHints(
         if (recordID !in waiting.value) return
         waiting.value -= recordID
         quiet -= recordID
+        // A connection that is still open brings every new request itself.
+        if (explained.remove(recordID) && connected(recordID)) return
         val now = clock()
         val alert = alerted[recordID]?.let { now - it >= alertIntervalMillis } ?: true
         if (showGeneric(recordID, alert) == WakeNotificationResult.POSTED && alert) alerted[recordID] = now
