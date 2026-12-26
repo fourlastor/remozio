@@ -27,9 +27,9 @@ struct SampleApp: App {
         }
 
         Settings {
-            Form { PresenceSettingsSection(display: model.presence, setMode: model.setMode) }
-                .formStyle(.grouped).frame(minWidth: 440, idealWidth: 500, minHeight: 240)
+            SampleSettings(model: model)
         }
+        .windowResizability(.contentSize)
     }
 }
 
@@ -45,6 +45,24 @@ final class SampleDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
+}
+
+private struct SampleSettings: View {
+    @Bindable var model: SampleModel
+    @State private var showingRelay = false
+    var body: some View {
+        Form {
+            GeneralSettingsSection(showsMenuBarItem: $model.menuBar, login: model.login, setLogin: model.setLogin,
+                openLoginItems: model.allowLogin)
+            PresenceSettingsSection(display: model.presence, setMode: model.setMode)
+            PushRelaySettingsRow(display: model.relay) { showingRelay = true }
+            Section { LabeledContent("Remove Remozio from this Mac") { Button("Uninstall…") {}.disabled(true) } }
+        }
+        .settingsWindow()
+        .sheet(isPresented: $showingRelay) {
+            PushRelaySheet(display: model.relay, url: $model.relayAddress, send: model.sendRelay) { showingRelay = false }
+        }
+    }
 }
 
 private struct SampleMenuItems: View {

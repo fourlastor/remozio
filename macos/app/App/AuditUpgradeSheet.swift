@@ -147,25 +147,3 @@ struct AuditUpgradeContent: View {
         }
     }
 }
-
-struct AuditUpgradeSettingsSection: View {
-    @AppStorage(MacAuditUpgradeSettings.readTimeoutKey) private var readTimeout = "60000"
-    @AppStorage(MacAuditUpgradeSettings.operationTimeoutKey) private var operationTimeout = "60000"
-    private var valid: Bool {
-        (try? MacAuditUpgradeSettings(preferences: [MacAuditUpgradeSettings.readTimeoutKey: readTimeout,
-            MacAuditUpgradeSettings.operationTimeoutKey: operationTimeout])) != nil
-    }
-    var body: some View {
-        Section("Setup waits") {
-            TextField("Setup read timeout (ms)", text: $readTimeout)
-            TextField("Setup result timeout (ms)", text: $operationTimeout)
-            Text("These waits apply to new audit maintenance requests. A timeout does not undo completed work. Refresh after an unknown result.")
-                .foregroundStyle(.secondary)
-            if !valid {
-                Label("Use whole milliseconds: 1–60000 for reads and 1–300000 for setup results.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            Button("Reset setup waits") { readTimeout = "60000"; operationTimeout = "60000" }
-        }
-    }
-}

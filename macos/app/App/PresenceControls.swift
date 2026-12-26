@@ -20,17 +20,9 @@ final class PresenceControls {
     @ObservationIgnored private var incarnation: UUID?
     deinit { worker?.cancel(); channel?.abort() }
 
-    var headline: String {
-        guard let status else { return configured ? String(localized: "Mac service unavailable") : String(localized: "Not configured") }
-        switch status.state.mode {
-        case .automatic: return String(localized: "Automatic")
-        case .present: return String(localized: "Present")
-        case .away: return String(localized: "Away")
-        }
-    }
     var detail: String {
-        guard let status else { return configured ? String(localized: "Reconnect to read this Mac’s current state.") : String(localized: "Set up this Mac to control request delivery.") }
-        if status.routing.detectionLimited { return String(localized: "Presence detection is limited. You can set Present or Away here.") }
+        guard let status else { return configured ? String(localized: "Remozio is not running on this Mac.") : String(localized: "Set up command approvals on this Mac first.") }
+        if status.routing.detectionLimited { return String(localized: "Remozio cannot tell if you are at this Mac. You can choose where requests go.") }
         return status.routing.destination == .localMac ? String(localized: "New requests stay on this Mac.") : String(localized: "New requests go to your phones.")
     }
     func start() {
@@ -107,16 +99,38 @@ final class PresenceControls {
 
 /// What the request delivery controls show. The real values come only from `PresenceControls`.
 struct PresenceDisplay {
-    var headline: String
+    /// Nil while the service does not answer.
+    var mode: RoutingMode?
     var detail: String
-    var available: Bool
     var changing = false
     var notice: String?
+    var available: Bool { mode != nil }
 }
 
 extension PresenceControls {
-    var display: PresenceDisplay {
-        .init(headline: headline, detail: detail, available: status != nil, changing: changing, notice: notice)
+    var display: PresenceDisplay { .init(mode: status?.state.mode, detail: detail, changing: changing, notice: notice) }
+}
+
+/// One choice, in Settings and in the menu bar.
+struct RequestDeliveryPicker: View {
+    let display: PresenceDisplay
+    let setMode: @MainActor (RoutingMode) async -> Void
+    var showsDetail = false
+
+    var body: some View {
+        Picker(selection: Binding(get: { display.mode }, set: { mode in
+            guard let mode, mode != display.mode else { return }
+            Task { await setMode(mode) }
+        })) {
+            if display.mode == nil { Text("Not available").tag(RoutingMode?.none) }
+            Text("Automatic").tag(RoutingMode?.some(.automatic))
+            Text("This Mac").tag(RoutingMode?.some(.present))
+            Text("My phones").tag(RoutingMode?.some(.away))
+        } label: {
+            Text("Send new requests to")
+            if showsDetail { Text(display.notice ?? display.detail) }
+        }
+        .disabled(!display.available || display.changing)
     }
 }
 
@@ -124,32 +138,7 @@ struct PresenceSettingsSection: View {
     let display: PresenceDisplay
     let setMode: @MainActor (RoutingMode) async -> Void
 
-    init(controls: PresenceControls) { self.init(display: controls.display, setMode: controls.setMode) }
-    init(display: PresenceDisplay, setMode: @escaping @MainActor (RoutingMode) async -> Void) {
-        self.display = display
-        self.setMode = setMode
-    }
-
-    var body: some View {
-        Section("Request delivery") {
-            Text(display.headline).font(.headline)
-            Text(display.detail).foregroundStyle(.secondary)
-            HStack {
-                ForEach([RoutingMode.automatic, .present, .away], id: \.rawValue) { mode in
-                    Button(title(mode)) { Task { await setMode(mode) } }
-                        .disabled(!display.available || display.changing)
-                }
-            }
-            if let notice = display.notice { Text(notice).foregroundStyle(.secondary) }
-            if display.available {
-                Text("Automatic and Present can only be set on this Mac.")
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-    private func title(_ mode: RoutingMode) -> String {
-        switch mode { case .automatic: String(localized: "Automatic"); case .present: String(localized: "Present"); case .away: String(localized: "Away") }
-    }
+    var body: some View { Section { RequestDeliveryPicker(display: display, setMode: setMode, showsDetail: true) } }
 }
 
 struct RemozioMenu: View {
@@ -158,14 +147,10 @@ struct RemozioMenu: View {
     let setMode: @MainActor (RoutingMode) async -> Void
 
     var body: some View {
-        Text(display.headline)
         if display.available {
-            Button("Automatic") { Task { await setMode(.automatic) } }
-                .disabled(display.changing)
-            Button("Present") { Task { await setMode(.present) } }
-                .disabled(display.changing)
-            Button("Away") { Task { await setMode(.away) } }
-                .disabled(display.changing)
+            RequestDeliveryPicker(display: display, setMode: setMode).pickerStyle(.inline)
+        } else {
+            Text(display.detail)
         }
         if let notice = display.notice { Text(notice) }
         Divider()
