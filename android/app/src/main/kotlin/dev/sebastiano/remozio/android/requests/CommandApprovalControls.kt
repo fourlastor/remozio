@@ -222,8 +222,8 @@ internal fun CommandApprovalControls(
     status: TrackedRequestStatus?,
     state: CommandApprovalViewState,
     promptContext: CommandPromptContext,
+    /** The end of the command was not on the screen yet. */
     requiresReview: Boolean = false,
-    onReview: () -> Unit = {},
     choice: NotificationChoice? = null,
     /** Without this, an Approve from the notification never runs. */
     commandWasWhole: Boolean = false,
@@ -461,15 +461,14 @@ internal fun CommandApprovalControls(
                         }
                         val approve = when {
                             state.biometricRecovery != null || failure == CommandBiometricFailure.NOT_ENROLLED -> null
-                            requiresReview -> R.string.approval_review_full
                             failure == CommandBiometricFailure.PERMANENT_LOCKOUT || failure == CommandBiometricFailure.UNAVAILABLE -> R.string.approval_try_again
                             else -> R.string.command_action_approve
                         }
                         val offersDeny = context.denials != null && availability.decline
                         ApprovalDecisionButtons(offersDeny, mayChoose && offersDeny,
-                            approve, mayChoose && connected && !lockout && (requiresReview || availability.execute),
+                            approve, mayChoose && connected && !lockout && !requiresReview && availability.execute,
                             onDeny = ::deny,
-                            onApprove = { if (requiresReview) onReview() else approve() })
+                            onApprove = ::approve, approveNeedsReading = requiresReview)
                     }
                 }
             }

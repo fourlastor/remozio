@@ -81,7 +81,7 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
         setContent {
             RemozioTheme(darkTheme = scene == Scene.DARK) {
                 val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
-                var full by remember { mutableStateOf(false) }
+                var shown by remember { mutableStateOf(false) }
                 ModalBottomSheet(onDismissRequest = ::finish,
                     sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
@@ -93,12 +93,12 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
                             ApprovalMacName(stringResource(R.string.sample_mac))
                             if (expired) {
                                 ApprovalOutcome(ApprovalResult.EXPIRED, ::finish)
-                            } else ApprovalReview(capture, status, command, "", full, { full = true }) { needsReview, body ->
+                            } else ApprovalReview(capture, status, command, "", shown, { shown = true }) { body ->
                                 body {
                                     ApprovalDecisionButtons(
                                         showDeny = true, denyEnabled = false,
-                                        approveLabel = if (needsReview) R.string.approval_review_full else R.string.command_action_approve,
-                                        approveEnabled = needsReview, onDeny = {}, onApprove = { full = true },
+                                        approveLabel = R.string.command_action_approve,
+                                        approveEnabled = shown, onDeny = {}, onApprove = {}, approveNeedsReading = !shown,
                                     )
                                 }
                             }

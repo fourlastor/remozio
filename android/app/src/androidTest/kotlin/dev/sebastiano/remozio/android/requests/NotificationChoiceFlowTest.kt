@@ -3,6 +3,9 @@ package dev.sebastiano.remozio.android.requests
 import android.hardware.biometrics.BiometricManager
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -78,11 +81,11 @@ class NotificationChoiceFlowTest {
     @Test fun approveStartsTheBiometricStepWithoutAnotherTapAndSendsNothingByItself() {
         assumeTrue("Needs a phone without an enrolled fingerprint or face", ui.activity.getSystemService(BiometricManager::class.java)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED)
-        // The notification shows this command whole, but on the sheet it is longer than the lines that need no review.
+        // The notification shows this command whole, so the user does not have to read it again on the sheet.
         val model = show(NotificationChoice.APPROVE, listOf("id") + List(12) { "a" })
         ui.waitUntil(10_000) { model.actions.biometricFailure == CommandBiometricFailure.NOT_ENROLLED }
         ui.onNodeWithText(ui.activity.getString(R.string.approval_biometric_not_enrolled)).assertExists()
-        assertTrue(model.fullCommandOpened)
+        assertTrue(model.commandWasShown)
         assertNull(model.choice)
         assertTrue(sent.isEmpty())
     }
@@ -93,8 +96,33 @@ class NotificationChoiceFlowTest {
         Thread.sleep(1_000); ui.waitForIdle()
         assertEquals(CommandActionStage.IDLE, model.actions.stage)
         assertNull(model.actions.biometricFailure)
-        assertFalse(model.fullCommandOpened)
         assertTrue(sent.isEmpty())
+    }
+
+    @Test fun approveWaitsUntilTheEndOfALongCommandWasOnTheScreen() {
+        val model = show(null, listOf("id") + List(100) { "argument-$it" })
+        val approve = ui.onNodeWithText(ui.activity.getString(R.string.command_action_approve))
+        val more = ui.onNodeWithText(ui.activity.getString(R.string.approval_show_more))
+        more.assertIsDisplayed()
+        approve.assertIsNotEnabled()
+        ui.onNodeWithText(ui.activity.getString(R.string.approval_deny)).assertIsEnabled()
+        more.performClick(); ui.waitForIdle()
+        assertFalse(model.commandWasShown)
+        approve.assertIsNotEnabled()
+
+        var pages = 1
+        while (!model.commandWasShown && pages++ < 50) { more.performClick(); ui.waitForIdle() }
+        assertTrue(model.commandWasShown)
+        approve.assertIsEnabled()
+        more.assertDoesNotExist()
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test fun approveNeedsNoScrollingWhenTheWholeCommandFits() {
+        val model = show(null)
+        ui.waitUntil(10_000) { model.commandWasShown }
+        ui.onNodeWithText(ui.activity.getString(R.string.command_action_approve)).assertIsEnabled()
+        ui.onNodeWithText(ui.activity.getString(R.string.approval_show_more)).assertDoesNotExist()
     }
 
     @Test fun aTapOnTheNotificationBodyDecidesNothing() {

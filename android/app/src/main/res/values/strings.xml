@@ -628,7 +628,6 @@
     <string name="approval_unprotected">Remozio can\'t show this request safely on this phone.</string>
     <string name="approval_question">Run this command as %1$s?</string>
     <string name="approval_alternate_program_name">The program starts with the name %1$s.</string>
-    <string name="approval_different_program_name">The program starts with a different name.</string>
     <string name="approval_target_uid">user ID %1$s</string>
     <string name="approval_folder">in %1$s</string>
     <string name="approval_time_left">%1$s left</string>
@@ -644,11 +643,8 @@
         <item quantity="other">Command. %1$d arguments. %2$s</item>
     </plurals>
     <string name="approval_unusual_command">This command contains hidden or unusual characters.</string>
-    <plurals name="approval_show_full">
-        <item quantity="one">Show full command (%1$d argument)</item>
-        <item quantity="other">Show full command (%1$d arguments)</item>
-    </plurals>
-    <string name="approval_review_full">Review full command</string>
+    <string name="approval_show_more">Show more of the command</string>
+    <string name="approval_read_first">Read to the end of the command first</string>
     <string name="approval_argument_note">Each line is one argument. Remozio does not run this through a shell.</string>
     <string name="approval_deny">Deny</string>
     <string name="approval_close">Close</string>

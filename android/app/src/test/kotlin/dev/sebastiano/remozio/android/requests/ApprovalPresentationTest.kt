@@ -57,16 +57,6 @@ class ApprovalPresentationTest {
             decisionMayHaveReachedMac = true))
     }
 
-    @Test fun theRenderedLineCountControlsFullReview() {
-        assertFalse(approvalNeedsFullCommand(8))
-        assertTrue(approvalNeedsFullCommand(9))
-    }
-
-    @Test fun aLongAlternateNameCanRequireFullReview() {
-        assertFalse(approvalNeedsFullCommand(commandLines = 2, nameLines = 6))
-        assertTrue(approvalNeedsFullCommand(commandLines = 2, nameLines = 7))
-    }
-
     @Test fun aHiddenCharacterInTheAlternateNameShowsTheWarning() {
         fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
         val command = ApprovalCommandText(bytes("/usr/bin/id"), listOf(bytes("id\u202e"), bytes("-u")))

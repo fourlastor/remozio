@@ -134,7 +134,8 @@ internal class ApprovalActivityModel(
 
     var actions = CommandApprovalViewState()
         private set
-    var fullCommandOpened by mutableStateOf(false)
+    /** The end of the command was on the screen, or the notification showed the whole command. */
+    var commandWasShown by mutableStateOf(false)
         private set
 
     fun open(candidate: CommandNotificationTarget, choice: NotificationChoice? = null,
@@ -215,8 +216,8 @@ internal class ApprovalActivityModel(
         }
     }
 
-    fun openFullCommand() {
-        if (request != null && !ended) fullCommandOpened = true
+    fun commandShown() {
+        if (request != null && !ended) commandWasShown = true
     }
 
     fun endReview() {
@@ -228,7 +229,7 @@ internal class ApprovalActivityModel(
 
     private fun resetRequest() {
         request = null
-        fullCommandOpened = false
+        commandWasShown = false
         actions.clear()
     }
 

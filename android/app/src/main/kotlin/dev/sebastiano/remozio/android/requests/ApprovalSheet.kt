@@ -1,8 +1,10 @@
 package dev.sebastiano.remozio.android.requests
 
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
@@ -10,6 +12,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -24,6 +30,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -33,7 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -53,10 +59,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-
-internal const val APPROVAL_COMMAND_LINES = 8
-
-internal fun approvalNeedsFullCommand(commandLines: Int, nameLines: Int = 0) = commandLines + nameLines > APPROVAL_COMMAND_LINES
 
 internal fun approvalCapture(snapshot: CommandRequestSnapshot, outcome: ApprovalResult?) =
     snapshot.capture.takeIf { !snapshot.closed && outcome == ApprovalResult.PENDING }
@@ -242,14 +244,17 @@ private fun ColumnScope.ApprovalPending(
     val prompt = remember(session, macName, command) { CommandPromptContext.create(session.issuedRequestDigest, macName, command) }
     val commandWasWhole = remember(capture, macName) { CommandNotificationText.create(capture, macName).showsWholeCommand }
     LaunchedEffect(model.choice, commandWasWhole) {
-        // The notification showed the whole command, so the sheet shows it too and does not ask for a second review.
-        if (model.choice == NotificationChoice.APPROVE && commandWasWhole) model.openFullCommand()
+        // The notification showed the whole command, so the sheet does not ask the user to read it again.
+        if (model.choice == NotificationChoice.APPROVE && commandWasWhole) model.commandShown()
     }
-    ApprovalReview(capture, status, command, prompt.reference, model.fullCommandOpened, model::openFullCommand) { needsReview, body ->
-        CommandApprovalControls(session, approval, status, model.actions, prompt,
-            requiresReview = needsReview, onReview = model::openFullCommand, choice = model.choice,
-            commandWasWhole = commandWasWhole, takeChoice = model::takeChoice,
-            onClose = onClose, content = body)
+    // Another request must start with new layout nodes, so the position of the old command cannot count for it.
+    key(session) {
+        ApprovalReview(capture, status, command, prompt.reference, model.commandWasShown, model::commandShown) { body ->
+            CommandApprovalControls(session, approval, status, model.actions, prompt,
+                requiresReview = !model.commandWasShown, choice = model.choice,
+                commandWasWhole = commandWasWhole, takeChoice = model::takeChoice,
+                onClose = onClose, content = body)
+        }
     }
 }
 
@@ -269,106 +274,99 @@ private fun approvalEscapes(text: String): List<IntRange> = APPROVAL_ESCAPE.find
     .filter { it.value.last() != '\\' && it.value.last() != '"' }
     .map { it.range }.toList()
 
+/** The user can approve only after the end of the command was on the screen. [onCommandShown] reports that. */
 @Composable
 internal fun ApprovalReview(
     capture: CommandCapturePayload,
     status: TrackedRequestStatus,
     command: ApprovalCommandText,
     reference: String,
-    fullCommand: Boolean,
-    openFull: () -> Unit,
-    presentControls: @Composable (needsReview: Boolean, body: @Composable (controls: @Composable () -> Unit) -> Unit) -> Unit,
+    commandWasShown: Boolean,
+    onCommandShown: () -> Unit,
+    presentControls: @Composable (body: @Composable (controls: @Composable () -> Unit) -> Unit) -> Unit,
 ) {
     var details by rememberSaveable { mutableStateOf(false) }
     var technical by rememberSaveable { mutableStateOf(false) }
     var raw by rememberSaveable { mutableStateOf(false) }
     val initialAge = rememberSaveable { status.timing.ageLowerBoundMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong() }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val font = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
-        val nameStyle = MaterialTheme.typography.bodyLarge
-        val measurer = rememberTextMeasurer()
-        val density = LocalDensity.current
-        val commandWidth = (constraints.maxWidth - with(density) { 2 * 12.dp.roundToPx() }).coerceAtLeast(1)
-        val nameWidth = constraints.maxWidth.coerceAtLeast(1)
-        val alternateLabel = command.alternateName?.let { stringResource(R.string.approval_alternate_program_name, "\u2068$it\u2069") }
-        val commandLayout = remember(command, font, commandWidth, measurer) {
-            measurer.measure(command.command, style = font, maxLines = APPROVAL_COMMAND_LINES + 1,
-                constraints = Constraints(maxWidth = commandWidth))
-        }
-        val nameLines = remember(alternateLabel, nameStyle, nameWidth, measurer) {
-            alternateLabel?.let {
-                measurer.measure(it, style = nameStyle, maxLines = APPROVAL_COMMAND_LINES + 1,
-                    constraints = Constraints(maxWidth = nameWidth)).lineCount
-            } ?: 0
-        }
-        val needsReview = !fullCommand && approvalNeedsFullCommand(commandLayout.lineCount, nameLines)
-        val excerpt = if (!fullCommand && approvalNeedsFullCommand(commandLayout.lineCount)) {
-            command.command.take(commandLayout.getLineEnd(APPROVAL_COMMAND_LINES - 1, visibleEnd = true))
-        } else command.command
-        val nameDescription = alternateLabel?.let {
-            if (needsReview) stringResource(R.string.approval_different_program_name) else it
-        }
-        val commandDescription = pluralStringResource(R.plurals.approval_command_description,
-            command.argumentCount, command.argumentCount, if (nameDescription == null) excerpt else "$excerpt\n$nameDescription")
-        val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
-        val controlsScroll = density.fontScale >= 2 && height < 360.dp
-        presentControls(needsReview) { controls ->
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item {
-                        val name = capture.target.observedName?.takeIf { it.isNotBlank() }
-                            ?.let { ByteText.quoted(it.encodeToByteArray()).removeSurrounding("\"") }
-                            ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_target_uid, capture.target.uid.toString())
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
-                                modifier = Modifier.semantics { heading() })
-                            val errorColor = MaterialTheme.colorScheme.error
-                            if (command.hasUnusualCharacters) {
-                                Text(stringResource(R.string.approval_unusual_command), color = errorColor)
-                            }
-                            ApprovalCommand(excerpt, command, font, commandDescription)
-                            if (nameDescription != null) {
-                                val markedName = remember(nameDescription, errorColor) {
-                                    buildAnnotatedString {
-                                        append(nameDescription)
-                                        markApprovalEscapes(approvalEscapes(nameDescription), errorColor)
-                                    }
-                                }
-                                Text(markedName, style = nameStyle, modifier = Modifier.fillMaxWidth().clearAndSetSemantics {})
-                            }
-                            if (needsReview) {
-                                TextButton(onClick = openFull) {
-                                    Text(pluralStringResource(R.plurals.approval_show_full, command.argumentCount, command.argumentCount))
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val font = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
+    val density = LocalDensity.current
+    val alternateLabel = command.alternateName?.let { stringResource(R.string.approval_alternate_program_name, "\u2068$it\u2069") }
+    val commandDescription = pluralStringResource(R.plurals.approval_command_description, command.argumentCount,
+        command.argumentCount, if (alternateLabel == null) command.command else "${command.command}\n$alternateLabel")
+    val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val controlsScroll = density.fontScale >= 2 && height < 360.dp
+    presentControls { controls ->
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(Modifier.weight(1f, fill = false), state = list, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    val name = capture.target.observedName?.takeIf { it.isNotBlank() }
+                        ?.let { ByteText.quoted(it.encodeToByteArray()).removeSurrounding("\"") }
+                        ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_target_uid, capture.target.uid.toString())
+                    Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(stringResource(R.string.approval_question, name), style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.semantics { heading() })
+                        val errorColor = MaterialTheme.colorScheme.error
+                        if (command.hasUnusualCharacters) {
+                            Text(stringResource(R.string.approval_unusual_command), color = errorColor)
+                        }
+                        ApprovalCommand(command, font, commandDescription)
+                        if (alternateLabel != null) {
+                            val markedName = remember(alternateLabel, errorColor) {
+                                buildAnnotatedString {
+                                    append(alternateLabel)
+                                    markApprovalEscapes(approvalEscapes(alternateLabel), errorColor)
                                 }
                             }
-                            Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())))
-                            ApprovalTiming(status, initialAge)
-                            OutlinedButton(onClick = { details = !details }) {
-                                Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
-                            }
+                            Text(markedName, style = MaterialTheme.typography.bodyLarge,
+                                modifier = Modifier.fillMaxWidth().clearAndSetSemantics {})
                         }
                     }
-                    if (details) approvalDetails(capture, status, reference, technical, raw,
-                        onTechnical = { technical = !technical; if (!technical) raw = false },
-                        onRaw = { raw = !raw })
-                    if (controlsScroll) item { controls() }
                 }
-                if (!controlsScroll) controls()
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())))
+                        ApprovalTiming(status, initialAge)
+                        OutlinedButton(onClick = { details = !details }) {
+                            Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
+                        }
+                    }
+                }
+                if (details) approvalDetails(capture, status, reference, technical, raw,
+                    onTechnical = { technical = !technical; if (!technical) raw = false },
+                    onRaw = { raw = !raw })
+                if (controlsScroll) item { controls() }
             }
+            if (!commandWasShown && list.canScrollForward) {
+                TextButton(onClick = {
+                    // Part of the last page stays visible, so the user does not lose the place.
+                    scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
+                }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.approval_show_more)) }
+            }
+            if (!controlsScroll) controls()
         }
     }
 }
 
+/** The bottom edge is on the screen: no list or window cuts it off. */
+private fun LayoutCoordinates.showsItsEnd(): Boolean {
+    val visible = boundsInWindow()
+    return !visible.isEmpty && visible.bottom >= positionInWindow().y + size.height - 1f
+}
+
 @Composable
-private fun ApprovalCommand(excerpt: String, command: ApprovalCommandText, style: TextStyle, description: String) {
+private fun ApprovalCommand(command: ApprovalCommandText, style: TextStyle, description: String) {
     val error = MaterialTheme.colorScheme.error
     val directoryColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val escaped = remember(excerpt, command, error, directoryColor) {
+    val escaped = remember(command, error, directoryColor) {
         buildAnnotatedString {
-            append(excerpt)
-            val directoryEnd = (command.lines.first().lastIndexOf('/') + 1).coerceAtMost(excerpt.length)
+            append(command.command)
+            val directoryEnd = command.lines.first().lastIndexOf('/') + 1
             if (directoryEnd > 0) addStyle(SpanStyle(color = directoryColor), 0, directoryEnd)
-            markApprovalEscapes(command.commandEscapes.filter { it.last < excerpt.length }, error)
+            markApprovalEscapes(command.commandEscapes, error)
         }
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = MaterialTheme.shapes.medium) {
@@ -491,8 +489,9 @@ internal fun ApprovalMessageContent(label: Int, onClose: () -> Unit, onRetry: ((
 @Composable
 internal fun ApprovalDecisionButtons(
     showDeny: Boolean, denyEnabled: Boolean, approveLabel: Int?, approveEnabled: Boolean,
-    onDeny: () -> Unit, onApprove: () -> Unit,
+    onDeny: () -> Unit, onApprove: () -> Unit, approveNeedsReading: Boolean = false,
 ) {
+    val readFirst = stringResource(R.string.approval_read_first)
     val denyText = stringResource(R.string.approval_deny)
     val approveText = approveLabel?.let { stringResource(it) }
     val textMeasurer = rememberTextMeasurer()
@@ -511,7 +510,10 @@ internal fun ApprovalDecisionButtons(
         }
         val approve: @Composable (Modifier) -> Unit = { modifier ->
             if (approveText != null) Button(onClick = onApprove, enabled = approveEnabled,
-                modifier = modifier.heightIn(min = 56.dp).semantics { traversalIndex = 1f }) {
+                modifier = modifier.heightIn(min = 56.dp).semantics {
+                    traversalIndex = 1f
+                    if (approveNeedsReading) stateDescription = readFirst
+                }) {
                 if (approveLabel == R.string.command_action_approve) {
                     Icon(painterResource(R.drawable.ic_approval_fingerprint), contentDescription = null,
                         modifier = Modifier.size(20.dp))
