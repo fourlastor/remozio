@@ -193,7 +193,7 @@ class AndroidWakeNotifications(context: Context) {
 
     /** Explicit immutable intents only. */
     private fun builder(channel: String, open: Intent) = NotificationCompat.Builder(context, channel)
-        .setSmallIcon(R.drawable.ic_launcher_monochrome)
+        .setSmallIcon(R.drawable.ic_notification)
         .setCategory(NotificationCompat.CATEGORY_STATUS)
         .setContentIntent(pending(open))
     private fun pending(open: Intent) =

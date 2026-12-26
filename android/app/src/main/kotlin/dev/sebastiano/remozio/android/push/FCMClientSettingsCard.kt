@@ -17,11 +17,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun FCMClientSettingsCard() {
@@ -56,57 +60,55 @@ internal fun FCMClientSettingsCard() {
             finally { busy = false }
         }
     }
-    Card(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.fcm_settings_title), style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.semantics { heading() })
-            Text(stringResource(R.string.fcm_settings_reason))
-            Text(stringResource(R.string.fcm_client_package, app.packageName), style = MaterialTheme.typography.bodySmall)
-            Text(stringResource(status.label()), style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            if (status == PushClientStatus.INITIALIZING) CircularProgressIndicator()
-            Text(stringResource(R.string.registration_lifecycle_hint))
-            Button(enabled = !busy, onClick = {
-                try { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
-                catch (_: RuntimeException) { result = R.string.fcm_action_failed }
-            }) {
-                Text(stringResource(R.string.fcm_import_configuration))
-            }
-            if (owner.configured()) {
-                val enableLabel = stringResource(R.string.fcm_enable_client)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Text(enableLabel, modifier = Modifier.weight(1f))
-                    Switch(modifier = Modifier.semantics { contentDescription = enableLabel },
-                        checked = owner.enabled(), enabled = !busy, onCheckedChange = { enabled ->
-                        scope.launch {
-                            busy = true; result = null
-                            try {
-                                val success = withContext(Dispatchers.IO) {
-                                    owner.setEnabled(enabled) && (enabled || notifications.cancelAll())
-                                }
-                                if (!success) result = if (enabled) R.string.fcm_action_failed else R.string.fcm_disable_failed
-                            } finally { busy = false }
-                        }
-                    })
-                }
-                if (owner.enabled() && status in setOf(PushClientStatus.REGISTRATION_FAILED, PushClientStatus.UNAVAILABLE)) {
-                    OutlinedButton(enabled = !busy, onClick = {
-                        scope.launch { busy = true; try { withContext(Dispatchers.IO) { owner.retry() } } finally { busy = false } }
-                    }) { Text(stringResource(R.string.fcm_retry)) }
-                }
-                TextButton(enabled = !busy, onClick = {
-                    scope.launch {
-                        busy = true
-                        try { result = if (withContext(Dispatchers.IO) { notifications.cancelAll() }) R.string.fcm_alerts_cleared else R.string.fcm_clear_failed }
-                        finally { busy = false }
-                    }
-                }) { Text(stringResource(R.string.fcm_clear_alerts)) }
-            }
-            delivery?.takeIf { it.generation == owner.generation() }?.let {
-                Text(stringResource(it.status.label()), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
-            result?.let { Text(stringResource(it), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    Section {
+        Text(stringResource(R.string.fcm_settings_title), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { heading() })
+        Text(stringResource(R.string.fcm_settings_reason))
+        Text(stringResource(R.string.fcm_client_package, app.packageName), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(status.label()), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (status == PushClientStatus.INITIALIZING) CircularProgressIndicator()
+        Text(stringResource(R.string.registration_lifecycle_hint))
+        Button(enabled = !busy, onClick = {
+            try { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+            catch (_: RuntimeException) { result = R.string.fcm_action_failed }
+        }) {
+            Text(stringResource(R.string.fcm_import_configuration))
         }
+        if (owner.configured()) {
+            val enableLabel = stringResource(R.string.fcm_enable_client)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(enableLabel, modifier = Modifier.weight(1f))
+                Switch(modifier = Modifier.semantics { contentDescription = enableLabel },
+                    checked = owner.enabled(), enabled = !busy, onCheckedChange = { enabled ->
+                    scope.launch {
+                        busy = true; result = null
+                        try {
+                            val success = withContext(Dispatchers.IO) {
+                                owner.setEnabled(enabled) && (enabled || notifications.cancelAll())
+                            }
+                            if (!success) result = if (enabled) R.string.fcm_action_failed else R.string.fcm_disable_failed
+                        } finally { busy = false }
+                    }
+                })
+            }
+            if (owner.enabled() && status in setOf(PushClientStatus.REGISTRATION_FAILED, PushClientStatus.UNAVAILABLE)) {
+                OutlinedButton(enabled = !busy, onClick = {
+                    scope.launch { busy = true; try { withContext(Dispatchers.IO) { owner.retry() } } finally { busy = false } }
+                }) { Text(stringResource(R.string.fcm_retry)) }
+            }
+            TextButton(enabled = !busy, onClick = {
+                scope.launch {
+                    busy = true
+                    try { result = if (withContext(Dispatchers.IO) { notifications.cancelAll() }) R.string.fcm_alerts_cleared else R.string.fcm_clear_failed }
+                    finally { busy = false }
+                }
+            }) { Text(stringResource(R.string.fcm_clear_alerts)) }
+        }
+        delivery?.takeIf { it.generation == owner.generation() }?.let {
+            Text(stringResource(it.status.label()), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
+        result?.let { Text(stringResource(it), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     }
 }
 

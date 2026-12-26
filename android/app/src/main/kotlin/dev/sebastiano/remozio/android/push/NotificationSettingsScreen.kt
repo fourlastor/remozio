@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -21,13 +22,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
-internal fun NotificationSettingsScreen() {
+internal fun NotificationSettingsScreen(otherSettings: @Composable () -> Unit = { OtherSettings() }) {
     val context = LocalContext.current
     val backend = remember(context.applicationContext) { AndroidNotificationSetup(context) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -57,75 +62,78 @@ internal fun NotificationSettingsScreen() {
             } finally { busy = false; refresh++ }
         }
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
         Text(stringResource(R.string.nav_settings), style = MaterialTheme.typography.headlineLarge,
-            modifier = Modifier.semantics { heading() })
-        Card(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
-            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.notification_settings_title), style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.semantics { heading() })
-                Text(stringResource(R.string.notification_settings_reason))
-                Text(stringResource(R.string.notification_remote_pending))
-                val current = access
-                if (current == null) {
-                    CircularProgressIndicator()
-                    Text(stringResource(R.string.notification_reading))
-                } else {
-                    Text(stringResource(notificationAccessLabel(current)), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(R.string.notification_visibility_limits))
-                    if (current == NotificationAccess.PERMISSION_REQUIRED || current == NotificationAccess.CHANNEL_MISSING) {
-                        Button(enabled = !busy, onClick = {
-                            scope.launch {
-                                busy = true
-                                try {
-                                    if (withContext(Dispatchers.IO) { backend.prepare() }) {
-                                        if (current == NotificationAccess.PERMISSION_REQUIRED) {
-                                            try { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
-                                            catch (_: RuntimeException) { result = LocalNotificationResult.FAILED }
-                                        }
-                                    } else result = LocalNotificationResult.FAILED
-                                } finally { busy = false; refresh++ }
-                            }
-                        }) { Text(stringResource(R.string.notification_enable)) }
-                    }
-                    OutlinedButton(enabled = !busy, onClick = { settings(false) }) {
-                        Text(stringResource(R.string.notification_app_settings))
-                    }
-                    OutlinedButton(enabled = !busy, onClick = { settings(true) }) {
-                        Text(stringResource(R.string.notification_channel_settings))
-                    }
-                    Button(enabled = !busy && current.canTest, onClick = {
+            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(bottom = 12.dp).semantics { heading() })
+        Section {
+            Text(stringResource(R.string.notification_settings_title), style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() })
+            Text(stringResource(R.string.notification_settings_reason))
+            Text(stringResource(R.string.notification_remote_pending))
+            val current = access
+            if (current == null) {
+                CircularProgressIndicator()
+                Text(stringResource(R.string.notification_reading))
+            } else {
+                Text(stringResource(notificationAccessLabel(current)), style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.notification_visibility_limits))
+                if (current == NotificationAccess.PERMISSION_REQUIRED || current == NotificationAccess.CHANNEL_MISSING) {
+                    Button(enabled = !busy, onClick = {
                         scope.launch {
                             busy = true
-                            try { result = withContext(Dispatchers.IO) { backend.postLocalTest() } }
-                            finally { busy = false; refresh++ }
+                            try {
+                                if (withContext(Dispatchers.IO) { backend.prepare() }) {
+                                    if (current == NotificationAccess.PERMISSION_REQUIRED) {
+                                        try { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                        catch (_: RuntimeException) { result = LocalNotificationResult.FAILED }
+                                    }
+                                } else result = LocalNotificationResult.FAILED
+                            } finally { busy = false; refresh++ }
                         }
-                    }) { Text(stringResource(R.string.notification_local_test)) }
-                    Text(stringResource(R.string.notification_local_test_explanation))
-                    TextButton(enabled = !busy, onClick = {
-                        scope.launch {
-                            busy = true
-                            try { result = withContext(Dispatchers.IO) { backend.clearLocalTest() } }
-                            finally { busy = false }
-                        }
-                    }) { Text(stringResource(R.string.notification_clear_test)) }
+                    }) { Text(stringResource(R.string.notification_enable)) }
                 }
-                if (busy) Text(stringResource(R.string.notification_working))
-                result?.let {
-                    Text(stringResource(notificationResultLabel(it)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                OutlinedButton(enabled = !busy, onClick = { settings(false) }) {
+                    Text(stringResource(R.string.notification_app_settings))
                 }
-                TextButton(enabled = !busy, onClick = { refresh++ }) { Text(stringResource(R.string.notification_refresh)) }
+                OutlinedButton(enabled = !busy, onClick = { settings(true) }) {
+                    Text(stringResource(R.string.notification_channel_settings))
+                }
+                Button(enabled = !busy && current.canTest, onClick = {
+                    scope.launch {
+                        busy = true
+                        try { result = withContext(Dispatchers.IO) { backend.postLocalTest() } }
+                        finally { busy = false; refresh++ }
+                    }
+                }) { Text(stringResource(R.string.notification_local_test)) }
+                Text(stringResource(R.string.notification_local_test_explanation))
+                TextButton(enabled = !busy, onClick = {
+                    scope.launch {
+                        busy = true
+                        try { result = withContext(Dispatchers.IO) { backend.clearLocalTest() } }
+                        finally { busy = false }
+                    }
+                }) { Text(stringResource(R.string.notification_clear_test)) }
             }
+            if (busy) Text(stringResource(R.string.notification_working))
+            result?.let {
+                Text(stringResource(notificationResultLabel(it)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            TextButton(enabled = !busy, onClick = { refresh++ }) { Text(stringResource(R.string.notification_refresh)) }
         }
-        FCMClientSettingsCard()
-        PushRegistrationStatusCard()
-        PushRegistrationWorkSettingsCard()
-        WakeWorkSettingsCard()
-        dev.sebastiano.remozio.android.routing.RoutingWorkSettingsCard()
-        dev.sebastiano.remozio.android.audit.AuditWorkSettingsCard()
-        LocalNetworkSettingsCard()
+        otherSettings()
     }
+}
+
+@Composable
+private fun OtherSettings() {
+    PushRegistrationStatusCard()
+    LocalNetworkSettingsCard()
+    FCMClientSettingsCard()
+    PushRegistrationWorkSettingsCard()
+    WakeWorkSettingsCard()
+    dev.sebastiano.remozio.android.routing.RoutingWorkSettingsCard()
+    dev.sebastiano.remozio.android.audit.AuditWorkSettingsCard()
 }
 
 private fun notificationAccessLabel(access: NotificationAccess): Int = when (access) {

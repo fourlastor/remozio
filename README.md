@@ -8,6 +8,8 @@ The [accepted implementation limits](docs/design-decisions.md) record the threat
 
 The [Remozio specification](https://remozio-plan.seebrock3r.chatgpt.site/) describes the proposed architecture, app experience, and open questions.
 
+[PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md) and [MOTION.md](MOTION.md) say what both apps must do, how they look and how they move.
+
 ## Repository contents
 
 The repository contains experiments, protocol code, and partial native apps.

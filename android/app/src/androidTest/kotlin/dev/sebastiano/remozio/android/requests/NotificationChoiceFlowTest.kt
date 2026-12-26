@@ -9,12 +9,12 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
 import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.biometrics.CommandBiometricFailure
 import java.security.KeyPairGenerator
 import java.security.Signature
@@ -27,6 +27,7 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /**
  * The real sheet with a signed synthetic request. The answer goes to a list, not to a Mac.
@@ -125,6 +126,38 @@ class NotificationChoiceFlowTest {
         ui.onNodeWithText(ui.activity.getString(R.string.approval_show_more)).assertDoesNotExist()
     }
 
+    @Test fun aVeryLongFolderOrNameLeavesRoomForDeny() = longRequesters()
+
+    @Test fun aVeryLongFolderOrNameLeavesRoomForDenyAtTwiceTheTextSize() = withFontScale(2f) { longRequesters() }
+
+    private fun longRequesters() {
+        val folder = "/private/tmp/" + (1..40).joinToString("/") { "folder-with-a-long-name-$it" }
+        assertTrue(folder.length > 1_000)
+        val name = "\u202e".repeat(80)
+        for (path in listOf("$folder/Terminal.app/Contents/MacOS/Terminal", "/Applications/$name.app/Contents/MacOS/a")) {
+            connection?.close()
+            val model = show(null, listOf("id") + List(100) { "argument-$it" }, requester = path)
+            ui.onNodeWithText(ui.activity.getString(R.string.approval_deny)).assertIsDisplayed().assertIsEnabled()
+            ui.onNodeWithText(ui.activity.getString(R.string.command_action_approve)).assertIsNotEnabled()
+            // Nothing is shortened: the whole text is in the list above the command.
+            val shown = if (folder in path) folder else ByteText.quoted(name.encodeToByteArray()).removeSurrounding("\"")
+            ui.onNodeWithText(shown, substring = true).assertExists()
+            assertFalse(model.commandWasShown)
+        }
+    }
+
+    private fun withFontScale(scale: Float, test: () -> Unit) {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun set(value: Float) {
+            automation.executeShellCommand("settings put system font_scale $value").close()
+            ui.waitUntil(10_000) { ui.activity.resources.configuration.fontScale == value }
+            ui.waitForIdle()
+        }
+        val before = ui.activity.resources.configuration.fontScale
+        set(scale)
+        try { test() } finally { set(before) }
+    }
+
     @Test fun aTapOnTheNotificationBodyDecidesNothing() {
         val model = show(null)
         ui.onNodeWithText(ui.activity.getString(R.string.approval_deny)).assertExists()
@@ -135,9 +168,10 @@ class NotificationChoiceFlowTest {
     }
 
     /** Without [arguments], the request is the sample command, which holds hidden characters. */
-    private fun show(choice: NotificationChoice?, arguments: List<String>? = listOf("id", "-u")): ApprovalActivityModel {
+    private fun show(choice: NotificationChoice?, arguments: List<String>? = listOf("id", "-u"),
+        requester: String? = null): ApprovalActivityModel {
         val record = record()
-        val session = issue(record, arguments)
+        val session = issue(record, arguments, requester)
         val request = ScopedCommandRequest(StoredCommandOwner(record.enrollment.recordID, record.enrollment.macID,
             record.enrollment.accountID, record.enrollment.label, connection), session)
         val target = CommandNotificationTarget.from(request)
@@ -171,7 +205,7 @@ class NotificationChoiceFlowTest {
             initSign(authority.private); update(SigningInput.make(1u, type, purpose, body, bounds, bounds)); sign()
         })
 
-    private fun issue(record: StoredPhoneEnrollment, arguments: List<String>?): CommandRequestSession {
+    private fun issue(record: StoredPhoneEnrollment, arguments: List<String>?, requester: String?): CommandRequestSession {
         val opened = CompletableDeferred<CommandRequestEnrollment>()
         val link = CommandConnection(record, limits, { _, enrollment ->
             opened.complete(enrollment)
@@ -188,7 +222,12 @@ class NotificationChoiceFlowTest {
             fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
             val fields = (DeterministicCbor.decode(sample, bounds) as CborValue.Fields).values
             val executable = (fields.getValue(1u) as CborValue.Fields).values
+            val ancestry = (fields.getValue(10u) as CborValue.Fields).values
+            val parent = ((ancestry.getValue(1u) as CborValue.ArrayValue).values.first() as CborValue.Fields).values
+            val parents = if (requester == null) ancestry else
+                ancestry + (1uL to CborValue.ArrayValue(listOf(CborValue.Fields(parent + (2uL to bytes(requester))))))
             DeterministicCbor.encode(CborValue.Fields(fields + mapOf(
+                10uL to CborValue.Fields(parents),
                 1uL to CborValue.Fields(executable + (0uL to bytes("/usr/bin/id"))),
                 2uL to CborValue.ArrayValue(arguments.map(::bytes)))), bounds)
         }

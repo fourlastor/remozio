@@ -18,7 +18,6 @@ import androidx.compose.ui.unit.Density
 import androidx.lifecycle.lifecycleScope
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
@@ -26,6 +25,7 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Disposable software signatures and in-memory wires only. No enrollment, Android keys or host connection. */
 open class CombinedInboxPreviewActivity : ComponentActivity() {
@@ -60,7 +60,7 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
             }
         }
     }
-    private fun peer(n: Int, mac: Int, account: Int, label: String): StoredCommandOwner {
+    internal fun peer(n: Int, mac: Int, account: Int, label: String): StoredCommandOwner {
         val bounds = CborLimits(32768, 32, 4096)
         fun id(value: Int, length: Int = 16) = ByteArray(length) { value.toByte() }
         fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()

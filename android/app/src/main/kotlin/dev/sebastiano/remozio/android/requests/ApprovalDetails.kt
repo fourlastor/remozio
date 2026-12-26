@@ -1,5 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
+import dev.sebastiano.remozio.android.ui.alignLabelToStart
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -9,15 +11,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.*
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.commandStyle
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
+/** The facts that help to answer come first. Everything else that the Mac captured is behind one more button. */
 internal fun LazyListScope.approvalDetails(
     capture: CommandCapturePayload,
+    requester: ApprovalRequester,
     status: TrackedRequestStatus,
     reference: String,
     technical: Boolean,
@@ -25,61 +31,41 @@ internal fun LazyListScope.approvalDetails(
     onTechnical: () -> Unit,
     onRaw: () -> Unit,
 ) {
-    item { RequestStatusCard(status) }
     item {
-        Section(R.string.requester) {
-            when (capture) {
-                is CommandCapture -> {
-                    BytesValue(R.string.requester_executable, capture.requester.executablePath, false)
-                    Text(stringResource(when (capture.requester.signing.status) {
-                        CapturedSigningStatus.UNSIGNED -> R.string.signing_unsigned
-                        CapturedSigningStatus.AD_HOC -> R.string.signing_ad_hoc
-                        CapturedSigningStatus.VALIDATED -> R.string.signing_validated
-                        CapturedSigningStatus.INVALID -> R.string.signing_invalid
-                        CapturedSigningStatus.UNAVAILABLE -> R.string.signing_unavailable
-                    }))
-                }
-                is LinuxCommandCapture -> Text(stringResource(R.string.linux_frontend_notice))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (requester.chain.isNotEmpty()) Fact(R.string.approval_started_by, requester.chain.joinToString(", "))
+            if (capture.ancestry.completeness != AncestryCompleteness.COMPLETE) Text(stringResource(R.string.approval_chain_incomplete),
+                style = MaterialTheme.typography.bodySmall)
+            // The technical details name a developer that the Mac confirmed. Only the other cases are a warning.
+            if (capture is CommandCapture) when (capture.requester.signing.status) {
+                CapturedSigningStatus.VALIDATED -> null
+                CapturedSigningStatus.UNSIGNED -> R.string.approval_developer_unsigned
+                CapturedSigningStatus.AD_HOC -> R.string.approval_developer_ad_hoc
+                CapturedSigningStatus.INVALID -> R.string.approval_developer_invalid
+                CapturedSigningStatus.UNAVAILABLE -> R.string.approval_developer_unavailable
+            }?.let { Fact(R.string.approval_developer, stringResource(it), MaterialTheme.colorScheme.error) }
+            capture.unverifiedRationale?.let { Fact(R.string.approval_rationale, ByteText.quoted(it.encodeToByteArray())) }
+            TextButton(onClick = onTechnical, modifier = Modifier.alignLabelToStart()) {
+                Text(stringResource(if (technical) R.string.approval_hide_technical else R.string.approval_technical))
             }
         }
-        Section(R.string.target_credentials) {
-            TextValue(R.string.user_name_label, capture.target.observedName, false)
-        }
-        Text(stringResource(R.string.approval_argument_note))
+    }
+    if (!technical) return
+    item { RequestStatusCard(status) }
+    item {
         Heading(R.string.effective_environment)
         if (capture.environment.isEmpty()) Text(stringResource(R.string.empty_environment))
     }
     itemsIndexed(capture.environment) { _, value ->
         val name = commandArgumentText(value.name.copyBytes())
         val content = commandArgumentText(value.value.copyBytes())
-        Text("$name=$content", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace,
-            textDirection = TextDirection.Ltr))
+        Text("$name=$content", style = commandStyle(14))
     }
-    item {
-        Section(R.string.input_and_lifetime) {
-            Text(stringResource(if (capture.ioMode == CommandIOMode.PTY) R.string.io_pty else R.string.io_pipes))
-            Text(stringResource(if (capture.disconnectBehavior == StartedCommandDisconnect.TERMINATE)
-                R.string.disconnect_terminate else R.string.disconnect_continue))
-        }
-        Section(R.string.process_ancestry) {
-            commandAncestryNotices(capture).forEach { Text(stringResource(it)) }
-        }
-    }
-    itemsIndexed(capture.ancestry.entries) { _, ancestor ->
-        BytesValue(R.string.requester_executable, ancestor.executablePath, false)
-    }
-    item {
-        capture.unverifiedRationale?.let {
-            Section(R.string.unverified_rationale) { TextValue(R.string.caller_explanation, it, false) }
-        }
-        OutlinedButton(onClick = onTechnical) {
-            Text(stringResource(if (technical) R.string.approval_hide_technical else R.string.approval_technical))
-        }
-    }
-    if (!technical) return
+    if (capture is LinuxCommandCapture) item { Text(stringResource(R.string.linux_frontend_notice)) }
+    item { Section(R.string.target_credentials) { TextValue(R.string.user_name_label, capture.target.observedName, false) } }
     item {
         Text(stringResource(R.string.command_request_reference, reference))
-        TextButton(onClick = onRaw) {
+        TextButton(onClick = onRaw, modifier = Modifier.alignLabelToStart()) {
             Text(stringResource(if (raw) R.string.hide_exact_bytes else R.string.show_exact_bytes))
         }
         BytesValue(R.string.executable_label, capture.executable.path, raw)
@@ -281,6 +267,15 @@ private fun StreamDetails(stream: CapturedCommandStream, raw: Boolean) {
     Numeric(R.string.stream_binding, stream.source.streamBinding?.copyBytes()?.let(ByteText::hex))
 }
 
+/** TalkBack reads the label and the value together. */
+@Composable
+private fun Fact(label: Int, value: String, color: Color = Color.Unspecified) {
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(label), Modifier.weight(.42f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        Text(value, Modifier.weight(.58f), color = color, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
 @Composable
 private fun Heading(title: Int) {
     Text(stringResource(title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
@@ -302,11 +297,11 @@ private fun Value(label: String, bytes: ByteArray?, raw: Boolean, modifier: Modi
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, style = MaterialTheme.typography.labelLarge)
         Text(bytes?.let(ByteText::quoted) ?: stringResource(R.string.not_available),
-            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.ContentOrLtr))
+            style = commandStyle(14).copy(textDirection = TextDirection.ContentOrLtr))
         if (raw && bytes != null) {
             Text(stringResource(R.string.exact_bytes_label), style = MaterialTheme.typography.labelSmall)
             Text(ByteText.hex(bytes).ifEmpty { stringResource(R.string.zero_bytes) },
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr))
+                style = commandStyle(13))
         }
     }
 }

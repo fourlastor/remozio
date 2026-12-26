@@ -15,9 +15,9 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModelProvider
 import dev.sebastiano.remozio.android.R
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.*
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Run only with an empty, snapshotted emulator app. Targets are fabricated public IDs and cannot authorize anything. */
 class NotificationNavigationProbeActivity : ComponentActivity() {

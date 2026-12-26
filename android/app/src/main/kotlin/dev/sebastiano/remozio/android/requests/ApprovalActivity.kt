@@ -21,12 +21,12 @@ import androidx.lifecycle.withResumed
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** The launch intent is a lookup hint. Only the matching live session supplies command data. */
 class ApprovalActivity : ComponentActivity() {

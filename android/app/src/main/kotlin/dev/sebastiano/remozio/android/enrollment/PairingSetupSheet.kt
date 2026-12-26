@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import android.Manifest
 import android.os.SystemClock
 import android.content.pm.PackageManager
@@ -24,7 +25,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -43,11 +43,24 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
 import dev.remozio.protocol.RePairInvitation
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.biometrics.PairingBiometricPrompt
 import dev.sebastiano.remozio.android.biometrics.PairingBiometricResult
 import kotlinx.coroutines.delay
+import dev.sebastiano.remozio.android.ui.Answer
+import dev.sebastiano.remozio.android.ui.Answers
+import dev.sebastiano.remozio.android.ui.EscapeCloses
+import dev.sebastiano.remozio.android.ui.Side
+import dev.sebastiano.remozio.android.ui.bleed
+import dev.sebastiano.remozio.android.ui.commandStyle
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,6 +90,14 @@ internal class PairingBiometricHost(
     val onResult: (AndroidPairingBiometrics, PairingBiometricResult) -> Unit,
 )
 
+/** Invented answers from the system, for a [PairingSetupSurface] that is a preview. The app never passes one. */
+internal class PairingStandIns(
+    val biometrics: PairingBiometricReadiness = PairingBiometricReadiness.READY,
+    val scan: (onResult: (String?) -> Unit) -> Unit,
+    val requestLocalNetwork: (onResult: (Boolean) -> Unit) -> Unit,
+    val note: @Composable () -> Unit = {},
+)
+
 /** The retained setup host owns the attempt. The active comparison window owns its prompt. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,9 +108,11 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     inspectRePairV2: (suspend (PairingInvitationV2) -> RePairAvailability)? = null,
     legacyInputEnabled: Boolean = true,
     biometrics: PairingBiometricHost? = null,
+    standIns: PairingStandIns? = null,
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)? = null,
     onOpenMacs: (() -> Unit)? = null,
 ) {
+    require(standIns == null || preview) { "Only a preview can use stand-ins" }
     var seconds by remember(state.transcript) { mutableLongStateOf(0) }
     val expire by rememberUpdatedState(onExpire)
     LaunchedEffect(state.expiresElapsedMillis, state.phase) {
@@ -103,7 +126,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     }
     val needsProtection = requiresPairingWindowProtection(state.phase, preview)
     val capturePolicy = if (needsProtection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
-    val timedContent: @Composable (Modifier) -> Unit = { modifier ->
+    val timedContent: @Composable (Modifier, Boolean) -> Unit = { modifier, wide ->
         PairingComparisonWindow(needsProtection) { protection ->
             val hasCode = !state.comparisonCode.isNullOrEmpty()
             when (protection?.state) {
@@ -122,9 +145,9 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                     val canMatch = hasCode && (preview || protection?.canMatch(state.phase, hasCode) == true)
                     PairingSetupContent(state, onConnect, onCompare = {
                         if (preview || protection?.canMatch(state.phase, hasCode) == true) onCompare()
-                    }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier,
+                    }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier, wide = wide,
                         inspectRePair = inspectRePair, onConnectV2 = onConnectV2, inspectRePairV2 = inspectRePairV2,
-                        legacyInputEnabled = legacyInputEnabled, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs)
+                        legacyInputEnabled = legacyInputEnabled, standIns = standIns, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs)
                     if (protection != null && biometrics != null && state.phase == PairingPhase.BIOMETRIC) {
                         PairingBiometricEffect(state, protection, biometrics)
                     }
@@ -140,17 +163,18 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                     properties = DialogProperties(securePolicy = capturePolicy, usePlatformDefaultWidth = false,
                         dismissOnClickOutside = !state.phase.keepsSheetOpen)) {
                     Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(24.dp), shape = MaterialTheme.shapes.extraLarge) {
-                        timedContent(Modifier.padding(24.dp))
+                        timedContent(Modifier.padding(24.dp), true)
                     }
                 }
             } else {
                 ModalBottomSheet(onDismissRequest = onClose,
                     sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-                    sheetGesturesEnabled = !state.phase.keepsSheetOpen,
+                    sheetGesturesEnabled = !state.phase.keepsSheetOpen, dragHandle = null,
                     properties = ModalBottomSheetProperties(securePolicy = capturePolicy,
                         shouldDismissOnClickOutside = !state.phase.keepsSheetOpen)) {
-                    timedContent(Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp))
+                    EscapeCloses(onClose = onClose)
+                    timedContent(Modifier.padding(horizontal = Side).padding(top = 18.dp, bottom = 14.dp), false)
                 }
             }
         }
@@ -203,6 +227,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     onConnectV2: ((PairingInvitationV2) -> Boolean)?,
     inspectRePairV2: (suspend (PairingInvitationV2) -> RePairAvailability)?,
     legacyInputEnabled: Boolean,
+    wide: Boolean,
+    standIns: PairingStandIns?,
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)?,
     onOpenMacs: (() -> Unit)?,
 ) {
@@ -237,10 +263,10 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     val hasInvitation = usesV2 || (legacyInputEnabled && input.isNotBlank())
     val recovery = state.recoveryRecordID != null
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    var biometric by remember { mutableStateOf(context.pairingBiometricReadiness()) }
-    DisposableEffect(lifecycleOwner) {
+    var biometric by remember(standIns) { mutableStateOf(standIns?.biometrics ?: context.pairingBiometricReadiness()) }
+    DisposableEffect(lifecycleOwner, standIns) {
         val observer = object : DefaultLifecycleObserver {
-            override fun onResume(owner: LifecycleOwner) { biometric = context.pairingBiometricReadiness() }
+            override fun onResume(owner: LifecycleOwner) { biometric = standIns?.biometrics ?: context.pairingBiometricReadiness() }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -276,6 +302,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     var scannerBusy by remember { mutableStateOf(false) }
     var scannerFailed by remember { mutableStateOf(false) }
     var wrongInvitationVersion by remember { mutableStateOf(false) }
+    var unreadable by remember { mutableStateOf(false) }
+    var pasting by rememberSaveable { mutableStateOf(false) }
     val scannerLive = remember { AtomicBoolean(true) }
     DisposableEffect(Unit) { onDispose { scannerLive.set(false) } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -283,28 +311,35 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         if (granted && canConnect) connect()
     }
     fun requestConnection() {
-        if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) connect()
+        if (standIns != null) standIns.requestLocalNetwork { granted -> denied = !granted; if (granted) connect() }
+        else if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) connect()
         else permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }
     val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
     // The scanner covers this window. Its return also reads the biometric enrollment again.
     val checking = !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) ||
         (if (rePairInput) availability == null else ordinary != null && isAlreadyPaired != null && alreadyPaired == null)
-    val scanStep = scannedCodeStep(checking, canConnect && !preview && state.phase == PairingPhase.INPUT)
+    val scanStep = scannedCodeStep(checking, canConnect && (!preview || standIns != null) && state.phase == PairingPhase.INPUT)
     LaunchedEffect(scanned, scanStep) {
         if (!scanned || scanStep == ScannedCodeStep.WAIT) return@LaunchedEffect
         scanned = false
         if (scanStep == ScannedCodeStep.CONNECT) requestConnection()
     }
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (preview) Text(stringResource(R.string.pairing_setup_preview), color = MaterialTheme.colorScheme.error)
-        Text(stringResource(R.string.pairing_setup_title), style = MaterialTheme.typography.headlineMedium,
+        if (preview && standIns == null) Text(stringResource(R.string.pairing_setup_preview), color = MaterialTheme.colorScheme.error)
+        Text(stringResource(if (state.phase == PairingPhase.COMPARING) R.string.pairing_setup_question else R.string.pairing_setup_title),
+            style = MaterialTheme.typography.headlineMedium,
             modifier = Modifier.semantics { heading() })
         if (state.phase == PairingPhase.INPUT) {
             Text(stringResource(if (recovery) R.string.pairing_certificate_recovery_intro else R.string.pairing_setup_intro))
-            OutlinedButton(onClick = {
+            val scan = {
                 scannerBusy = true; scannerFailed = false; scanned = false; wrongInvitationVersion = false
-                try {
+                if (standIns != null) standIns.scan { text ->
+                    scannerBusy = false
+                    invitation = text.orEmpty()
+                    scannerFailed = text == null
+                    scanned = text != null
+                } else try {
                     val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
                     GmsBarcodeScanning.getClient(context, options).startScan()
                         .addOnSuccessListener { barcode ->
@@ -329,20 +364,29 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                         }
                         .addOnCompleteListener { if (scannerLive.get()) scannerBusy = false }
                 } catch (_: RuntimeException) { scannerBusy = false; scannerFailed = true }
-            }, enabled = !preview && !scannerBusy, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
+            }
+            // One filled button at a time. Connect takes that place when there is an invitation.
+            val showsInput = pasting || hasInvitation || invitation.isNotEmpty() || wrongInvitationVersion
+            val canScan = (!preview || standIns != null) && !scannerBusy
+            if (showsInput) OutlinedButton(onClick = { scan() }, enabled = canScan, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
+            else Button(onClick = { scan() }, enabled = canScan, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
             if (scannerBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (scannerFailed) Text(stringResource(R.string.pairing_setup_scan_failed), color = MaterialTheme.colorScheme.error)
             if (wrongInvitationVersion) {
                 Text(stringResource(R.string.pairing_setup_v2_wrong_field), color = MaterialTheme.colorScheme.error)
             }
-            if (onConnectV2 != null) {
+            if (!showsInput) {
+                TextButton(onClick = { pasting = true }, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.pairing_setup_paste)) }
+            } else if (onConnectV2 != null) {
                 val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
                 val hintColor = invitationHintColor(MaterialTheme.colorScheme).toArgb()
+                // The hint inside the field goes away with the first character.
+                Text(stringResource(R.string.pairing_setup_invitation), style = MaterialTheme.typography.labelLarge)
                 AndroidView(factory = { viewContext ->
                     val acceptLegacy: ((String) -> Unit)? = if (legacyInputEnabled) {
                         { text -> scanned = false; invitationV2 = null; invitation = text }
                     } else null
-                    PairingInvitationV2Editor(viewContext, onLegacyInvitation = acceptLegacy) { parsed ->
+                    PairingInvitationV2Editor(viewContext, onLegacyInvitation = acceptLegacy, onUnreadable = { unreadable = it }) { parsed ->
                         scanned = false
                         invitation = ""
                         invitationV2 = parsed
@@ -351,6 +395,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                     editor.setTextColor(textColor)
                     editor.setHintTextColor(hintColor)
                 }, modifier = Modifier.fillMaxWidth())
+                if (unreadable) Text(stringResource(R.string.pairing_setup_unreadable), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error)
                 if (hasInvitation && alreadyPaired != true) Text(stringResource(R.string.pairing_setup_invitation_ready))
             } else {
                 OutlinedTextField(value = invitation, onValueChange = { text ->
@@ -364,15 +410,22 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                     modifier = Modifier.fillMaxWidth(), maxLines = 5)
             }
             if (biometric == PairingBiometricReadiness.NOT_ENROLLED) BiometricEnrollmentHint()
-            if (denied) Text(stringResource(R.string.pairing_setup_lan_denied), color = MaterialTheme.colorScheme.error)
+            if (denied) {
+                Text(stringResource(R.string.pairing_setup_lan_denied), color = MaterialTheme.colorScheme.error)
+                // Android asks only a limited number of times. After that, only its settings can allow this.
+                TextButton(onClick = { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.fromParts("package", context.packageName, null))) }, modifier = Modifier.alignLabelToStart()) {
+                    Text(stringResource(R.string.lan_system_settings))
+                }
+            }
             when (availability) {
                 RePairAvailability.PENDING -> Text(stringResource(R.string.pairing_repair_pending))
                 RePairAvailability.UNAVAILABLE -> Text(stringResource(R.string.pairing_repair_unavailable))
                 else -> Unit
             }
             if (alreadyPaired == true) AlreadyPairedHint(onOpenMacs)
-            else if (!rePairInput || availability == RePairAvailability.ELIGIBLE) Button(onClick = ::requestConnection,
-                enabled = !preview && canConnect, modifier = Modifier.fillMaxWidth()) {
+            else if (showsInput && (!rePairInput || availability == RePairAvailability.ELIGIBLE)) Button(onClick = ::requestConnection,
+                enabled = (!preview || standIns != null) && canConnect, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(if (rePairInput) R.string.pairing_repair_connect else R.string.pairing_setup_connect))
             }
         } else if (state.phase == PairingPhase.ALREADY_PAIRED) {
@@ -394,6 +447,10 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             else if (state.biometricNotEnrolled) Text(stringResource(R.string.pairing_setup_biometric_ready),
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            // The check of an unfinished pairing is in Your Macs.
+            if (status == R.string.pairing_setup_incomplete && onOpenMacs != null) Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.pairing_setup_open_macs))
+            }
             if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
                 Text(stringResource(R.string.pairing_repair_new_pairing_guidance))
@@ -407,22 +464,43 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             state.comparisonCode?.let { code ->
                 if (state.phase.displaysComparison) {
                     if (state.clockSkewAdvisory) Text(stringResource(R.string.pairing_setup_clock_advisory))
-                    SelectionContainer {
-                        Text(code.replace(" ", "\n"),
-                            style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
-                    }
+                    PairingCode(code, bleed = if (wide) 24.dp else Side)
                     Text(pluralStringResource(R.plurals.pairing_setup_remaining, seconds.toInt(), seconds))
                 }
             }
             if (state.phase == PairingPhase.COMPARING) {
-                Button(onClick = onCompare, enabled = canMatch, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_match)) }
-                OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_mismatch)) }
+                Answers(no = Answer(stringResource(R.string.pairing_setup_mismatch), enabled = true, onClick = onClose),
+                    yes = Answer(stringResource(R.string.pairing_setup_match), enabled = canMatch, onClick = onCompare))
             }
         }
-        if (state.phase != PairingPhase.COMPARING) TextButton(onClick = onClose,
+        if (state.phase != PairingPhase.COMPARING) TextButton(onClick = onClose, modifier = Modifier.alignLabelToStart(),
             enabled = state.phase != PairingPhase.CLOSING) {
             Text(stringResource(if (state.phase == PairingPhase.COMPLETE) R.string.pairing_setup_done else R.string.pairing_biometric_cancel))
         }
+        standIns?.note()
+    }
+}
+
+/** The Mac shows the first three groups. The last group is only on the phone, so it stands apart. */
+@Composable
+private fun PairingCode(code: String, bleed: Dp) {
+    val groups = code.split(' ')
+    val style = commandStyle(25, FontWeight.Bold)
+    // TalkBack reads each character, because the user compares them one by one.
+    fun spelled(group: String) = Modifier.semantics { contentDescription = group.toList().joinToString(" ") }
+    Column(Modifier.bleed(bleed)) {
+        HorizontalDivider()
+        FlowRow(Modifier.padding(horizontal = bleed, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            groups.dropLast(1).forEach { Text(it, spelled(it), style = style) }
+        }
+        HorizontalDivider()
+        FlowRow(Modifier.fillMaxWidth().padding(horizontal = bleed, vertical = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.pairing_setup_last_group))
+            Text(groups.last(), spelled(groups.last()), style = style, color = MaterialTheme.colorScheme.primary)
+        }
+        HorizontalDivider()
     }
 }
 

@@ -32,7 +32,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
@@ -50,6 +49,7 @@ import dev.remozio.protocol.UpdateSchedulingProgressPhase
 import dev.remozio.protocol.UpdateSchedulingProgressResponse
 import dev.remozio.protocol.UpdateSchedulingSecurityStatus
 import dev.remozio.protocol.UpdateSchedulingStatusResponse
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /**
  * Static display models only. No pairing, keys, host connection or scheduling operation.

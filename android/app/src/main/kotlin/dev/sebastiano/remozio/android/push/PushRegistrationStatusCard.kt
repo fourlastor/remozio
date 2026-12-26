@@ -15,6 +15,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import dev.sebastiano.remozio.android.enrollment.MacInventoryState
 import dev.remozio.protocol.PhonePushRecoveryPhase
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun PushRegistrationStatusCard() {
@@ -49,41 +52,39 @@ internal fun PushRegistrationStatusCard() {
     val labels = remember(reports, generation, revision, ready, tick) {
         ready?.macs?.associate { mac -> mac.recordID to registrationStatusLabel(registrations.currentStatus(mac.recordID)) }.orEmpty()
     }
-    Card(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.registration_status_title), style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.semantics { heading() })
-            Text(stringResource(R.string.registration_status_reason))
-            when (val current = inventory) {
-                MacInventoryState.Loading -> CircularProgressIndicator()
-                MacInventoryState.Unavailable -> Text(stringResource(R.string.macs_unavailable))
-                is MacInventoryState.Ready -> {
-                    if (current.macs.isEmpty()) Text(stringResource(R.string.no_macs_paired))
-                    current.macs.forEach { mac ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(mac.label, style = MaterialTheme.typography.titleMedium)
-                            val label = when {
-                                mac.setupIncomplete -> R.string.macs_setup_incomplete
-                                generation == null || revision == null -> R.string.registration_provider_pending
-                                else -> labels.getValue(mac.recordID)
-                            }
-                            Text(stringResource(label))
+    Section {
+        Text(stringResource(R.string.registration_status_title), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { heading() })
+        Text(stringResource(R.string.registration_status_reason))
+        when (val current = inventory) {
+            MacInventoryState.Loading -> CircularProgressIndicator()
+            MacInventoryState.Unavailable -> Text(stringResource(R.string.macs_unavailable))
+            is MacInventoryState.Ready -> {
+                if (current.macs.isEmpty()) Text(stringResource(R.string.no_macs_paired))
+                current.macs.forEach { mac ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(mac.label, style = MaterialTheme.typography.titleMedium)
+                        val label = when {
+                            mac.setupIncomplete -> R.string.macs_setup_incomplete
+                            generation == null || revision == null -> R.string.registration_provider_pending
+                            else -> labels.getValue(mac.recordID)
                         }
+                        Text(stringResource(label))
                     }
                 }
             }
-            OutlinedButton(enabled = !busy && generation != null && revision != null, onClick = {
-                scope.launch {
-                    busy = true
-                    try {
-                        val queued = withContext(Dispatchers.IO) { app.pushRegistrationWork.changed() }
-                        message = if (queued) R.string.registration_retry_queued else R.string.fcm_action_failed
-                    } finally { busy = false; refresh++ }
-                }
-            }) { Text(stringResource(R.string.registration_retry)) }
-            TextButton(enabled = !busy, onClick = { refresh++ }) { Text(stringResource(R.string.notification_refresh)) }
-            message?.let { Text(stringResource(it)) }
         }
+        OutlinedButton(enabled = !busy && generation != null && revision != null, onClick = {
+            scope.launch {
+                busy = true
+                try {
+                    val queued = withContext(Dispatchers.IO) { app.pushRegistrationWork.changed() }
+                    message = if (queued) R.string.registration_retry_queued else R.string.fcm_action_failed
+                } finally { busy = false; refresh++ }
+            }
+        }) { Text(stringResource(R.string.registration_retry)) }
+        TextButton(enabled = !busy, onClick = { refresh++ }) { Text(stringResource(R.string.notification_refresh)) }
+        message?.let { Text(stringResource(it)) }
     }
 }
 private fun registrationStatusLabel(result: PushRegistrationRun?): Int = when (result?.outcome) {

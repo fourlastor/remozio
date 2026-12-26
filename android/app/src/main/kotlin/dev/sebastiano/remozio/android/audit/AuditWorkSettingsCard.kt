@@ -13,10 +13,13 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import dev.sebastiano.remozio.android.RemozioApplication
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun AuditWorkSettingsCard() {
@@ -64,45 +67,43 @@ internal fun AuditWorkSettingsContent(
     val ranges = listOf(1..4096, 1..60)
     val numbers = fields.map(String::toIntOrNull)
     val valid = numbers.size == 2 && numbers.indices.all { numbers[it]?.let { n -> n in ranges[it] } == true }
-    Card(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.audit_settings_title), style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.semantics { heading() })
-            Text(stringResource(R.string.audit_settings_reason))
-            Text(stringResource(R.string.audit_settings_saved_values,
-                pluralStringResource(R.plurals.audit_settings_saved_responses, saved.responseBudget, saved.responseBudget),
-                pluralStringResource(R.plurals.audit_settings_saved_seconds, saved.operationSeconds, saved.operationSeconds)),
-                style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.audit_settings_boundary))
-            TextButton(enabled = !busy, onClick = onExpanded) {
-                Text(stringResource(if (expanded) R.string.audit_settings_hide else R.string.audit_settings_show))
+    Section {
+        Text(stringResource(R.string.audit_settings_title), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { heading() })
+        Text(stringResource(R.string.audit_settings_reason))
+        Text(stringResource(R.string.audit_settings_saved_values,
+            pluralStringResource(R.plurals.audit_settings_saved_responses, saved.responseBudget, saved.responseBudget),
+            pluralStringResource(R.plurals.audit_settings_saved_seconds, saved.operationSeconds, saved.operationSeconds)),
+            style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.audit_settings_boundary))
+        TextButton(enabled = !busy, onClick = onExpanded) {
+            Text(stringResource(if (expanded) R.string.audit_settings_hide else R.string.audit_settings_show))
+        }
+        if (expanded) {
+            fields.forEachIndexed { index, value ->
+                val range = ranges[index]
+                val fieldValid = numbers[index]?.let { it in range } == true
+                OutlinedTextField(value, { changed ->
+                    if (changed.length <= 4 && changed.all { it in '0'..'9' }) {
+                        onFields(fields.toMutableList().also { it[index] = changed })
+                    }
+                }, label = { Text(stringResource(labels[index])) },
+                    supportingText = { Text(stringResource(R.string.wake_setting_range, range.first, range.last)) },
+                    isError = !fieldValid, enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             }
-            if (expanded) {
-                fields.forEachIndexed { index, value ->
-                    val range = ranges[index]
-                    val fieldValid = numbers[index]?.let { it in range } == true
-                    OutlinedTextField(value, { changed ->
-                        if (changed.length <= 4 && changed.all { it in '0'..'9' }) {
-                            onFields(fields.toMutableList().also { it[index] = changed })
-                        }
-                    }, label = { Text(stringResource(labels[index])) },
-                        supportingText = { Text(stringResource(R.string.wake_setting_range, range.first, range.last)) },
-                        isError = !fieldValid, enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                }
-                Button(enabled = !busy && valid, onClick = {
-                    if (valid) onSave(AuditWorkPolicy(requireNotNull(numbers[0]), requireNotNull(numbers[1])))
-                }) { Text(stringResource(if (busy) R.string.audit_settings_saving else R.string.audit_settings_save)) }
-                TextButton(enabled = !busy, onClick = onDefaults) {
-                    Text(stringResource(R.string.wake_settings_defaults))
-                }
-                Text(stringResource(R.string.audit_settings_defaults_hint), style = MaterialTheme.typography.bodySmall)
+            Button(enabled = !busy && valid, onClick = {
+                if (valid) onSave(AuditWorkPolicy(requireNotNull(numbers[0]), requireNotNull(numbers[1])))
+            }) { Text(stringResource(if (busy) R.string.audit_settings_saving else R.string.audit_settings_save)) }
+            TextButton(enabled = !busy, onClick = onDefaults) {
+                Text(stringResource(R.string.wake_settings_defaults))
             }
-            result?.let {
-                Text(stringResource(if (it == AuditSettingsResult.SAVED) R.string.audit_settings_saved else R.string.audit_settings_failed),
-                    color = if (it == AuditSettingsResult.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
+            Text(stringResource(R.string.audit_settings_defaults_hint), style = MaterialTheme.typography.bodySmall)
+        }
+        result?.let {
+            Text(stringResource(if (it == AuditSettingsResult.SAVED) R.string.audit_settings_saved else R.string.audit_settings_failed),
+                color = if (it == AuditSettingsResult.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
 }

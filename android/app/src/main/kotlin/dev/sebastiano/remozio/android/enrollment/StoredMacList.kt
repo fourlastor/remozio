@@ -1,16 +1,15 @@
 package dev.sebastiano.remozio.android.enrollment
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
@@ -34,23 +33,20 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Section
 import dev.sebastiano.remozio.android.RemozioApplication
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import dev.remozio.protocol.CborValue
+import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.macs
-    val scope = rememberCoroutineScope()
-    var removal by remember { mutableStateOf<StoredMac?>(null) }
-    var removing by remember { mutableStateOf(false) }
-    var removalError by remember { mutableStateOf<Int?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var retry by remember { mutableIntStateOf(0) }
-    val receiptStates = remember { mutableMapOf<CborValue.Bytes, MutableState<ReceiptCheckState>>() }
     val state by produceState<MacInventoryState>(MacInventoryState.Loading, reader, lifecycle, retry) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             value = MacInventoryState.Loading
@@ -62,6 +58,29 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
             }
         }
     }
+    StoredMacSurface(state, onRetry = { retry++ }, onOpen = onOpen, onRemove = { mac ->
+        when {
+            mac.setupIncomplete && mac.canAbandonRePair -> app.pairing.abandonAmbiguousRePair(mac.recordID, mac.revision)
+            mac.setupIncomplete && !mac.rePair -> app.pairing.discardOrdinarySetup(mac.recordID, mac.revision)
+            else -> app.pairing.remove(mac.recordID, mac.revision)
+        }
+    }, status = { mac ->
+        dev.sebastiano.remozio.android.routing.MacRoutingStatusContent(mac.recordID)
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        dev.sebastiano.remozio.android.updates.MacUpdateStatusContent(mac.recordID)
+    }, receipt = { mac, receiptState -> PairingReceiptControl(mac, status = receiptState, onChecked = { retry++ }) })
+}
+
+/** The list without its storage. The caller reads the Macs, removes them and shows their live status. */
+@Composable
+internal fun StoredMacSurface(state: MacInventoryState, onRetry: () -> Unit, onOpen: (StoredMac) -> Unit,
+    onRemove: suspend (StoredMac) -> Unit, status: @Composable (StoredMac) -> Unit,
+    receipt: @Composable (StoredMac, MutableState<ReceiptCheckState>) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var removal by remember { mutableStateOf<StoredMac?>(null) }
+    var removing by remember { mutableStateOf(false) }
+    var removalError by remember { mutableStateOf<Int?>(null) }
+    val receiptStates = remember { mutableMapOf<CborValue.Bytes, MutableState<ReceiptCheckState>>() }
     removal?.let { mac ->
         val abandonRePair = mac.setupIncomplete && mac.canAbandonRePair
         val discardSetup = mac.setupIncomplete && !mac.rePair
@@ -85,11 +104,7 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
                     removalError = null
                     scope.launch {
                         try {
-                            when {
-                                abandonRePair -> app.pairing.abandonAmbiguousRePair(mac.recordID, mac.revision)
-                                discardSetup -> app.pairing.discardOrdinarySetup(mac.recordID, mac.revision)
-                                else -> app.pairing.remove(mac.recordID, mac.revision)
-                            }
+                            onRemove(mac)
                         } catch (_: PairingRecoveryInProgress) {
                             removalError = R.string.pairing_receipt_in_progress
                         } catch (_: OrdinaryPairingReplacementPending) {
@@ -101,7 +116,7 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
                         } finally {
                             removal = null
                             removing = false
-                            retry++
+                            onRetry()
                         }
                     }
                 }) { Text(stringResource(title)) }
@@ -112,42 +127,40 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
         )
     }
     removalError?.let { Text(stringResource(it), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    when (val current = state) {
+    when (state) {
         MacInventoryState.Loading -> InventoryCard {
             CircularProgressIndicator()
             Text(stringResource(R.string.macs_loading))
         }
         MacInventoryState.Unavailable -> InventoryCard {
-            Text(stringResource(R.string.macs_unavailable), style = MaterialTheme.typography.titleLarge,
+            Text(stringResource(R.string.macs_unavailable), style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             Text(stringResource(R.string.macs_unavailable_description))
-            TextButton(onClick = { retry++ }) { Text(stringResource(R.string.macs_retry)) }
+            TextButton(onClick = onRetry) { Text(stringResource(R.string.macs_retry)) }
         }
         is MacInventoryState.Ready -> {
-            SideEffect { receiptStates.keys.retainAll(current.macs.filter { it.setupIncomplete }.map { it.recordID }.toSet()) }
-            if (current.macs.isEmpty()) InventoryCard {
+            SideEffect { receiptStates.keys.retainAll(state.macs.filter { it.setupIncomplete }.map { it.recordID }.toSet()) }
+            if (state.macs.isEmpty()) InventoryCard {
                 Text(stringResource(R.string.no_macs_paired), style = MaterialTheme.typography.titleLarge)
                 Text(stringResource(R.string.pairing_empty_description), style = MaterialTheme.typography.bodyLarge)
             }
-            current.macs.forEach { mac ->
+            state.macs.forEach { mac ->
                 key(mac.recordID) {
                     InventoryCard {
-                        Text(mac.label, style = MaterialTheme.typography.titleLarge,
+                        Text(mac.label, style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.semantics { heading() })
                         if (mac.setupIncomplete) {
                             Text(stringResource(R.string.macs_setup_incomplete), style = MaterialTheme.typography.titleMedium)
                             Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending
                                 else R.string.macs_setup_incomplete_description))
                         } else {
-                            dev.sebastiano.remozio.android.routing.MacRoutingStatusContent(mac.recordID)
-                            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                            dev.sebastiano.remozio.android.updates.MacUpdateStatusContent(mac.recordID)
+                            status(mac)
                         }
                         if (mac.setupIncomplete) {
                             val receiptState = remember(receiptStates, mac.recordID) {
                                 receiptStates.getOrPut(mac.recordID) { mutableStateOf(ReceiptCheckState.IDLE) }
                             }
-                            PairingReceiptControl(mac, status = receiptState, onChecked = { retry++ })
+                            receipt(mac, receiptState)
                             if (mac.canAbandonRePair) {
                                 TextButton(onClick = { removal = mac }) { Text(stringResource(R.string.macs_abandon_repair)) }
                             } else if (!mac.rePair) {
@@ -156,8 +169,10 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
                                 }
                             }
                         } else {
-                            TextButton(onClick = { onOpen(mac) }) { Text(stringResource(R.string.commands_open)) }
-                            TextButton(onClick = { removal = mac }) { Text(stringResource(R.string.macs_remove_local)) }
+                            FlowRow(Modifier.offset(x = (-12).dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { onOpen(mac) }) { Text(stringResource(R.string.commands_open)) }
+                                TextButton(onClick = { removal = mac }) { Text(stringResource(R.string.macs_remove_local)) }
+                            }
                         }
                     }
                 }
@@ -168,7 +183,5 @@ internal fun StoredMacList(onOpen: (StoredMac) -> Unit) {
 
 @Composable
 private fun InventoryCard(content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
-    }
+    Section { content() }
 }

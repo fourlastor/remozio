@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android
 
 import android.os.Bundle
+import android.view.KeyEvent
 import android.content.Intent
 import dev.sebastiano.remozio.android.requests.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -12,7 +13,6 @@ import androidx.lifecycle.ViewModelProvider
 import dev.sebastiano.remozio.android.enrollment.PairingViewModel
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
-import androidx.compose.material3.Button
 import dev.sebastiano.remozio.android.audit.AuditScreen
 import dev.sebastiano.remozio.android.push.NotificationSettingsScreen
 import dev.sebastiano.remozio.android.enrollment.StoredMacList
@@ -26,7 +26,6 @@ import dev.sebastiano.remozio.android.updates.UpdateStatusCard
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,7 +37,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Icon
@@ -47,8 +45,6 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Text
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,6 +62,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.sebastiano.remozio.android.ui.Button
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 class MainActivity : ComponentActivity() {
     private lateinit var requestNavigation: CommandNavigationViewModel
@@ -73,6 +71,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         CommandNotificationIntents.receive(intent, requestNavigation.navigation)
+    }
+    /** Escape works like Back inside the app, but it never closes the app. */
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_ESCAPE || !onBackPressedDispatcher.hasEnabledCallbacks()) return super.onKeyUp(keyCode, event)
+        onBackPressedDispatcher.onBackPressed()
+        return true
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,17 +89,6 @@ class MainActivity : ComponentActivity() {
         }
         setContent { RemozioTheme { RemozioScreen(pairing, this, requestNavigation.navigation) } }
     }
-}
-
-@Composable
-internal fun RemozioTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val context = LocalContext.current
-    val colors = if (darkTheme) {
-        dynamicDarkColorScheme(context)
-    } else {
-        dynamicLightColorScheme(context)
-    }
-    MaterialExpressiveTheme(colorScheme = colors, content = content)
 }
 
 @Composable
@@ -155,7 +148,7 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, c
             }
         }) { insets ->
             Row(Modifier.fillMaxSize().padding(insets)) {
-                if (expanded) NavigationRail {
+                if (expanded) NavigationRail(Modifier.verticalScroll(rememberScrollState())) {
                     labels.indices.forEach { index -> NavigationRailItem(
                         selected = destination == index, onClick = { onDestination(index) },
                         icon = { Icon(painterResource(icons[index]), contentDescription = null) },
@@ -205,20 +198,27 @@ private fun MacsScreen(pairing: PairingViewModel, navigation: CommandInboxNaviga
         CommandInboxScreen(mac, onBack = { selected = null }, navigation = navigation, onRepair = pairing::openRecovery)
         return
     }
+    MacsSurface(pairing::open) {
+        val setup by pairing.state.collectAsState()
+        androidx.compose.runtime.key(setup.phase == PairingPhase.CLOSED) {
+            StoredMacList(onOpen = { selected = it })
+        }
+        UpdateStatusCard()
+        DevelopmentTools()
+    }
+}
+
+@Composable
+internal fun MacsSurface(onPair: () -> Unit, content: @Composable () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+        Column(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.your_macs), style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.semantics { heading() })
-            Button(onClick = pairing::open) { Text(stringResource(R.string.pairing_setup_title)) }
-            val setup by pairing.state.collectAsState()
-            androidx.compose.runtime.key(setup.phase == PairingPhase.CLOSED) {
-                StoredMacList(onOpen = { selected = it })
-            }
-            UpdateStatusCard()
-            DevelopmentTools()
+            Button(onClick = onPair) { Text(stringResource(R.string.pairing_setup_title)) }
+            content()
         }
     }
 }

@@ -27,10 +27,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Static display models only. No pairing, keys, host connection or routing operation. */
 open class RoutingPreviewActivity : ComponentActivity() {

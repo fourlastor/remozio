@@ -37,7 +37,7 @@ internal class UpdateConfirmationNotifications(context: Context) {
         val open = confirmation ?: PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         manager.notify(binding.uri, 1, NotificationCompat.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(context.getString(if (confirmation != null) R.string.update_confirmation_ready else R.string.update_needs_attention))
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
