@@ -30,6 +30,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import dev.sebastiano.remozio.android.ui.TextButton
 
+/** What the phone knows now about where a Mac sends its requests. Null without a routing connection. */
+@Composable
+internal fun rememberRoutingDisplay(recordID: CborValue.Bytes): MacRoutingDisplay? = key(recordID) {
+    val app = LocalContext.current.applicationContext as RemozioApplication
+    val foreground by app.foregroundRouting.state.collectAsStateWithLifecycle()
+    val connection = (foreground as? ForegroundRoutingState.Ready)?.owners?.singleOrNull { it.recordID == recordID }?.connection
+    val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var tick by remember { mutableLongStateOf(0) }
+    LaunchedEffect(lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { while (isActive) { tick++; delay(1000) } } }
+    val published = connection?.state?.collectAsStateWithLifecycle()?.value
+    remember(connection, published, policy, tick) {
+        connection?.let { routingDisplay(it.snapshot(), policy.freshnessSeconds * 1000L, it.canSetAway()) }
+    }
+}
+
 /** Observes the application owner. Navigation never starts another routing connection. */
 @Composable
 internal fun MacRoutingStatusContent(recordID: CborValue.Bytes) {
@@ -132,12 +148,12 @@ internal fun RoutingStatusContent(model: MacRoutingDisplay, working: Boolean, re
     }
 }
 
-private fun modeLabel(mode: RoutingStatusMode) = when (mode) {
+internal fun modeLabel(mode: RoutingStatusMode) = when (mode) {
     RoutingStatusMode.AUTOMATIC -> R.string.routing_mode_automatic
     RoutingStatusMode.PRESENT -> R.string.routing_mode_present
     RoutingStatusMode.AWAY -> R.string.routing_mode_away
 }
-private fun reasonLabel(reason: RoutingStatusReason) = when (reason) {
+internal fun reasonLabel(reason: RoutingStatusReason) = when (reason) {
     RoutingStatusReason.MANUAL_PRESENT -> R.string.routing_reason_present
     RoutingStatusReason.MANUAL_AWAY -> R.string.routing_reason_away
     RoutingStatusReason.REMOTE_DESKTOP -> R.string.routing_reason_remote

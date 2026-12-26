@@ -1,7 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -10,7 +9,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -25,7 +23,10 @@ import dev.remozio.phone.requests.CommandRequestSnapshot
 import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.Side
+import dev.remozio.phone.requests.TrackedRequestStatus
+import dev.remozio.protocol.RequestPhase
 import dev.sebastiano.remozio.android.ui.TextButton
 
 /** Screens observe application-owned connections without opening or stopping their transports. */
@@ -89,7 +90,7 @@ internal fun CommandInboxScreen(mac: StoredMac, onBack: () -> Unit, navigation: 
 
 @Composable
 internal fun CommandRequestRow(session: CommandRequestSession, title: String, macName: String, phoneID: CborValue.Bytes, onOpen: () -> Unit,
-    accountName: String? = null, denying: Boolean = false) {
+    accountName: String? = null, denying: Boolean = false, showCommand: Boolean = false) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var snapshot by remember(session) { mutableStateOf<CommandRequestSnapshot?>(null) }
     LaunchedEffect(session, lifecycle) {
@@ -100,27 +101,32 @@ internal fun CommandRequestRow(session: CommandRequestSession, title: String, ma
         }
     }
     snapshot?.takeUnless { it.closed }?.let { current ->
-        val waiting = current.status?.status?.phase?.isTerminal != true
-        val open = if (waiting) Modifier.clickable(onClickLabel = stringResource(R.string.commands_review), role = Role.Button, onClick = onOpen) else Modifier
-        // Only a request that waits has the bright surface.
-        Surface(Modifier.fillMaxWidth(), color = if (waiting) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.background) {
-            Column {
-            HorizontalDivider()
-            Column(open.padding(horizontal = Side, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val status = current.status
-                if (status != null && status.status.phase.isTerminal) {
-                    FinishedRequestSummary(status, macName, phoneID.copyBytes(), listOfNotNull(title.takeIf { it != macName }, accountName))
-                } else {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        if (status != null && !timeRanOut(status)) RequestTimeLeft(status)
-                    }
-                    accountName?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    if (status != null) RequestStatusSummary(status, denying) else Text(stringResource(R.string.commands_waiting_status))
-                }
-            }
-            HorizontalDivider()
-            }
+        val status = current.status
+        if (status != null && status.status.phase.isTerminal) {
+            FinishedRequestRow(status, macName, phoneID.copyBytes(), listOfNotNull(title.takeIf { it != macName }, accountName))
+            return@let
         }
+        val answerable = needsAnswer(status, denying)
+        ListRow(title, minHeight = 72.dp, bright = true, large = true, support = accountName, onClick = onOpen,
+            clickLabel = stringResource(R.string.commands_review),
+            below = {
+                if (showCommand && status != null) current.capture?.let { capture ->
+                    val command = remember(capture) { ApprovalCommandText(capture.executable.path, capture.arguments).lines.joinToString(" ") }
+                    Text(if (command.length > 120) stringResource(R.string.commands_long) else keepPathsWhole(command),
+                        Modifier.padding(vertical = 4.dp), style = dev.sebastiano.remozio.android.ui.commandStyle(16))
+                }
+                when {
+                    status == null -> Text(stringResource(R.string.commands_waiting_status), style = MaterialTheme.typography.bodySmall)
+                    answerable -> { RequestTimeLeft(status, words = true); RequestStatusNote(status) }
+                    else -> RequestStatusSummary(status, denying)
+                }
+            }, end = {
+                if (answerable) Text(stringResource(R.string.commands_review_short), style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary)
+            })
     }
 }
+
+/** The phone can still answer this request. */
+internal fun needsAnswer(status: TrackedRequestStatus?, denying: Boolean) =
+    status != null && !denying && status.status.phase in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED) && !timeRanOut(status)

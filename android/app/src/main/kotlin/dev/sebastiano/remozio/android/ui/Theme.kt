@@ -10,6 +10,7 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -66,7 +67,7 @@ private fun style(size: Int, line: Int, weight: FontWeight = FontWeight.Normal) 
     TextStyle(fontWeight = weight, fontSize = size.sp, lineHeight = line.sp)
 
 private val RemozioTypography = Typography(
-    headlineLarge = style(26, 34, FontWeight.SemiBold), headlineMedium = style(22, 30, FontWeight.SemiBold),
+    headlineLarge = style(24, 30, FontWeight.SemiBold), headlineMedium = style(22, 30, FontWeight.SemiBold),
     headlineSmall = style(22, 30, FontWeight.SemiBold),
     titleLarge = style(20, 27, FontWeight.SemiBold), titleMedium = style(18, 24, FontWeight.SemiBold),
     titleSmall = style(16, 22, FontWeight.SemiBold),
@@ -89,5 +90,7 @@ internal val Side = 20.dp
 internal fun RemozioTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
     // The approval sheet opens many times a day, so nothing bounces.
     MaterialExpressiveTheme(colorScheme = if (darkTheme) DarkColors else LightColors, motionScheme = MotionScheme.standard(),
-        shapes = RemozioShapes, typography = RemozioTypography, content = content)
+        shapes = RemozioShapes, typography = RemozioTypography) {
+        CompositionLocalProvider(LocalBandColors provides if (darkTheme) DarkBand else LightBand, content = content)
+    }
 }

@@ -1,6 +1,5 @@
 package dev.sebastiano.remozio.android.sample
 
-import dev.sebastiano.remozio.android.ui.OutlinedButton
 import androidx.activity.compose.BackHandler
 import android.app.Application
 import android.graphics.Color
@@ -27,19 +26,13 @@ import dev.remozio.phone.requests.CommandRequestSnapshot
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
-import dev.sebastiano.remozio.android.MacsSurface
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.audit.AuditContent
-import dev.sebastiano.remozio.android.audit.StoredAuditState
 import dev.sebastiano.remozio.android.enrollment.*
-import dev.sebastiano.remozio.android.push.NotificationSettingsScreen
-import dev.sebastiano.remozio.android.push.NotificationWarningRow
 import dev.sebastiano.remozio.android.requests.*
 import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
-import dev.sebastiano.remozio.android.routing.RoutingStatusContent
 import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 
@@ -57,7 +50,9 @@ class SampleActivity : ComponentActivity() {
         val forcedDark = if (intent.hasExtra("dark")) intent.getBooleanExtra("dark", false) else null
         if (forcedDark == true) enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         else enableEdgeToEdge()
-        setContent { RemozioTheme(darkTheme = forcedDark ?: isSystemInDarkTheme()) { SampleScreen(model) } }
+        setContent { RemozioTheme(darkTheme = forcedDark ?: isSystemInDarkTheme()) {
+            SampleScreen(model, intent.getBooleanExtra("controls", true), intent.getIntExtra("tab", 0), intent.getBooleanExtra("commands", false))
+        } }
     }
 
     override fun onDestroy() {
@@ -67,19 +62,19 @@ class SampleActivity : ComponentActivity() {
 }
 
 @Composable
-private fun SampleScreen(model: SampleModel) {
-    var destination by remember(model.navigation) { mutableIntStateOf(0) }
+private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int, commands: Boolean) {
+    var destination by remember(model.navigation) { mutableIntStateOf(tab) }
     // The same rule as in the real app.
     BackHandler(enabled = destination != 0) { destination = 0 }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        SampleControls(model, Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 4.dp))
-        Box(Modifier.weight(1f).consumeWindowInsets(WindowInsets.statusBars)) {
+        if (controls) SampleControls(model, Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 4.dp))
+        Box(Modifier.weight(1f).then(if (controls) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)) {
             RemozioNavigation(destination, { destination = it }) {
                 when (destination) {
                     1 -> SampleMacs(model) { destination = 0 }
-                    2 -> AuditContent(StoredAuditState.Ready(emptyList(), emptyList()), emptyList())
-                    3 -> NotificationSettingsScreen(otherSettings = { Text("The sample leaves out the settings that need the network.") })
-                    else -> SampleInbox(model)
+                    2 -> SampleHistory()
+                    3 -> SampleSettings()
+                    else -> SampleInbox(model, commands) { destination = 2 }
                 }
             }
         }
@@ -90,30 +85,26 @@ private fun SampleScreen(model: SampleModel) {
 }
 
 @Composable
-private fun SampleInbox(model: SampleModel) {
+private fun SampleInbox(model: SampleModel, commands: Boolean, onHistory: () -> Unit) {
     val owners = remember(model.mac) { listOfNotNull(model.mac?.owner) }
     var gaveUp by remember(model.mac) { mutableStateOf(false) }
     LaunchedEffect(model.mac) { delay(2_000); gaveUp = true }
     CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), model::openPairing, model::reconnect, model.navigation,
         onReconnect = { model.reconnect() }, onRepair = { model.openPairing() },
         manualRetry = if (gaveUp) owners.map { it.recordID }.toSet() else emptySet(),
-        notificationWarning = { NotificationWarningRow() })
+        onHistory = onHistory, showCommands = commands, routing = { sampleRouting(model, 0) })
 }
 
 @Composable
 private fun SampleMacs(model: SampleModel, onOpen: () -> Unit) {
-    MacsSurface(model::openPairing) {
-        StoredMacSurface(MacInventoryState.Ready(model.macs), onRetry = {}, onOpen = { onOpen() }, onRemove = { model.remove() },
-            status = {
-                val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED
-                RoutingStatusContent(MacRoutingDisplay(if (offline) MacRoutingAvailability.OFFLINE else MacRoutingAvailability.ONLINE,
-                    RoutingStatusMode.PRESENT, null, RoutingStatusDestination.LOCAL_MAC, RoutingStatusReason.MANUAL_PRESENT, false, if (offline) 240_000 else 3000,
-                    MacRoutingAction.IDLE, true), working = false, refreshing = false, incomplete = false, onSetAway = {}, onRefresh = {})
-            },
-            receipt = { _, state ->
-                OutlinedButton(onClick = { state.value = ReceiptCheckState.UNAVAILABLE }) { Text("Check pairing") }
-            })
-    }
+    MacRows(model.macs, routing = { mac -> sampleRouting(model, mac.recordID.copyBytes()[0] - 1) }, onOpen = { onOpen() }, onSetAway = {}, onPair = model::openPairing)
+}
+
+private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {
+    val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED || index > 0
+    return if (offline) MacRoutingDisplay(MacRoutingAvailability.OFFLINE, null, RoutingStatusMode.AUTOMATIC, null, null, false, 240_000, MacRoutingAction.IDLE, false)
+    else MacRoutingDisplay(MacRoutingAvailability.ONLINE, RoutingStatusMode.AUTOMATIC, null, RoutingStatusDestination.PHONES, RoutingStatusReason.IDLE,
+        false, 3000, MacRoutingAction.IDLE, true)
 }
 
 @Composable
@@ -150,7 +141,8 @@ private fun SampleApproval(model: SampleModel) {
     ModalBottomSheet(onDismissRequest = model::closeRequest, dragHandle = null, sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
         dev.sebastiano.remozio.android.ui.EscapeCloses(onClose = model::closeRequest)
-        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(top = 18.dp, bottom = 14.dp),
+        dev.sebastiano.remozio.android.ui.LightStatusIcons()
+        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val status = snapshot?.status
             val capture = snapshot?.capture
@@ -158,7 +150,7 @@ private fun SampleApproval(model: SampleModel) {
             val outcome = model.outcome ?: status?.let {
                 approvalResult(it, request.connection.record.enrollment.phoneID.copyBytes())
             }?.takeUnless { it == ApprovalResult.PENDING }
-            if (outcome != null || status == null || capture == null) ApprovalMargins {
+            if (outcome != null || status == null || capture == null) ApprovalMargins(Modifier.padding(top = 18.dp)) {
                 ApprovalMacName(SampleMac.NAME)
                 if (outcome != null) ApprovalOutcome(outcome, model::closeRequest) else ApprovalLoadingContent()
             } else {

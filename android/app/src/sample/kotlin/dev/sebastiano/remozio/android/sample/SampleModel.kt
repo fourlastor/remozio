@@ -33,9 +33,12 @@ internal enum class SampleSituation(val id: String, val label: String) {
     FAIL_EXPIRED("fail-expired", "Setup: the code expires"),
     FAIL_REPLY("fail-reply", "Setup: the last reply is lost"),
     OFFLINE("offline", "The Mac is unreachable"),
-    REPLACED("replaced", "The Mac needs a new pairing");
+    REPLACED("replaced", "The Mac needs a new pairing"),
+    HISTORY("history", "Several finished requests"),
+    SEVERAL("several", "Two requests wait"),
+    THREE("three", "Three Macs");
 
-    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED)
+    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED, HISTORY, SEVERAL, THREE)
 
     companion object {
         /** A wrong name must not show the default screen without a notice. */
@@ -77,6 +80,13 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         when (next) {
             SampleSituation.WAITING -> runOwnCommand()
             SampleSituation.UNEXPECTED -> runUnexpectedCommand()
+            SampleSituation.SEVERAL -> { runOwnCommand(); runUnexpectedCommand() }
+            SampleSituation.HISTORY -> {
+                runOwnCommand()
+                finish(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED, 0uL)
+                finish(RequestPhase.DECLINED, RequestStatusReason.DECLINED, 60_000uL)
+                finish(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, 180_000uL)
+            }
             SampleSituation.MISSED -> step = scope.launch {
                 val missed = checkNotNull(mac).request(OWN_COMMAND, ageMillis = 290_000uL)
                 requests += missed
@@ -86,6 +96,10 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
             }
             else -> Unit
         }
+    }
+
+    private fun finish(phase: RequestPhase, reason: RequestStatusReason, endedAgo: ULong) {
+        requests += checkNotNull(mac).request(OWN_COMMAND, ageMillis = 290_000uL) { report(phase, reason, endedAgo) }
     }
 
     private fun pair(link: SampleMac.Link) {
@@ -158,6 +172,9 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
     // Macs
 
     val macs: List<StoredMac> get() = when {
+        situation == SampleSituation.THREE -> listOf(storedMac(incomplete = false),
+            StoredMac(CborValue.Bytes(ByteArray(16) { 2 }), "MacBook Pro", false, 1u, false),
+            StoredMac(CborValue.Bytes(ByteArray(16) { 3 }), "Mac mini", true, 1u, false))
         mac != null -> listOf(storedMac(incomplete = false))
         incomplete -> listOf(storedMac(incomplete = true))
         else -> emptyList()

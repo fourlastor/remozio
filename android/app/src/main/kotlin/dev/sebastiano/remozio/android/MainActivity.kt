@@ -43,6 +43,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -122,7 +126,7 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             1 -> MacsScreen(pairing, navigation)
             2 -> AuditScreen()
             3 -> NotificationSettingsScreen()
-            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery)
+            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery, onHistory = { destination = 2 })
         }
     }
     PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 })
@@ -137,7 +141,8 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, c
         val expanded = maxWidth >= 600.dp
         val texts = labels.map { stringResource(it) }
         val weights = navigationItemWeights(texts, maxWidth)
-        Scaffold(bottomBar = {
+        // The band draws behind the status bar.
+        Scaffold(contentWindowInsets = ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.statusBars), bottomBar = {
             if (!expanded) NavigationBar {
                 labels.indices.forEach { index -> NavigationBarItem(
                     selected = destination == index, onClick = { onDestination(index) },

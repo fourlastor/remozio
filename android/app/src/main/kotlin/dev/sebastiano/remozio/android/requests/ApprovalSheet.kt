@@ -34,6 +34,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextIndent
@@ -57,7 +58,12 @@ import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
 import dev.sebastiano.remozio.android.ui.EscapeCloses
+import dev.sebastiano.remozio.android.ui.BandLine
+import dev.sebastiano.remozio.android.ui.LightStatusIcons
+import dev.sebastiano.remozio.android.ui.LocalBandColors
+import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.Side
+import dev.sebastiano.remozio.android.ui.StateMark
 import dev.sebastiano.remozio.android.ui.bleed
 import dev.sebastiano.remozio.android.ui.commandStyle
 import kotlinx.coroutines.delay
@@ -123,11 +129,11 @@ internal fun ApprovalWindow(
             val protected by produceState<Boolean?>(null) {
                 value = window?.let(::protectApprovalWindow) == true
             }
-            Column(Modifier.fillMaxWidth().heightIn(max = height).padding(top = 18.dp, bottom = 14.dp),
+            Column(Modifier.fillMaxWidth().heightIn(max = height).padding(bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when (protected) {
-                    true -> if (padded) ApprovalMargins(content) else content()
-                    false -> ApprovalMargins { ApprovalMessageContent(R.string.approval_unprotected, onClose) }
+                    true -> if (padded) ApprovalMargins(Modifier.padding(top = 18.dp), content) else content()
+                    false -> ApprovalMargins(Modifier.padding(top = 18.dp)) { ApprovalMessageContent(R.string.approval_unprotected, onClose) }
                     null -> Unit
                 }
             }
@@ -143,6 +149,7 @@ internal fun ApprovalWindow(
                 shouldDismissOnClickOutside = !sending,
             )) {
             EscapeCloses(enabled = !sending, onClose = dismiss)
+            LightStatusIcons()
             body()
         }
     } else {
@@ -156,8 +163,8 @@ internal fun ApprovalWindow(
 }
 
 @Composable
-internal fun ApprovalMargins(content: @Composable ColumnScope.() -> Unit) =
-    Column(Modifier.fillMaxWidth().padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+internal fun ApprovalMargins(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) =
+    Column(modifier.fillMaxWidth().padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
 
 @Composable
 internal fun CommandRequestApproval(
@@ -207,7 +214,7 @@ internal fun CommandRequestApproval(
             reviewState.SaveableStateProvider("review") {
                 ApprovalPending(session, capture, status, macName, approval, model, onClose)
             }
-        } else ApprovalMargins {
+        } else ApprovalMargins(Modifier.padding(top = 18.dp)) {
             ApprovalMacName(macName)
             when {
                 outcome != null && outcome != ApprovalResult.PENDING -> ApprovalOutcome(outcome, onClose, sending)
@@ -318,13 +325,13 @@ internal fun ApprovalReview(
     val controlsScroll = approvalAnswersScroll(height.value, density.fontScale)
     presentControls { controls ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!headerScrolls) ApprovalHeader(capture, requester, status, macName, Modifier.padding(horizontal = Side))
+            if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
             LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (headerScrolls) ApprovalHeader(capture, requester, status, macName)
+                        if (headerScrolls) ApprovalHeader(capture, requester, status, macName, Modifier.bleed(Side))
                         ApprovalRequesterWarnings(requester)
                         ApprovalTimingNotices(status, initialAge)
                         if (command.hasUnusualCharacters) {
@@ -335,9 +342,17 @@ internal fun ApprovalReview(
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())),
-                            Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.ContentOrLtr))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val quiet = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.ContentOrLtr)
+                            // The outermost program comes first. Details has all of them.
+                            val more = stringResource(R.string.approval_started_by_more, requester.chain.size - 2)
+                            val chain = requester.chain.let { if (it.size > 3) listOf(it.first(), more, it.last()) else it }
+                            Text(if (chain.isEmpty()) stringResource(R.string.approval_started_by_unknown)
+                                else stringResource(R.string.approval_started_by_line, chain.joinToString(" › ")),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
+                            Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
+                        }
                         TextButton(onClick = { details = !details; if (!details) { technical = false; raw = false } }, modifier = Modifier.alignLabelToEnd()) {
                             Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
                         }
@@ -380,16 +395,32 @@ private fun ApprovalHeader(capture: CommandCapturePayload, requester: ApprovalRe
         ?: if (capture.target.uid == 0u) "root" else stringResource(R.string.approval_target_uid, capture.target.uid.toString())
     val mac = remember(macName) { ByteText.quoted(macName.encodeToByteArray()).removeSurrounding("\"") }
     val name = requester.name ?: stringResource(R.string.approval_unknown_program)
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val band = LocalBandColors.current
+    val template = stringResource(R.string.approval_wants, USER_PLACE, MAC_PLACE)
+    val wants = remember(template, user, mac, band) {
+        buildAnnotatedString {
+            template.forEach { character ->
+                when (character) {
+                    USER_PLACE[0] -> withStyle(SpanStyle(color = band.onSolid, fontWeight = FontWeight.SemiBold)) { append(user) }
+                    MAC_PLACE[0] -> withStyle(SpanStyle(color = band.onSolid, fontWeight = FontWeight.SemiBold)) { append(mac) }
+                    else -> append(character)
+                }
+            }
+        }
+    }
+    Row(modifier.fillMaxWidth().background(band.solid).padding(horizontal = Side, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         RequesterMark(requester)
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) { heading() }) {
-            Text(name, style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.approval_wants, user, mac), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(name, style = MaterialTheme.typography.titleMedium, color = band.onSolid)
+            Text(wants, style = MaterialTheme.typography.bodySmall, color = band.quietOnSolid)
         }
         ApprovalTimeLeft(status, Modifier.padding(top = 2.dp))
     }
 }
+
+/** Private-use characters that mark the two places in the translated sentence. */
+private const val USER_PLACE = "\uE000"
+private const val MAC_PLACE = "\uE001"
 
 /** These scroll with the command. The caller controls the folder, so it can be very long. */
 @Composable
@@ -407,11 +438,11 @@ private fun RequesterMark(requester: ApprovalRequester) {
     val odd = requester.name == null || requester.folder != null || requester.developerUnknown
     val shape = MaterialTheme.shapes.medium
     val box = Modifier.size(40.dp).clearAndSetSemantics {}
-    Box(if (odd) box.border(1.5.dp, colors.error, shape) else box.background(colors.primaryContainer, shape), contentAlignment = Alignment.Center) {
+    Box(box.background(if (odd || !LocalBandColors.current.dark) colors.surfaceContainerLow else colors.primary, shape), contentAlignment = Alignment.Center) {
         val letter = if (odd) "?" else checkNotNull(requester.name).let { it.substring(0, it.offsetByCodePoints(0, 1)) }.uppercase()
         // The box does not grow with the text size, so its letter does not either.
         Text(letter, style = commandStyle(18, FontWeight.Bold).copy(fontSize = with(LocalDensity.current) { 18.dp.toSp() }, lineHeight = TextUnit.Unspecified),
-            color = if (odd) colors.error else colors.onPrimaryContainer)
+            color = if (odd) colors.error else if (LocalBandColors.current.dark) colors.onPrimary else colors.primary)
     }
 }
 
@@ -444,15 +475,14 @@ private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
         buildAnnotatedString { append(text); markApprovalEscapes(text, colors) }
     }
     Column(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = description }) {
-        HorizontalDivider()
-        Column(Modifier.padding(horizontal = Side, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.padding(start = Side, end = Side, top = 4.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(program, style = commandStyle(21))
             if (command.lines.size > 1) Text(arguments, style = commandStyle(16).copy(textIndent = TextIndent(firstLine = 16.sp, restLine = 40.sp)))
             if (alternateLabel != null) Text(remember(alternateLabel, colors) {
                 buildAnnotatedString { append(alternateLabel); markApprovalEscapes(alternateLabel, colors) }
             }, modifier = Modifier.padding(top = 4.dp))
         }
-        HorizontalDivider()
+        BandLine(3.dp)
     }
 }
 
@@ -475,7 +505,7 @@ private fun ApprovalTimeLeft(status: TrackedRequestStatus, modifier: Modifier) {
         last = remaining
     }
     Box(modifier) {
-        RequestTimeLeft(status)
+        RequestTimeLeft(status, inBand = true)
         Spacer(Modifier.size(1.dp).semantics {
             liveRegion = LiveRegionMode.Polite
             contentDescription = notice
@@ -488,13 +518,15 @@ private fun secondsLeft(status: TrackedRequestStatus): Long? =
 
 /** The Mac owns the deadline. The phone only counts down from the time that the Mac signed. */
 @Composable
-internal fun RequestTimeLeft(status: TrackedRequestStatus) {
+internal fun RequestTimeLeft(status: TrackedRequestStatus, words: Boolean = false, inBand: Boolean = false) {
     val remaining = secondsLeft(status) ?: return
     val left = stringResource(R.string.approval_time_left, spokenDuration(remaining))
     val soon = remaining <= 30
-    Text("%d:%02d".format(java.util.Locale.ROOT, remaining / 60, remaining % 60), style = MaterialTheme.typography.bodySmall,
-        fontWeight = if (soon) FontWeight.Bold else FontWeight.Normal,
-        color = if (soon) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+    val clock = "%d:%02d".format(java.util.Locale.ROOT, remaining / 60, remaining % 60)
+    Text(if (words) stringResource(R.string.approval_time_left, clock) else clock,
+        style = if (inBand) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
+        fontWeight = if (soon) FontWeight.Bold else if (inBand) FontWeight.SemiBold else FontWeight.Normal,
+        color = if (inBand) LocalBandColors.current.onSolid else if (soon) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.semantics { contentDescription = left })
 }
 
@@ -545,13 +577,17 @@ internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sendi
         ApprovalResult.OTHER_PHONE -> R.string.approval_other_phone
         ApprovalResult.PENDING, ApprovalResult.UNAVAILABLE -> R.string.approval_load_failed
     }
-    if (outcome == ApprovalResult.APPROVED) Row(
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Icon(painterResource(R.drawable.ic_approval_confirmed), contentDescription = null)
-        ApprovalAnnouncement(label, MaterialTheme.typography.titleLarge)
-    } else ApprovalAnnouncement(label, if (outcome == ApprovalResult.EXPIRED || outcome == ApprovalResult.DENIED)
-        MaterialTheme.typography.titleLarge else LocalTextStyle.current)
+    val mark = when (outcome) {
+        ApprovalResult.APPROVED -> Mark.CHECK
+        ApprovalResult.DENIED -> Mark.CROSS
+        ApprovalResult.EXPIRED, ApprovalResult.TIME_RAN_OUT -> Mark.CLOCK
+        ApprovalResult.CANCELLED, ApprovalResult.OTHER_PHONE -> Mark.DASH
+        ApprovalResult.UNCONFIRMED, ApprovalResult.PENDING, ApprovalResult.UNAVAILABLE -> Mark.QUESTION
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.padding(top = 1.dp)) { StateMark(mark, size = 24.dp) }
+        ApprovalAnnouncement(label, if (confirmed || outcome == ApprovalResult.EXPIRED) MaterialTheme.typography.titleLarge else LocalTextStyle.current)
+    }
     if (outcome == ApprovalResult.EXPIRED) Text(stringResource(R.string.approval_expired_detail))
     if (!confirmed && !sending) ApprovalCloseButton(onClose)
 }

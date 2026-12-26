@@ -316,7 +316,7 @@
     <string name="audit_reason_peer_disconnected">Peer disconnected</string>
     <string name="audit_reason_manual_stop">Manual stop</string>
     <string name="nav_macs">Macs</string>
-    <string name="nav_audit">Audit log</string>
+    <string name="nav_audit">History</string>
     <string name="audit_title">Audit log</string>
     <string name="audit_cached_notice">Saved history only. Saved sync times use the phone clock. Current Mac status is unknown.</string>
     <string name="audit_order_notice">Events follow each Mac’s journal order. Clocks on different Macs do not establish a shared order.</string>
@@ -421,7 +421,7 @@
     <string name="commands_enrollment_unavailable">This pairing is no longer active. Return to the host list.</string>
     <string name="commands_storage_unavailable">Request storage is unavailable. Unlock the phone and retry. Your pairing has not been reset.</string>
     <string name="commands_connection_failed">The connection stopped. Check the host and network, then reconnect. No decision is resent automatically.</string>
-    <string name="commands_empty">Nothing is waiting.</string>
+    <string name="commands_empty">Nothing is waiting</string>
     <string name="commands_paired_account">Paired host account</string>
     <string name="commands_request_number">Command request %1$d</string>
     <string name="commands_waiting_status">Checking with your Mac…</string>
@@ -629,7 +629,7 @@
     <string name="approval_wants">wants to run as %1$s on %2$s</string>
     <string name="approval_unknown_program">Unknown program</string>
     <string name="approval_requester_folder">Runs from an unusual folder: %1$s</string>
-    <string name="approval_developer_unknown">Unknown developer</string>
+    <string name="approval_developer_unknown">The program that sent this request is from an unknown developer</string>
     <string name="approval_started_by">Started by</string>
     <string name="approval_chain_incomplete">Your Mac could not see every program in this chain.</string>
     <string name="approval_developer">Developer</string>
@@ -685,4 +685,42 @@
     <string name="approval_send_unknown">Your answer may not have reached the Mac. Look at the terminal on your Mac.</string>
     <string name="approval_refused">Your Mac refused this answer because the request changed.</string>
     <string name="pairing_setup_unreadable">Remozio can\'t read this text. Copy the pairing text on your Mac again.</string>
+    <plurals name="commands_waiting"><item quantity="one">%1$d request is waiting</item><item quantity="other">%1$d requests are waiting</item></plurals>
+    <plurals name="macs_count"><item quantity="one">%1$d Mac</item><item quantity="other">%1$d Macs</item></plurals>
+    <string name="approval_started_by_unknown">Started by: not known</string>
+    <plurals name="band_some_to_phones"><item quantity="one">%1$d of %2$d Macs sends requests to your phones</item><item quantity="other">%1$d of %2$d Macs send requests to your phones</item></plurals>
+    <string name="approval_started_by_more">%1$d more</string>
+    <string name="approval_started_by_line">Started by %1$s</string>
+    <string name="macs_reachable">%1$d of %2$d reachable</string>
+    <string name="macs_line_away">%1$s · requests go to your phones now</string>
+    <string name="macs_line_here">%1$s · requests stay on the Mac now</string>
+    <string name="macs_line_offline">Can\'t reach it</string>
+    <string name="macs_line_offline_mode">Can\'t reach it · last known: %1$s</string>
+    <string name="commands_review_short">Review</string>
+    <string name="commands_long">Long command</string>
+    <string name="commands_finished">Finished</string>
+    <string name="commands_all_history">All history</string>
+    <string name="band_needs_pairing">Pair %1$s again</string>
+    <string name="band_needs_pairing_detail">The old pairing expired. No requests can arrive until then.</string>
+    <string name="band_unavailable">Can\'t check %1$s</string>
+    <string name="band_unavailable_detail">The phone does not know what waits.</string>
+    <string name="band_unreachable">Can\'t reach %1$s</string>
+    <string name="band_unknown_there">The phone does not know what waits there.</string>
+    <string name="band_unknown_elsewhere">The phone does not know what waits on them.</string>
+    <string name="band_incomplete">Some requests are missing</string>
+    <string name="band_connecting">Connecting to %1$s…</string>
+    <string name="band_macs_connected">%1$s connected</string>
+    <string name="band_mac_connected">%1$s is connected</string>
+    <string name="band_to_phones">%1$s sends requests to your phones</string>
+    <string name="band_stay_while_used">Requests stay on %1$s while you use it</string>
+    <string name="band_stay_for_now">Requests stay on %1$s for now</string>
+    <string name="band_stay_on_mac">Requests from %1$s stay on the Mac</string>
+    <string name="result_other_phone">Answered on another phone</string>
+    <string name="result_finished">The command finished</string>
+    <string name="result_failed">The command failed</string>
+    <string name="result_not_run">The command did not run</string>
+    <string name="result_cancelled">Cancelled</string>
+    <string name="result_restarted">Remozio restarted on the Mac</string>
+    <string name="result_disappeared">No longer available</string>
+    <string name="result_unknown">Result unknown</string>
 </resources>

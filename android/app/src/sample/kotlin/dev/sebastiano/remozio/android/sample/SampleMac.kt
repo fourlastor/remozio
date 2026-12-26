@@ -51,7 +51,8 @@ internal class SampleMac(private val template: ByteArray, private val link: Link
     }
 
     /** The result controls the request, as the Mac would. */
-    fun request(command: SampleCommand, ageMillis: ULong = 0uL): SampleRequest {
+    fun request(command: SampleCommand, ageMillis: ULong = 0uL,
+        first: SampleRequest.() -> Unit = { report(RequestPhase.PRESENTED, RequestStatusReason.NONE) }): SampleRequest {
         val number = ++lastRequest
         val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(20), id(100), id(number), id(number, 32),
             emptySet(), 1u, LIFETIME + 1u, capture(command),
@@ -61,7 +62,7 @@ internal class SampleMac(private val template: ByteArray, private val link: Link
         val sample = SampleRequest(id(number), request.requestDigest(bounds, bounds), request.challenge, ageMillis)
         deliveries.trySend { requests ->
             sample.session = requests.accept(body, sign(body, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
-            sample.report(RequestPhase.PRESENTED, RequestStatusReason.NONE)
+            sample.first()
         }
         return sample
     }
@@ -72,14 +73,14 @@ internal class SampleMac(private val template: ByteArray, private val link: Link
         private var revision = 0uL
         @Volatile var session: CommandRequestSession? = null
 
-        fun report(phase: RequestPhase, reason: RequestStatusReason) {
+        fun report(phase: RequestPhase, reason: RequestStatusReason, endedAgo: ULong = 0uL) {
             val current = session ?: return
             val now = RequestElapsedClock.now()
             val age = initialAge + now.milliseconds - created
             val decided = phase == RequestPhase.SUCCEEDED || phase == RequestPhase.DECLINED
             val status = RequestStatusPayload(id(20), id(100), requestID, digest, challenge, ++revision, phase, reason,
                 id(70), age, if (phase.isTerminal) null else LIFETIME - age.coerceAtMost(LIFETIME), null, false,
-                if (phase.isTerminal) age else null, if (decided) PHONE_ID else null).encode(bounds)
+                if (phase.isTerminal) age - endedAgo else null, if (decided) PHONE_ID else null).encode(bounds)
             current.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS), now, RequestElapsedClock::now)
         }
     }
