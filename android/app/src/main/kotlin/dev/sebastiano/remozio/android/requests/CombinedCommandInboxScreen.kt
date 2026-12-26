@@ -69,7 +69,8 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     val owners = (state as? ForegroundCommandState.Ready)?.owners.orEmpty()
     val route by navigation.state.collectAsStateWithLifecycle()
     val requestFlow = remember(owners) { observeCommandInbox(owners) }
-    val received by requestFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    // The first frame already has the requests that the phone holds, so it never claims that nothing waits.
+    val received = key(requestFlow) { requestFlow.collectAsStateWithLifecycle(remember { currentCommandInbox(owners) }).value }
     val requests = received.filter { it.isCurrent(owners) }
     val links = owners.associateWith { owner -> key(owner.recordID) { macLink(owner, owner.recordID in manualRetry) } }
     val unsettled = owners.filter { links.getValue(it) != MacLink.CONNECTED }
@@ -85,7 +86,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
         owners.isEmpty() -> InboxHeadline.NO_MACS
         else -> unsettled.minOfOrNull { links.getValue(it).headline } ?: if (unchecked) InboxHeadline.CONNECTING else InboxHeadline.NOTHING
     }
-    val solid = headline == null || headline.solid
+    val solid = headline?.solid == true
     val band: @Composable () -> Unit = {
         InboxBand(state, headline, open.size, owners, unsettled.filter { links.getValue(it).headline == headline }, routes)
     }
@@ -141,7 +142,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     }
 }
 
-/** The most urgent one is first. Only [solid] ones say that the phone knows what waits. */
+/** The most urgent one is first. Only [solid] ones say what waits, as far as the phone can tell. */
 internal enum class InboxHeadline(val solid: Boolean) {
     WAITING(true), NEEDS_PAIRING(false), UNAVAILABLE(false), UNREACHABLE(false), INCOMPLETE(false), CONNECTING(false), NO_MACS(true), NOTHING(true),
 }
@@ -156,8 +157,15 @@ private fun macLink(owner: StoredCommandOwner, offerRetry: Boolean): MacLink {
     val connection = owner.connection ?: return MacLink.UNAVAILABLE
     val state by connection.connectionState.collectAsStateWithLifecycle()
     val limited by connection.capacityLimited.collectAsStateWithLifecycle()
+    val settled by connection.settled.collectAsStateWithLifecycle()
+    val requests by connection.requests.collectAsStateWithLifecycle()
     return when (state) {
-        CommandConnectionState.CONNECTED -> if (limited) MacLink.INCOMPLETE else MacLink.CONNECTED
+        CommandConnectionState.CONNECTED -> when {
+            limited -> MacLink.INCOMPLETE
+            // The Mac sends its waiting requests just after the connection opens.
+            settled || requests.isNotEmpty() -> MacLink.CONNECTED
+            else -> MacLink.CONNECTING
+        }
         CommandConnectionState.CONNECTING -> MacLink.CONNECTING
         // Between automatic attempts a peer still counts as connecting.
         CommandConnectionState.DISCONNECTED -> if (offerRetry) MacLink.UNREACHABLE else MacLink.CONNECTING
@@ -189,7 +197,7 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
         InboxHeadline.NEEDS_PAIRING -> stringResource(R.string.band_needs_pairing, name ?: macs)
         InboxHeadline.UNAVAILABLE -> stringResource(R.string.band_unavailable, name ?: macs)
         InboxHeadline.UNREACHABLE -> stringResource(R.string.band_unreachable, name ?: macs)
-        InboxHeadline.INCOMPLETE -> stringResource(R.string.band_incomplete)
+        InboxHeadline.INCOMPLETE -> stringResource(R.string.band_incomplete, name ?: macs)
         InboxHeadline.CONNECTING -> if (name != null) stringResource(R.string.band_connecting, name) else stringResource(R.string.commands_waiting_status)
         InboxHeadline.NO_MACS -> stringResource(R.string.no_macs_paired)
         InboxHeadline.NOTHING -> stringResource(R.string.commands_empty)
@@ -219,7 +227,7 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
         }
         else -> null
     }
-    Band(title, support, solid = headline == null || headline.solid)
+    Band(title, support, solid = headline?.solid == true)
 }
 
 @Composable
@@ -253,6 +261,7 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
     val detail = when {
         limited -> R.string.commands_capacity
         connection == null || state == null -> R.string.commands_storage_unavailable
+        state == CommandConnectionState.CONNECTED -> R.string.commands_connecting
         else -> commandConnectionLabel(state, offerRetry)
     }
     if (onlyTask) {

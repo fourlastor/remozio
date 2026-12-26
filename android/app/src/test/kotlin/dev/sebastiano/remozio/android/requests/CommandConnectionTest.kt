@@ -83,6 +83,32 @@ class CommandConnectionTest {
         CommandConnection(record, limits, open, { time }, dispatcher = Dispatchers.Unconfined, openSnapshot = snapshot,
             onDecision = onDecision)
 
+    @Test fun aConnectionSettlesOnlyAfterItWasOpenForAWhile() = runBlocking<Unit> {
+        val wires = mutableListOf<Wire>()
+        val owner = CommandConnection(record, limits, { _, _ -> Wire().also { wires += it } }, { time }, dispatcher = Dispatchers.Unconfined,
+            settleMillis = 50)
+        repeat(2) {
+            val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+            assertEquals(CommandConnectionState.CONNECTED, owner.connectionState.value)
+            assertFalse(owner.settled.value)
+            withTimeout(5_000) { owner.settled.first { it } }
+            wires.last().end.complete(Unit)
+            running.await()
+            assertFalse(owner.settled.value)
+        }
+        owner.close()
+    }
+
+    @Test fun aConnectionThatEndsEarlyNeverSettles() = runBlocking<Unit> {
+        val wire = Wire()
+        val owner = CommandConnection(record, limits, { _, _ -> wire }, { time }, dispatcher = Dispatchers.Unconfined, settleMillis = 60_000)
+        val running = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        wire.end.complete(Unit)
+        withTimeout(5_000) { running.await() }
+        assertFalse(owner.settled.value)
+        owner.close()
+    }
+
     @Test fun biometricRecoveryReportsOnceOnTheNegotiatedForegroundWire() = runBlocking<Unit> {
         for (supported in listOf(false, true)) {
             val wire = Wire(supported)

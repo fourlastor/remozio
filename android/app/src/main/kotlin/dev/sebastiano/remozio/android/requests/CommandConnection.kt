@@ -59,6 +59,7 @@ internal class CommandConnection(
     private val isDenied: (CommandRequestSession) -> Boolean = { false },
     /** For diagnostics only. The flag tells whether the connection was open before it failed. */
     private val onFailure: (Boolean, Exception) -> Unit = { _, _ -> },
+    private val settleMillis: Long = 2_000,
 ) : AutoCloseable {
     private val inbox = CommandRequestInbox(1, maximumRequests, memoryBudget)
     private val enrollment: CommandRequestEnrollment
@@ -78,6 +79,12 @@ internal class CommandConnection(
     private var foregroundWaiters = 0
     private val state = MutableStateFlow(CommandConnectionState.DISCONNECTED)
     val connectionState = state.asStateFlow()
+    private val settling = MutableStateFlow(false)
+    /**
+     * The connection is open long enough for the first requests to arrive. The protocol does not mark the end of the
+     * waiting requests, so this is a good sign and not a proof that nothing else waits.
+     */
+    val settled = settling.asStateFlow()
     val requests get() = enrollment.requestSessions
     val capacityLimited get() = enrollment.capacityLimited
 
@@ -200,6 +207,7 @@ internal class CommandConnection(
             val owner = Attempt(foreground, checkNotNull(coroutineContext[Job]))
             var candidate: CommandConnectionWire? = null
             var needsRecovery = false
+            var settle: Job? = null
             try {
                 synchronized(monitor) {
                     check(!closed && (foreground || foregroundWaiters == 0))
@@ -217,6 +225,10 @@ internal class CommandConnection(
                         live.value = owner
                     }
                 }
+                if (foreground) settle = launch {
+                    delay(settleMillis)
+                    synchronized(monitor) { if (attempt === owner) settling.value = true }
+                }
                 checkNotNull(candidate).receive()
                 ensureActive()
                 synchronized(monitor) { check(!closed && attempt === owner) }
@@ -231,11 +243,13 @@ internal class CommandConnection(
                 throw IOException("Command connection unavailable")
             }
             finally {
+                settle?.cancel()
                 try { candidate?.close() }
                 finally {
                     synchronized(monitor) {
                         if (attempt === owner) {
                             attempt = null
+                            settling.value = false
                             live.value = null
                             if (!closed && foreground) {
                                 state.value = if (needsRecovery) CommandConnectionState.RECOVERY_REQUIRED

@@ -49,6 +49,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.CommandRequestSnapshot
 import dev.remozio.phone.requests.TrackedRequestStatus
+import dev.remozio.protocol.AncestryCompleteness
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapturePayload
 import dev.remozio.protocol.RequestPhase
@@ -342,12 +343,7 @@ internal fun ApprovalReview(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val quiet = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.ContentOrLtr)
-                            // The outermost program comes first. Details has all of them.
-                            val more = stringResource(R.string.approval_started_by_more, requester.chain.size - 2)
-                            val chain = requester.chain.let { if (it.size > 3) listOf(it.first(), more, it.last()) else it }
-                            Text(if (chain.isEmpty()) stringResource(R.string.approval_started_by_unknown)
-                                else stringResource(R.string.approval_started_by_line, chain.joinToString(" › ")),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
+                            StartedBy(requester.chain, capture.ancestry.completeness == AncestryCompleteness.COMPLETE, quiet)
                             Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
                         }
@@ -370,6 +366,19 @@ internal fun ApprovalReview(
             if (!controlsScroll) Box(Modifier.padding(horizontal = Side)) { controls() }
         }
     }
+}
+
+/** The outermost program comes first. Details has all of them. */
+@Composable
+internal fun StartedBy(chain: List<String>, complete: Boolean, style: TextStyle) {
+    val more = stringResource(R.string.approval_started_by_more, chain.size - 2)
+    val names = (if (chain.size > 3) listOf(chain.first(), more, chain.last()) else chain).joinToString(" › ")
+    // Without the first programs, the first name here is only the first one that the Mac could see.
+    val spoken = if (complete || chain.isEmpty()) null else stringResource(R.string.approval_started_by_partly, names)
+    Text(if (chain.isEmpty()) stringResource(R.string.approval_started_by_unknown)
+        else stringResource(R.string.approval_started_by_line, if (spoken == null) names else "… › $names"),
+        if (spoken == null) Modifier else Modifier.semantics { contentDescription = spoken },
+        color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
 }
 
 /** The answers stay in place, so that Deny is always one touch away. They scroll only when no room for the command would be left. */

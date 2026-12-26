@@ -205,10 +205,10 @@ private fun AuditSyncTimes(now: ElapsedInstant?, completed: ElapsedInstant?, res
 @Composable
 private fun AuditSyncMoment(label: Int, moment: AuditSyncTimestamp) {
     val text = when (moment) {
-        AuditSyncTimestamp.Unknown -> stringResource(R.string.audit_sync_age_unknown)
+        AuditSyncTimestamp.Unknown -> null
         is AuditSyncTimestamp.PhoneTime -> auditTime(moment.value.unixMilliseconds.toULong())?.let {
             stringResource(R.string.audit_sync_saved_phone_time, it)
-        } ?: stringResource(R.string.audit_sync_age_unknown)
+        }
         is AuditSyncTimestamp.ElapsedAge -> {
             val seconds = moment.milliseconds / 1000u
             val (resource, amount) = when {
@@ -220,7 +220,7 @@ private fun AuditSyncMoment(label: Int, moment: AuditSyncTimestamp) {
             pluralStringResource(resource, minOf(amount, Int.MAX_VALUE.toULong()).toInt(), amount.toLong())
         }
     }
-    Quiet(stringResource(label, text))
+    Quiet(if (text == null) stringResource(R.string.audit_sync_age_unknown) else stringResource(label, text))
 }
 
 /** Shows the choice that is active now. The menu names the others. */

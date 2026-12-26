@@ -77,9 +77,9 @@ internal fun BandScreen(solid: Boolean = true, content: @Composable ColumnScope.
 internal fun Band(title: String, support: String? = null, solid: Boolean = true, side: Dp = Side) {
     val colors = LocalBandColors.current
     Column(Modifier.fillMaxWidth().background(if (solid) colors.solid else colors.hollow)) {
-        Column(Modifier.padding(start = side, end = side, top = 12.dp, bottom = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        Column(Modifier.padding(start = side, end = side, top = 12.dp, bottom = 16.dp).semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge,
+            Text(title, style = MaterialTheme.typography.headlineLarge,
                 color = if (solid) colors.onSolid else MaterialTheme.colorScheme.onSurface)
             if (support != null) Text(support, style = MaterialTheme.typography.bodySmall,
                 color = if (solid) colors.quietOnSolid else MaterialTheme.colorScheme.onSurfaceVariant)

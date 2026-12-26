@@ -8,16 +8,35 @@ import androidx.compose.ui.test.onNodeWithText
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.RemozioTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
-/** "Nothing is waiting" is a promise. The phone makes it only when every Mac answered. */
+/** The phone says "Nothing is waiting" only when every Mac is connected and had time to send its requests. */
 class InboxBandTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
 
     @Test fun onlyConnectedMacsLetTheBandSayThatNothingWaits() {
         show(listOf(mac(1, "Studio Mac"), mac(2, "MacBook Pro")))
         waitFor(text(R.string.commands_empty))
+    }
+
+    @Test fun aRequestJustAfterTheConnectionNeverFollowsNothingIsWaiting() {
+        show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000)))
+        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        rule.waitUntil(5_000) {
+            neverSaysThatNothingWaits()
+            rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test fun aHeldRequestIsInTheFirstFrame() {
+        val owner = mac(1, "Studio Mac", waiting = true)
+        rule.waitUntil(5_000) { checkNotNull(owner.connection).requests.value.isNotEmpty() }
+        assertEquals(1, currentCommandInbox(listOf(owner)).size)
+        show(listOf(owner))
+        neverSaysThatNothingWaits()
+        rule.onNodeWithText(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)).assertIsDisplayed()
     }
 
     @Test fun aMacThatIsStillConnectingLeavesTheQuestionOpen() {
@@ -48,9 +67,9 @@ class InboxBandTest {
         rule.onNodeWithText(text(R.string.commands_disconnected)).assertIsDisplayed()
     }
 
-    private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true): StoredCommandOwner {
+    private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true, lateMillis: Long = 0): StoredCommandOwner {
         var owner: StoredCommandOwner? = null
-        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable) }
+        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis) }
         return checkNotNull(owner)
     }
     private fun show(owners: List<StoredCommandOwner>, manualRetry: Set<CborValue.Bytes> = emptySet()) = rule.runOnUiThread {
