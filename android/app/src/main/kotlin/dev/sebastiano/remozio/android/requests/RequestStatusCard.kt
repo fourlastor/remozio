@@ -125,12 +125,26 @@ internal fun finishedRequestTimes(snapshot: TrackedRequestStatus, nowMillis: Lon
     return FinishedRequestTimes(ended = nowMillis - (age - lifetime).toLong(), firstSeen = nowMillis - age.toLong())
 }
 
-/** Only the time for today. Another day adds its date. */
-internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: DateFormat, date: DateFormat): String {
+/** Only the time for today. Another day adds a line with its date, and another year adds the year. So a row keeps its width for its words. */
+internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: DateFormat, date: (withYear: Boolean) -> DateFormat): String {
     fun day(value: Long) = Instant.ofEpochMilli(value).atZone(zone).toLocalDate()
     val moment = Date(millis)
-    return if (day(millis) == day(nowMillis)) time.format(moment) else "${date.format(moment)} ${time.format(moment)}"
+    val then = day(millis)
+    val today = day(nowMillis)
+    return if (then == today) time.format(moment) else "${date(then.year != today.year).format(moment)}\n${time.format(moment)}"
 }
+
+/** [requestTimeText] in the language and clock format of the phone. */
+internal fun requestTimeText(millis: Long, context: android.content.Context): String =
+    requestTimeText(millis, System.currentTimeMillis(), ZoneId.systemDefault(), android.text.format.DateFormat.getTimeFormat(context)) { withYear ->
+        val locale = context.resources.configuration.locales[0]
+        java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(locale, if (withYear) "yMMMd" else "MMMd"), locale)
+    }
+
+/** The time at the end of a row. */
+@Composable
+internal fun RowTime(text: String) = Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+    textAlign = androidx.compose.ui.text.style.TextAlign.End)
 
 /** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. */
 @Composable
@@ -143,7 +157,7 @@ internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String,
         support = (listOf(macName) + identity + listOfNotNull(result.detail?.let { stringResource(it) })).joinToString(" · "),
         supportColor = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         mark = { StateMark(result.mark) },
-        end = { if (times != null) Text(requestTime(times.ended), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) })
+        end = { if (times != null) RowTime(requestTimeText(times.ended, LocalContext.current)) })
 }
 
 internal class FinishedResult(val mark: Mark, val word: Int, val detail: Int?)
@@ -163,13 +177,6 @@ internal fun finishedResult(snapshot: TrackedRequestStatus, phoneID: ByteArray):
         StatusHeadline.DISAPPEARED -> FinishedResult(Mark.QUESTION, R.string.result_disappeared, null)
         else -> FinishedResult(Mark.QUESTION, R.string.result_unknown, null)
     }
-}
-
-@Composable
-private fun requestTime(millis: Long): String {
-    val context = LocalContext.current
-    return requestTimeText(millis, System.currentTimeMillis(), ZoneId.systemDefault(),
-        android.text.format.DateFormat.getTimeFormat(context), android.text.format.DateFormat.getMediumDateFormat(context))
 }
 
 /** List summary of a request that did not finish. The approval sheet keeps the complete signed timing under its technical details. */

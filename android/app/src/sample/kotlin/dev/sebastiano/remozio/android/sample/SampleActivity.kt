@@ -36,6 +36,8 @@ import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
 import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.ui.RemozioTheme
+import dev.sebastiano.remozio.android.updates.MacUpdateDisplay
+import dev.sebastiano.remozio.android.updates.MacUpdateStatusBody
 
 /** Replaces the app's own class, which starts its services and connections. */
 class SampleApplication : Application()
@@ -99,7 +101,10 @@ private fun SampleInbox(model: SampleModel, onHistory: () -> Unit) {
 
 @Composable
 private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.Ready(model.macs), onChanged = {}, onPair = model::openPairing, onRemove = { model.remove() },
-    routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {}, receipt = { _, _ -> })
+    routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {
+        MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false, canDefer = false, canCancelDrain = false),
+            checking = false, userRefreshing = false, working = false, incomplete = false, onRefresh = {}, onSchedule = {})
+    }, receipt = { _, _ -> })
 
 private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {
     val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED || index > 0

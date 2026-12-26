@@ -71,7 +71,8 @@ internal fun macLine(mac: StoredMac, model: MacRoutingDisplay): String {
         current == null -> stringResource(R.string.routing_no_current_state)
         current == RoutingStatusMode.PRESENT -> stringResource(R.string.routing_to_mac)
         current == RoutingStatusMode.AWAY -> stringResource(R.string.routing_to_phones)
-        else -> stringResource(if (model.destination == RoutingStatusDestination.PHONES) R.string.macs_line_away else R.string.macs_line_here)
+        else -> stringResource(if (model.destination == RoutingStatusDestination.PHONES) R.string.macs_line_away else R.string.macs_line_here,
+            stringResource(modeLabel(current)))
     }
 }
 

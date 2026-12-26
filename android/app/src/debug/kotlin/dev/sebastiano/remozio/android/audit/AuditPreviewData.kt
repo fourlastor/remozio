@@ -9,7 +9,8 @@ import java.security.spec.ECGenParameterSpec
 internal class PreviewEvent(val kind: AuditEventKind, val outcome: AuditOutcome, val timeMillis: ULong, val reason: AuditReason = AuditReason.NONE)
 
 /** Newest event last, as in the journal of a Mac. */
-internal class PreviewArchive(val events: List<PreviewEvent>, val retired: Boolean = false,
+/** [missing] is how many newer events the Mac still holds. */
+internal class PreviewArchive(val events: List<PreviewEvent>, val retired: Boolean = false, val missing: Int = 2,
     val content: (AuditEvidenceSnapshot, AuditHistoryGroup) -> CachedAuditContent = { snapshot, history -> CachedAuditContent.Loaded(snapshot, history, null) })
 
 /** Signed history in memory, with keys that it forgets. No enrollment, files, Android Keystore or network operation. */
@@ -25,7 +26,7 @@ internal fun previewAuditScope(label: String, archives: List<PreviewArchive>, ma
         val body = DeterministicCbor.encode(CborValue.Fields(mapOf(
             0uL to CborValue.Unsigned(1u), 1uL to CborValue.Bytes(id(mac)), 2uL to CborValue.Bytes(id(2)),
             3uL to CborValue.Bytes(id(3)), 4uL to CborValue.Unsigned(7u), 5uL to CborValue.Unsigned(0u),
-            6uL to CborValue.Unsigned(0u), 7uL to CborValue.Unsigned(events.size.toULong() + 2u), 8uL to CborValue.Bytes(ByteArray(32)),
+            6uL to CborValue.Unsigned(0u), 7uL to CborValue.Unsigned((events.size + archive.missing).toULong()), 8uL to CborValue.Bytes(ByteArray(32)),
             9uL to CborValue.ArrayValue(events.map(CborValue::Bytes)),
         )), bound)
         val signature = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {

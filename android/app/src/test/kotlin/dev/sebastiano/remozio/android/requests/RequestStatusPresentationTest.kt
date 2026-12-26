@@ -99,9 +99,10 @@ class RequestStatusPresentationTest {
         val zone = ZoneId.of("Europe/Rome")
         fun format(pattern: String) = SimpleDateFormat(pattern, Locale.ROOT).apply { timeZone = TimeZone.getTimeZone(zone) }
         fun millis(text: String) = LocalDateTime.parse(text).atZone(zone).toInstant().toEpochMilli()
-        fun text(at: String) = requestTimeText(millis(at), millis("2026-12-26T00:30"), zone, format("HH:mm"), format("yyyy-MM-dd"))
+        fun text(at: String) = requestTimeText(millis(at), millis("2026-12-26T00:30"), zone, format("HH:mm")) { withYear -> format(if (withYear) "yyyy-MM-dd" else "MM-dd") }
         assertEquals("00:10", text("2026-12-26T00:10"))
-        assertEquals("2026-12-25 23:50", text("2026-12-25T23:50"))
+        assertEquals("12-25\n23:50", text("2026-12-25T23:50"))
+        assertEquals("2025-12-26\n00:30", text("2025-12-26T00:30"))
     }
 
     @Test fun aFinishedRowNamesTheOtherPhoneAndSaysWhenNothingRan() {

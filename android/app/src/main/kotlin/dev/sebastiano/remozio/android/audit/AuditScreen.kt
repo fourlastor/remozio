@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.requests.RowTime
 import dev.sebastiano.remozio.android.requests.requestTimeText
 import dev.sebastiano.remozio.android.ui.Band
 import dev.sebastiano.remozio.android.ui.BandScreen
@@ -268,7 +269,7 @@ private fun AuditEventRow(event: AuditEventMetadata, onOpen: () -> Unit) {
         support = listOf(auditLabel(event.category), auditLabel(event.outcome)).map { stringResource(it) }.joinToString(" · "),
         onClick = onOpen, clickLabel = stringResource(R.string.audit_event_details),
         mark = { auditMark(event.outcome)?.let { StateMark(it) } ?: Spacer(Modifier.size(20.dp)) },
-        end = { if (time != null) Quiet(time) })
+        end = { if (time != null) RowTime(time) })
 }
 
 /** Null while an event has no result yet. */
@@ -284,8 +285,7 @@ internal fun auditMark(outcome: AuditOutcome): Mark? = when (outcome) {
 /** The same short time as on Requests. A time that the phone cannot show is left out here and named in the details. */
 private fun auditRowTime(milliseconds: ULong?, context: android.content.Context): String? {
     if (auditTime(milliseconds) == null) return null
-    return requestTimeText(checkNotNull(milliseconds).toLong(), System.currentTimeMillis(), java.time.ZoneId.systemDefault(),
-        android.text.format.DateFormat.getTimeFormat(context), android.text.format.DateFormat.getMediumDateFormat(context))
+    return requestTimeText(checkNotNull(milliseconds).toLong(), context)
 }
 
 @Composable
