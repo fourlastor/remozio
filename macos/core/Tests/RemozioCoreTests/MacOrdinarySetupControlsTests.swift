@@ -34,11 +34,13 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         private var samples: [SetupPhaseStatus.Observation]
         private var phaseFailure: (any Error)?
         private var progressFailure: (any Error)?
+        private var progressFailureCount: Int
         private var retained: Readback?
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
              completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
-             phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil) {
+             phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil, progressFailureCount: Int = 1) {
+            self.progressFailureCount = progressFailureCount
             self.progressFailure = progressFailure
             self.supported = supported
             self.failsCapabilityCheck = failsCapabilityCheck
@@ -73,7 +75,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         func recorded() -> [String] { events }
         func progress() throws -> SetupAccountEnrollmentProgress? {
             events.append("protected")
-            if let failure = progressFailure { progressFailure = nil; throw failure }
+            if let failure = progressFailure, progressFailureCount > 0 { progressFailureCount -= 1; throw failure }
             return retained?.account
         }
         func serviceAccountsProgress() -> SetupServiceAccountProgress? { retained?.services }
@@ -163,6 +165,78 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
             XCTAssertTrue(model.canStart)
             XCTAssertNil(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true))
         }
+    }
+
+    private func loading(_ driver: Driver, wait: @escaping @Sendable (Duration) async throws -> Void) -> MacOrdinarySetupControls {
+        .init(driver: driver, progress: MacAccountSetupControls(driver: driver), pause: {}, retryWait: wait)
+    }
+
+    func testLoadReadsAgainUntilTheServiceAcceptsTheConnection() async {
+        let waits = Mutex([Duration]())
+        let driver = Driver(progressFailure: AdministrativeSetupChannelError.closed, progressFailureCount: 3)
+        let model = loading(driver) { delay in waits.withLock { $0.append(delay) } }
+        await model.load()
+        XCTAssertTrue(model.canStart)
+        XCTAssertFalse(model.retrying)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(waits.withLock { $0 }, Array(MacOrdinarySetupControls.retryDelays.prefix(3)))
+        let events = await driver.recorded()
+        XCTAssertEqual(events.filter { $0 == "protected" }.count, 4)
+        XCTAssertFalse(events.contains("authorize"))
+    }
+
+    func testLoadReadsAgainAfterTheStatusConnectionCloses() async {
+        let model = loading(Driver(phaseFailure: AdministrativeSetupChannelError.closed)) { _ in }
+        await model.load()
+        XCTAssertTrue(model.canStart)
+    }
+
+    func testLoadStopsAfterTheLastDelayAndLeavesRefresh() async {
+        let waits = Mutex([Duration]()), attempts = MacOrdinarySetupControls.retryDelays.count + 1
+        let driver = Driver(progressFailure: AdministrativeSetupChannelError.closed, progressFailureCount: attempts)
+        let model = loading(driver) { delay in waits.withLock { $0.append(delay) } }
+        await model.load()
+        XCTAssertEqual(waits.withLock { $0 }, MacOrdinarySetupControls.retryDelays)
+        XCTAssertFalse(model.retrying)
+        XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.notice, .unavailable)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
+            .availableProgress)
+        await model.refresh()
+        XCTAssertTrue(model.canStart)
+    }
+
+    func testLoadDoesNotRepeatOtherFailures() async {
+        for failure in [AdministrativeSetupChannelError.unsupportedVersion, .timedOut, .invalidMessage] {
+            let waits = Mutex(0)
+            let model = loading(Driver(progressFailure: failure)) { _ in waits.withLock { $0 += 1 } }
+            await model.load()
+            XCTAssertEqual(waits.withLock { $0 }, 0)
+            XCTAssertFalse(model.retrying)
+            XCTAssertEqual(model.notice, .unavailable)
+        }
+    }
+
+    func testClosingTheSheetDuringARetryWaitStopsLoading() async {
+        let waiting = AsyncStream<Void>.makeStream()
+        let driver = Driver(progressFailure: AdministrativeSetupChannelError.closed, progressFailureCount: 2)
+        let model = loading(driver) { _ in
+            waiting.continuation.yield()
+            try await Task.sleep(for: .seconds(60))
+        }
+        let load = Task { await model.load() }
+        var iterator = waiting.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertTrue(model.retrying)
+        XCTAssertTrue(model.canClose)
+        XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
+            .serviceReady)
+        load.cancel()
+        await load.value
+        XCTAssertFalse(model.retrying)
+        let events = await driver.recorded()
+        XCTAssertEqual(events.filter { $0 == "protected" }.count, 1)
     }
 
     func testPhaseStatusFailureStopsBeforeAccountProgressAndCanRetry() async {

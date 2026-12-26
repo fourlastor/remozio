@@ -103,7 +103,6 @@
 "%@ is paired and connected." = "%@ is paired and connected.";
 "Your phone is paired and connected." = "Your phone is paired and connected.";
 "The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected." = "The reply to your phone was lost. Keep its incomplete setup record. Receipt recovery is still being connected.";
-"This Mac" = "This Mac";
 "This setup expired." = "This setup expired.";
 "Use the copied text if you cannot scan this screen." = "Use the copied text if you cannot scan this screen.";
 "Waiting for macOS authorization…" = "Waiting for macOS authorization…";
@@ -290,7 +289,7 @@
 "Setup reported that Restore did not finish. Refresh for the current status." = "Setup reported that Restore did not finish. Refresh for the current status.";
 "Setup recovery…" = "Setup recovery…";
 "Re-pair %@" = "Re-pair %@";
-"Open the retained Mac in Remozio on your phone and choose Re-pair." = "Open the retained Mac in Remozio on your phone and choose Re-pair.";
+"Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code." = "Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code.";
 "Re-pair…" = "Re-pair…";
 "Revoked phones" = "Revoked phones";
 "Those characters do not match. Check your phone and try again." = "Those characters do not match. Check your phone and try again.";
@@ -319,6 +318,7 @@
 "Services started" = "Services started";
 "Setup is unavailable. Refresh to check the installed service." = "Setup is unavailable. Refresh to check the installed service.";
 "Setup progress" = "Setup progress";
+"Setup progress is not available yet. Remozio is trying again." = "Setup progress is not available yet. Remozio is trying again.";
 "Setup progress is unavailable. Refresh to try again." = "Setup progress is unavailable. Refresh to try again.";
 "Setup target" = "Setup target";
 "Setup was interrupted. Continue resumes from saved progress." = "Setup was interrupted. Continue resumes from saved progress.";

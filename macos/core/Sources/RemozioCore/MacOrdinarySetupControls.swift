@@ -104,7 +104,7 @@ public final class MacOrdinarySetupControls {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
+        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -122,28 +122,38 @@ public final class MacOrdinarySetupControls {
     public private(set) var notice: Notice?
     public private(set) var working = false
     public private(set) var canCancel = false
+    /// `load()` is waiting to read progress again, or is reading it again.
+    public private(set) var retrying = false
     public let progress: MacAccountSetupControls
     @ObservationIgnored private let driver: any MacOrdinarySetupDriver
     @ObservationIgnored private let pause: @Sendable () async throws -> Void
     private var observation: SetupPhaseStatus.Observation?
     private var cancellationRequested = false
     private var runCompleted = false
+    /// The last refresh failed because the setup service closed the connection.
+    @ObservationIgnored private var closedByService = false
+    @ObservationIgnored private let retryWait: @Sendable (Duration) async throws -> Void
+    /// The waits between automatic reads, 23.5 seconds in total. After the last one, only Refresh reads again.
+    static let retryDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(8)]
 
     public convenience init() { self.init(driver: NativeMacOrdinarySetupDriver(), progress: .init()) }
     init(driver: any MacOrdinarySetupDriver, progress: MacAccountSetupControls,
-        pause: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .milliseconds(450)) }) {
+        pause: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .milliseconds(450)) },
+        retryWait: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.driver = driver
         self.progress = progress
         self.pause = pause
+        self.retryWait = retryWait
     }
 
-    public var canClose: Bool { !working }
+    public var canClose: Bool { !working || retrying }
     public var completed: Bool { runCompleted || (progress.loaded && progress.activation?.jobsRegistered == true) }
     public var canStart: Bool {
         mode == .compound && progress.loaded && !working && !completed && notice != .retained && notice != .unavailable
     }
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
                                         requestIsValid: Bool) -> StartRequirement? {
+        if retrying { return .serviceReady }
         guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
@@ -186,9 +196,23 @@ public final class MacOrdinarySetupControls {
         }
     }
 
+    /// Reads progress when the sheet opens. The setup service closes connections until its startup checks finish,
+    /// so only that failure is read again. Cancelling the task stops the retries.
+    public func load() async {
+        await refresh()
+        defer { retrying = false }
+        for delay in Self.retryDelays {
+            guard closedByService, !Task.isCancelled else { return }
+            retrying = true
+            do { try await retryWait(delay) } catch { return }
+            await refresh()
+        }
+    }
+
     public func refresh() async {
         guard !working else { return }
         working = true
+        closedByService = false
         defer { working = false }
         var diagnostic = SetupProgressDiagnostics(.ordinaryRefresh, phase: .capability)
         do {
@@ -199,6 +223,7 @@ public final class MacOrdinarySetupControls {
             observation = try await driver.phase()
             if observation?.state == .running {
                 notice = .running
+                retrying = false
                 while observation?.state == .running {
                     diagnostic.begin(.waitForRun)
                     try await pause()
@@ -209,7 +234,7 @@ public final class MacOrdinarySetupControls {
             await progress.refresh()
             if progress.loaded { runCompleted = false }
             if completed { notice = nil }
-            else if !progress.loaded { notice = .unavailable }
+            else if !progress.loaded { notice = .unavailable; closedByService = progress.closedByService }
             else if observation?.state == .failed || previousNotice == .interrupted { notice = .interrupted }
             else if observation?.state == .incomplete { notice = .incomplete }
             else if previousNotice == .retained { notice = .retained }
@@ -219,6 +244,7 @@ public final class MacOrdinarySetupControls {
             guard !(error is CancellationError) else { return }
             if mode == .checking { mode = .unavailable }
             notice = .unavailable
+            closedByService = (error as? AdministrativeSetupChannelError) == .closed
         }
     }
 

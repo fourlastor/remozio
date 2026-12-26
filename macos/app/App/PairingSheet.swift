@@ -123,7 +123,7 @@ final class MacPairingControls {
             session = next
             launch { [weak self] in
                 do {
-                    let value = try await next.start(label: String(localized: "This Mac"))
+                    let value = try await next.start(label: MacPairingName.current())
                     self?.accept(value, id: id)
                     while !Task.isCancelled, self?.generation == id {
                         if self?.working == true {
@@ -338,12 +338,16 @@ struct PairingSheetContent: View {
     var rePairTitle: String? = nil
     @State private var copiedCredential: PairingPasteboardEntry? = nil
     @State private var enteredGroup = ""
+    @FocusState private var titleFocused: Bool
+    @FocusState private var codeFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Group {
                 if let rePairTitle { Text("Re-pair \(rePairTitle)") }
                 else { Text("Pair a phone") }
             }.font(.title2).accessibilityAddTraits(.isHeader)
+                // The title takes the first focus, so a stray Space or Return does not press Cancel. Tab still reaches Cancel.
+                .focusable().focused($titleFocused).focusEffectDisabled()
             // Without a scroll view, the sheet takes the height of each step, so nothing is hidden.
             VStack(alignment: .leading, spacing: 16) {
                 content
@@ -362,8 +366,14 @@ struct PairingSheetContent: View {
             }
         }
         .padding(24).frame(width: 520).frame(minHeight: 240).fixedSize(horizontal: false, vertical: true)
+        .onAppear { titleFocused = true }
+        // A focused control that is disabled or removed can pass its focus to Cancel.
+        .onChange(of: working) { _, working in if working { titleFocused = true } }
+        // The user types the characters at once, also after a wrong code.
+        .onChange(of: canEnterCode) { _, ready in if ready { codeFocused = true } }
         .onChange(of: state.invitationText) { _, _ in clearCopiedCredential() }
         .onChange(of: state.phase) { _, phase in
+            if !canEnterCode { titleFocused = true }
             if phase != .waitingForPhone { clearCopiedCredential() }
             if phase != .comparing { enteredGroup = "" }
             if phase == .comparisonFailed {
@@ -379,9 +389,8 @@ struct PairingSheetContent: View {
         }
     }
 
-    private var canConfirmComparison: Bool {
-        state.phase == .comparing && state.comparisonCodePrefix != nil && !working && enteredGroup.utf8.count == 5
-    }
+    private var canEnterCode: Bool { state.phase == .comparing && state.comparisonCodePrefix != nil && !working }
+    private var canConfirmComparison: Bool { canEnterCode && enteredGroup.utf8.count == 5 }
 
     private func submitComparison() {
         guard canConfirmComparison else { return }
@@ -405,7 +414,7 @@ struct PairingSheetContent: View {
         case .waitingForPhone:
             if let text = state.invitationText {
                 Group {
-                    if rePairTitle != nil { Text("Open the retained Mac in Remozio on your phone and choose Re-pair.") }
+                    if rePairTitle != nil { Text("Open Remozio on your phone. Go to Macs, choose Pair a Mac, then scan this code.") }
                     else { Text("Open Remozio on your phone and choose Pair a Mac.") }
                 }.font(.headline)
                 Text("Keep the phone and Mac on the same network for this setup.").foregroundStyle(.primary)
@@ -444,6 +453,7 @@ struct PairingSheetContent: View {
             if let code = state.comparisonCodePrefix {
                 Text(verbatim: code).font(.title.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 SecureField("Last five characters from your phone", text: $enteredGroup)
+                    .focused($codeFocused)
                     .disabled(working)
                     .onSubmit(submitComparison)
                 if state.comparisonMismatch {

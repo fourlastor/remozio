@@ -34,6 +34,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
     private var startBlockedReason: LocalizedStringKey? {
         switch controls.missingStartRequirement(policyAccepted: policyAccepted, custodyAccepted: custodyAccepted,
                                                 requestIsValid: request != nil) {
+        case .serviceReady:
+            return "Setup progress is not available yet. Remozio is trying again."
         case .availableProgress:
             return "Setup progress is unavailable. Refresh to try again."
         case .commandPolicyAndFileCustody:
@@ -56,7 +58,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             case .compound:
                 OrdinarySetupContent(ownerName: NSFullUserName(), ownerUID: getuid(),
                     savedTargets: controls.progress.progress?.allowedTargetUIDs, rows: controls.rows,
-                    notice: controls.notice, working: controls.working, completed: controls.completed,
+                    notice: controls.notice, working: controls.working && !controls.retrying,
+                    retrying: controls.retrying, completed: controls.completed,
                     continuing: controls.isContinuing, canStart: controls.canStart && request != nil && custodyAccepted,
                     startBlockedReason: startBlockedReason, canCancel: controls.canCancel, canClose: controls.canClose,
                     targets: $targets, policyAccepted: $policyAccepted,
@@ -83,7 +86,7 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             }
         }
         .interactiveDismissDisabled(controls.mode == .compound && !controls.canClose)
-        .task { await controls.refresh() }
+        .task { await controls.load() }
         .onDisappear { work?.cancel() }
     }
 
@@ -100,6 +103,7 @@ struct OrdinarySetupContent: View {
     let rows: [MacOrdinarySetupControls.Row]
     let notice: MacOrdinarySetupControls.Notice?
     let working: Bool
+    let retrying: Bool
     let completed: Bool
     let continuing: Bool
     let canStart: Bool
@@ -155,7 +159,7 @@ struct OrdinarySetupContent: View {
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 HStack(spacing: 10) {
-                    Button("Refresh", action: onRefresh).disabled(working)
+                    Button("Refresh", action: onRefresh).disabled(working || retrying)
                     Spacer()
                     if canClose && !completed { Button("Close", action: onClose).keyboardShortcut(.cancelAction) }
                     if canCancel {

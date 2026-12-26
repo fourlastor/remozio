@@ -163,6 +163,7 @@ struct RenderSetupPreview {
         typealias Notice = MacOrdinarySetupControls.Notice
         let states: [(String, [State], Notice?, Bool)] = [
             ("choices", [.pending, .pending, .pending, .pending], nil, false),
+            ("retrying", [.pending, .pending, .pending, .pending], .unavailable, false),
             ("unavailable", [.pending, .pending, .pending, .pending], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
@@ -174,12 +175,14 @@ struct RenderSetupPreview {
             let rows = zip(MacOrdinarySetupControls.Phase.allCases, phases).map {
                 MacOrdinarySetupControls.Row(phase: $0, state: $1, elapsedMilliseconds: $1 == .running ? 240_000 : nil)
             }
-            let firstRun = name == "choices" || name == "unavailable"
+            let retrying = name == "retrying"
+            let firstRun = name == "choices" || name == "unavailable" || retrying
             let view = OrdinarySetupContent(ownerName: "Taylor", ownerUID: 501,
                 savedTargets: firstRun ? nil : [0], rows: rows,
-                notice: notice, working: working, completed: name == "done", continuing: !firstRun,
+                notice: notice, working: working, retrying: retrying, completed: name == "done", continuing: !firstRun,
                 canStart: !working && notice != .unavailable,
-                startBlockedReason: notice == .unavailable ? "Setup progress is unavailable. Refresh to try again." : nil,
+                startBlockedReason: retrying ? "Setup progress is not available yet. Remozio is trying again."
+                    : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again." : nil,
                 canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
@@ -468,6 +471,7 @@ struct RenderSetupPreview {
         }
         for (name, phase, dark) in [
             ("pairing-waiting-light", MacPairingSessionPhase.waitingForPhone, false),
+            ("pairing-re-pair-light", MacPairingSessionPhase.waitingForPhone, false),
             ("pairing-two-phones-light", MacPairingSessionPhase.waitingForPhone, false),
             ("pairing-code-light", MacPairingSessionPhase.comparing, false),
             ("pairing-code-dark", MacPairingSessionPhase.comparing, true),
@@ -499,7 +503,8 @@ struct RenderSetupPreview {
             state.firstConnection = name.contains("late") ? .late : name.contains("connected") ? .connected : .waiting
             state.phones = [.init(id: Data(repeating: 1, count: 16), title: "Pixel 11 Pro")]
             if name.contains("two-phones") { state.phones.append(.init(id: Data(repeating: 2, count: 16), title: "Ada’s phone")) }
-            let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {})
+            let view = PairingSheetContent(state: state, working: false, onSelect: { _ in }, onConfirm: { _ in }, onClose: {},
+                rePairTitle: name == "pairing-re-pair-light" ? "Pixel 11 Pro" : nil)
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
             host.appearance = app.appearance
