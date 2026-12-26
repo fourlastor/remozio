@@ -95,28 +95,49 @@ struct RenderSetupPreview {
             print(name + ": inert audit sizing; frame=\(host.frame); fitting=\(host.fittingSize)")
         }
     }
-    @MainActor static func renderAuditWaits(output: URL, app: NSApplication) throws {
-        for invalid in [false, true] {
-            let domain = "dev.sebastiano.remozio.snapshot.audit-waits." + UUID().uuidString
-            guard let defaults = UserDefaults(suiteName: domain) else { fatalError("No preview defaults") }
-            defer { defaults.removePersistentDomain(forName: domain) }
-            defaults.set(invalid ? "0" : "2000", forKey: MacAuditUpgradeSettings.readTimeoutKey)
-            defaults.set("120000", forKey: MacAuditUpgradeSettings.operationTimeoutKey)
-            for dark in [false, true] {
-                let name = "audit-waits-" + (invalid ? "invalid" : "valid") + (dark ? "-dark" : "-light")
-                let view = Form { AuditUpgradeSettingsSection() }.formStyle(.grouped).defaultAppStorage(defaults)
-                app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
-                host.appearance = app.appearance; host.frame = NSRect(x: 0, y: 0, width: 560, height: 400)
-                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.contentView = host; host.layoutSubtreeIfNeeded(); RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
-                host.cacheDisplay(in: host.bounds, to: bitmap)
-                guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
-                try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
-                print(name + ": owned synthetic settings, no live connection")
+    @MainActor static func renderSettings(output: URL, app: NSApplication) throws {
+        let address = "https://push-relay.example.com"
+        func relay(_ status: PushRelayControlReply.Status, _ endpoint: String? = address) -> PushRelayDisplay {
+            .init(reply: SampleModel.relayReply(status, endpoint: endpoint))
+        }
+        let ready = PresenceDisplay(mode: .automatic, detail: "New requests go to your phones.")
+        let windows: [(String, MacLoginItemState, PresenceDisplay, PushRelayDisplay)] = [
+            ("ready", .enabled, ready, relay(.ready)),
+            ("login-approval", .requiresApproval, ready, relay(.notConfigured, nil)),
+            ("relay-problem", .notRegistered, .init(mode: .present, detail: "New requests stay on this Mac."), relay(.unreachable)),
+            ("not-set-up", .notRegistered, .init(detail: "Set up command approvals on this Mac first."), .init(notSetUp: true)),
+        ]
+        let sheets: [(String, PushRelayDisplay, String)] = [
+            ("new", relay(.notConfigured, nil), ""), ("ready", relay(.ready), address), ("not-allowed", relay(.macNotAllowed), address),
+        ]
+        for dark in [false, true] {
+            for (label, login, presence, relay) in windows {
+                try render("settings-" + label, dark: dark, output: output, app: app, Form {
+                    GeneralSettingsSection(showsMenuBarItem: .constant(true), login: .init(state: login), setLogin: { _ in }, openLoginItems: {})
+                    PresenceSettingsSection(display: presence, setMode: { _ in })
+                    PushRelaySettingsRow(display: relay, open: {})
+                    UninstallSettingsSection(terminate: { _ in })
+                }.settingsWindow())
+            }
+            for (label, display, url) in sheets {
+                try render("settings-relay-" + label, dark: dark, output: output, app: app,
+                    PushRelaySheet(display: display, url: .constant(url), send: { _ in }, close: {}))
             }
         }
+    }
+    @MainActor private static func render(_ label: String, dark: Bool, output: URL, app: NSApplication, _ view: some View) throws {
+        let name = label + (dark ? "-dark" : "-light")
+        app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: view.background(.background).environment(\.colorScheme, dark ? .dark : .light))
+        host.appearance = app.appearance; host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host; host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2)); host.displayIfNeeded()
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
+        try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
+        print(name + ": inert settings; fitting=\(host.fittingSize)")
     }
     @MainActor static func renderRecovery(output: URL) throws {
         typealias Status = MacSetupRecoveryControls.StatusSummary
@@ -214,8 +235,8 @@ struct RenderSetupPreview {
         if SampleMode.isRequested(bundleIdentifier: Bundle.main.bundleIdentifier) { return SampleApp.main() }
         let mode = CommandLine.arguments.dropFirst(2)
         guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--audit-only"])
-            || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) else {
-            fatalError("Supply a snapshot output directory and optional --audit-only, --recovery-only, --ordinary-setup-only or --main-window-only")
+            || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) || mode.elementsEqual(["--settings-only"]) else {
+            fatalError("Supply a snapshot output directory and optional --audit-only, --recovery-only, --ordinary-setup-only, --main-window-only or --settings-only")
         }
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -229,10 +250,13 @@ struct RenderSetupPreview {
             try renderMainWindow(output: output, app: app)
             return
         }
+        if mode.first == "--settings-only" {
+            try renderSettings(output: output, app: app)
+            return
+        }
         if mode.first == "--audit-only" {
             try renderAudit(output: output, app: app)
             try renderAuditSizing(output: output, app: app)
-            try renderAuditWaits(output: output, app: app)
             return
         }
         if mode.isEmpty { try renderMainWindow(output: output, app: app) }

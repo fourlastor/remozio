@@ -31,15 +31,17 @@ struct UninstallSettingsSection: View {
     }
 
     var body: some View {
-        Section("Uninstall") {
-            Button("Uninstall Remozio…") {
-                UninstallUI.log.notice("uninstall_ui event=settings_open")
-                settingsWindowNumber = NSApp.keyWindow?.windowNumber
-                uninstallControls = makeControls()
-                showingUninstall = true
+        Section {
+            LabeledContent("Remove Remozio from this Mac") {
+                Button("Uninstall…") {
+                    UninstallUI.log.notice("uninstall_ui event=settings_open")
+                    settingsWindowNumber = NSApp.keyWindow?.windowNumber
+                    uninstallControls = makeControls()
+                    showingUninstall = true
+                }
+                .accessibilityIdentifier(UninstallUI.settingsButton)
+                .disabled(removalCompleted)
             }
-            .accessibilityIdentifier(UninstallUI.settingsButton)
-            .disabled(removalCompleted)
         }
         .sheet(isPresented: $showingUninstall, onDismiss: presentUninstallCompletion) {
             UninstallSheet(controls: uninstallControls)
