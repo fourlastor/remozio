@@ -110,6 +110,9 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                             denying = CommandNotificationTarget.from(request).encode() in denying)
                     }
                     val waitingItems: LazyListScope.() -> Unit = {
+                        // A list keeps its first row in place. This one stays first, so a new request never arrives above the screen.
+                        item(key = "top") { Spacer(Modifier) }
+                        rows(sections.waiting)
                         if (owners.isEmpty()) item {
                             Column(Modifier.padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(stringResource(R.string.no_macs_paired), style = MaterialTheme.typography.titleLarge)
@@ -124,7 +127,6 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                         if (owners.isNotEmpty() && unsettled.isEmpty() && sections.waiting.isEmpty()) item {
                             Text(stringResource(R.string.commands_empty), Modifier.padding(horizontal = Side), color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        rows(sections.waiting)
                     }
                     val space = Arrangement.spacedBy(8.dp)
                     val end = PaddingValues(bottom = 16.dp)

@@ -60,7 +60,7 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
             }
         }
     }
-    private fun peer(n: Int, mac: Int, account: Int, label: String): StoredCommandOwner {
+    internal fun peer(n: Int, mac: Int, account: Int, label: String): StoredCommandOwner {
         val bounds = CborLimits(32768, 32, 4096)
         fun id(value: Int, length: Int = 16) = ByteArray(length) { value.toByte() }
         fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()

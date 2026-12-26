@@ -58,8 +58,8 @@ internal fun statusHeadline(status: TrackedRequestStatus): StatusHeadline = when
 }
 
 internal fun statusHeadlineResource(snapshot: TrackedRequestStatus): Int = when (statusHeadline(snapshot)) {
-        StatusHeadline.QUEUED -> R.string.status_queued
-        StatusHeadline.PRESENTED -> R.string.status_presented
+        // The phone can answer in both phases. Only the Mac needs the difference.
+        StatusHeadline.QUEUED, StatusHeadline.PRESENTED -> R.string.status_presented
         StatusHeadline.AUTHORIZED -> R.string.status_authorized
         StatusHeadline.EXECUTING -> R.string.status_executing
         StatusHeadline.SUCCEEDED -> R.string.status_succeeded

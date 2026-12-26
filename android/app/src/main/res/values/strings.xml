@@ -140,7 +140,6 @@
     <string name="exact_bytes_label">Exact bytes (hex)</string>
     <string name="zero_bytes">Zero bytes</string>
     <string name="identity_value">Device %1$s · inode %2$s</string>
-    <string name="status_queued">Waiting on your Mac</string>
     <string name="status_presented">Waiting for your answer</string>
     <string name="status_authorized">Approved</string>
     <string name="status_executing">Approved. The command is running.</string>

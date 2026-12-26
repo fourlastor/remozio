@@ -38,6 +38,12 @@ class RequestStatusPresentationTest {
         }
     }
 
+    @Test fun aRequestThatThePhoneCanAnswerSaysSo() {
+        for (phase in listOf(RequestPhase.QUEUED, RequestPhase.PRESENTED)) {
+            assertEquals(R.string.status_presented, statusHeadlineResource(snapshot(phase, RequestStatusReason.NONE)))
+        }
+    }
+
     @Test fun elapsedEstimatesAndClockUncertaintyCannotChangeTheHeadline() {
         assertEquals(StatusHeadline.PRESENTED,
             statusHeadline(snapshot(RequestPhase.PRESENTED, RequestStatusReason.NONE, estimateRemaining = 0u)))
