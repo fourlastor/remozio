@@ -366,7 +366,6 @@ struct PairingSheetContent: View {
             }
         }
         .padding(24).frame(width: 520).frame(minHeight: 240).fixedSize(horizontal: false, vertical: true)
-        .defaultFocus($titleFocused, true)
         .onAppear { titleFocused = true }
         // A focused control that is disabled or removed can pass its focus to Cancel.
         .onChange(of: working) { _, working in if working { titleFocused = true } }
