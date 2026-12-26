@@ -87,7 +87,7 @@ struct UninstallSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Uninstall Remozio").font(.title2).accessibilityAddTraits(.isHeader)
+            Text("Uninstall Remozio").sheetTitle()
             if controls.removing {
                 ProgressView(controls.status == .removalCommitted ? "Removing files…" : "Stopping Remozio…")
             } else if controls.busy {

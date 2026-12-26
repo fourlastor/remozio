@@ -11,6 +11,8 @@ struct RemozioApp: App {
     @State private var sheets = MainWindowSheets(Self.previewsAccountSetup ? .setup : nil)
     @AppStorage(PortableAppPreferences.menuBarKey) private var showMenuBarExtra = true
 
+    init() { Look.registerFont() }
+
     private static var previewsAccountSetup: Bool {
         #if DEBUG
         CommandLine.arguments.contains("--preview-account-setup")
@@ -36,9 +38,11 @@ struct RemozioApp: App {
         .windowResizability(.contentSize)
         .commands { MainWindowCommands(presence: presence, setup: setup, sheets: sheets) }
 
-        MenuBarExtra("Remozio", systemImage: "hand.raised", isInserted: menuBarVisibility) {
-            RemozioMenu(presence: presence)
+        MenuBarExtra(isInserted: menuBarVisibility) {
+            RemozioMenu(display: presence.display, setMode: presence.setMode)
                 .task { presence.start() }
+        } label: {
+            Image(nsImage: Look.menuBarImage(available: presence.display.available))
         }
 
         Settings {
@@ -339,33 +343,6 @@ private struct MainWindow: View {
     }
 }
 
-private struct RemozioMenu: View {
-    @Environment(\.openWindow) private var openWindow
-    let presence: PresenceControls
-
-    var body: some View {
-        Text(presence.headline)
-        if presence.status != nil {
-            Button("Automatic") { Task { await presence.setMode(.automatic) } }
-                .disabled(presence.changing)
-            Button("Present") { Task { await presence.setMode(.present) } }
-                .disabled(presence.changing)
-            Button("Away") { Task { await presence.setMode(.away) } }
-                .disabled(presence.changing)
-        }
-        if let notice = presence.notice { Text(notice) }
-        Divider()
-        Button("Open Remozio") {
-            openWindow(id: "main")
-            NSApplication.shared.activate()
-        }
-        SettingsLink()
-        Divider()
-        Button("Quit Remozio") { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
-    }
-}
-
 private struct LoginItemSettingsSection: View {
     let controls: MacLoginItemControls
     var body: some View {
@@ -421,7 +398,7 @@ private struct AccountSetupSheet: View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Set up command approvals").font(.title2).accessibilityAddTraits(.isHeader)
+                    Text("Set up command approvals").sheetTitle()
                     Text("Remozio uses its own command policy. It does not inherit sudoers restrictions.")
                     Text("A paired phone can approve commands for this Mac account as the target users selected below.")
                         .foregroundStyle(.secondary)

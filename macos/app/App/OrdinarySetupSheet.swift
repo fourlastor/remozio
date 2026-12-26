@@ -124,7 +124,7 @@ struct OrdinarySetupContent: View {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Set up command approvals")
-                            .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            .sheetTitle()
                         if !working {
                             Text(completed ? "Pair a phone to use command approvals." : "Review the choices below. macOS asks for administrator approval once for each setup run.")
                                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -166,9 +166,9 @@ struct OrdinarySetupContent: View {
                         Button("Cancel setup", action: onCancel)
                     } else if !completed && !working {
                         Button(continuing ? "Continue…" : "Start setup…", action: onStart)
-                            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
+                            .mainAction().keyboardShortcut(.defaultAction).disabled(!canStart)
                     } else if completed && canClose {
-                        Button("Done", action: onClose).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        Button("Done", action: onClose).mainAction().keyboardShortcut(.defaultAction)
                     }
                 }
             }
@@ -208,7 +208,7 @@ struct OrdinarySetupContent: View {
             if row.state == .running {
                 ProgressView().controlSize(.small).frame(width: 16).accessibilityHidden(true)
             } else {
-                Image(systemName: icon(row.state)).foregroundStyle(row.state == .done ? Color.accentColor : Color.secondary)
+                Image(systemName: icon(row.state)).foregroundStyle(row.state == .done ? Look.accent : Color.secondary)
                     .frame(width: 16).accessibilityHidden(true)
             }
             Text(title(row.phase)).font(.body.weight(.medium))

@@ -36,7 +36,7 @@ struct AuditUpgradeContent: View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Audit history setup").font(.title2).accessibilityAddTraits(.isHeader)
+                    Text("Audit history setup").sheetTitle()
                     Text("Let paired phones read this account’s existing audit history.")
                         .foregroundStyle(.secondary)
                     GroupBox {

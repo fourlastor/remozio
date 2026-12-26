@@ -311,8 +311,8 @@ def generate(environment):
     manifest = encode(value)
     if len(manifest) > 65536:
         raise ValueError('manifest exceeds size limit')
-    return {'CFBundleIdentifier': identifier, 'CFBundleName': 'Remozio', 'CFBundleExecutable': 'Remozio',
-            'CFBundlePackageType': 'APPL', 'CFBundleVersion': build, 'CFBundleShortVersionString': release,
+    return {'CFBundleIdentifier': identifier, 'CFBundleName': 'Remozio', 'CFBundleIconFile': 'Remozio',
+            'CFBundleExecutable': 'Remozio', 'CFBundlePackageType': 'APPL', 'CFBundleVersion': build, 'CFBundleShortVersionString': release,
             'LSMinimumSystemVersion': '26.0', 'LSApplicationCategoryType': 'public.app-category.utilities',
             'RemozioSecurityGeneration': '1', 'RemozioReleaseManifest': manifest}
 
