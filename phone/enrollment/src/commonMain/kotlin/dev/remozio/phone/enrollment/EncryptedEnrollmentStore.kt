@@ -155,11 +155,11 @@ class EncryptedEnrollmentStore private constructor(
         commit(state.entries, state.rePairReservations.filter { it.recordID != recordID })
     }
 
-    /** Explicit local abandonment after an ordinary setup has succeeded in this Mac and account. */
+    /** Explicit local abandonment. The Mac may be gone, so this needs no other pairing with it. */
     fun abandonAmbiguousRePair(recordID: CborValue.Bytes, expectedRevision: ULong): EnrollmentSnapshot = locked {
         checkRevision(expectedRevision)
         val row = state.entries.single { it.enrollment.recordID == recordID }
-        require(state.canAbandonAmbiguousRePair(row))
+        require(row.canAbandonAmbiguousRePair)
         commit(state.entries.map { if (it === row) it.withPhase(EnrollmentPhase.REMOVED) else it })
     }
 

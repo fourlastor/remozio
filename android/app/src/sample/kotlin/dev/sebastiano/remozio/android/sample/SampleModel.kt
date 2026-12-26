@@ -162,7 +162,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         incomplete -> listOf(storedMac(incomplete = true))
         else -> emptyList()
     }
-    private fun storedMac(incomplete: Boolean) = StoredMac(CborValue.Bytes(ByteArray(16) { 1 }), SampleMac.NAME, incomplete, 1u, false, false)
+    private fun storedMac(incomplete: Boolean) = StoredMac(CborValue.Bytes(ByteArray(16) { 1 }), SampleMac.NAME, incomplete, 1u, false)
     fun remove() { incomplete = false; mac?.close(); mac = null }
 
     // Requests

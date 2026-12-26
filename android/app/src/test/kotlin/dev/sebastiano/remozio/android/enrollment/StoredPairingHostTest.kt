@@ -520,8 +520,6 @@ class StoredPairingHostTest {
         h.release(reservation.recordID, access.lease)
         h.finishRePair(reservation.recordID)
         val pendingRevision = open().use { it.snapshot().revision }
-        assertFails { h.abandonAmbiguousRePair(reservation.recordID, pendingRevision) }
-        assertTrue(keys.retired.isEmpty())
 
         val ordinary = record(2)
         val ordinaryTranscript = transcript(ordinary)
@@ -529,7 +527,6 @@ class StoredPairingHostTest {
         h.prepare(ordinary, ordinaryTranscript, pendingRevision, 1u)
         val paired = h.activate(ordinary.recordID, receipt(ordinaryTranscript))
         assertNotEquals(old.phoneID, ordinary.phoneID)
-        assertTrue(storedMacs(paired).macs.single { it.recordID == reservation.recordID }.canAbandonRePair)
         assertFails { h.abandonAmbiguousRePair(reservation.recordID, pendingRevision) }
         val recovering = h.recoverable(reservation.recordID)
         try {
@@ -553,6 +550,40 @@ class StoredPairingHostTest {
         assertFailsWith<IllegalArgumentException> { recovery.recover(reservation.recordID) }
         val next = h.reserveRePair(envelope(ordinary), id(31), id(61), List(3) { CborValue.Bytes(id(96 + it)) })
         assertEquals(ordinary.recordID, next.predecessorRecordID)
+        h.finishRePair(next.recordID)
+    }
+
+    /** The Mac app was installed again, so no pairing can ever succeed in the old Mac's scope. */
+    @Test fun pendingRePairCanBeAbandonedWhenItsMacIsGone() = runBlocking {
+        val keys = RePairKeys()
+        val h = rePairHost(keys)
+        val old = record(1)
+        activatePredecessor(h, old)
+        val reservation = h.reserveRePair(envelope(old), id(30), id(60), List(3) { CborValue.Bytes(id(92 + it)) })
+        val (material, t) = proposalFor(reservation)
+        keys.allocate(material.keys)
+        h.prepareRePairProposal(reservation.recordID, material)
+        h.checkpointRePair(reservation.recordID, t)
+        val access = h.prepared(reservation.recordID, t)
+        val unsent = open().use { it.snapshot() }
+        assertEquals(listOf(old.recordID), storedMacs(unsent).macs.map { it.recordID })
+        assertFails { h.abandonAmbiguousRePair(reservation.recordID, unsent.revision) }
+        h.markRePairProof(access)
+        h.release(reservation.recordID, access.lease)
+        h.finishRePair(reservation.recordID)
+
+        val pending = open().use { it.snapshot() }
+        val shown = storedMacs(pending).macs.single { it.recordID == reservation.recordID }
+        assertTrue(shown.setupIncomplete && shown.rePair)
+        assertFails { h.abandonAmbiguousRePair(old.recordID, pending.revision) }
+        assertTrue(keys.retired.isEmpty())
+
+        val abandoned = h.abandonAmbiguousRePair(reservation.recordID, pending.revision)
+        assertEquals(material.keys.map { it.alias }.toSet(), keys.retired.toSet())
+        assertEquals(listOf(old.recordID), storedMacs(abandoned).macs.map { it.recordID })
+        assertFails { h.activate(reservation.recordID, receipt(t)) }
+        val next = h.reserveRePair(envelope(old), id(31), id(61), List(3) { CborValue.Bytes(id(96 + it)) })
+        assertEquals(old.recordID, next.predecessorRecordID)
         h.finishRePair(next.recordID)
     }
 
