@@ -26,9 +26,7 @@ final class PortableAppPreferencesFormatTests: XCTestCase {
         return .init(presence: presence, wake: selection.service.wake, delivery: selection.service.delivery)
     }
     private func preferences() throws -> PortableAppPreferences {
-        try .init(preferences: [PortableAppPreferences.menuBarKey: false,
-            CommandFrontendCallerSettings.modeKey: "pipes", CommandFrontendCallerSettings.disconnectKey: "continue",
-            CommandFrontendCallerSettings.timeoutKey: "50000", CommandFrontendCallerSettings.controlRetryKey: "17"])
+        try .init(preferences: [PortableAppPreferences.menuBarKey: false])
     }
     private func provider() throws -> SetupFCMConfiguration {
         try .init(project: "synthetic-project", clientEmail: "fixture@fixture.iam.gserviceaccount.com",

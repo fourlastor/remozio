@@ -76,11 +76,12 @@ The panel uses ordinary SwiftUI controls and a scrollable body.
 The footer buttons stay outside the scroll view.
 Account identifiers stay in an expandable details section.
 
-## Settings
+## Waits
 
-The app has no fields for the read wait and the result wait.
-See [setup wait settings](audit-upgrade-settings.md).
-The driver captures both values for each new connection.
+The driver waits up to 60 seconds for a read and up to 60 seconds for a result. Both values are fixed in the code.
+They do not change approval expiry or command runtime.
+A result timeout does not undo work that the endpoint already performed.
+After an unknown result, the user must read saved progress again before another change.
 
 ## Synthetic previews
 
@@ -93,7 +94,7 @@ They open no service connection.
 
 This change was prepared as source only.
 No build, test run, snapshot render or app launch happened for it.
-The new test files are `MacAuditUpgradeControlsTests.swift` and `MacAuditUpgradeSettingsTests.swift`.
+The new test file is `MacAuditUpgradeControlsTests.swift`.
 They cover read-only inspection, scope changes before approval, peer changes during approval,
 rights disposal, cancellation before and after a possible send, busy controls, late results after close
 and invalid wait settings.

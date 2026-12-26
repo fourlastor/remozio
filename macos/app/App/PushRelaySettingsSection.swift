@@ -93,7 +93,7 @@ struct PushRelaySettingsSection: View {
                 let next = try await PushRelaySettingsClient.forCurrentAccount().call(request)
                 display.reply = next; display.failed = false; display.notSetUp = false
                 // Reading the status must not replace an address that the user is typing.
-                if next.status != .invalidURL, request != .read || !showingSheet { url = next.endpoint ?? "" }
+                if next.status != .invalidURL, request != .read || !showingSheet || url.isEmpty { url = next.endpoint ?? "" }
             } catch PushRelaySettingsClientError.notSetUp {
                 display.reply = nil; display.failed = false; display.notSetUp = true
             } catch { display.failed = true }
