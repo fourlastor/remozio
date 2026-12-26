@@ -7,6 +7,7 @@ import dev.sebastiano.remozio.android.requests.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModelProvider
@@ -14,27 +15,17 @@ import dev.sebastiano.remozio.android.enrollment.PairingViewModel
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.audit.AuditScreen
-import dev.sebastiano.remozio.android.push.NotificationSettingsScreen
 import dev.sebastiano.remozio.android.enrollment.StoredMacList
-import dev.sebastiano.remozio.android.enrollment.StoredMac
-import dev.sebastiano.remozio.android.requests.CombinedCommandInboxScreen
-import dev.sebastiano.remozio.android.requests.CommandInboxScreen
 import androidx.activity.compose.BackHandler
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import dev.sebastiano.remozio.android.updates.UpdateStatusCard
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -55,18 +46,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.sebastiano.remozio.android.ui.Button
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 class MainActivity : ComponentActivity() {
@@ -99,6 +86,9 @@ class MainActivity : ComponentActivity() {
 private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity, navigation: CommandInboxNavigation) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val routing = (LocalContext.current.applicationContext as RemozioApplication).foregroundRouting
+    // An update check follows its own interval, whichever tab is open.
+    val updates = (LocalContext.current.applicationContext as RemozioApplication).updates
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { updates.onForeground() }
     LaunchedEffect(routing, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { routing.runForeground() }
     }
@@ -123,9 +113,9 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     BackHandler(enabled = destination != 0) { destination = 0 }
     RemozioNavigation(destination, { destination = it }) {
         when (destination) {
-            1 -> MacsScreen(pairing, navigation)
+            1 -> MacsScreen(pairing)
             2 -> AuditScreen()
-            3 -> NotificationSettingsScreen()
+            3 -> SettingsScreen()
             else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery, onHistory = { destination = 2 })
         }
     }
@@ -196,34 +186,7 @@ private fun navigationItemWeights(texts: List<String>, width: Dp): List<Float> {
 }
 
 @Composable
-private fun MacsScreen(pairing: PairingViewModel, navigation: CommandInboxNavigation) {
-    var selected by remember { mutableStateOf<StoredMac?>(null) }
-    selected?.let { mac ->
-        BackHandler { selected = null }
-        CommandInboxScreen(mac, onBack = { selected = null }, navigation = navigation, onRepair = pairing::openRecovery)
-        return
-    }
-    MacsSurface(pairing::open) {
-        val setup by pairing.state.collectAsState()
-        androidx.compose.runtime.key(setup.phase == PairingPhase.CLOSED) {
-            StoredMacList(onOpen = { selected = it })
-        }
-        UpdateStatusCard()
-        DevelopmentTools()
-    }
-}
-
-@Composable
-internal fun MacsSurface(onPair: () -> Unit, content: @Composable () -> Unit) {
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.your_macs), style = MaterialTheme.typography.headlineLarge,
-                modifier = Modifier.semantics { heading() })
-            Button(onClick = onPair) { Text(stringResource(R.string.pairing_setup_title)) }
-            content()
-        }
-    }
+private fun MacsScreen(pairing: PairingViewModel) {
+    val setup by pairing.state.collectAsState()
+    androidx.compose.runtime.key(setup.phase == PairingPhase.CLOSED) { StoredMacList(onPair = pairing::open) }
 }

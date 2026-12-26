@@ -1,21 +1,16 @@
 package dev.sebastiano.remozio.android.requests
 
-import androidx.compose.foundation.layout.FlowRow
 import dev.remozio.phone.requests.TrackedRequestStatus
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -34,7 +29,6 @@ import java.util.Date
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.StateMark
-import dev.sebastiano.remozio.android.ui.TextButton
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
@@ -136,17 +130,6 @@ internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: 
     fun day(value: Long) = Instant.ofEpochMilli(value).atZone(zone).toLocalDate()
     val moment = Date(millis)
     return if (day(millis) == day(nowMillis)) time.format(moment) else "${date.format(moment)} ${time.format(moment)}"
-}
-
-/** What the approval sheet said about a finished request, when the result line does not say it. */
-internal fun finishedRequestNotes(snapshot: TrackedRequestStatus, phoneID: ByteArray): List<Int> = buildList {
-    val decidedBy = snapshot.status.decisionPhoneID
-    if (decidedBy != null) add(if (decidedBy.contentEquals(phoneID)) R.string.status_phone_decided else R.string.approval_other_phone)
-    when (snapshot.status.phase) {
-        RequestPhase.DECLINED -> add(R.string.approval_denied)
-        RequestPhase.EXPIRED -> add(R.string.approval_expired_detail)
-        else -> Unit
-    }
 }
 
 /** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. */

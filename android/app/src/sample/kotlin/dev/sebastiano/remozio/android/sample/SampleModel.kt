@@ -36,9 +36,11 @@ internal enum class SampleSituation(val id: String, val label: String) {
     REPLACED("replaced", "The Mac needs a new pairing"),
     HISTORY("history", "Several finished requests"),
     SEVERAL("several", "Two requests wait"),
-    THREE("three", "Three Macs");
+    THREE("three", "Three Macs"),
+    MIXED("mixed", "Two Macs, one unreachable"),
+    MIXED_WAITING("mixed-waiting", "A request, and one Mac unreachable");
 
-    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED, HISTORY, SEVERAL, THREE)
+    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED, HISTORY, SEVERAL, THREE, MIXED, MIXED_WAITING)
 
     companion object {
         /** A wrong name must not show the default screen without a notice. */
@@ -55,6 +57,8 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
     var pairing by mutableStateOf(PairingScreenState()); private set
     var prompt by mutableStateOf<SampleSystemPrompt?>(null); private set
     var mac by mutableStateOf<SampleMac?>(null); private set
+    /** A second Mac that never answers. */
+    var silentMac by mutableStateOf<SampleMac?>(null); private set
     var incomplete by mutableStateOf(false); private set
     var outcome by mutableStateOf<ApprovalResult?>(null); private set
     var sending by mutableStateOf(false); private set
@@ -79,6 +83,10 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         })
         when (next) {
             SampleSituation.WAITING -> runOwnCommand()
+            SampleSituation.MIXED, SampleSituation.MIXED_WAITING -> {
+                silentMac = SampleMac(template, SampleMac.Link.OFFLINE, "MacBook Pro", number = 2).also { it.connect(scope) }
+                if (next == SampleSituation.MIXED_WAITING) runOwnCommand()
+            }
             SampleSituation.UNEXPECTED -> runUnexpectedCommand()
             SampleSituation.SEVERAL -> { runOwnCommand(); runUnexpectedCommand() }
             SampleSituation.HISTORY -> {
@@ -106,7 +114,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         mac = SampleMac(template, link).also { it.connect(scope) }
     }
 
-    fun reconnect() { mac?.connect(scope) }
+    fun reconnect() { mac?.connect(scope); silentMac?.connect(scope) }
 
     // Pairing
 
@@ -206,7 +214,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
 
     fun closeRequest() { if (!sending) { outcome = null; navigation.dismiss() } }
 
-    fun close() { step?.cancel(); mac?.close(); mac = null }
+    fun close() { step?.cancel(); mac?.close(); mac = null; silentMac?.close(); silentMac = null }
 
     companion object {
         const val INVITATION = "sample invitation"

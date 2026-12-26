@@ -32,6 +32,7 @@ import dev.sebastiano.remozio.android.enrollment.*
 import dev.sebastiano.remozio.android.requests.*
 import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
+import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
 import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.ui.RemozioTheme
@@ -51,7 +52,7 @@ class SampleActivity : ComponentActivity() {
         if (forcedDark == true) enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         else enableEdgeToEdge()
         setContent { RemozioTheme(darkTheme = forcedDark ?: isSystemInDarkTheme()) {
-            SampleScreen(model, intent.getBooleanExtra("controls", true), intent.getIntExtra("tab", 0), intent.getBooleanExtra("commands", false))
+            SampleScreen(model, intent.getBooleanExtra("controls", true), intent.getIntExtra("tab", 0))
         } }
     }
 
@@ -62,7 +63,7 @@ class SampleActivity : ComponentActivity() {
 }
 
 @Composable
-private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int, commands: Boolean) {
+private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
     var destination by remember(model.navigation) { mutableIntStateOf(tab) }
     // The same rule as in the real app.
     BackHandler(enabled = destination != 0) { destination = 0 }
@@ -71,10 +72,10 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int, comman
         Box(Modifier.weight(1f).then(if (controls) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)) {
             RemozioNavigation(destination, { destination = it }) {
                 when (destination) {
-                    1 -> SampleMacs(model) { destination = 0 }
+                    1 -> SampleMacs(model)
                     2 -> SampleHistory()
-                    3 -> SampleSettings()
-                    else -> SampleInbox(model, commands) { destination = 2 }
+                    3 -> SampleSettings(alertsOff = model.situation == SampleSituation.OFFLINE)
+                    else -> SampleInbox(model) { destination = 2 }
                 }
             }
         }
@@ -85,20 +86,20 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int, comman
 }
 
 @Composable
-private fun SampleInbox(model: SampleModel, commands: Boolean, onHistory: () -> Unit) {
-    val owners = remember(model.mac) { listOfNotNull(model.mac?.owner) }
+private fun SampleInbox(model: SampleModel, onHistory: () -> Unit) {
+    val owners = remember(model.mac, model.silentMac) { listOfNotNull(model.mac?.owner, model.silentMac?.owner) }
     var gaveUp by remember(model.mac) { mutableStateOf(false) }
     LaunchedEffect(model.mac) { delay(2_000); gaveUp = true }
     CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), model::openPairing, model::reconnect, model.navigation,
         onReconnect = { model.reconnect() }, onRepair = { model.openPairing() },
         manualRetry = if (gaveUp) owners.map { it.recordID }.toSet() else emptySet(),
-        onHistory = onHistory, showCommands = commands, routing = { sampleRouting(model, 0) })
+        onHistory = onHistory,
+        routing = { id -> sampleRouting(model, id.copyBytes()[0] - 1) })
 }
 
 @Composable
-private fun SampleMacs(model: SampleModel, onOpen: () -> Unit) {
-    MacRows(model.macs, routing = { mac -> sampleRouting(model, mac.recordID.copyBytes()[0] - 1) }, onOpen = { onOpen() }, onSetAway = {}, onPair = model::openPairing)
-}
+private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.Ready(model.macs), onChanged = {}, onPair = model::openPairing, onRemove = { model.remove() },
+    routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {}, receipt = { _, _ -> })
 
 private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {
     val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED || index > 0
@@ -138,10 +139,11 @@ private fun SampleApproval(model: SampleModel) {
     var shown by remember(request) { mutableStateOf(false) }
     val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
     // The real window blocks screenshots. This one shows only invented commands, so it does not.
-    ModalBottomSheet(onDismissRequest = model::closeRequest, dragHandle = null, sheetState = rememberBottomSheetState(
+    ModalBottomSheet(onDismissRequest = model::closeRequest, dragHandle = null,
+        properties = ModalBottomSheetProperties(isAppearanceLightStatusBars = false,
+            isAppearanceLightNavigationBars = !dev.sebastiano.remozio.android.ui.LocalBandColors.current.dark), sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
         dev.sebastiano.remozio.android.ui.EscapeCloses(onClose = model::closeRequest)
-        dev.sebastiano.remozio.android.ui.LightStatusIcons()
         Column(Modifier.fillMaxWidth().heightIn(max = height).padding(bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val status = snapshot?.status

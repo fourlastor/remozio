@@ -3,7 +3,6 @@ package dev.sebastiano.remozio.android.requests
 import dev.sebastiano.remozio.android.ui.alignLabelToEnd
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +20,6 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -59,7 +57,6 @@ import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
 import dev.sebastiano.remozio.android.ui.EscapeCloses
 import dev.sebastiano.remozio.android.ui.BandLine
-import dev.sebastiano.remozio.android.ui.LightStatusIcons
 import dev.sebastiano.remozio.android.ui.LocalBandColors
 import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.Side
@@ -144,12 +141,13 @@ internal fun ApprovalWindow(
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
             sheetGesturesEnabled = !sending, dragHandle = null,
+            // The dimmed screen above the sheet is dark in both themes.
             properties = ModalBottomSheetProperties(
+                isAppearanceLightStatusBars = false, isAppearanceLightNavigationBars = !LocalBandColors.current.dark,
                 securePolicy = SecureFlagPolicy.SecureOn, shouldDismissOnBackPress = !sending,
                 shouldDismissOnClickOutside = !sending,
             )) {
             EscapeCloses(enabled = !sending, onClose = dismiss)
-            LightStatusIcons()
             body()
         }
     } else {

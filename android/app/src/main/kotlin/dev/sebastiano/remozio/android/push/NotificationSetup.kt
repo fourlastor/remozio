@@ -3,7 +3,7 @@ package dev.sebastiano.remozio.android.push
 internal enum class NotificationAccess {
     PERMISSION_REQUIRED, APP_DISABLED, CHANNEL_MISSING, CHANNEL_DISABLED, ALLOWED, QUIET, UNAVAILABLE,
 }
-internal enum class LocalNotificationResult { SUBMITTED, BLOCKED, FAILED, CLEARED }
+internal enum class LocalNotificationResult { SUBMITTED, BLOCKED, FAILED }
 
 /** Local permission and channel state cannot establish remote delivery or visibility. */
 internal fun notificationAccess(permission: Boolean, appEnabled: Boolean, channelImportance: Int?): NotificationAccess = when {

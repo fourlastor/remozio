@@ -22,13 +22,13 @@ internal class SampleCommand(val executable: String, val arguments: List<String>
     val startedBy: List<String> = listOf("/bin/zsh", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"))
 
 /** An invented Mac in this process. It signs with a key that it creates at launch and forgets. */
-internal class SampleMac(private val template: ByteArray, private val link: Link) : AutoCloseable {
+internal class SampleMac(private val template: ByteArray, private val link: Link, name: String = NAME, number: Int = 1) : AutoCloseable {
     enum class Link { CONNECTED, OFFLINE, REPLACED }
 
     private val bounds = CborLimits(32768, 32, 4096)
     private val authority = keyPair()
     private val deliveries = Channel<(CommandRequestEnrollment) -> Unit>(Channel.UNLIMITED)
-    private val enrollment = PhoneEnrollment(id(1), id(20), id(100), PHONE_ID, id(102), NAME,
+    private val enrollment = PhoneEnrollment(id(number), id(19 + number), id(100), PHONE_ID, id(102), name,
         authority.public.encoded.takeLast(65).toByteArray(), keyPair().public.encoded, key(EnrollmentKeyRole.TRANSPORT),
         key(EnrollmentKeyRole.DECISION), key(EnrollmentKeyRole.BIOMETRIC), id(6, 32), null)
     private val connection = CommandConnection(StoredPhoneEnrollment(enrollment, EnrollmentPhase.ACTIVE),
@@ -43,7 +43,7 @@ internal class SampleMac(private val template: ByteArray, private val link: Link
                 }
             }
         }, RequestElapsedClock::now)
-    val owner = StoredCommandOwner(enrollment.recordID, enrollment.macID, enrollment.accountID, NAME, connection)
+    val owner = StoredCommandOwner(enrollment.recordID, enrollment.macID, enrollment.accountID, name, connection)
     private var lastRequest = 40
 
     fun connect(scope: CoroutineScope) = scope.launch {

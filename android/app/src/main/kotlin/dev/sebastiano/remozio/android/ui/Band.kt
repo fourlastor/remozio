@@ -1,11 +1,11 @@
 package dev.sebastiano.remozio.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsTopHeight
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,9 +45,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.res.stringResource
 import androidx.core.view.WindowCompat
+import dev.sebastiano.remozio.android.R
 
 /** The band is solid when the phone knows what waits, and hollow when it does not. It is never red and never moves. */
 internal class BandColors(val solid: Color, val onSolid: Color, val quietOnSolid: Color, val hollow: Color, val dark: Boolean)
@@ -69,13 +72,6 @@ internal fun BandScreen(solid: Boolean = true, content: @Composable ColumnScope.
     }
 }
 
-/** For a sheet: the dimmed screen behind it is dark in both themes. */
-@Composable
-internal fun LightStatusIcons() {
-    val window = generateSequence(LocalView.current.parent) { it.parent }.filterIsInstance<DialogWindowProvider>().firstOrNull()?.window
-    SideEffect { if (window != null) WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = false }
-}
-
 /** One sentence that is true now, and at most one more. */
 @Composable
 internal fun Band(title: String, support: String? = null, solid: Boolean = true, side: Dp = Side) {
@@ -89,6 +85,21 @@ internal fun Band(title: String, support: String? = null, solid: Boolean = true,
                 color = if (solid) colors.quietOnSolid else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (!solid) BandLine(3.dp)
+    }
+}
+
+/** One subject of a tab, on its own page. Its band scrolls with it. */
+@Composable
+internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    BackHandler(onBack = onBack)
+    BandScreen {
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+            Band(title, support)
+            Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = Side, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton(onBack, Modifier.alignLabelToStart()) { Text(stringResource(R.string.commands_back)) }
+                content()
+            }
+        }
     }
 }
 
@@ -126,7 +137,7 @@ internal fun RowsHeading(text: String) = Text(text, Modifier.padding(start = Sid
     color = MaterialTheme.colorScheme.onSurfaceVariant)
 
 /** Each state has its own shape. A word always stands beside it, so the mark itself is not read aloud. */
-internal enum class Mark { CHECK, CROSS, CLOCK, DASH, QUESTION, REACHABLE, UNREACHABLE, CHEVRON }
+internal enum class Mark { CHECK, CROSS, CLOCK, DASH, QUESTION, REACHABLE, UNREACHABLE }
 
 @Composable
 internal fun StateMark(mark: Mark, color: Color = MaterialTheme.colorScheme.onSurface, size: Dp = 20.dp) = Canvas(Modifier.size(size)) { draw(mark, color) }
@@ -159,6 +170,5 @@ private fun DrawScope.draw(mark: Mark, color: Color) {
         }
         Mark.REACHABLE -> bars(filled = true)
         Mark.UNREACHABLE -> bars(filled = false)
-        Mark.CHEVRON -> lines(8f to 5f, 13f to 10f, 8f to 15f)
     }
 }

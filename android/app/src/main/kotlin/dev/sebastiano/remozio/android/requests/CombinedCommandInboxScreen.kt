@@ -62,7 +62,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() },
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
-    denying: Set<String> = emptySet(), onHistory: (() -> Unit)? = null, showCommands: Boolean = false,
+    denying: Set<String> = emptySet(), onHistory: (() -> Unit)? = null,
     routing: @Composable (CborValue.Bytes) -> MacRoutingDisplay? = { null },
     notificationWarning: @Composable () -> Unit = {}) {
     val ready = state is ForegroundCommandState.Ready
@@ -99,14 +99,15 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 CommandRequestRow(request.session, macName, macName, request.connection.record.enrollment.phoneID,
                     onOpen = { navigation.show(request) },
                     accountName = commandReviewAccountSuffix(request.owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) },
-                    denying = isDenying(request), showCommand = showCommands)
+                    denying = isDenying(request))
             }
             val waitingItems: LazyListScope.() -> Unit = {
                 open.forEach { row(it) }
                 if (open.isNotEmpty()) item(key = "closed") { BandLine(4.dp) }
                 item(key = "notices") {
+                    notificationWarning()
                     Column(Modifier.widthIn(max = 720.dp).padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        InboxNotices(route, navigation, notificationWarning)
+                        InboxNotices(route, navigation)
                     }
                 }
                 others.forEach { row(it) }
@@ -222,13 +223,12 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
 }
 
 @Composable
-private fun InboxNotices(route: CommandNavigationState, navigation: CommandInboxNavigation, notificationWarning: @Composable () -> Unit) {
-    notificationWarning()
+private fun InboxNotices(route: CommandNavigationState, navigation: CommandInboxNavigation) {
     if (route.pending != null && route.selected == null) {
         Text(stringResource(R.string.commands_opening_notification))
         TextButton(onClick = navigation::cancelPending, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.commands_keep_browsing)) }
     }
-    if (route.unavailable) Text(stringResource(R.string.commands_notification_unavailable))
+    if (route.unavailable) Text(stringResource(R.string.commands_notification_unavailable), Modifier.padding(vertical = 12.dp))
 }
 
 /** The one thing to do about what the band says. */
