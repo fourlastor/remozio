@@ -50,7 +50,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         case info(PushRelayEndpoint)
         case register(phoneID: Data, candidate: Data)
         case challenge(phoneID: Data, candidate: Data)
-        case wake(delivery: UUID, phoneID: Data)
+        /// Without a delivery, the wake tells a phone that a request it shows has ended.
+        case wake(delivery: UUID?, phoneID: Data)
         case revoke(handle: Data)
     }
     private struct Item: Sendable {
@@ -70,6 +71,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         var items: [UUID: Item] = [:]
         var order: [UUID] = []
         var status = PushRelayStatus.notConfigured
+        /// Open deliveries whose wake the relay accepted. Every delivery ends with a withdrawal, which removes it here.
+        var accepted: Set<UUID> = []
         var infoRequested = true
         var closed = false
     }
@@ -98,7 +101,7 @@ public final class PushRelayRoot: @unchecked Sendable {
     }
 
     func close() {
-        state.withLock { $0.closed = true; $0.items.removeAll(); $0.order.removeAll() }
+        state.withLock { $0.closed = true; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll() }
         try? journal.withRequests { [session] in $0.endWakePublicationSession(session) }
     }
 
@@ -111,7 +114,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         let changed = try journal.withRequests { try $0.updatePushRelay { try $0.setEndpoint(endpoint) } }
         state.withLock {
             $0.infoRequested = true
-            if changed { $0.items.removeAll(); $0.order.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
+            if changed { $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
         }
     }
 
@@ -141,8 +144,8 @@ public final class PushRelayRoot: @unchecked Sendable {
             return (turn, wakes, route, now)
         }
         guard let settings = snapshot.settings else {
-            state.withLock { $0.items.removeAll(); $0.order.removeAll(); $0.status = .notConfigured }
-            try acknowledgeWithdrawals(wakes.withdrawals)
+            state.withLock { $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.status = .notConfigured }
+            _ = try acknowledgeWithdrawals(wakes)
             return
         }
         var standing: [(Kind, PushRelayFields)] = []
@@ -175,36 +178,68 @@ public final class PushRelayRoot: @unchecked Sendable {
             }
             current.order.removeAll { current.items[$0] == nil }
         }
-        try acknowledgeWithdrawals(wakes.withdrawals)
-        guard ready, route.destination == .phones else { return }
-        try queueWakes(wakes.registrations, phones: snapshot.phones.filter { $0.state == .active }, now: moment)
+        let recalled = try acknowledgeWithdrawals(wakes)
+        guard ready else { return }
+        let phones = snapshot.phones.filter { $0.state == .active }
+        if route.destination == .phones { try queueWakes(wakes.registrations, phones: phones, now: moment) }
+        try queueRecalls(recalled, phones: phones, now: moment)
     }
 
-    /// Withdrawals need no relay call: a wake carries no request content, and the phone fetches only open requests.
-    private func acknowledgeWithdrawals(_ withdrawals: [PhoneRequestDelivery]) throws {
-        for delivery in withdrawals {
+    /// Returns the deliveries whose phone was woken and may still show a request that ended without its answer.
+    private func acknowledgeWithdrawals(_ wakes: RetainedWakePublicationSnapshot) throws -> [PhoneRequestDelivery] {
+        var recalled: [PhoneRequestDelivery] = []
+        for delivery in wakes.withdrawals {
             _ = try journal.withRequests { [session] owner in
                 try owner.requireWakePublicationSession(session)
                 return try owner.acknowledgeWakeWithdrawal(delivery)
             }
-            state.withLock { current in
-                current.items = current.items.filter {
-                    if case .wake(let id, _) = $0.value.kind { return id != delivery.id }; return true
+            let woken = state.withLock { current in
+                var woken = current.accepted.remove(delivery.id) != nil
+                for (id, item) in current.items {
+                    guard case .wake(delivery.id, _) = item.kind else { continue }
+                    // A leased wake has no answer yet, so it may have reached the phone.
+                    if item.leasedUntil != 0 { woken = true }
+                    current.items.removeValue(forKey: id)
                 }
                 current.order.removeAll { current.items[$0] == nil }
+                return woken
+            }
+            if woken, wakes.recalledDeliveryIDs.contains(delivery.id) { recalled.append(delivery) }
+        }
+        return recalled
+    }
+
+    /// The phone fetches the complete set of open requests after any wake, and removes the others. The wake carries no
+    /// reason. One wake that still waits to be sent does this for every request of its phone.
+    private func queueRecalls(_ recalled: [PhoneRequestDelivery], phones: [PushRelayPhone], now: AuthorityMoment) throws {
+        for delivery in recalled {
+            guard let (phone, fields) = try wake(for: delivery, phones: phones, now: now) else { continue }
+            state.withLock { current in
+                guard !current.items.values.contains(where: {
+                    if case .wake(_, phone.phoneID) = $0.kind { $0.leasedUntil == 0 } else { false }
+                }) else { return }
+                let id = UUID()
+                current.items[id] = Item(kind: .wake(delivery: nil, phoneID: phone.phoneID), fields: fields,
+                    expiresAt: delivery.deadlineMilliseconds, oneShot: true)
+                current.order.append(id)
             }
         }
+    }
+
+    private func wake(for delivery: PhoneRequestDelivery, phones: [PushRelayPhone],
+                      now: AuthorityMoment) throws -> (PushRelayPhone, PushRelayFields)? {
+        guard let phone = phones.first(where: {
+            $0.phoneID == delivery.recipient.phoneID && $0.enrollmentEpoch == delivery.recipient.enrollmentEpoch
+        }), delivery.deadlineMilliseconds > now.milliseconds else { return nil }
+        return (phone, .wake(phone: phone.handle, wake: PushRelayRegistration.random(32),
+            enrollment: try candidateBinding(phone.candidate).enrollmentTag,
+            ttlSeconds: Self.wakeTTL(until: delivery.deadlineMilliseconds, now: now.milliseconds)))
     }
 
     /// A delivery to a phone without an active relay registration waits.
     private func queueWakes(_ registrations: [PhoneRequestDelivery], phones: [PushRelayPhone], now: AuthorityMoment) throws {
         for delivery in registrations {
-            guard let phone = phones.first(where: {
-                $0.phoneID == delivery.recipient.phoneID && $0.enrollmentEpoch == delivery.recipient.enrollmentEpoch
-            }), delivery.deadlineMilliseconds > now.milliseconds else { continue }
-            let binding = try candidateBinding(phone.candidate)
-            let fields = PushRelayFields.wake(phone: phone.handle, wake: PushRelayRegistration.random(32),
-                enrollment: binding.enrollmentTag, ttlSeconds: Self.wakeTTL(until: delivery.deadlineMilliseconds, now: now.milliseconds))
+            guard let (phone, fields) = try wake(for: delivery, phones: phones, now: now) else { continue }
             let acknowledged = try journal.withRequests { [session, routing, clock] owner in
                 try owner.requireWakePublicationSession(session)
                 let mode = try owner.localRoutingState().mode, moment = try clock()
@@ -293,7 +328,9 @@ public final class PushRelayRoot: @unchecked Sendable {
         case (.register(let phone, let candidate), .phoneLimit):
             // The relay is full. Keep the phone and try again later; the owner can remove another phone.
             _ = (phone, candidate)
-        case (.wake, .sent):
+        case (.wake(let delivery, _), .sent):
+            // A withdrawal that came first already saw this wake as sent.
+            if let delivery { state.withLock { if $0.items[result.workID] != nil { $0.accepted.insert(delivery) } } }
             done = true
         case (.wake(_, let phone), .unknownPhone):
             // The relay lost this phone, for example after the owner replaced its token key. The phone already

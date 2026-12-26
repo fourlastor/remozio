@@ -53,12 +53,12 @@ class CombinedCommandInboxTest {
             })
             return enrollment.accept(body, signature)
         }
-        fun status(session: CommandRequestSession, revision: ULong = 1u, remaining: ULong? = 59_000u) {
+        fun status(session: CommandRequestSession, revision: ULong = 1u, remaining: ULong? = 59_000u, decidedBy: ByteArray? = null) {
             val terminal = remaining == null
             val body = RequestStatusPayload(mac, account, session.identity.requestID.copyBytes(), session.issuedRequestDigest.copyBytes(), id(8, 32), revision,
                 if (terminal) RequestPhase.CANCELLED else RequestPhase.PRESENTED,
                 if (terminal) RequestStatusReason.USER_CANCELLED else RequestStatusReason.NONE,
-                id(20), 1000u, remaining, null, false, if (terminal) 1000u else null, null).encode(bounds)
+                id(20), 1000u, remaining, null, false, if (terminal) 1000u else null, decidedBy).encode(bounds)
             val signature = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
                 initSign(authority.private); update(SigningInput.make(1u, ApprovalMessageType.STATUS, SigningPurpose.STATUS, body, bounds, bounds)); sign()
             })
@@ -428,6 +428,37 @@ class CombinedCommandInboxTest {
             peer.status(session,3u,null);withTimeout(5000) { while(ended.isEmpty()) yield() }
             assertEquals(expected.first().first,ended.first())
         } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+    }
+
+    @Test fun aLiveConnectionTellsOnceThatAShownRequestEndedWithoutThisPhone() = runBlocking<Unit> {
+        // Each case: who decided, and whether the wake that the Mac sends is already explained.
+        for ((decidedBy,covers) in listOf(null to 1,id(77) to 1,id(101) to 0)) {
+            val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+            var posts=0;var ends=0;val covered=mutableListOf<CborValue.Bytes>()
+            val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { posts++;WakeNotificationResult.POSTED }, { true },
+                ended={ ends++ }, endedElsewhere={ covered+=it })
+            val observing=alerts.observe(this,peer.connection)
+            try {
+                val session=peer.issue();peer.status(session);withTimeout(5000) { while(posts==0) yield() }
+                assertTrue(covered.isEmpty())
+                peer.status(session,2u,null,decidedBy);withTimeout(5000) { while(ends==0) yield() }
+                peer.status(session,3u,null,decidedBy);repeat(20) { yield() }
+                assertEquals(List(covers) { peer.owner.recordID },covered)
+            } finally { peer.close();observing.cancelAndJoin();job.cancelAndJoin() }
+        }
+    }
+
+    @Test fun aCompleteSnapshotRemovesOnlyWhatAnEarlierProcessLeftForEndedRequests() = runBlocking<Unit> {
+        val peer=Peer(1,20,100);val job=launch(start=CoroutineStart.UNDISPATCHED) { peer.connection.run() }
+        try {
+            val open=CommandNotificationTarget.from(ScopedCommandRequest(peer.owner,peer.issue(7)))
+            val over=CommandNotificationTarget(open.recordID,open.macID,open.accountID,open.epoch,CborValue.Bytes(id(9)),open.digest)
+            val cancelled=mutableListOf<String>();val asked=mutableListOf<CborValue.Bytes>()
+            val alerts=CommandRequestNotifications({ ElapsedInstant(0,100u) }, { WakeNotificationResult.POSTED }, { cancelled+=it.encode();true },
+                shown={ asked+=it;listOf(open,over) })
+            alerts.removeLeftovers(peer.connection)
+            assertEquals(listOf(peer.owner.recordID),asked);assertEquals(listOf(over.encode()),cancelled)
+        } finally { peer.close();job.cancelAndJoin() }
     }
 
     @Test fun aRequestThatNeverAppearedExpectsNothing() = runBlocking<Unit> {

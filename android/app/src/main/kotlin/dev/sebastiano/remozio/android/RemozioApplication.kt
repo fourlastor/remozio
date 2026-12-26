@@ -86,7 +86,9 @@ class RemozioApplication : Application() {
         StoredWakeFetches(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, wakeDemand, { commands.acquire(it) },
-            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = { wakeHints.finished(it) },
+            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = {
+                try { commandNotifications.removeLeftovers(it) } finally { wakeHints.finished(it.record.enrollment.recordID) }
+            },
         )
     }
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
@@ -96,9 +98,10 @@ class RemozioApplication : Application() {
     private val commandNotifications: CommandRequestNotifications by lazy {
         CommandRequestNotifications(RequestElapsedClock::now, { notice ->
             notificationPublisher.postRequest(notice).also {
-                if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
+                if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestCovered(notice.target.recordID)
             }
-        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) })
+        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) },
+            endedElsewhere = { wakeHints.requestCovered(it) }, shown = notificationPublisher::shownRequests)
     }
     internal val missedRequests: MissedRequests by lazy {
         MissedRequests(
@@ -131,7 +134,7 @@ class RemozioApplication : Application() {
     }
     internal val wakeHints by lazy {
         WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
-            notificationPublisher::clearHints)
+            notificationPublisher::clearHints, showsRequest = { notificationPublisher.shownRequests(it).isNotEmpty() })
     }
     internal val wakeNotifications by lazy {
         val notifications = notificationPublisher

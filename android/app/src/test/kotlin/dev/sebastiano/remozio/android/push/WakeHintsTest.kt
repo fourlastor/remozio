@@ -14,9 +14,10 @@ class WakeHintsTest {
     private inner class Fixture(scheduler: TestCoroutineScheduler) {
         val events = mutableListOf<String>()
         var result = WakeNotificationResult.POSTED
+        val shown = mutableSetOf<CborValue.Bytes>()
         private fun name(id: CborValue.Bytes) = if (id == mac) "mac" else "other"
         val hints = WakeHints({ scheduler.currentTime }, { events += "checking ${name(it)}"; WakeNotificationResult.POSTED },
-            { id, alert -> events += (if (alert) "alert " else "silent ") + name(id); result }, { events += "clear ${name(it)}" })
+            { id, alert -> events += (if (alert) "alert " else "silent ") + name(id); result }, { events += "clear ${name(it)}" }, { it in shown })
         private val time = { scheduler.currentTime }
         suspend fun wait(id: CborValue.Bytes) { hints.alongside(id, time()) { true } }
     }
@@ -48,14 +49,32 @@ class WakeHintsTest {
 
     @Test fun aRequestThatAlertedCoversTheWakeThatWaitsOrTheNextOne() = runTest {
         val f = Fixture(testScheduler)
-        f.hints.received(mac); f.hints.requestAlerted(mac); f.wait(mac)
+        f.hints.received(mac); f.hints.requestCovered(mac); f.wait(mac)
         assertEquals(listOf("checking mac", "clear mac"), f.events); f.events.clear()
-        f.hints.requestAlerted(mac); f.hints.received(mac); f.wait(mac); assertTrue(f.events.isEmpty())
+        f.hints.requestCovered(mac); f.hints.received(mac); f.wait(mac); assertTrue(f.events.isEmpty())
         // It covers one wake only, for its own Mac and for a short time.
         f.hints.received(mac); f.wait(mac); assertEquals(listOf("checking mac", "alert mac"), f.events)
-        f.hints.requestAlerted(mac); f.events.clear(); f.hints.received(mac); assertEquals(listOf("checking mac"), f.events)
-        f.hints.finished(mac); f.hints.requestAlerted(mac); f.hints.received(other); assertEquals("checking other", f.events.last())
+        f.hints.requestCovered(mac); f.events.clear(); f.hints.received(mac); assertEquals(listOf("checking mac"), f.events)
+        f.hints.finished(mac); f.hints.requestCovered(mac); f.hints.received(other); assertEquals("checking other", f.events.last())
         advanceTimeBy(10_000); f.hints.received(mac); assertEquals("checking mac", f.events.last())
+    }
+
+    @Test fun aWakeBehindAShownRequestStaysSilentWhenItsFetchFinishes() = runTest {
+        // The Mac cancelled the shown request. The fetch removes it, and nothing new needs the user.
+        val f = Fixture(testScheduler); f.shown += mac; f.hints.received(mac)
+        val wait = launch { f.wait(mac) }
+        advanceTimeBy(19_999); runCurrent(); assertTrue(f.events.isEmpty())
+        f.hints.finished(mac); runCurrent(); assertTrue(wait.isCompleted); assertEquals(listOf("clear mac"), f.events)
+    }
+
+    @Test fun aWakeBehindAShownRequestStillAlertsWhenItsFetchFails() = runTest {
+        // The wake can belong to a second request, so silence is not safe.
+        val f = Fixture(testScheduler); f.shown += mac; f.hints.received(mac); f.wait(mac)
+        assertEquals(20_000, currentTime); assertEquals(listOf("alert mac"), f.events)
+        // Without a shown request, the next wake follows the normal rule again. Another Mac never changes it.
+        f.shown -= mac; f.shown += other; f.events.clear(); val start = currentTime
+        advanceTimeBy(30_000); f.hints.received(mac); f.wait(mac)
+        assertEquals(start + 35_000, currentTime); assertEquals(listOf("checking mac", "alert mac"), f.events)
     }
 
     @Test fun aLateOrRepeatedWorkerAlertsBeforeItSchedulesTheFetch() = runTest {

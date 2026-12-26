@@ -3,6 +3,7 @@ package dev.sebastiano.remozio.android.requests
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.phone.requests.ElapsedInstant
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.RequestPhase
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
@@ -38,6 +39,10 @@ internal class CommandRequestNotifications(
     private val ended: (CommandNotificationTarget) -> Unit = {},
     /** The user already denied it here, so the notification must not offer the choice again. */
     private val denied: (CommandNotificationTarget) -> Boolean = { false },
+    /** A live connection reported the end of a shown request that this phone did not decide. The Mac also sends a wake for it. */
+    private val endedElsewhere: (CborValue.Bytes) -> Unit = {},
+    /** The requests of one pairing that Android shows. */
+    private val shown: (CborValue.Bytes) -> List<CommandNotificationTarget> = { emptyList() },
 ) {
     private class Pending(val target: CommandNotificationTarget, val text: CommandNotificationText,
                           val now: ULong, val deadline: ULong?, val certain: Boolean)
@@ -81,6 +86,16 @@ internal class CommandRequestNotifications(
         }
     }
 
+    /**
+     * After a complete snapshot. An earlier process of the app can leave a request on the screen that has ended since.
+     * This process knows nothing about it, and the snapshot names every request that is still open.
+     */
+    fun removeLeftovers(connection: CommandConnection): Unit = synchronized(attempts) {
+        if (connection.capacityLimited.value) return@synchronized
+        val named = connection.requests.value.map { CommandNotificationTarget.from(connection.record, it).encode() }.toSet()
+        shown(connection.record.enrollment.recordID).filter { it.encode() !in named && it.encode() !in attempts }.forEach { cancel(it) }
+    }
+
     /** Returns the time until the next request expires. */
     private fun publish(job: Job, connection: CommandConnection, sessions: List<CommandRequestSession>): Long? = synchronized(attempts) {
         job.ensureActive()
@@ -91,8 +106,14 @@ internal class CommandRequestNotifications(
             val known = attempts[key]?.deadline
             known == null || known > request.now
         }
-        sessions.filter { hasEnded(it) }.map { CommandNotificationTarget.from(ScopedCommandRequest(retained, it)) }
-            .filter { it.encode() in attempts }.forEach(ended)
+        val over = sessions.filter { hasEnded(it) }.map { it to CommandNotificationTarget.from(ScopedCommandRequest(retained, it)) }
+            .filter { (_, target) -> target.encode() in attempts }
+        // The snapshot after a wake answers that wake itself, so only a live connection counts here.
+        if (connection.connectionState.value == CommandConnectionState.CONNECTED && over.any { (session, target) ->
+                attempts[target.encode()]?.owner === connection &&
+                    session.snapshot(clock).status?.status?.decisionPhoneID?.contentEquals(record.phoneID.copyBytes()) != true
+            }) endedElsewhere(record.recordID)
+        over.forEach { (_, target) -> ended(target) }
         withdraw(connection) { it !in desired }
         forget()
         desired.mapNotNull { (key, request) ->
