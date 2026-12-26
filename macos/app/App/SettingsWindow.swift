@@ -19,8 +19,8 @@ struct LoginItemDisplay {
         if state == .requiresApproval { return "macOS needs your approval in System Settings first." }
         if failed { return "macOS did not change this setting. Try again." }
         switch state {
-        case .notFound, .unknown: return "macOS cannot find Remozio’s login item. Open Remozio from the Applications folder."
-        case .notRegistered, .enabled, .requiresApproval: return nil
+        case .notFound: return "macOS cannot find Remozio’s login item. Open Remozio from the Applications folder."
+        case .notRegistered, .enabled, .requiresApproval, .unknown: return nil
         }
     }
 }
