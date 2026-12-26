@@ -530,7 +530,7 @@ class StoredPairingHostTest {
         assertFails { h.abandonAmbiguousRePair(reservation.recordID, pendingRevision) }
         val recovering = h.recoverable(reservation.recordID)
         try {
-            assertFails { h.abandonAmbiguousRePair(reservation.recordID, paired.revision) }
+            assertFailsWith<PairingRecoveryInProgress> { h.abandonAmbiguousRePair(reservation.recordID, paired.revision) }
             assertTrue(keys.retired.isEmpty())
         } finally { h.release(reservation.recordID, recovering.lease) }
 
@@ -570,9 +570,11 @@ class StoredPairingHostTest {
         assertFails { h.abandonAmbiguousRePair(reservation.recordID, unsent.revision) }
         h.markRePairProof(access)
         h.release(reservation.recordID, access.lease)
+        val pending = open().use { it.snapshot() }
+        // The proof is marked and the lease is free, so only the live setup refuses.
+        assertFails { h.abandonAmbiguousRePair(reservation.recordID, pending.revision) }
         h.finishRePair(reservation.recordID)
 
-        val pending = open().use { it.snapshot() }
         val shown = storedMacs(pending).macs.single { it.recordID == reservation.recordID }
         assertTrue(shown.setupIncomplete && shown.rePair)
         assertFails { h.abandonAmbiguousRePair(old.recordID, pending.revision) }
