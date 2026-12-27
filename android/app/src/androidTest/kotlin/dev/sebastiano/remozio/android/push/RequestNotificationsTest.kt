@@ -33,7 +33,7 @@ class RequestNotificationsTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext.applicationContext
     private val manager = context.getSystemService(NotificationManager::class.java)
-    private val publisher = AndroidWakeNotifications(context)
+    private val publisher = AndroidWakeNotifications(context) { }
     private val record = id(1)
 
     private fun id(value: Int, size: Int = 16) = CborValue.Bytes(ByteArray(size) { value.toByte() })
@@ -151,7 +151,7 @@ class RequestNotificationsTest {
         await("one request") { rows -> rows.size == 2 && rows.map { it.notification.title() }.toSet() == left }
         SystemClock.sleep(500); assertEquals(2, posted().size)
         // A new process does not know the old summary, and still keeps a new request.
-        val restarted = AndroidWakeNotifications(context)
+        val restarted = AndroidWakeNotifications(context) { }
         restarted.postRequest(notice(9)); await("restarted") { it.size == 3 }
         restarted.cancelRequest(notice(9).target); publisher.cancelRequest(notice(7).target)
         await("none") { it.isEmpty() }
@@ -197,7 +197,7 @@ class RequestNotificationsTest {
         post(notice(7)); post(notice(8)); await("two requests") { all -> all.count { it.tag.contains(".request.") } == 2 }
         publisher.postMissed(notice(9).target, "Studio", expired = true)
         // A new process has a new publisher and no memory of the old one.
-        val next = AndroidWakeNotifications(context)
+        val next = AndroidWakeNotifications(context) { }
         assertEquals(setOf(notice(7).target.encode(), notice(8).target.encode()), next.shownRequests(record).map { it.encode() }.toSet())
         assertTrue(next.shownRequests(id(9)).isEmpty())
         assertTrue(next.cancelRequest(notice(7).target))

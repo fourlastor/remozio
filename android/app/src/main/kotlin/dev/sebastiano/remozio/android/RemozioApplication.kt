@@ -34,6 +34,7 @@ import dev.sebastiano.remozio.android.updates.MacUpdateSchedulingConnection
 import dev.sebastiano.remozio.android.updates.androidMacUpdateProgressConnections
 import dev.sebastiano.remozio.android.updates.androidMacUpdateSchedulingConnections
 import dev.sebastiano.remozio.android.updates.applicationMacUpdateScheduling
+import dev.sebastiano.remozio.android.widget.RequestsWidgetUpdates
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.protocol.UpdateSchedulingAction
@@ -98,7 +99,9 @@ class RemozioApplication : Application() {
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
-    private val notificationPublisher by lazy { AndroidWakeNotifications(this) }
+    /** The only one that posts and removes, so the widget learns of each change. */
+    internal val notificationPublisher by lazy { AndroidWakeNotifications(this) { widget.changed() } }
+    internal val widget: RequestsWidgetUpdates by lazy { RequestsWidgetUpdates(this, macs::read, macModels.state, notificationPublisher) }
     private val commandNotifications: CommandRequestNotifications by lazy {
         CommandRequestNotifications(RequestElapsedClock::now, { notice ->
             notificationPublisher.postRequest(notice).also {
@@ -162,6 +165,7 @@ class RemozioApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         scope.launch { AndroidNotificationSetup(this@RemozioApplication).prepare() }
+        scope.launch(Dispatchers.IO) { widget.run() }
         pushClient.restore()
         wakeWork.start(scope)
         pushRegistrationWork.start(scope)
@@ -257,6 +261,7 @@ class RemozioApplication : Application() {
                 onRetired = { AndroidTransportLeaves.retire(this, it) },
             ),
             onChanged = {
+                widget.changed()
                 foregroundCommands.refresh()
                 foregroundRouting.refresh()
                 foregroundAudits.enrollmentsChanged()

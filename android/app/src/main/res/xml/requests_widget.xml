@@ -1,0 +1,14 @@
+<!--
+    It names the Macs, so it stays off the lock screen.
+    The app draws it after each change. The period is only for a change that a stopped process missed, and for a new text size.
+-->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_description"
+    android:initialLayout="@layout/widget_row"
+    android:previewLayout="@layout/widget_row"
+    android:minWidth="180dp" android:minHeight="110dp"
+    android:minResizeWidth="110dp" android:minResizeHeight="40dp"
+    android:targetCellWidth="4" android:targetCellHeight="2"
+    android:updatePeriodMillis="1800000"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen|not_keyguard" />

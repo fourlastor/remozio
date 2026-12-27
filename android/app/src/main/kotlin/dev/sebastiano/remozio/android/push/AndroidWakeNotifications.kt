@@ -17,6 +17,7 @@ import dev.sebastiano.remozio.android.requests.CommandRequestNotice
 import dev.sebastiano.remozio.android.requests.DenialResult
 import dev.sebastiano.remozio.android.requests.NotificationChoice
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.widget.RequestsWidget
 import dev.remozio.phone.push.PhoneWakeScheduler
 import dev.remozio.phone.push.PushWakeRouter
 import dev.remozio.phone.push.WakeEnrollment
@@ -29,10 +30,14 @@ import dev.remozio.protocol.CborValue
  * A push supplies only generic hints. Request text comes from an authenticated session.
  * A locked phone shows the generic public version of every notification that names a request.
  */
-class AndroidWakeNotifications(context: Context) {
+class AndroidWakeNotifications(
+    context: Context,
+    /** Runs after each post and each removal. Android can need a moment until [waiting] shows it. */
+    private val changed: () -> Unit,
+) {
     private val context = context.applicationContext
     private val manager = requireNotNull(this.context.getSystemService(NotificationManager::class.java))
-    private val group = RequestNotificationGroup(::showSummary, { manager.cancel(SUMMARY_TAG, NOTIFICATION_ID) }) {
+    private val group = RequestNotificationGroup(::showSummary, { remove(SUMMARY_TAG) }) {
         try { manager.activeNotifications.any { it.tag == SUMMARY_TAG } } catch (_: RuntimeException) { false }
     }
 
@@ -54,13 +59,13 @@ class AndroidWakeNotifications(context: Context) {
     /** Replaces the silent note after a slow or failed fetch. */
     internal fun postGeneric(recordID: CborValue.Bytes, alert: Boolean): WakeNotificationResult {
         val result = postGeneric(recordTag(recordID), alert)
-        if (result == WakeNotificationResult.POSTED) manager.cancel(checkingTag(recordID), NOTIFICATION_ID)
+        if (result == WakeNotificationResult.POSTED) remove(checkingTag(recordID))
         return result
     }
 
     internal fun clearHints(recordID: CborValue.Bytes) {
-        manager.cancel(checkingTag(recordID), NOTIFICATION_ID)
-        manager.cancel(recordTag(recordID), NOTIFICATION_ID)
+        remove(checkingTag(recordID))
+        remove(recordTag(recordID))
     }
 
     /** The app does not know the request, so the alert stays for as long as a request can be open. */
@@ -87,7 +92,7 @@ class AndroidWakeNotifications(context: Context) {
         }
         if (result == WakeNotificationResult.POSTED) {
             // Only a new request answers the generic alert. A repeated one may not be what the Mac asked for.
-            if (notice.alert) try { manager.cancel(generic, NOTIFICATION_ID) } catch (_: RuntimeException) { }
+            if (notice.alert) try { remove(generic) } catch (_: RuntimeException) { }
             removedWithRecord -= tag
             group.add(tag, SystemClock.elapsedRealtime(), notice.lifetimeMillis)
         }
@@ -135,20 +140,32 @@ class AndroidWakeNotifications(context: Context) {
     } catch (_: RuntimeException) { emptyList() }
 
     /** What the notifications say about waiting requests. An alert without a request says only that something waits. */
-    internal fun waiting(): WaitingAlerts = try {
-        val shown = manager.activeNotifications.filter {
+    internal fun waiting(): WaitingAlerts {
+        val shown = waitingTags()
+        val requests = shown.count { ".request." in it }
+        return WaitingAlerts(requests, unnamed = shown.size > requests)
+    }
+
+    /** Which of these pairings an alert about a waiting request belongs to. */
+    internal fun waitingRecords(recordIDs: Collection<CborValue.Bytes>): Set<CborValue.Bytes> {
+        val shown = waitingTags()
+        return recordIDs.filter { id -> recordTag(id).let { tag -> shown.any { it == tag || it.startsWith("$tag.request.") } } }.toSet()
+    }
+
+    private fun waitingTags(): List<String> = try {
+        manager.activeNotifications.filter {
             it.id == NOTIFICATION_ID && it.notification.channelId == RequestNotificationChannel.ID && it.tag != SUMMARY_TAG
-        }
-        val requests = shown.count { it.tag?.contains(".request.") == true }
-        WaitingAlerts(requests, unnamed = shown.size > requests)
-    } catch (_: RuntimeException) { WaitingAlerts(0, unnamed = false) }
+        }.map { it.tag.orEmpty() }
+    } catch (_: RuntimeException) { emptyList() }
+
+    private fun remove(tag: String) { manager.cancel(tag, NOTIFICATION_ID); changed() }
 
     /** An unknown state counts as removed, so a dismissed notification never comes back. */
     internal fun isMissedShown(target: CommandNotificationTarget): Boolean = try {
         manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == missedTag(target) }
     } catch (_: RuntimeException) { false }
 
-    internal fun cancelMissed(target: CommandNotificationTarget) = manager.cancel(missedTag(target), NOTIFICATION_ID)
+    internal fun cancelMissed(target: CommandNotificationTarget) = remove(missedTag(target))
 
     private fun request(notice: CommandRequestNotice, alert: Boolean): Notification {
         val text = notice.text
@@ -212,6 +229,8 @@ class AndroidWakeNotifications(context: Context) {
         .setSmallIcon(R.drawable.ic_notification)
         .setCategory(NotificationCompat.CATEGORY_STATUS)
         .setContentIntent(pending(open))
+        // Android sends it when the user dismisses the notification or its time runs out. A removal by the app does not.
+        .apply { if (channel == RequestNotificationChannel.ID) setDeleteIntent(RequestsWidget.refreshIntent(context)) }
     private fun pending(open: Intent) =
         PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
@@ -233,6 +252,7 @@ class AndroidWakeNotifications(context: Context) {
             RequestNotificationChannel.ensure(context, manager)
             if (isBlocked(RequestNotificationChannel.ID)) return WakeNotificationResult.CHANNEL_DISABLED
             notify()
+            changed()
             WakeNotificationResult.POSTED
         } catch (_: SecurityException) {
             WakeNotificationResult.PERMISSION_DENIED
@@ -246,11 +266,11 @@ class AndroidWakeNotifications(context: Context) {
     internal fun cancelRequest(target: CommandNotificationTarget): Boolean {
         val tag = requestTag(target)
         val shown = removedWithRecord.remove(tag) || try { manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == tag } } catch (_: RuntimeException) { true }
-        manager.cancel(tag, NOTIFICATION_ID)
+        remove(tag)
         group.remove(SystemClock.elapsedRealtime()) { it == tag }
         return shown
     }
-    fun cancel(enrollment: WakeEnrollment) { manager.cancel(tag(enrollment), NOTIFICATION_ID) }
+    fun cancel(enrollment: WakeEnrollment) { remove(tag(enrollment)) }
     @Synchronized
     internal fun cancelRecord(recordID: CborValue.Bytes) {
         val prefix = recordTag(recordID)
@@ -258,7 +278,7 @@ class AndroidWakeNotifications(context: Context) {
         manager.activeNotifications.filter { it.id == NOTIFICATION_ID && matches(it.tag) }
             .forEach {
                 if (it.tag.startsWith("$prefix.request.")) removedWithRecord += it.tag
-                manager.cancel(it.tag, it.id)
+                remove(it.tag)
             }
         group.remove(SystemClock.elapsedRealtime(), ::matches)
     }
@@ -272,7 +292,7 @@ class AndroidWakeNotifications(context: Context) {
     }
     fun cancelAll(): Boolean = try {
         manager.activeNotifications.filter { it.id == NOTIFICATION_ID && it.tag?.startsWith("remozio.wake.") == true }
-            .forEach { manager.cancel(it.tag, it.id) }
+            .forEach { remove(it.tag) }
         true
     } catch (_: RuntimeException) { false }
 

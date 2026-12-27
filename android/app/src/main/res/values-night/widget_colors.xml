@@ -1,0 +1,11 @@
+<resources>
+    <color name="widget_surface">#1D2525</color>
+    <color name="widget_waiting">#40300A</color>
+    <color name="widget_title">#E8ECEC</color>
+    <color name="widget_text">#A4AFB2</color>
+    <color name="widget_title_waiting">#FFDEA6</color>
+    <color name="widget_text_waiting">#FFDEA6</color>
+    <color name="widget_line">#849094</color>
+    <color name="widget_action">#93CDCB</color>
+    <color name="widget_on_action">#05282B</color>
+</resources>

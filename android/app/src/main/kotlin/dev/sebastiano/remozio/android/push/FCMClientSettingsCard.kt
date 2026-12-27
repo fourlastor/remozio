@@ -38,7 +38,7 @@ internal fun FCMClientSettingsCard() {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<Int?>(null) }
-    val notifications = remember(app) { AndroidWakeNotifications(app) }
+    val notifications = app.notificationPublisher
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
             busy = true

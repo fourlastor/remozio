@@ -13,6 +13,7 @@ Remozio looks calm and exact, and takes only the space that it needs. The comman
 - The card says "Nothing is waiting" only when every Mac is connected. When some Macs answer, it speaks only for them. A Mac out of reach has its state and its action on the **Macs** tab. It appears on **Requests** only when no Mac answers.
 - A request whose time ran out says "Time ran out" and is below the requests that the user can still answer.
 - A result uses the words on the buttons: Approved, Denied.
+- The home screen widget shows the paired Macs on their line. When a request waits, it turns amber and names the Mac, never the command. It never says that nothing waits, because the phone cannot know that while the app is closed. It names Macs, so it stays off the lock screen.
 - The sheet is as tall as its content. It is never a full screen by default.
 - Pairing shows one main button. The other way to pair is behind a text button.
 - Each step of the pairing sheet has its own title, one sentence, and the drawn Mac on its line. The screen of the Mac is empty while the pairing goes on. It shows the app sign when the Mac is paired, and it is off when the pairing stopped. While the phone waits, the line itself shows the progress.
@@ -51,7 +52,7 @@ The system typeface sets all text. IBM Plex Mono sets only commands and codes, b
 
 ## Components
 
-The phone has them in `ui/Theme.kt`, `ui/Page.kt`, `ui/MacDrawing.kt`, `ui/Controls.kt` and `requests/ApprovalSheet.kt`. The Mac has them in `App/Look.swift`.
+The phone has them in `ui/Theme.kt`, `ui/Page.kt`, `ui/MacDrawing.kt`, `ui/Controls.kt`, `requests/ApprovalSheet.kt` and `widget/WidgetViews.kt`. The Mac has them in `App/Look.swift`.
 
 | Component | Rule |
 |---|---|
