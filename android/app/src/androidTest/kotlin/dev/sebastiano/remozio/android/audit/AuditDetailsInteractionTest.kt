@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
@@ -32,8 +33,10 @@ abstract class AuditDetailsInteractionChecks<A : ComponentActivity>(activityClas
         val details = ui.activity.getString(R.string.audit_event_details)
         val title = ui.activity.getString(R.string.audit_details)
         val close = ui.activity.getString(R.string.audit_close)
-        fun card() = ui.onAllNodes(hasText(details) and hasClickAction()).onFirst()
-        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(details))
+        // The rows have no "Details" text. The screen reader gets it as the name of the action.
+        val opens = SemanticsMatcher("opens the details") { it.config.getOrNull(SemanticsActions.OnClick)?.label == details }
+        fun card() = ui.onAllNodes(opens).onFirst()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(opens)
         NativeAccessibilityFrames.capture(ui.activity, "audit-before-keyboard")
         Espresso.onView(ViewMatchers.isRoot()).perform(ViewActions.pressKey(KeyEvent.KEYCODE_TAB))
         ui.runOnIdle { check(!ui.activity.window.decorView.isInTouchMode) { "The Android window must enter keyboard mode." } }

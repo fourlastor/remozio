@@ -1,21 +1,16 @@
 package dev.sebastiano.remozio.android.requests
 
-import androidx.compose.foundation.layout.FlowRow
 import dev.remozio.phone.requests.TrackedRequestStatus
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -31,7 +26,9 @@ import java.text.DateFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Date
-import dev.sebastiano.remozio.android.ui.TextButton
+import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.Mark
+import dev.sebastiano.remozio.android.ui.StateMark
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
@@ -128,54 +125,72 @@ internal fun finishedRequestTimes(snapshot: TrackedRequestStatus, nowMillis: Lon
     return FinishedRequestTimes(ended = nowMillis - (age - lifetime).toLong(), firstSeen = nowMillis - age.toLong())
 }
 
-/** Only the time for today. Another day adds its date. */
-internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: DateFormat, date: DateFormat): String {
+/** Only the time for today. Another day adds a line with its date, and another year adds the year. So a row keeps its width for its words. */
+internal fun requestTimeText(millis: Long, nowMillis: Long, zone: ZoneId, time: DateFormat, date: (withYear: Boolean) -> DateFormat): String {
     fun day(value: Long) = Instant.ofEpochMilli(value).atZone(zone).toLocalDate()
     val moment = Date(millis)
-    return if (day(millis) == day(nowMillis)) time.format(moment) else "${date.format(moment)} ${time.format(moment)}"
+    val then = day(millis)
+    val today = day(nowMillis)
+    return if (then == today) time.format(moment) else "${date(then.year != today.year).format(moment)}\n${time.format(moment)}"
 }
 
-/** What the approval sheet said about a finished request, when the result line does not say it. */
-internal fun finishedRequestNotes(snapshot: TrackedRequestStatus, phoneID: ByteArray): List<Int> = buildList {
-    val decidedBy = snapshot.status.decisionPhoneID
-    if (decidedBy != null) add(if (decidedBy.contentEquals(phoneID)) R.string.status_phone_decided else R.string.approval_other_phone)
-    when (snapshot.status.phase) {
-        RequestPhase.DECLINED -> add(R.string.approval_denied)
-        RequestPhase.EXPIRED -> add(R.string.approval_expired_detail)
-        else -> Unit
+/** [requestTimeText] in the language and clock format of the phone. */
+internal fun requestTimeText(millis: Long, context: android.content.Context): String =
+    requestTimeText(millis, System.currentTimeMillis(), ZoneId.systemDefault(), android.text.format.DateFormat.getTimeFormat(context)) { withYear ->
+        val locale = context.resources.configuration.locales[0]
+        java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(locale, if (withYear) "yMMMd" else "MMMd"), locale)
     }
-}
 
-/** The result, the Mac and the time. The audit log keeps every other fact. [identity] tells equal names apart. */
+/** The time at the end of a row. */
 @Composable
-internal fun FinishedRequestSummary(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>) {
+internal fun RowTime(text: String) = Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+    textAlign = androidx.compose.ui.text.style.TextAlign.End)
+
+/** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. */
+@Composable
+internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>) {
     // The age grows with the clock, so the times are taken once and do not move.
     val times = remember(snapshot.status.revision, snapshot.timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
-    val denied = snapshot.status.phase == RequestPhase.DECLINED
-    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    Text(stringResource(if (denied) R.string.approval_denied else statusHeadlineResource(snapshot)),
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    // At large text sizes the time moves below the name.
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text((listOf(macName) + identity).joinToString(" · "), color = quiet, style = MaterialTheme.typography.bodySmall)
-        if (times != null) Text(requestTime(times.ended), color = quiet, style = MaterialTheme.typography.bodySmall)
-    }
-    finishedRequestNotes(snapshot, phoneID).filter { it != R.string.status_phone_decided && it != R.string.approval_denied }
-        .forEach { Text(stringResource(it), color = quiet, style = MaterialTheme.typography.bodySmall) }
+    val result = finishedResult(snapshot, phoneID)
+    val failed = snapshot.status.phase == RequestPhase.FAILED
+    ListRow(stringResource(result.word), Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        support = (listOf(macName) + identity + listOfNotNull(result.detail?.let { stringResource(it) })).joinToString(" · "),
+        supportColor = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        mark = { StateMark(result.mark) },
+        end = { if (times != null) RowTime(requestTimeText(times.ended, LocalContext.current)) })
 }
 
-@Composable
-private fun requestTime(millis: Long): String {
-    val context = LocalContext.current
-    return requestTimeText(millis, System.currentTimeMillis(), ZoneId.systemDefault(),
-        android.text.format.DateFormat.getTimeFormat(context), android.text.format.DateFormat.getMediumDateFormat(context))
+internal class FinishedResult(val mark: Mark, val word: Int, val detail: Int?)
+
+/** What happened, as one word, and the one thing that the word does not say. */
+internal fun finishedResult(snapshot: TrackedRequestStatus, phoneID: ByteArray): FinishedResult {
+    val elsewhere = R.string.result_other_phone.takeIf { snapshot.status.decisionPhoneID?.contentEquals(phoneID) == false }
+    return when (statusHeadline(snapshot)) {
+        StatusHeadline.SUCCEEDED -> FinishedResult(Mark.CHECK, R.string.status_authorized, elsewhere ?: R.string.result_finished)
+        StatusHeadline.FAILED -> FinishedResult(Mark.CHECK, R.string.status_authorized, R.string.result_failed)
+        StatusHeadline.DECLINED -> FinishedResult(Mark.CROSS, R.string.status_declined, elsewhere ?: R.string.result_not_run)
+        StatusHeadline.AUTHORIZATION_EXPIRED -> FinishedResult(Mark.CLOCK, R.string.status_time_ran_out, R.string.result_not_run)
+        StatusHeadline.TARGET_EXPIRED -> FinishedResult(Mark.CLOCK, R.string.status_target_expired, null)
+        StatusHeadline.CANCELLED -> FinishedResult(Mark.DASH, R.string.result_cancelled, null)
+        StatusHeadline.RESTART_CANCELLED -> FinishedResult(Mark.DASH, R.string.result_cancelled, R.string.result_restarted)
+        StatusHeadline.NOT_DISPATCHED -> FinishedResult(Mark.DASH, R.string.result_cancelled, R.string.result_not_run)
+        StatusHeadline.DISAPPEARED -> FinishedResult(Mark.QUESTION, R.string.result_disappeared, null)
+        else -> FinishedResult(Mark.QUESTION, R.string.result_unknown, null)
+    }
 }
 
 /** List summary of a request that did not finish. The approval sheet keeps the complete signed timing under its technical details. */
 @Composable
 internal fun RequestStatusSummary(snapshot: TrackedRequestStatus, denying: Boolean = false) {
+    Text(stringResource(requestSummaryHeadline(snapshot, denying)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall)
+    RequestStatusNote(snapshot)
+}
+
+/** Only what changes how much the user can trust the time. */
+@Composable
+internal fun RequestStatusNote(snapshot: TrackedRequestStatus) {
     val timing = snapshot.timing
-    Text(stringResource(requestSummaryHeadline(snapshot, denying)), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     val note = when {
         timing.clockUncertain -> R.string.status_clock_uncertain
         timeRanOut(snapshot) -> R.string.approval_time_ran_out

@@ -75,11 +75,6 @@ internal class AndroidNotificationSetup(context: Context) {
           catch (_: RuntimeException) { LocalNotificationResult.FAILED }
     }
 
-    fun clearLocalTest(): LocalNotificationResult = try {
-        manager.cancel(TEST_TAG, TEST_ID)
-        LocalNotificationResult.CLEARED
-    } catch (_: RuntimeException) { LocalNotificationResult.FAILED }
-
     private companion object {
         const val TEST_TAG = "remozio.local-notification-test"
         const val TEST_ID = 1

@@ -33,9 +33,14 @@ internal enum class SampleSituation(val id: String, val label: String) {
     FAIL_EXPIRED("fail-expired", "Setup: the code expires"),
     FAIL_REPLY("fail-reply", "Setup: the last reply is lost"),
     OFFLINE("offline", "The Mac is unreachable"),
-    REPLACED("replaced", "The Mac needs a new pairing");
+    REPLACED("replaced", "The Mac needs a new pairing"),
+    HISTORY("history", "Several finished requests"),
+    SEVERAL("several", "Two requests wait"),
+    THREE("three", "Three Macs"),
+    MIXED("mixed", "Two Macs, one unreachable"),
+    MIXED_WAITING("mixed-waiting", "A request, and one Mac unreachable");
 
-    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED)
+    val startsPaired get() = this in setOf(READY, WAITING, UNEXPECTED, MISSED, OFFLINE, REPLACED, HISTORY, SEVERAL, THREE, MIXED, MIXED_WAITING)
 
     companion object {
         /** A wrong name must not show the default screen without a notice. */
@@ -52,6 +57,8 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
     var pairing by mutableStateOf(PairingScreenState()); private set
     var prompt by mutableStateOf<SampleSystemPrompt?>(null); private set
     var mac by mutableStateOf<SampleMac?>(null); private set
+    /** A second Mac that never answers. */
+    var silentMac by mutableStateOf<SampleMac?>(null); private set
     var incomplete by mutableStateOf(false); private set
     var outcome by mutableStateOf<ApprovalResult?>(null); private set
     var sending by mutableStateOf(false); private set
@@ -76,7 +83,18 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         })
         when (next) {
             SampleSituation.WAITING -> runOwnCommand()
+            SampleSituation.MIXED, SampleSituation.MIXED_WAITING -> {
+                silentMac = SampleMac(template, SampleMac.Link.OFFLINE, "MacBook Pro", number = 2).also { it.connect(scope) }
+                if (next == SampleSituation.MIXED_WAITING) runOwnCommand()
+            }
             SampleSituation.UNEXPECTED -> runUnexpectedCommand()
+            SampleSituation.SEVERAL -> { runOwnCommand(); runUnexpectedCommand() }
+            SampleSituation.HISTORY -> {
+                runOwnCommand()
+                finish(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED, 0uL)
+                finish(RequestPhase.DECLINED, RequestStatusReason.DECLINED, 60_000uL)
+                finish(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, 180_000uL)
+            }
             SampleSituation.MISSED -> step = scope.launch {
                 val missed = checkNotNull(mac).request(OWN_COMMAND, ageMillis = 290_000uL)
                 requests += missed
@@ -88,11 +106,15 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         }
     }
 
+    private fun finish(phase: RequestPhase, reason: RequestStatusReason, endedAgo: ULong) {
+        requests += checkNotNull(mac).request(OWN_COMMAND, ageMillis = 290_000uL) { report(phase, reason, endedAgo) }
+    }
+
     private fun pair(link: SampleMac.Link) {
         mac = SampleMac(template, link).also { it.connect(scope) }
     }
 
-    fun reconnect() { mac?.connect(scope) }
+    fun reconnect() { mac?.connect(scope); silentMac?.connect(scope) }
 
     // Pairing
 
@@ -158,6 +180,9 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
     // Macs
 
     val macs: List<StoredMac> get() = when {
+        situation == SampleSituation.THREE -> listOf(storedMac(incomplete = false),
+            StoredMac(CborValue.Bytes(ByteArray(16) { 2 }), "MacBook Pro", false, 1u, false),
+            StoredMac(CborValue.Bytes(ByteArray(16) { 3 }), "Mac mini", true, 1u, false))
         mac != null -> listOf(storedMac(incomplete = false))
         incomplete -> listOf(storedMac(incomplete = true))
         else -> emptyList()
@@ -189,7 +214,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
 
     fun closeRequest() { if (!sending) { outcome = null; navigation.dismiss() } }
 
-    fun close() { step?.cancel(); mac?.close(); mac = null }
+    fun close() { step?.cancel(); mac?.close(); mac = null; silentMac?.close(); silentMac = null }
 
     companion object {
         const val INVITATION = "sample invitation"
