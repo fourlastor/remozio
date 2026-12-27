@@ -60,7 +60,10 @@ internal fun macLink(state: CommandConnectionState?, limited: Boolean, settled: 
         limited -> MacLink.INCOMPLETE
         unreadable -> MacLink.UNREADABLE
         // The Mac sends its waiting requests just after the connection opens. When one already asks, the band shows it.
-        settled || asks || held -> MacLink.CONNECTED
+        settled || asks -> MacLink.CONNECTED
+        // Open again, but not yet for long enough. A failure that already shows stays until then.
+        offerRetry -> MacLink.UNREACHABLE
+        held -> MacLink.CONNECTED
         else -> MacLink.CONNECTING
     }
     // The automatic attempts go on after a real failure. They do not hide it until one works.

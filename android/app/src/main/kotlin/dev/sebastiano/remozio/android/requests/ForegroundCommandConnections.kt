@@ -145,17 +145,21 @@ internal class ForegroundCommandConnections(
         var failingSince: Long? = null
         while (true) {
             var connected = false
+            // Open for long enough to count. A connection that opens and ends at once is one more failure.
+            var answered = false
             // Read before the attempt: a network that arrives during it can be the one that works.
             val network = networks.value
             supervisorScope {
                 val watcher = launch {
                     connection.connectionState.collect {
-                        if (it == CommandConnectionState.CONNECTED) { connected = true; manualRetry(recordID, null) }
+                        if (it == CommandConnectionState.CONNECTED) connected = true
                     }
                 }
                 val answer = launch {
                     connection.settled.first { it }
+                    answered = true
                     mutableReached.update { it + recordID }
+                    manualRetry(recordID, null)
                 }
                 try { connection.run() }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -166,15 +170,21 @@ internal class ForegroundCommandConnections(
                 CommandConnectionState.CLOSED, CommandConnectionState.RECOVERY_REQUIRED -> return
                 else -> Unit
             }
-            if (connected) { failures = 0; failingSince = null }
+            // The phone knows that requests are missing, so the last state of this Mac is no answer.
+            if (connection.capacityLimited.value || connection.unreadableRequests.value.isNotEmpty()) mutableReached.update { it - recordID }
+            if (connected) failures = 0
+            if (answered) failingSince = null
             val now = clock()
             val since = failingSince ?: now.also { failingSince = it }
-            if (now - since >= COMMAND_MANUAL_RETRY_AFTER_MILLIS) {
+            val left = COMMAND_MANUAL_RETRY_AFTER_MILLIS - (now - since)
+            if (left <= 0) {
                 mutableReached.update { it - recordID }
                 manualRetry(recordID, wallClock())
             }
             failures++
-            val arrived = withTimeoutOrNull(reconnectDelayMillis(failures)) { networks.first { it != network } }
+            // The last attempt of the window starts at its end, so a failure does not show later than that.
+            val wait = reconnectDelayMillis(failures).let { if (left > 0) it.coerceAtMost(left) else it }
+            val arrived = withTimeoutOrNull(wait) { networks.first { it != network } }
             if (arrived != null) failures = 0
         }
     }

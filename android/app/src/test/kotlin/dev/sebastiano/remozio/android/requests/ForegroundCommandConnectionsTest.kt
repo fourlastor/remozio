@@ -1,6 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
 import dev.remozio.phone.enrollment.*
+import dev.remozio.phone.requests.CommandRequestEnrollment
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.protocol.CborLimits
@@ -27,6 +28,7 @@ class ForegroundCommandConnectionsTest {
         override suspend fun send(bytes: ByteArray) = Unit
         override fun close() { closed = true; ended.complete(Unit) }
     }
+    private val enrollments = mutableMapOf<Int, CommandRequestEnrollment>()
     private fun owner(n: Int, open: suspend () -> CommandConnectionWire): StoredCommandOwner {
         fun key(role: EnrollmentKeyRole): EnrollmentKeyReference {
             val public = publicKey()
@@ -37,7 +39,7 @@ class ForegroundCommandConnectionsTest {
         val record = StoredPhoneEnrollment(PhoneEnrollment(id(n), id(n + 20), id(100), id(101), id(102),
             "Synthetic Mac", publicKey().takeLast(65).toByteArray(), publicKey(), key(EnrollmentKeyRole.TRANSPORT),
             key(EnrollmentKeyRole.DECISION), key(EnrollmentKeyRole.BIOMETRIC), ByteArray(32), null), EnrollmentPhase.ACTIVE)
-        val connection = CommandConnection(record, limits, { _, _ -> open() }, { ElapsedInstant(0, 0u) }, dispatcher = Dispatchers.Unconfined)
+        val connection = CommandConnection(record, limits, { _, enrollment -> enrollments[n] = enrollment; open() }, { ElapsedInstant(0, 0u) }, dispatcher = Dispatchers.Unconfined)
         val e = record.enrollment
         return StoredCommandOwner(e.recordID, e.macID, e.accountID, e.label, connection)
     }
@@ -99,6 +101,45 @@ class ForegroundCommandConnectionsTest {
             assertTrue(first.recordID in runtime.reached.value)
             waitUntil { first.recordID in runtime.manualRetry.value }
             assertTrue(runtime.reached.value.isEmpty())
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
+    }
+
+    @Test fun aConnectionThatOpensAndEndsAtOnceCountsAsAFailure() = runBlocking<Unit> {
+        var ends = false; var now = 0L
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { now += 5_000; Wire().also { wires += it; if (ends) it.ended.complete(Unit) } }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { first.recordID in runtime.reached.value }
+            ends = true; wires.last().ended.complete(Unit)
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            assertTrue(runtime.reached.value.isEmpty())
+            // The mark must not go away each time that the connection opens for a moment.
+            val before = wires.size
+            waitUntil { assertTrue(first.recordID in runtime.manualRetry.value); wires.size >= before + 3 }
+            ends = false
+            waitUntil { first.recordID in runtime.reached.value && runtime.manualRetry.value.isEmpty() }
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
+    }
+
+    @Test fun aMacWithMissingRequestsIsNotKeptAfterALoss() = runBlocking<Unit> {
+        var fail = false
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { if (fail) error("Synthetic network failure"); Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { first.recordID in runtime.reached.value }
+            // Only a full store of signed requests sets this, which this test does not build.
+            val limited = CommandRequestEnrollment::class.java.getDeclaredField("limited").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (limited.get(enrollments.getValue(1)) as MutableStateFlow<Boolean>).value = true
+            fail = true; wires.last().ended.complete(Unit)
+            waitUntil { runtime.reached.value.isEmpty() }
+            assertTrue(runtime.manualRetry.value.isEmpty())
         } finally { running.cancelAndJoin(); first.connection!!.close() }
     }
 
@@ -169,6 +210,8 @@ class ForegroundCommandConnectionsTest {
         assertEquals(MacLink.CONNECTING, link(CommandConnectionState.CONNECTED, settled = false))
         // A new automatic attempt does not hide the failure.
         assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.CONNECTING, offerRetry = true, held = true))
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.CONNECTED, offerRetry = true, settled = false))
+        assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED, offerRetry = true))
         // A short loss of the connection changes nothing.
         CommandConnectionState.entries.filter { it != CommandConnectionState.CLOSED && it != CommandConnectionState.RECOVERY_REQUIRED }
             .forEach { assertEquals(MacLink.CONNECTED, link(it, settled = false, held = true)) }
