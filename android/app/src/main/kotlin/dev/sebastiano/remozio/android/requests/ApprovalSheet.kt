@@ -319,13 +319,12 @@ internal fun ApprovalReview(
             if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
             val unread = !commandWasShown && list.canScrollForward
             val offersMore = approvalOffersMore(height.value, density.fontScale)
-            // Part of the last page stays visible, so the user does not lose the place. What the arrow covered comes into view above it.
             val arrow = with(density) { 48.dp.toPx() }
             val showMore: () -> Unit = {
-                val page = list.layoutInfo.viewportSize.height
-                scope.launch { list.animateScrollBy(if (offersMore) page * .8f else page - arrow) }
+                val page = list.layoutInfo.viewportSize.height.toFloat()
+                scope.launch { list.animateScrollBy(approvalMoreStep(page, covered = if (offersMore) 0f else arrow)) }
             }
-            val arrowFits by remember(arrow) { derivedStateOf { list.layoutInfo.viewportSize.height >= arrow * 2 } }
+            val arrowFits by remember(arrow) { derivedStateOf { approvalArrowFits(list.layoutInfo.viewportSize.height.toFloat(), arrow) } }
             Box(Modifier.weight(1f, fill = false)) { LazyColumn(state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
@@ -420,6 +419,12 @@ internal fun approvalAnswersScroll(heightDp: Float, fontScale: Float) = heightDp
 
 /** In a low window with large text, the command needs the room of the wide button. [MoreArrow] then does the same. */
 internal fun approvalOffersMore(heightDp: Float, fontScale: Float) = heightDp / fontScale >= 240f
+
+/** Part of the last page stays visible, so the user does not lose the place. All that the arrow [covered] stays too, and is then above it. */
+internal fun approvalMoreStep(page: Float, covered: Float) = minOf(page * .8f, page - covered)
+
+/** In a list that is hardly higher than the arrow, the arrow would cover too much and one step would be too short. */
+internal fun approvalArrowFits(page: Float, arrow: Float) = page >= arrow * 2
 
 /** Names have no useful limit, and an escaped character is up to ten characters long. Long names scroll with the command, in full. */
 internal fun approvalHeaderScrolls(fontScale: Float, vararg names: String?) =

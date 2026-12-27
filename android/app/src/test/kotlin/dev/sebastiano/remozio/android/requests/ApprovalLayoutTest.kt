@@ -55,4 +55,14 @@ class ApprovalLayoutTest {
         assertFalse('\u2060' in shown.command)
         assertTrue(ApprovalCommandText(dev.remozio.protocol.CborValue.Bytes("/bin/a\u200Bb".encodeToByteArray()), emptyList()).hasUnusualCharacters)
     }
+
+    @Test fun oneStepNeverSkipsWhatTheArrowCovered() {
+        for (page in 96..600) {
+            val step = approvalMoreStep(page.toFloat(), covered = 48f)
+            assertTrue(approvalArrowFits(page.toFloat(), 48f))
+            assertTrue(page - step >= 48f && step >= 48f, "page $page")
+        }
+        assertFalse(approvalArrowFits(95f, 48f))
+        assertEquals(400f, approvalMoreStep(500f, covered = 0f), .01f)
+    }
 }
