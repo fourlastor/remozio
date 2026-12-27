@@ -1838,3 +1838,5 @@ extension ApprovalRequestCoordinator {
 }
 
 private let cacheMeasurementStep = CacheMeasurement.step
+
+private let cacheMeasurementStepTwo = CacheMeasurementTwo.step
