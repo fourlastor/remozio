@@ -3,6 +3,7 @@ package dev.sebastiano.remozio.android.requests
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
@@ -21,7 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
-/** The phone says "Nothing is waiting" only when every Mac is connected and had time to send its requests. */
+/** The phone says that nothing waits only for the Macs that answered and had time to send their requests. */
 class InboxBandTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
 
@@ -85,35 +86,61 @@ class InboxBandTest {
         rule.onNodeWithText(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)).assertIsDisplayed()
     }
 
-    @Test fun aMacThatIsStillConnectingLeavesTheQuestionOpen() {
+    @Test fun aMacThatIsStillConnectingShowsNoStateAndLeavesTheQuestionOpen() {
+        show(listOf(mac(1, "Studio Mac", reachable = false)))
+        waitFor(text(R.string.nav_requests))
+        neverSaysThatNothingWaits()
+        rule.onNodeWithText("Studio Mac", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun aMacThatWorksSpeaksForItselfOnly() {
         show(listOf(mac(1, "Studio Mac"), mac(2, "MacBook Pro", reachable = false)))
-        waitFor(text(R.string.band_connecting, "MacBook Pro"))
+        waitFor(text(R.string.commands_empty_on, "Studio Mac"))
         neverSaysThatNothingWaits()
     }
 
-    @Test fun anUnreachableMacIsNamed() {
+    @Test fun anUnreachableMacStaysOffTheRequestsWhileAnotherWorks() {
+        val silent = mac(2, "MacBook Pro", reachable = false)
+        show(listOf(mac(1, "Studio Mac"), silent), manualRetry = mapOf(silent.recordID to System.currentTimeMillis()))
+        waitFor(text(R.string.commands_empty_on, "Studio Mac"))
+        neverSaysThatNothingWaits()
+        rule.onNodeWithText("MacBook Pro", substring = true).assertDoesNotExist()
+        rule.onNodeWithText(text(R.string.commands_reconnect)).assertDoesNotExist()
+    }
+
+    @Test fun theOnlyMacOutOfReachIsNamedWithItsWayOut() {
         val silent = mac(2, "MacBook Pro", reachable = false)
         val failedAt = System.currentTimeMillis()
-        show(listOf(mac(1, "Studio Mac"), silent), manualRetry = mapOf(silent.recordID to failedAt))
+        show(listOf(silent), manualRetry = mapOf(silent.recordID to failedAt))
         waitFor(text(R.string.band_unreachable, "MacBook Pro"))
         neverSaysThatNothingWaits()
         rule.onNodeWithText(text(R.string.commands_reconnect)).assertIsDisplayed()
-        // The other Mac needs a moment to settle. Then this one has the whole screen.
         waitFor(text(R.string.commands_last_attempt, requestTimeText(failedAt, rule.activity)))
     }
 
-    @Test fun aMacWithoutReadableSetupIsNamed() {
-        show(listOf(mac(1, "Studio Mac"), CborValue.Bytes(ByteArray(16) { 9 }).let { StoredCommandOwner(it, it, it, "MacBook Pro", null) }))
-        waitFor(text(R.string.band_unavailable, "MacBook Pro"))
+    @Test fun aMacWithoutReadableSetupStaysOffTheRequestsWhileAnotherWorks() {
+        val unreadable = CborValue.Bytes(ByteArray(16) { 9 }).let { StoredCommandOwner(it, it, it, "MacBook Pro", null) }
+        show(listOf(mac(1, "Studio Mac"), unreadable))
+        waitFor(text(R.string.commands_empty_on, "Studio Mac"))
         neverSaysThatNothingWaits()
+        show(listOf(unreadable))
+        waitFor(text(R.string.band_unavailable, "MacBook Pro"))
     }
 
-    @Test fun aWaitingRequestDoesNotHideTheUnreachableMac() {
+    @Test fun theMacsTabSaysThatAMacNeedsAttention() {
         val silent = mac(2, "MacBook Pro", reachable = false)
-        show(listOf(mac(1, "Studio Mac", waiting = true), silent), manualRetry = mapOf(silent.recordID to System.currentTimeMillis()))
-        waitFor(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1))
-        rule.onNodeWithText("MacBook Pro").assertIsDisplayed()
-        rule.onNodeWithText(text(R.string.commands_disconnected)).assertIsDisplayed()
+        val state = ForegroundCommandState.Ready(listOf(mac(1, "Studio Mac"), silent))
+        var retry by mutableStateOf(emptyMap<CborValue.Bytes, Long>())
+        rule.runOnUiThread { rule.activity.setContent { RemozioTheme {
+            var troubled by remember { mutableIntStateOf(0) }
+            TroubledCount(state, retry, emptySet()) { troubled = it }
+            RemozioNavigation(0, {}, troubled = troubled) {}
+        } } }
+        val item = hasText(text(R.string.nav_macs)) and hasStateDescription(rule.activity.resources.getQuantityString(R.plurals.macs_attention, 1, 1))
+        rule.waitForIdle()
+        rule.onNode(item).assertDoesNotExist()
+        rule.runOnUiThread { retry = mapOf(silent.recordID to 1L) }
+        rule.waitUntil(5_000) { rule.onAllNodes(item).fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Test fun anUnfinishedPairingIsNamedAndCanBeChecked() {

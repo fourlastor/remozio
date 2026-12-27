@@ -5,7 +5,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -13,19 +12,18 @@ import androidx.compose.ui.test.onNodeWithText
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.RemozioTheme
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class RequestListOrderTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
 
-    @Test fun aNewRequestArrivesAboveTheMacsThatDoNotAnswer() {
+    @Test fun aNewRequestIsInViewAfterALongListOfMacsThatDoNotAnswer() {
         fun id(value: Int) = CborValue.Bytes(ByteArray(16) { value.toByte() })
         val silent = (50..61).map { StoredCommandOwner(id(it), id(it), id(100), "Old Mac $it", null) }
         var state: ForegroundCommandState by mutableStateOf(ForegroundCommandState.Ready(silent))
         rule.runOnUiThread {
-            rule.activity.setContent { RemozioTheme { CombinedCommandInboxSurface(state, {}, {}) } }
+            rule.activity.setContent { RemozioTheme { CombinedCommandInboxSurface(state, {}, {}, manualRetry = silent.associate { it.recordID to 0L }) } }
         }
         fun firstSilentMac() = rule.onAllNodesWithText("Old Mac 50")
         rule.waitUntil(5_000) { firstSilentMac().fetchSemanticsNodes().isNotEmpty() }
@@ -35,9 +33,7 @@ class RequestListOrderTest {
         rule.waitUntil(5_000) { rule.onAllNodes(hasText(answer)).fetchSemanticsNodes().isNotEmpty() }
 
         rule.onNodeWithText(answer).assertIsDisplayed()
-        val request = rule.onNodeWithText(answer).getUnclippedBoundsInRoot()
-        val rows = firstSilentMac()
-        val mac = rows[rows.fetchSemanticsNodes().lastIndex].getUnclippedBoundsInRoot()
-        assertTrue("The request is at ${request.bottom} and the Mac at ${mac.top}", request.bottom <= mac.top)
+        // The other Macs are on the Macs tab now.
+        rule.waitUntil(5_000) { firstSilentMac().fetchSemanticsNodes().isEmpty() }
     }
 }

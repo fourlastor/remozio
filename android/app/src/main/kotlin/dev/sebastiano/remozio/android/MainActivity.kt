@@ -129,7 +129,11 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     val denying by app.denials.pending.collectAsStateWithLifecycle()
     var waiting by remember { mutableIntStateOf(0) }
     WaitingCount(commands, denying) { waiting = it }
-    RemozioNavigation(destination, { destination = it }, waiting) {
+    val manualRetry by app.foregroundCommands.manualRetry.collectAsStateWithLifecycle()
+    val reached by app.foregroundCommands.reached.collectAsStateWithLifecycle()
+    var troubled by remember { mutableIntStateOf(0) }
+    TroubledCount(commands, manualRetry, reached) { troubled = it }
+    RemozioNavigation(destination, { destination = it }, waiting, troubled) {
         when (destination) {
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()
@@ -143,9 +147,9 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
 
 private fun pairLabel(hidden: Boolean) = if (hidden) R.string.pairing_continue else R.string.pairing_setup_title
 
-/** The same adaptive navigation shell is used by the app and its debug display fixtures. [waiting]: requests that need an answer. */
+/** The same adaptive navigation shell is used by the app and its debug display fixtures. [waiting]: requests that need an answer. [troubled]: Macs with a real problem. */
 @Composable
-internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, waiting: Int = 0, content: @Composable () -> Unit) {
+internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, waiting: Int = 0, troubled: Int = 0, content: @Composable () -> Unit) {
     val labels = listOf(R.string.nav_requests, R.string.nav_macs, R.string.nav_audit, R.string.nav_settings)
     val icons = listOf(R.drawable.ic_requests, R.drawable.ic_macs, R.drawable.ic_audit, R.drawable.ic_settings)
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -153,11 +157,17 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
         val texts = labels.map { stringResource(it) }
         val weights = navigationItemWeights(texts, maxWidth)
         val waits = if (waiting > 0) pluralStringResource(R.plurals.commands_waiting, waiting, waiting) else null
+        val attention = if (troubled > 0) pluralStringResource(R.plurals.macs_attention, troubled, troubled) else null
         // Material hides the semantics of an icon that has a label, so the item itself says the count.
-        fun Modifier.count(index: Int) = if (index == 0 && waits != null) semantics { stateDescription = waits } else this
+        fun Modifier.count(index: Int): Modifier {
+            val state = when (index) { 0 -> waits; 1 -> attention; else -> null } ?: return this
+            return semantics { stateDescription = state }
+        }
         val icon: @Composable (Int) -> Unit = { index ->
             BadgedBox(badge = {
                 if (index == 0 && waiting > 0) Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) { Text("$waiting") }
+                // A dot is enough. The Macs page names the Mac.
+                if (index == 1 && troubled > 0) Badge()
             }) { Icon(painterResource(icons[index]), contentDescription = null) }
         }
         // The band draws behind the status bar.

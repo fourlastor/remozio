@@ -169,12 +169,15 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
             val current = statusOf(mac)
             // The page checks once when it opens. After that the connection keeps its own pace.
             LaunchedEffect(mac.recordID) { if (!mac.setupIncomplete) controls.onRefresh() }
-            SubPage(mac.label, macLine(current.link, controls.model), solid = current.link == MacLink.CONNECTED, onBack = { removalError = null; opened = null }) {
+            var tried by remember(mac.recordID) { mutableStateOf(false) }
+            SubPage(mac.label, macLine(current.link, controls.model), solid = current.link == MacLink.CONNECTED || current.link == MacLink.CONNECTING, onBack = { removalError = null; opened = null }) {
                 error()
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
                 } else current.link.missing?.let { Text(stringResource(it)) }
-                current.repair?.let { Button(onClick = it.run, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
+                // Only after a tap on this page. The attempts that the phone makes by itself stay silent.
+                if (tried && current.link == MacLink.CONNECTING) Text(stringResource(R.string.macs_trying_again), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                current.repair?.let { Button(onClick = { tried = true; it.run() }, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
                 // An expired pairing gets no requests, so where they went does not matter.
                 if (!current.link.broken) {
                     RoutingStatusContent(controls, mac.label, reachable = current.link.reaches)

@@ -383,7 +383,6 @@
     <string name="command_action_approve">Approve</string>
     <string name="command_action_preparing">Preparing your decision…</string>
     <string name="commands_back">Back</string>
-    <string name="commands_connecting">Connecting…</string>
     <string name="commands_connected">Connected</string>
     <string name="commands_disconnected">Can\'t reach this Mac</string>
     <string name="commands_reconnect">Reconnect</string>
@@ -395,6 +394,11 @@
     <string name="commands_enrollment_unavailable">This pairing is no longer active.</string>
     <string name="commands_storage_unavailable">Request storage is unavailable. Unlock the phone and retry. Your pairing has not been reset.</string>
     <string name="commands_empty">Nothing is waiting</string>
+    <string name="commands_empty_on">Nothing is waiting on %1$s</string>
+    <string name="macs_line_paired">Paired</string>
+    <string name="macs_trying_again">Trying again…</string>
+    <string name="approval_getting_ready">Getting ready…</string>
+    <plurals name="macs_attention"><item quantity="one">%1$d Mac needs attention</item><item quantity="other">%1$d Macs need attention</item></plurals>
     <string name="commands_waiting_status">Checking with your Mac…</string>
     <string name="commands_review">Review request</string>
     <string name="commands_capacity">Some requests did not fit. Existing requests still receive updates while connected. After requests finish, reconnect to try loading the missing requests.</string>
@@ -628,7 +632,6 @@
     <string name="approval_close">Close</string>
     <string name="approval_try_again">Try again</string>
     <string name="approval_send_again">Send again</string>
-    <string name="approval_connecting">Connecting to %1$s…</string>
     <string name="approval_connection_failed">Can\'t reach %1$s. Check that the phone and the Mac are online.</string>
     <string name="approval_biometric_description_fallback">Check the command behind this prompt.</string>
     <string name="approval_biometric_changed">Your fingerprints or faces changed, so this phone can no longer approve. Pair this Mac again.</string>
@@ -660,7 +663,6 @@
     <string name="approval_started_by_more">%1$d more</string>
     <string name="approval_started_by_line">Started by %1$s</string>
     <string name="approval_started_by_partly">Started by %1$s. Your Mac could not see every program before them.</string>
-    <string name="macs_reachable">%1$d of %2$d reachable</string>
     <string name="macs_line_away">%1$s · requests go to your phones now</string>
     <string name="macs_line_here">%1$s · requests stay on the Mac now</string>
     <string name="commands_unreadable">The phone could not read a request. Answer it on the Mac.</string>
@@ -679,7 +681,6 @@
     <string name="band_unknown_there">The phone does not know what waits there.</string>
     <string name="band_unknown_elsewhere">The phone does not know what waits on them.</string>
     <string name="band_incomplete">Some requests from %1$s are missing</string>
-    <string name="band_connecting">Connecting to %1$s…</string>
     <string name="band_macs_connected">%1$s connected</string>
     <string name="band_mac_connected">%1$s is connected</string>
     <string name="band_to_phones">%1$s sends requests to your phones</string>
