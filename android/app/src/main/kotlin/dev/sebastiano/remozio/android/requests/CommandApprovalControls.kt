@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -40,6 +41,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import dev.sebastiano.remozio.android.ui.OutlinedButton
 import dev.sebastiano.remozio.android.ui.TextButton
+
+/** Approve needs the connection. A wait shorter than this shows nothing. */
+private const val APPROVAL_SLOW_AFTER_MILLIS = 1_000L
+
+/** Someone looks at this screen and wants to answer, so a failure shows earlier than on the other screens. */
+private const val APPROVAL_UNREACHABLE_AFTER_MILLIS = 10_000L
 
 /** The host supplies a sender bound to this trusted enrollment. Returning means write completion, not Mac acceptance. */
 internal class CommandApprovalContext(
@@ -398,9 +405,15 @@ internal fun CommandApprovalControls(
             value = remaining > 0
             if (remaining > 0) { delay(remaining); value = false }
         }
-        var offerReconnect by remember(connectionState) { mutableStateOf(false) }
-        LaunchedEffect(connectionState) {
-            if (!connected) { delay(COMMAND_MANUAL_RETRY_AFTER_MILLIS); offerReconnect = true }
+        // The automatic attempts change the state all the time. Only a connection, or a new try by the user, starts this again.
+        var tries by remember { mutableIntStateOf(0) }
+        var slow by remember(connected, tries) { mutableStateOf(false) }
+        var offerReconnect by remember(connected, tries) { mutableStateOf(false) }
+        LaunchedEffect(connected, tries) {
+            if (!connected) {
+                delay(APPROVAL_SLOW_AFTER_MILLIS); slow = true
+                delay(APPROVAL_UNREACHABLE_AFTER_MILLIS - APPROVAL_SLOW_AFTER_MILLIS); offerReconnect = true
+            }
         }
         content {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -435,11 +448,14 @@ internal fun CommandApprovalControls(
                         ApprovalCloseButton(onClose)
                     }
                     else -> {
-                        if (!connected) {
-                            val label = if (offerReconnect) R.string.approval_connection_failed else R.string.approval_connecting
-                            Text(stringResource(label, promptContext.host),
+                        if (!connected && offerReconnect) {
+                            Text(stringResource(R.string.approval_connection_failed, promptContext.host),
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                            if (offerReconnect) TextButton(onClick = context.reconnect) { Text(stringResource(R.string.approval_try_again)) }
+                            TextButton(onClick = { tries++; context.reconnect() }) { Text(stringResource(R.string.approval_try_again)) }
+                        } else if (!connected && slow) {
+                            // Approve waits for the connection, so a longer wait must be visible. It is not a problem yet.
+                            val label = stringResource(R.string.approval_getting_ready)
+                            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = label })
                         }
                         state.biometricRecovery?.let {
                             ApprovalAnnouncement(biometricRecoveryMessage(it))

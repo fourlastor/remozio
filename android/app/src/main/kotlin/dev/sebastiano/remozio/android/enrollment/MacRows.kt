@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.remozio.protocol.RoutingStatusDestination
@@ -37,7 +38,7 @@ import dev.sebastiano.remozio.android.ui.alignLabelToStart
 internal fun MacRows(macs: List<StoredMac>, status: @Composable (StoredMac) -> MacStatus, routing: @Composable (StoredMac) -> MacRoutingControls, onOpen: (StoredMac) -> Unit, onPair: () -> Unit,
     pairLabel: Int = R.string.pairing_setup_title, notice: @Composable ColumnScope.() -> Unit = {}) {
     val states = macs.map { mac -> key(mac.recordID) { Triple(mac, status(mac).link, routing(mac).model) } }
-    val reachable = states.count { (_, link) -> link.reaches }
+    val troubled = states.count { (_, link) -> link.troubled }
     BandScreen {
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             if (macs.isEmpty()) {
@@ -45,7 +46,7 @@ internal fun MacRows(macs: List<StoredMac>, status: @Composable (StoredMac) -> M
                 notice()
                 BandAction(pairLabel, onPair)
             } else {
-                Band(stringResource(R.string.nav_macs), stringResource(R.string.macs_reachable, reachable, macs.size))
+                Band(stringResource(R.string.nav_macs), if (troubled > 0) pluralStringResource(R.plurals.macs_attention, troubled, troubled) else pluralStringResource(R.plurals.macs_count, macs.size, macs.size))
                 notice()
                 states.forEach { (mac, link, model) -> key(mac.recordID) { MacRow(mac, link, model) { onOpen(mac) } } }
                 TextButton(onPair, Modifier.padding(horizontal = Side, vertical = 8.dp).alignLabelToStart()) { Text(stringResource(pairLabel)) }
@@ -61,6 +62,7 @@ internal fun macLine(link: MacLink, model: MacRoutingDisplay): String {
     val known = model.lastKnownMode ?: current
     return when {
         link == MacLink.UNREACHABLE && known != null -> stringResource(R.string.macs_line_offline_mode, stringResource(modeLabel(known)))
+        link == MacLink.CONNECTING && known != null -> stringResource(modeLabel(known))
         link != MacLink.CONNECTED -> stringResource(link.line)
         model.availability == MacRoutingAvailability.INCOMPATIBLE -> stringResource(R.string.routing_incompatible)
         current == null -> stringResource(link.line)
@@ -77,5 +79,5 @@ private fun MacRow(mac: StoredMac, link: MacLink, model: MacRoutingDisplay, onOp
     ListRow(mac.label, minHeight = 72.dp, large = true, bright = true, support = macLine(link, model), onClick = onOpen,
         clickLabel = stringResource(R.string.macs_open),
         supportColor = if (link.broken) colors.error else colors.onSurfaceVariant,
-        mark = { StateMark(if (link.reaches) Mark.REACHABLE else Mark.UNREACHABLE, if (link.broken) colors.error else colors.primary, 24.dp) })
+        mark = { StateMark(if (link.reaches || link == MacLink.CONNECTING) Mark.REACHABLE else Mark.UNREACHABLE, if (link.broken) colors.error else colors.primary, 24.dp) })
 }

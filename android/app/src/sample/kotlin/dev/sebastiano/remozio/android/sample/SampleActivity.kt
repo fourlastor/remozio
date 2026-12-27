@@ -76,7 +76,10 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
             val state = remember(owners) { ForegroundCommandState.Ready(owners) }
             var waiting by remember { mutableIntStateOf(0) }
             WaitingCount(state, emptySet()) { waiting = it }
-            RemozioNavigation(destination, { destination = it }, waiting) {
+            // The sample's silent Macs count as failed at once, like on its Macs page.
+            var troubled by remember { mutableIntStateOf(0) }
+            TroubledCount(state, owners.associate { it.recordID to 0L }, emptySet()) { troubled = it }
+            RemozioNavigation(destination, { destination = it }, waiting, troubled) {
                 when (destination) {
                     1 -> SampleMacs(model)
                     2 -> SampleHistory()
@@ -93,7 +96,7 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
 
 @Composable
 private fun SampleInbox(model: SampleModel, state: ForegroundCommandState.Ready) {
-    // The real app also shows a new attempt as connecting, until it gives up again.
+    // The real app also stays silent about a new attempt, until it gives up again.
     var attempt by remember(model.mac) { mutableIntStateOf(0) }
     var gaveUp by remember(model.mac) { mutableStateOf(false) }
     LaunchedEffect(model.mac, attempt) { gaveUp = false; delay(2_000); gaveUp = true }

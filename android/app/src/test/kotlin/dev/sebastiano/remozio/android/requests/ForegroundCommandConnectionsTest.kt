@@ -63,9 +63,9 @@ class ForegroundCommandConnectionsTest {
         } finally { job.cancelAndJoin() }
     }
 
-    @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterFiveSeconds() = runBlocking<Unit> {
+    @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterTwentySeconds() = runBlocking<Unit> {
         var attempts = 0; var fail = true; var now = 0L
-        val first = owner(1) { attempts++; now += 2_000; if (fail) error("Synthetic network failure"); Wire() }
+        val first = owner(1) { attempts++; now += 5_000; if (fail) error("Synthetic network failure"); Wire() }
         val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }, wallClock = { 1_000_000 + now }) { listOf(first) }
         val running = launch { runtime.runForeground() }
         try {
@@ -74,13 +74,32 @@ class ForegroundCommandConnectionsTest {
             waitUntil { first.recordID in runtime.manualRetry.value }
             val shown = runtime.manualRetry.value.getValue(first.recordID)
             waitUntil { runtime.manualRetry.value.getValue(first.recordID) > shown }
-            assertTrue(attempts >= 4, "retry is offered only after 5 s of failed automatic attempts")
+            assertTrue(attempts >= 5, "retry is offered only after 20 s of failed automatic attempts")
             fail = false
             waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
             waitUntil { runtime.manualRetry.value.isEmpty() }
         } finally { running.cancelAndJoin() }
         assertTrue(runtime.manualRetry.value.isEmpty())
         first.connection!!.close()
+    }
+
+    @Test fun aShortLossKeepsTheMacReachedAndALongOneDoesNot() = runBlocking<Unit> {
+        var fail = false; var now = 0L; var attempts = 0
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { attempts++; now += 5_000; if (fail) error("Synthetic network failure"); Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            assertTrue(runtime.reached.value.isEmpty(), "a Mac counts only after it had time to send its requests")
+            waitUntil { first.recordID in runtime.reached.value }
+            val before = attempts
+            fail = true; wires.last().ended.complete(Unit)
+            waitUntil { attempts >= before + 2 }
+            assertTrue(first.recordID in runtime.reached.value)
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            assertTrue(runtime.reached.value.isEmpty())
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
     }
 
     @Test fun closedTransportReconnectsWithoutATap() = runBlocking<Unit> {
@@ -142,12 +161,20 @@ class ForegroundCommandConnectionsTest {
         assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L), (1..6).map(::commandReconnectDelayMillis))
     }
 
-    @Test fun disconnectedPeerReadsAsConnectingUntilRetryIsOffered() {
+    @Test fun onlyALongFailureReadsAsOutOfReach() {
         fun link(state: CommandConnectionState, offerRetry: Boolean = false, limited: Boolean = false, settled: Boolean = true,
-            unreadable: Boolean = false) = macLink(state, limited, settled, offerRetry, unreadable = unreadable)
+            unreadable: Boolean = false, held: Boolean = false) = macLink(state, limited, settled, offerRetry, unreadable = unreadable, held = held)
         assertEquals(MacLink.CONNECTING, link(CommandConnectionState.DISCONNECTED))
         assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.DISCONNECTED, offerRetry = true))
         assertEquals(MacLink.CONNECTING, link(CommandConnectionState.CONNECTED, settled = false))
+        // A new automatic attempt does not hide the failure.
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.CONNECTING, offerRetry = true, held = true))
+        // A short loss of the connection changes nothing.
+        CommandConnectionState.entries.filter { it != CommandConnectionState.CLOSED && it != CommandConnectionState.RECOVERY_REQUIRED }
+            .forEach { assertEquals(MacLink.CONNECTED, link(it, settled = false, held = true)) }
+        assertEquals(MacLink.NEEDS_PAIRING, link(CommandConnectionState.RECOVERY_REQUIRED, held = true))
+        assertEquals(setOf(MacLink.UNREACHABLE, MacLink.UNAVAILABLE, MacLink.NEEDS_PAIRING, MacLink.INCOMPLETE, MacLink.UNREADABLE),
+            MacLink.entries.filter { it.troubled }.toSet())
         assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED))
         assertEquals(MacLink.INCOMPLETE, link(CommandConnectionState.CONNECTED, limited = true))
         assertEquals(MacLink.UNREADABLE, link(CommandConnectionState.CONNECTED, unreadable = true))
