@@ -1,4 +1,5 @@
 import argparse
+import ast
 import contextlib
 import importlib.util
 import io
@@ -15,6 +16,33 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location('ci_build_cache', Path(__file__).resolve().parents[1] / 'scripts/ci-build-cache.py')
 CACHE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CACHE)
+
+# Scripts that no cached Mac build runs: the phone and iOS builds, the Linux hosts, the Gradle wrapper check and the CI
+# scripts that name every tree. Every other script is searched, so a new Mac script needs no entry here.
+NOT_CACHED_MAC_SCRIPTS = re.compile(
+    r'^scripts/(?:prepare-android-.*|build-ios-app\.sh|test-ios-app\.sh|(?:check|run)-linux-.*|check-local\.sh|ci-pr-jobs\.py|'
+    r'ci-build-cache\.py)$')
+
+
+def names_phone_root(text):
+    """Whether a path in the text has a component that is a phone root, such as ../../android/app or "phone"."""
+    roots = '|'.join(CACHE.PHONE_ONLY_ROOTS)
+    return re.search(rf'(?:^|[\s"\'=:(,/])(?:{roots})(?:/|$)|/(?:{roots})(?=$|["\'\s),;])', text, re.MULTILINE) is not None
+
+
+def python_phone_paths(source):
+    """String constants that can be a path into a phone root. A mapping key or a compared value is not a path."""
+    tree = ast.parse(source)
+    ignored = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            ignored.add(id(node.slice))
+        elif isinstance(node, ast.Dict):
+            ignored.update(id(key) for key in node.keys)
+        elif isinstance(node, ast.Compare):
+            ignored.update(id(value) for value in (node.left, *node.comparators))
+    return [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and id(node) not in ignored and names_phone_root(node.value)]
 
 
 class BuildCacheTests(unittest.TestCase):
@@ -398,6 +426,105 @@ class BuildCacheTests(unittest.TestCase):
         self.assertFalse(result['requires_clean_build'])
         self.assertEqual((result['changed'], result['missing']), (1, 1))
 
+    def test_phone_sources_can_be_added_and_removed_without_discovery(self):
+        for name in ('android/app/src/main/kotlin/New.kt', 'android/app/src/main/res/drawable/ic_new.xml', 'phone/ui/src/New.kt'):
+            with self.subTest(name=name):
+                path = self.root / name
+                for change in ('add', 'remove'):
+                    old_key = self.key()['key']
+                    output = self.output()
+                    self.operation('save')
+                    before = CACHE.capture_inputs(self.root)
+                    if change == 'add':
+                        self.add(name)
+                    else:
+                        path.unlink()
+                    self.assertEqual(CACHE.settings_inventory(before), CACHE.settings_inventory(CACHE.capture_inputs(self.root)))
+                    self.assertNotEqual(old_key, self.key()['key'])
+                    self.assertEqual(self.operation('restore')['result'], 'restored')
+                    self.assertEqual(output.read_bytes(), b'cached output')
+
+    def test_unusual_or_lookalike_phone_paths_stay_conservative(self):
+        def symlink(name):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(self.source)
+            self.track(path)
+        cases = (('an executable', lambda: self.add('android/tool.kt', mode=0o755)),
+                 ('an unusual mode', lambda: self.add('android/group.kt', mode=0o664)),
+                 ('a symlink', lambda: symlink('phone/link.kt')),
+                 ('a file named like a root', lambda: self.add('phone')),
+                 ('a lookalike root', lambda: self.add('android-tools/New.kt')),
+                 ('a nested directory', lambda: self.add('experiments/android/New.kt')))
+        for label, change in cases:
+            with self.subTest(label):
+                if label == 'a file named like a root':
+                    (self.root / 'phone/link.kt').unlink()
+                    (self.root / 'phone').rmdir()
+                captured = CACHE.capture_inputs(self.root)
+                change()
+                self.assertTrue(CACHE.restore_inputs(self.root, captured)['requires_clean_build'])
+
+    def test_a_phone_file_that_becomes_a_symlink_stays_conservative(self):
+        self.add('android/New.kt')
+        captured = CACHE.capture_inputs(self.root)
+        path = self.root / 'android/New.kt'
+        path.unlink()
+        path.symlink_to(self.source)
+        self.track(path)
+        self.assertTrue(CACHE.restore_inputs(self.root, captured)['requires_clean_build'])
+
+    def test_a_package_or_project_in_a_phone_root_changes_the_identity(self):
+        for name in ('android/Package.swift', 'phone/App.xcodeproj/project.pbxproj', 'phone/Base.xcconfig'):
+            with self.subTest(name=name):
+                before = CACHE.settings_inventory(CACHE.capture_inputs(self.root))
+                self.add(name)
+                self.assertNotEqual(before, CACHE.settings_inventory(CACHE.capture_inputs(self.root)))
+
+    @unittest.skipUnless((CACHE.ROOT / '.git').exists(), 'needs the repository checkout')
+    def test_no_cached_mac_build_reads_the_phone_roots(self):
+        searched = 0
+        for name in CACHE.tracked_paths(CACHE.ROOT):
+            path = CACHE.ROOT / name
+            if name.startswith('scripts/'):
+                if NOT_CACHED_MAC_SCRIPTS.match(name):
+                    continue
+            elif name.startswith(('ios/', 'tests/', '.agents/', *(f'{root}/' for root in CACHE.PHONE_ONLY_ROOTS))) or not (
+                    Path(name).name == 'Package.swift' or name.endswith(('.xcconfig', '.py', '.sh'))
+                    or '.xcodeproj/' in name or '.xcworkspace/' in name):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            searched += 1
+            with self.subTest(name=name):
+                text = path.read_text()
+                self.assertFalse(python_phone_paths(text) if name.endswith('.py') else names_phone_root(text),
+                                 f'{name} reads a phone root, so scripts/ci-build-cache.py must not ignore its file set')
+        self.assertGreater(searched, 40)
+        # A tracked symlink into a phone root would let a package read it without naming it.
+        for name in CACHE.tracked_paths(CACHE.ROOT):
+            path = CACHE.ROOT / name
+            if path.is_symlink() and not name.startswith(('ios/', *(f'{root}/' for root in CACHE.PHONE_ONLY_ROOTS))):
+                self.assertFalse(names_phone_root(os.readlink(path)), name)
+
+    def test_the_phone_root_search_finds_paths_in_every_form(self):
+        for source in ("ROOT / 'android'", "ROOT / 'phone' / 'ui'", "Path('android/app')", "os.path.join(ROOT, 'phone')",
+                       "ROOT.joinpath('android')", "f'{ROOT}/android/app'", "f'{ROOT}/phone'", "run('swift', '../../phone/ui')",
+                       "DIRS = ('macos', 'android')", "ROOT.glob('android/**/*.kt')", "x = {'path': 'android'}"):
+            with self.subTest(source=source):
+                self.assertTrue(python_phone_paths(source))
+        for source in ("report['phone'].lower()", "{'phone': 1}", "role == 'phone'", "'phone.routing-frame'",
+                       "':phone-core:test'", "'the phone checks'", "'android-37'"):
+            with self.subTest(source=source):
+                self.assertFalse(python_phone_paths(source))
+        for text in ('.package(path: "../../phone")', 'path = ../../android/app;', '"$(SRCROOT)/../../phone/ui"',
+                     'cp -R android/app "$out"', 'cd "$ROOT/phone"', 'SEARCH = ../phone'):
+            with self.subTest(text=text):
+                self.assertTrue(names_phone_root(text))
+        for text in ('.target(name: "phone-core")', './gradlew :android-app:lintDebug', 'path = phones/a;'):
+            with self.subTest(text=text):
+                self.assertFalse(names_phone_root(text))
+
     def test_unknown_linux_looking_paths_and_shared_inputs_stay_conservative(self):
         names = ('scripts/run-linux-new-experiment.py',
                  'experiments/linux-new/Package.swift',
@@ -556,6 +683,66 @@ class BuildCacheTests(unittest.TestCase):
         self.assertFalse(second['save_entry'])
         self.assertEqual(second['reason'], 'compatible-entry-restored')
 
+    def refresh(self, changed, scope='mac', event='push', output_bytes=1):
+        return CACHE.refresh_decision(scope, event, changed, output_bytes)
+
+    def test_only_a_push_with_changed_mac_sources_replaces_a_usable_entry(self):
+        for root in CACHE.REFRESH_ROOTS:
+            self.assertEqual(self.refresh([f'{root}/Sources/A.swift']), (True, 'mac-inputs-changed'))
+        source = ['macos/core/Sources/A.swift']
+        kept = (False, 'compatible-entry-restored')
+        for changed in ([], None, ['android/A.kt'], ['macos/core/note.md'], ['macos/ui-adapters/A.swift'], ['macos/core2/A.swift']):
+            with self.subTest(changed=changed):
+                self.assertEqual(self.refresh(changed), kept)
+        # The nightly run is outside main's push concurrency group: both could save at the same time.
+        for event in ('schedule', 'pull_request', 'workflow_dispatch', None):
+            self.assertEqual(self.refresh(source, event=event), kept)
+        for scope in ('experiments', 'interop'):
+            self.assertEqual(self.refresh(source, scope=scope), kept)
+
+    def test_a_refresh_waits_when_the_budget_has_no_room_for_two_generations(self):
+        source = 'macos/core/Sources/A.swift'
+        for name in (*CACHE.GRADLE_KEY_FILES, 'phone/ui/build.gradle.kts', 'settings.gradle.kts'):
+            self.assertEqual(self.refresh([source, name]), (False, 'gradle-inputs-changed'))
+        limit = CACHE.REFRESH_MAX_OUTPUT_BYTES
+        self.assertEqual(self.refresh([source], output_bytes=limit), (True, 'mac-inputs-changed'))
+        self.assertEqual(self.refresh([source], output_bytes=limit + 1), (False, 'outputs-over-refresh-limit'))
+        # Sizes measured on 27 December 2026: 2,084,880,122 bytes compressed from 7,593,707,839; the other main entries
+        # hold 5.29 GB. An old and a new entry at the limit stay under 10 GB with them.
+        self.assertLess(5_290_000_000 + 2 * limit * 2_084_880_122 / 7_593_707_839, 10_000_000_000)
+
+    @unittest.skipUnless((CACHE.ROOT / '.git').exists(), 'needs the repository checkout')
+    def test_the_refresh_constants_match_the_packages_and_the_workflow(self):
+        roots = {Path(root) for root in CACHE.REFRESH_ROOTS}
+        for root in roots:
+            for dependency in re.findall(r'\.package\(path: "([^"]+)"', (CACHE.ROOT / root / 'Package.swift').read_text()):
+                self.assertIn(Path(os.path.normpath(root / dependency)), roots)
+        workflow = (CACHE.ROOT / '.github/workflows/checks.yml').read_text()
+        keys = set(re.findall(r'gradle-downloads-v1-.*hashFiles\((.*?)\)', workflow))
+        self.assertEqual(keys, {', '.join(f"'{name}'" for name in (
+            CACHE.GRADLE_KEY_FILES[0], *CACHE.GRADLE_KEY_FILES[1:], '**/*.gradle.kts'))})
+
+    def test_a_push_saves_a_refreshed_entry_and_the_next_one_keeps_it(self):
+        self.add('macos/core/Sources/A.swift')
+
+        def key():
+            with patch.object(CACHE, 'compatibility', return_value={'scope': 'mac'}):
+                self.operation('key', scope='mac')
+
+        with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'push'}):
+            key()
+            self.assertEqual(self.operation('save', scope='mac')['reason'], 'new-generation')
+            self.add('macos/core/Sources/A.swift', 'changed')
+            key()
+            self.assertEqual(self.operation('restore', scope='mac')['result'], 'restored')
+            refreshed = self.operation('save', scope='mac')
+            self.assertEqual((refreshed['save_entry'], refreshed['reason']), (True, 'mac-inputs-changed'))
+            self.add('android/New.kt')
+            key()
+            self.assertEqual(self.operation('restore', scope='mac')['result'], 'restored')
+            kept = self.operation('save', scope='mac')
+            self.assertEqual((kept['save_entry'], kept['reason']), (False, 'compatible-entry-restored'))
+
     def test_a_miss_invalid_manifest_or_cold_rebuild_saves_a_new_generation(self):
         manifest = self.root / '.build/ci-cache/interop.json'
         self.key()
@@ -603,6 +790,7 @@ class BuildCacheTests(unittest.TestCase):
             ('a source edit keeps the generation', lambda: self.source.write_text('print(9)\n'), False),
             ('a new Swift file in Sources replans without a cold build',
              lambda: self.add('pkg/Sources/Lib/New.swift'), False),
+            ('a new phone source is exempt', lambda: self.add('android/app/New.kt'), False),
             ('top-level docs Markdown is exempt', lambda: self.add('docs/note.md'), False),
             ('an audited Linux-only script is exempt', lambda: self.add('scripts/check-linux-host.sh', mode=0o755), False),
             ('an Xcode phase input script edit keeps the identity',
