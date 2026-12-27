@@ -3,6 +3,7 @@ package dev.sebastiano.remozio.android.routing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -29,9 +30,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import dev.sebastiano.remozio.android.ui.OutlinedButton
 import dev.sebastiano.remozio.android.ui.TextButton
-import dev.sebastiano.remozio.android.ui.alignLabelToStart
 
-/** What the phone knows now about where a Mac sends its requests, and the two things to do about it. */
+/** What the phone knows now about where a Mac sends its requests, and the one thing to do about it. */
 internal class MacRoutingControls(val model: MacRoutingDisplay, val working: Boolean = false, val refreshing: Boolean = false,
     val incomplete: Boolean = false, val onSetAway: () -> Unit = {}, val onRefresh: () -> Unit = {})
 
@@ -102,20 +102,20 @@ internal fun rememberRoutingControls(recordID: CborValue.Bytes): MacRoutingContr
 
 /** The page of a Mac. Its band already says whether the phone reaches it. */
 @Composable
-internal fun RoutingStatusContent(controls: MacRoutingControls, macName: String) {
+internal fun RoutingStatusContent(controls: MacRoutingControls, macName: String, reachable: Boolean = true) {
     val model = controls.model
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(R.string.routing_send_to), style = MaterialTheme.typography.bodySmall, color = quiet)
-        val current = model.currentMode
-        val known = model.lastKnownMode
+        val current = model.currentMode.takeIf { reachable }
+        val known = model.lastKnownMode ?: model.currentMode
         Text(when {
             current != null -> modeName(current, macName)
             known != null -> stringResource(R.string.routing_last_known, modeName(known, macName))
             else -> stringResource(R.string.routing_no_current_state)
         }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodySmall, color = quiet) }
-        if (model.detectionLimited) Text(stringResource(R.string.routing_detection_limited), style = MaterialTheme.typography.bodySmall, color = quiet)
+        if (reachable) model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodySmall, color = quiet) }
+        if (reachable && model.detectionLimited) Text(stringResource(R.string.routing_detection_limited), style = MaterialTheme.typography.bodySmall, color = quiet)
         model.sampleAgeMilliseconds?.let { age ->
             val seconds = age / 1000 + if (age % 1000 == 0L) 0 else 1
             Text(if (age < 1000) stringResource(R.string.routing_just_checked)
@@ -123,15 +123,18 @@ internal fun RoutingStatusContent(controls: MacRoutingControls, macName: String)
                 style = MaterialTheme.typography.bodySmall, color = quiet)
         }
     }
-    RoutingAwayAction(controls)
-    TextButton(enabled = !controls.working && !controls.refreshing, onClick = controls.onRefresh, modifier = Modifier.alignLabelToStart()) {
-        Text(stringResource(if (controls.refreshing) R.string.routing_checking else R.string.routing_refresh))
-    }
+    if (reachable) RoutingAwayAction(controls, macName)
 }
 
-/** The phone can choose itself, but only the Mac can change that back. */
+/** The phone can choose itself, but only the Mac can change that back, so the phone asks first. */
 @Composable
-internal fun RoutingAwayAction(controls: MacRoutingControls) {
+private fun RoutingAwayAction(controls: MacRoutingControls, macName: String) {
+    var confirming by remember { mutableStateOf(false) }
+    if (confirming) AlertDialog(onDismissRequest = { confirming = false },
+        title = { Text(stringResource(R.string.routing_set_away_title)) },
+        text = { Text(stringResource(R.string.routing_set_away_description, macName)) },
+        confirmButton = { TextButton({ confirming = false; controls.onSetAway() }) { Text(stringResource(R.string.routing_set_away_confirm)) } },
+        dismissButton = { TextButton({ confirming = false }) { Text(stringResource(android.R.string.cancel)) } })
     val model = controls.model
     val action = when {
         controls.working || model.action == MacRoutingAction.SETTING_AWAY -> R.string.routing_setting_away
@@ -143,7 +146,7 @@ internal fun RoutingAwayAction(controls: MacRoutingControls) {
     }
     action?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     if (model.canSetAway && !controls.working) Column {
-        OutlinedButton(controls.onSetAway, Modifier.padding(top = 8.dp), enabled = !controls.refreshing) { Text(stringResource(R.string.routing_set_away)) }
+        OutlinedButton({ confirming = true }, Modifier.padding(top = 8.dp), enabled = !controls.refreshing) { Text(stringResource(R.string.routing_set_away)) }
         Text(stringResource(R.string.routing_set_away_hint), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     } else if (model.currentMode == RoutingStatusMode.AWAY) Text(stringResource(R.string.routing_set_away_hint),

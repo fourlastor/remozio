@@ -141,12 +141,24 @@ class ForegroundCommandConnectionsTest {
     }
 
     @Test fun disconnectedPeerReadsAsConnectingUntilRetryIsOffered() {
-        assertEquals(R.string.commands_connecting, commandConnectionLabel(CommandConnectionState.DISCONNECTED, offerRetry = false))
-        assertEquals(R.string.commands_disconnected, commandConnectionLabel(CommandConnectionState.DISCONNECTED, offerRetry = true))
-        assertFalse(showsCommandReconnect(CommandConnectionState.DISCONNECTED, offerRetry = false, limited = false))
-        assertTrue(showsCommandReconnect(CommandConnectionState.DISCONNECTED, offerRetry = true, limited = false))
-        assertTrue(showsCommandReconnect(CommandConnectionState.CONNECTED, offerRetry = false, limited = true))
-        assertTrue(showsCommandReconnect(CommandConnectionState.CLOSED, offerRetry = false, limited = false))
+        fun link(state: CommandConnectionState, offerRetry: Boolean = false, limited: Boolean = false, settled: Boolean = true) =
+            macLink(state, limited, settled, offerRetry)
+        assertEquals(MacLink.CONNECTING, link(CommandConnectionState.DISCONNECTED))
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.DISCONNECTED, offerRetry = true))
+        assertEquals(MacLink.CONNECTING, link(CommandConnectionState.CONNECTED, settled = false))
+        assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED))
+        assertEquals(MacLink.INCOMPLETE, link(CommandConnectionState.CONNECTED, limited = true))
+        assertEquals(MacLink.UNAVAILABLE, link(CommandConnectionState.CLOSED))
+        // A pairing that expired never reads as a Mac that is only out of reach.
+        assertEquals(MacLink.NEEDS_PAIRING, link(CommandConnectionState.RECOVERY_REQUIRED, offerRetry = true))
+    }
+
+    @Test fun aMacOffersARepairOnlyWhenOneHelps() {
+        fun repair(link: MacLink) = macRepair(link, connection = null, onRetry = {}, onReconnect = {}, onRepair = {})?.label
+        assertEquals(null, repair(MacLink.CONNECTED))
+        assertEquals(null, repair(MacLink.CONNECTING))
+        assertEquals(R.string.commands_pair_again, repair(MacLink.NEEDS_PAIRING))
+        assertEquals(R.string.macs_retry, repair(MacLink.UNAVAILABLE))
     }
 
     @Test fun allPeersRunAndRefreshKeepsHealthyTransports() = runBlocking<Unit> {

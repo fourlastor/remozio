@@ -120,7 +120,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                     else BandAction(pairLabel, onPair)
                 }
                 items(unsettled, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
-                    CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry, onlyTask)
+                    CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, links.getValue(owner), onlyTask)
                 }
             }
             val finishedItems: LazyListScope.() -> Unit = {
@@ -170,32 +170,6 @@ internal fun WaitingCount(state: ForegroundCommandState, denying: Set<String>, o
 /** The most urgent one is first. Only [solid] ones say what waits, as far as the phone can tell. */
 internal enum class InboxHeadline(val solid: Boolean) {
     WAITING(true), NEEDS_PAIRING(false), UNAVAILABLE(false), UNREACHABLE(false), INCOMPLETE(false), CONNECTING(false), UNFINISHED(false), NO_MACS(true), NOTHING(true),
-}
-
-internal enum class MacLink(val headline: InboxHeadline) {
-    CONNECTED(InboxHeadline.NOTHING), CONNECTING(InboxHeadline.CONNECTING), INCOMPLETE(InboxHeadline.INCOMPLETE),
-    UNREACHABLE(InboxHeadline.UNREACHABLE), UNAVAILABLE(InboxHeadline.UNAVAILABLE), NEEDS_PAIRING(InboxHeadline.NEEDS_PAIRING),
-}
-
-@Composable
-private fun macLink(owner: StoredCommandOwner, offerRetry: Boolean, asks: Boolean): MacLink {
-    val connection = owner.connection ?: return MacLink.UNAVAILABLE
-    val state by connection.connectionState.collectAsStateWithLifecycle()
-    val limited by connection.capacityLimited.collectAsStateWithLifecycle()
-    val settled by connection.settled.collectAsStateWithLifecycle()
-    return when (state) {
-        CommandConnectionState.CONNECTED -> when {
-            limited -> MacLink.INCOMPLETE
-            // The Mac sends its waiting requests just after the connection opens. When one already asks, the band shows it.
-            settled || asks -> MacLink.CONNECTED
-            else -> MacLink.CONNECTING
-        }
-        CommandConnectionState.CONNECTING -> MacLink.CONNECTING
-        // Between automatic attempts a peer still counts as connecting.
-        CommandConnectionState.DISCONNECTED -> if (offerRetry) MacLink.UNREACHABLE else MacLink.CONNECTING
-        CommandConnectionState.CLOSED -> MacLink.UNAVAILABLE
-        CommandConnectionState.RECOVERY_REQUIRED -> MacLink.NEEDS_PAIRING
-    }
 }
 
 /** The keys of the requests that the phone can still answer. Time alone also changes them. */
@@ -273,44 +247,22 @@ internal fun BandAction(label: Int, onClick: () -> Unit) =
 /** [onlyTask]: the band already names this Mac and its state, so only the action follows. */
 @Composable
 private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, onRetry: () -> Unit,
-    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, offerRetry: Boolean, onlyTask: Boolean) {
-    val connection = owner.connection
-    val state = connection?.connectionState?.collectAsStateWithLifecycle()?.value
-    val limited = connection?.capacityLimited?.collectAsStateWithLifecycle()?.value == true
-    val broken = state == CommandConnectionState.RECOVERY_REQUIRED
-    val action: Pair<Int, () -> Unit>? = when {
-        connection == null || state == null -> R.string.macs_retry to onRetry
-        broken -> onRepair?.let { repair -> R.string.commands_pair_again to { repair(owner.recordID) } }
-        showsCommandReconnect(state, offerRetry, limited) -> R.string.commands_reconnect to { onReconnect(connection) }
-        else -> null
-    }
-    val detail = when {
-        limited -> R.string.commands_capacity
-        connection == null || state == null -> R.string.commands_storage_unavailable
-        state == CommandConnectionState.CONNECTED -> R.string.commands_connecting
-        else -> commandConnectionLabel(state, offerRetry)
+    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, onlyTask: Boolean) {
+    val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } })
+    val detail = when (link) {
+        MacLink.INCOMPLETE -> R.string.commands_capacity
+        MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable
+        else -> link.line
     }
     if (onlyTask) {
-        if (limited || state == null || state == CommandConnectionState.CLOSED) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
-        if (action != null) BandAction(action.first, action.second)
+        if (link == MacLink.INCOMPLETE || link == MacLink.UNAVAILABLE) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
+        if (action != null) BandAction(action.label, action.run)
         return
     }
     val account = commandReviewAccountSuffix(owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) }
     ListRow(listOfNotNull(commandMacLabel(owner, owners), account).joinToString(" · "), minHeight = 72.dp,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        support = stringResource(detail), supportColor = if (broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { StateMark(Mark.UNREACHABLE, if (broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface) },
-        end = { if (action != null) TextButton(action.second, Modifier.alignLabelToEnd()) { Text(stringResource(action.first)) } })
+        support = stringResource(detail), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        mark = { StateMark(Mark.UNREACHABLE, if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface) },
+        end = { if (action != null) TextButton(action.run, Modifier.alignLabelToEnd()) { Text(stringResource(action.label)) } })
 }
-
-/** Between automatic attempts a peer reads as connecting. "Disconnected" appears with the manual retry. */
-internal fun commandConnectionLabel(state: CommandConnectionState, offerRetry: Boolean): Int = when (state) {
-    CommandConnectionState.CONNECTING -> R.string.commands_connecting
-    CommandConnectionState.CONNECTED -> R.string.commands_connected
-    CommandConnectionState.DISCONNECTED -> if (offerRetry) R.string.commands_disconnected else R.string.commands_connecting
-    CommandConnectionState.CLOSED -> R.string.commands_enrollment_unavailable
-    CommandConnectionState.RECOVERY_REQUIRED -> R.string.commands_certificate_recovery
-}
-
-internal fun showsCommandReconnect(state: CommandConnectionState, offerRetry: Boolean, limited: Boolean): Boolean =
-    limited || state == CommandConnectionState.CLOSED || (state == CommandConnectionState.DISCONNECTED && offerRetry)
