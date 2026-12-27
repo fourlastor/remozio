@@ -29,6 +29,14 @@ class ApprovalLayoutTest {
         for (columns in 1..60) assertEquals(command, commandLines(command, columns).replace("\u2060", "").replace("\u200B", ""))
     }
 
+    @Test fun onlyASpaceOrANewArgumentEndsALineWithoutAMark() {
+        assertTrue(endsInsideWord("/a/b", 2))
+        assertTrue(endsInsideWord("a-b", 2))
+        assertFalse(endsInsideWord("/a /b", 3))
+        assertFalse(endsInsideWord("/a\n/b", 3))
+        assertFalse(endsInsideWord("/a/b", 4))
+    }
+
     @Test fun aWordJoinerFromTheMacIsVisible() {
         val shown = ApprovalCommandText(dev.remozio.protocol.CborValue.Bytes("/bin/a\u2060b".encodeToByteArray()), emptyList())
         assertTrue(shown.hasUnusualCharacters)

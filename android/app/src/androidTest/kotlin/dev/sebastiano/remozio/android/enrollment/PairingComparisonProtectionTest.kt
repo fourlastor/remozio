@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -80,6 +83,27 @@ class PairingComparisonProtectionTest {
         assertEquals(0, hidden)
     }
 
+    @Test fun aSlowCleanupStaysVisibleAndItsFailureToo() {
+        var phase by mutableStateOf(PairingPhase.CONNECTING)
+        show { phase }
+        ui.onNodeWithText(text(R.string.pairing_biometric_cancel)).performClick()
+        ui.runOnIdle { assertEquals(1, closed); phase = PairingPhase.CLOSING }
+        ui.onNodeWithText(text(R.string.pairing_setup_closing)).assertIsDisplayed()
+        ui.runOnIdle { phase = PairingPhase.FAILED }
+        ui.onNodeWithText(text(R.string.pairing_setup_start_again)).assertIsDisplayed()
+    }
+
+    @Test fun aCleanupThatFailsAfterBackBringsTheSheetBack() {
+        var phase by mutableStateOf(PairingPhase.EXPIRED)
+        show { phase }
+        pressBack()
+        ui.waitUntil(5_000) { closed > 0 }
+        ui.runOnIdle { phase = PairingPhase.CLOSING }
+        ui.waitForIdle()
+        ui.runOnIdle { phase = PairingPhase.FAILED }
+        ui.waitUntil(5_000) { runCatching { ui.onNodeWithText(text(R.string.pairing_setup_start_again)).assertIsDisplayed() }.isSuccess }
+    }
+
     @Test fun aPairingThatTheMacMayHaveSavedDoesNotStartAgain() {
         show(PairingPhase.FAILED, mayHaveSavedSetup = true)
         ui.onNodeWithText(text(R.string.pairing_setup_incomplete)).assertIsDisplayed()
@@ -100,13 +124,15 @@ class PairingComparisonProtectionTest {
 
     private fun text(id: Int) = ui.activity.getString(id)
 
-    private fun show(phase: PairingPhase = PairingPhase.COMPARING, mayHaveSavedSetup: Boolean = false) {
-        val state = PairingScreenState(phase = phase, phoneSuffix = "C4D8E012", comparisonCode = code,
+    private fun show(phase: PairingPhase = PairingPhase.COMPARING, mayHaveSavedSetup: Boolean = false) = show(mayHaveSavedSetup) { phase }
+
+    private fun show(mayHaveSavedSetup: Boolean = false, phase: () -> PairingPhase) {
+        val first = PairingScreenState(phase = phase(), phoneSuffix = "C4D8E012", comparisonCode = code,
             expiresElapsedMillis = SystemClock.elapsedRealtime() + 60_000, mayHaveSavedSetup = mayHaveSavedSetup)
         ui.runOnUiThread {
             ui.activity.setContent {
                 RemozioTheme {
-                    PairingSetupSurface(state, onConnect = { false }, onCompare = { compared++ }, onExpire = {}, onClose = { closed++ },
+                    PairingSetupSurface(first.copy(phase = phase()), onConnect = { false }, onCompare = { compared++ }, onExpire = {}, onClose = { closed++ },
                         onStartAgain = { restarted++ }, onHide = { hidden++ })
                 }
             }
