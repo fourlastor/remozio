@@ -59,6 +59,7 @@ internal fun observeCommandInbox(owners: List<StoredCommandOwner>): Flow<List<Sc
 /**
  * Names the enrollment of a Mac each time a request appears there or reaches a state that the Mac writes to its journal.
  * The Mac commits that event before it sends the state. A repeated status and a request that was only shown change nothing.
+ * A request that leaves the list needs no report: an ended one leaves only when a new one of the same Mac takes its place.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun recordedRequestChanges(owners: Flow<List<StoredCommandOwner>>, clock: () -> ElapsedInstant): Flow<CborValue.Bytes> = flow {

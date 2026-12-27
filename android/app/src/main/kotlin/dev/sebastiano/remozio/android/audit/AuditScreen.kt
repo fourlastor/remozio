@@ -169,7 +169,8 @@ private fun AuditSyncStatus(scope: CachedAuditScope, archive: CachedAuditArchive
             TextButton(onClick = onRetry, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.audit_retry)) }
         }
         observed != null -> {
-            AuditSyncProblem(auditSyncProblem(observed), scope.label)
+            // The round that still runs can end well.
+            AuditSyncProblem(auditSyncProblem(observed).takeUnless { entry?.working == true }, scope.label)
             AuditSyncTimes(moment, observed.completedAt, observed.responseAt, observed.localTimes)
             // A round can start by itself, so only the button shows it: nothing above the rows moves.
             TextButton(enabled = entry != null && !entry.working && observed.phase != AuditSyncPhase.CLOSED, modifier = Modifier.alignLabelToStart(),

@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.remozio.phone.audit.AuditSyncFailure
 import dev.remozio.phone.audit.AuditSyncPhase
 import dev.remozio.phone.audit.PhoneAuditSyncConnection
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
@@ -88,6 +89,12 @@ internal class ForegroundAuditConnections(
     /** Reconcile enrollment changes; retain healthy peers and their bounded round. */
     fun enrollmentsChanged() { changes.trySend(Unit) }
 
+    /** A journal that fell during the round, for example on a restored Mac, needs a fresh one. It gets one, never a loop. */
+    private suspend fun round(owner: PhoneAuditSyncConnection, resume: Boolean) {
+        if (resume) owner.resume() else owner.refresh()
+        if (owner.state.value.failure == AuditSyncFailure.HISTORY_CHANGED) owner.refresh()
+    }
+
     /** The history host owns this call. A replacement waits for the previous host's joined stream cleanup. */
     suspend fun runForeground() = running.withLock {
         supervisorScope {
@@ -129,17 +136,17 @@ internal class ForegroundAuditConnections(
                                 currentCoroutineContext().ensureActive()
                                 peer.publish(ForegroundAuditPeerState.Ready(owner))
                                 // A response-budget pause requires an explicit user continuation.
-                                if (owner.state.value.phase != AuditSyncPhase.PAUSED) { peer.firstRound(); owner.refresh() }
+                                if (owner.state.value.phase != AuditSyncPhase.PAUSED) { peer.firstRound(); round(owner, resume = false) }
                                 check(owner.state.value.phase != AuditSyncPhase.CLOSED &&
-                                    owner.state.value.failure != dev.remozio.phone.audit.AuditSyncFailure.STORAGE)
+                                    owner.state.value.failure != AuditSyncFailure.STORAGE)
                                 peer.enableRequests(owner.state.value.phase == AuditSyncPhase.PAUSED)
                                 while (true) {
                                     val resume = peer.nextRequest() ?: break
                                     currentCoroutineContext().ensureActive()
-                                    try { if (resume) owner.resume() else owner.refresh() }
+                                    try { round(owner, resume) }
                                     finally { peer.roundFinished(owner.state.value.phase == AuditSyncPhase.PAUSED) }
                                     check(owner.state.value.phase != AuditSyncPhase.CLOSED &&
-                                        owner.state.value.failure != dev.remozio.phone.audit.AuditSyncFailure.STORAGE)
+                                        owner.state.value.failure != AuditSyncFailure.STORAGE)
                                 }
                             } catch (cancelled: CancellationException) { throw cancelled }
                             catch (_: Exception) { peer.publish(ForegroundAuditPeerState.Unavailable) }

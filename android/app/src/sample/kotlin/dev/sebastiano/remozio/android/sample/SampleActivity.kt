@@ -86,7 +86,11 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
             CompositionLocalProvider(LocalMacKinds provides { if (it == model.silentMac?.owner?.recordID) MacKind.LAPTOP else MacKind.STUDIO }) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
                 when (destination) {
                     1 -> SampleMacs(model)
-                    2 -> SampleHistory()
+                    2 -> SampleHistory(unreachable = when (model.situation) {
+                        SampleSituation.OFFLINE -> SampleMac.NAME
+                        SampleSituation.MIXED, SampleSituation.MIXED_WAITING -> "MacBook Pro"
+                        else -> null
+                    })
                     3 -> SampleSettings(alertsOff = model.situation == SampleSituation.OFFLINE)
                     else -> SampleInbox(model, state)
                 }
