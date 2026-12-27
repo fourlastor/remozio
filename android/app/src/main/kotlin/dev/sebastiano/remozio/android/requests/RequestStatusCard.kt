@@ -170,7 +170,13 @@ internal class FinishedResult(val mark: Mark, val word: Int, val detail: Int?)
 /** What happened, as one word, and the one thing that the word does not say. */
 internal fun finishedResult(snapshot: TrackedRequestStatus, phoneID: ByteArray): FinishedResult {
     val elsewhere = R.string.result_other_phone.takeIf { snapshot.status.decisionPhoneID?.contentEquals(phoneID) == false }
-    return when (statusHeadline(snapshot)) {
+    return finishedResult(statusHeadline(snapshot), elsewhere)
+}
+
+/** Requests and History use the same words. [elsewhere] replaces the detail when another phone answered. */
+internal fun finishedResult(headline: StatusHeadline, elsewhere: Int? = null): FinishedResult =
+    when (headline) {
+        StatusHeadline.AUTHORIZED -> FinishedResult(Mark.CHECK, R.string.status_authorized, null)
         StatusHeadline.SUCCEEDED -> FinishedResult(Mark.CHECK, R.string.status_authorized, elsewhere ?: R.string.result_finished)
         StatusHeadline.FAILED -> FinishedResult(Mark.CHECK, R.string.status_authorized, R.string.result_failed)
         StatusHeadline.DECLINED -> FinishedResult(Mark.CROSS, R.string.status_declined, elsewhere ?: R.string.result_not_run)
@@ -182,7 +188,6 @@ internal fun finishedResult(snapshot: TrackedRequestStatus, phoneID: ByteArray):
         StatusHeadline.DISAPPEARED -> FinishedResult(Mark.QUESTION, R.string.result_disappeared, null)
         else -> FinishedResult(Mark.QUESTION, R.string.result_unknown, null)
     }
-}
 
 /** List summary of a request that did not finish. The approval sheet keeps the complete signed timing under its technical details. */
 @Composable

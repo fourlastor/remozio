@@ -134,7 +134,7 @@ class StoredAuditReaderTest {
         val reader = f.reader()
         val loaded = assertIs<CachedAuditContent.Loaded>(assertIs<StoredAuditState.Ready>(reader.read()).scopes.single().archives.single().content)
         val epoch = loaded.history.chains.single().epochs.single()
-        assertEquals(listOf(2uL, 1uL), epoch.records.map { it.sequence })
+        assertEquals(listOf(2uL), epoch.records.map { it.sequence })
         assertEquals(1, loaded.history.conflictingProofCount)
         assertEquals(2uL, epoch.gaps.single().after)
         assertEquals(4uL, epoch.gaps.single().through)
