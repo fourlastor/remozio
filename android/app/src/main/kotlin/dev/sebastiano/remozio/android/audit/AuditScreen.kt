@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -38,13 +39,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import dev.sebastiano.remozio.android.requests.RowTime
 import dev.sebastiano.remozio.android.requests.requestTimeText
-import dev.sebastiano.remozio.android.ui.Band
-import dev.sebastiano.remozio.android.ui.BandScreen
+import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.RowsHeading
-import dev.sebastiano.remozio.android.ui.Side
-import dev.sebastiano.remozio.android.ui.StateMark
+import dev.sebastiano.remozio.android.ui.MarkDisc
+import dev.sebastiano.remozio.android.ui.Place
+import dev.sebastiano.remozio.android.ui.TabPage
 import dev.sebastiano.remozio.android.ui.TextButton
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import dev.sebastiano.remozio.android.ui.commandStyle
@@ -105,11 +106,10 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                           moment: ElapsedInstant? = null) {
     var selection by remember(mac, category, outcome) { mutableStateOf<AuditSelection?>(null) }
     LaunchedEffect(state) { if (state !is StoredAuditState.Ready) selection = null }
-    BandScreen {
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
-            item { Band(stringResource(R.string.nav_audit)) }
+    TabPage(stringResource(R.string.nav_audit)) { insets ->
+        LazyColumn(Modifier.padding(insets).fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Side, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Edge, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     // Only Macs with the same name need their ID to tell them apart.
                     AuditFilter(macLabel ?: stringResource(R.string.audit_all_macs), active = mac != null,
                         listOf<Pair<CborValue.Bytes?, String>>(null to stringResource(R.string.audit_all_macs)) + options.map { option ->
@@ -134,8 +134,8 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                     else if (mac != null && current.macs.none { it.macID == mac }) item { AuditNotice(R.string.audit_selected_mac_missing) }
                     current.scopes.forEach { scope -> scope.archives.forEach { archive ->
                         item {
-                            RowsHeading(if (archive.retired) stringResource(R.string.audit_previous_pairing, scope.label) else scope.label)
-                            Column(Modifier.padding(start = Side, end = Side, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            RowsHeading(if (archive.retired) stringResource(R.string.audit_previous_pairing, scope.label) else scope.label, Modifier.padding(horizontal = Edge))
+                            Column(Modifier.padding(start = Edge * 2, end = Edge * 2, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (scope.archives.size > 1) Quiet(stringResource(R.string.audit_archive_key) + " " + archive.shortFingerprint)
                                 if (sync != null) AuditSyncStatus(scope, archive, sync, moment, onRetry)
                                 else (archive.content as? CachedAuditContent.Loaded)?.localTimes?.let { AuditSyncTimes(moment, null, null, it) }
@@ -262,28 +262,29 @@ private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEv
             // One unbroken segment needs no name. The details of each event name its segment.
             if (segments > 1) item {
                 Quiet(stringResource(R.string.audit_segment_started, stringResource(epoch.descriptor?.cause?.let { auditLabel(it) } ?: R.string.audit_unknown)),
-                    Modifier.padding(horizontal = Side, vertical = 8.dp))
+                    Modifier.padding(horizontal = Edge * 2, vertical = 8.dp))
             }
             if (epoch.records.isEmpty()) item { AuditNotice(if (epoch.retainedRecordCount > 0) R.string.audit_no_matching else R.string.audit_no_events) }
-            items(auditRows(epoch.records, epoch.gaps, newestFirst = true)) { row ->
-                when (row) {
-                    is AuditRow.Gap -> Column(Modifier.padding(horizontal = Side, vertical = 12.dp)) { AuditGapNotice(row.value) }
-                    is AuditRow.Event -> AuditEventRow(row.value) { onEvent(row.value) }
-                }
+            val rows = auditRows(epoch.records, epoch.gaps, newestFirst = true)
+            itemsIndexed(rows) { index, row ->
+                Box(Modifier.padding(horizontal = Edge)) { when (row) {
+                    is AuditRow.Gap -> ListRow(stringResource(R.string.audit_gap, row.value.after.toString(), row.value.through.toString()), place = Place(index, rows.size),
+                        support = if (row.value.belowRetentionBoundary) stringResource(R.string.audit_retention_gap) else null, mark = { MarkDisc(Mark.QUESTION) })
+                    is AuditRow.Event -> AuditEventRow(row.value, Place(index, rows.size)) { onEvent(row.value) }
+                } }
             }
         }
     }
 }
 
 @Composable
-private fun AuditEventRow(event: AuditEventMetadata, onOpen: () -> Unit) {
+private fun AuditEventRow(event: AuditEventMetadata, place: Place, onOpen: () -> Unit) {
     val context = LocalContext.current
     val time = remember(event, context) { auditRowTime(event.eventTimeMs, context) }
-    ListRow(stringResource(auditLabel(event.kind)),
+    ListRow(stringResource(auditLabel(event.kind)), place = place,
         support = listOf(auditLabel(event.category), auditLabel(event.outcome)).map { stringResource(it) }.joinToString(" · "),
         onClick = onOpen, clickLabel = stringResource(R.string.audit_event_details),
-        mark = { auditMark(event.outcome)?.let { StateMark(it) } ?: Spacer(Modifier.size(20.dp)) },
-        end = { if (time != null) RowTime(time) })
+        mark = { MarkDisc(auditMark(event.outcome)) }, end = time?.let { { RowTime(it) } })
 }
 
 /** Null while an event has no result yet. */
@@ -322,7 +323,7 @@ private fun AuditGapNotice(gap: AuditHistoryGap) {
 
 @Composable
 private fun AuditNotice(resource: Int, onRetry: (() -> Unit)? = null) {
-    Column(Modifier.padding(horizontal = Side, vertical = 12.dp)) {
+    Column(Modifier.padding(horizontal = Edge * 2, vertical = 12.dp)) {
         Text(stringResource(resource), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (onRetry != null) TextButton(onClick = onRetry, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.audit_retry)) }
     }

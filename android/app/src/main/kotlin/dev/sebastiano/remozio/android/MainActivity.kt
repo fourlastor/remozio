@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android
 
+import androidx.compose.foundation.layout.consumeWindowInsets
 import android.os.Bundle
 import android.view.KeyEvent
 import android.content.Intent
@@ -165,12 +166,12 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
         }
         val icon: @Composable (Int) -> Unit = { index ->
             BadgedBox(badge = {
-                if (index == 0 && waiting > 0) Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) { Text("$waiting") }
+                if (index == 0 && waiting > 0) Badge(containerColor = MaterialTheme.colorScheme.tertiary, contentColor = MaterialTheme.colorScheme.onTertiary) { Text("$waiting") }
                 // A dot is enough. The Macs page names the Mac.
                 if (index == 1 && troubled > 0) Badge()
             }) { Icon(painterResource(icons[index]), contentDescription = null) }
         }
-        // The band draws behind the status bar.
+        // The top app bar of each page draws behind the status bar.
         Scaffold(contentWindowInsets = ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.statusBars), bottomBar = {
             if (!expanded) NavigationBar {
                 labels.indices.forEach { index -> NavigationBarItem(
@@ -181,7 +182,7 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                 ) }
             }
         }) { insets ->
-            Row(Modifier.fillMaxSize().padding(insets)) {
+            Row(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                 if (expanded) NavigationRail(Modifier.verticalScroll(rememberScrollState())) {
                     labels.indices.forEach { index -> NavigationRailItem(
                         selected = destination == index, onClick = { onDestination(index) },
@@ -192,7 +193,7 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                 }
                 Box(Modifier.weight(1f)) {
                     content()
-                    // On Requests the band announces it.
+                    // On Requests the card announces it.
                     if (destination != 0) Spacer(Modifier.size(1.dp).semantics {
                         liveRegion = LiveRegionMode.Polite
                         contentDescription = waits.orEmpty()

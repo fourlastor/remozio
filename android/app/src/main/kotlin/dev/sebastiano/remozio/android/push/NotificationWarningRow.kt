@@ -1,5 +1,7 @@
 package dev.sebastiano.remozio.android.push
 
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.padding
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,7 +87,7 @@ internal fun NotificationWarningRow() {
     val warning = notificationWarning(rememberNotificationAccess(refresh))
     val request = rememberNotificationPermissionRequest { refresh++ }
     if (warning == NotificationWarning.NONE) return
-    ListRow(stringResource(R.string.notification_warning_requests), titleColor = MaterialTheme.colorScheme.error, top = true, below = {
+    ListRow(stringResource(R.string.notification_warning_requests), Modifier.padding(top = 12.dp), titleColor = MaterialTheme.colorScheme.error, below = {
         TextButton(onClick = {
             when (warning) {
                 NotificationWarning.PERMISSION -> request()

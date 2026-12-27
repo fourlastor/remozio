@@ -10,7 +10,7 @@ import org.junit.Test
 class ThemeContrastTest {
     @Test fun textAndControlsAreReadableInBothThemes() {
         for ((name, colors) in listOf("light" to LightColors, "dark" to DarkColors)) with(colors) {
-            val grounds = listOf(background, surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, surfaceContainerHighest)
+            val grounds = listOf(background, surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, surfaceContainerHighest, surfaceBright)
             for (ground in grounds) {
                 for ((role, ink) in listOf("text" to onSurface, "quiet text" to onSurfaceVariant, "accent" to primary, "error" to error)) {
                     check("$name $role", ink, ground, 4.5f)
@@ -24,6 +24,7 @@ class ThemeContrastTest {
     private fun ColorScheme.pairs() = listOf(
         "primary" to (onPrimary to primary), "primary container" to (onPrimaryContainer to primaryContainer),
         "secondary" to (onSecondary to secondary), "secondary container" to (onSecondaryContainer to secondaryContainer),
+        "tertiary" to (onTertiary to tertiary), "tertiary container" to (onTertiaryContainer to tertiaryContainer),
         "error" to (onError to error), "error container" to (onErrorContainer to errorContainer),
         "surface variant" to (onSurfaceVariant to surfaceVariant), "inverse" to (inverseOnSurface to inverseSurface),
     )

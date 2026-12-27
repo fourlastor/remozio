@@ -23,17 +23,17 @@ import org.junit.Rule
 import org.junit.Test
 
 /** The phone says that nothing waits only for the Macs that answered and had time to send their requests. */
-class InboxBandTest {
+class InboxCardTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
 
-    @Test fun onlyConnectedMacsLetTheBandSayThatNothingWaits() {
+    @Test fun onlyConnectedMacsLetTheCardSayThatNothingWaits() {
         show(listOf(mac(1, "Studio Mac"), mac(2, "MacBook Pro")))
         waitFor(text(R.string.commands_empty))
     }
 
     @Test fun aRequestJustAfterTheConnectionNeverFollowsNothingIsWaiting() {
         show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000)))
-        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        val one = text(R.string.commands_asking, "Studio Mac")
         rule.waitUntil(5_000) {
             neverSaysThatNothingWaits()
             rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
@@ -43,7 +43,7 @@ class InboxBandTest {
     @Test fun aFinishedRequestDoesNotShortenTheWait() {
         show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000, finished = true)))
         waitFor(text(R.string.commands_finished))
-        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        val one = text(R.string.commands_asking, "Studio Mac")
         rule.waitUntil(5_000) {
             neverSaysThatNothingWaits()
             rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
@@ -60,6 +60,14 @@ class InboxBandTest {
             finished
         }
         rule.onNodeWithText(text(R.string.result_cancelled)).assertIsDisplayed()
+    }
+
+    @Test fun severalWaitingRequestsEachHaveTheirOwnAnswer() {
+        show(listOf(mac(1, "Studio Mac", waiting = true), mac(2, "MacBook Pro", waiting = true)))
+        waitFor(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 2, 2))
+        rule.onNodeWithText("Studio Mac").assertIsDisplayed()
+        rule.onNodeWithText("MacBook Pro").assertIsDisplayed()
+        assertEquals(2, rule.onAllNodesWithText(text(R.string.commands_review_short)).fetchSemanticsNodes().size)
     }
 
     @Test fun theNavigationSaysThatARequestWaitsOnOtherPages() {
@@ -83,7 +91,7 @@ class InboxBandTest {
         assertEquals(1, currentCommandInbox(listOf(owner)).size)
         show(listOf(owner))
         neverSaysThatNothingWaits()
-        rule.onNodeWithText(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)).assertIsDisplayed()
+        rule.onNodeWithText(text(R.string.commands_asking, "Studio Mac")).assertIsDisplayed()
     }
 
     @Test fun aMacThatIsStillConnectingShowsNoStateAndLeavesTheQuestionOpen() {

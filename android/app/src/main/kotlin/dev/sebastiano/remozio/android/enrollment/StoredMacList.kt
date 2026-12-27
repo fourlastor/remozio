@@ -1,10 +1,21 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.Alignment
+import dev.sebastiano.remozio.android.requests.CardAction
+import dev.sebastiano.remozio.android.ui.Edge
+import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.MacDrawing
+import dev.sebastiano.remozio.android.ui.MacScreen
+import dev.sebastiano.remozio.android.ui.Panel
+import dev.sebastiano.remozio.android.ui.Rule
+import dev.sebastiano.remozio.android.ui.StateCard
+import dev.sebastiano.remozio.android.ui.TabPage
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,7 +41,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
-import dev.sebastiano.remozio.android.requests.BandAction
 import dev.sebastiano.remozio.android.requests.LastAttempt
 import dev.sebastiano.remozio.android.requests.MacLink
 import dev.sebastiano.remozio.android.requests.MacRepair
@@ -39,13 +49,9 @@ import dev.sebastiano.remozio.android.requests.rememberMacStatus
 import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.RoutingStatusContent
 import dev.sebastiano.remozio.android.routing.rememberRoutingControls
-import dev.sebastiano.remozio.android.ui.Band
-import dev.sebastiano.remozio.android.ui.BandScreen
 import dev.sebastiano.remozio.android.ui.Button
-import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.TextButton
-import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import dev.sebastiano.remozio.android.updates.MacUpdateStatusContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -150,19 +156,20 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         removalError?.let { Text(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error) }
     }
     when (state) {
-        MacInventoryState.Loading -> BandScreen {
-            Band(stringResource(R.string.macs_loading))
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+        MacInventoryState.Loading -> TabPage(stringResource(R.string.nav_macs)) { insets ->
+            LinearProgressIndicator(Modifier.padding(insets).fillMaxWidth())
         }
-        MacInventoryState.Unavailable -> BandScreen(solid = false) {
-            Band(stringResource(R.string.macs_unavailable), stringResource(R.string.macs_unavailable_description), solid = false)
-            BandAction(R.string.macs_retry, onChanged)
+        MacInventoryState.Unavailable -> TabPage(stringResource(R.string.nav_macs)) { insets ->
+            Box(Modifier.padding(insets).padding(horizontal = Edge, vertical = 8.dp)) {
+                StateCard(stringResource(R.string.macs_unavailable), stringResource(R.string.macs_unavailable_description),
+                    drawing = { MacDrawing(MacScreen.OFF, 56.dp) }, below = { CardAction(R.string.macs_retry, onChanged) })
+            }
         }
         is MacInventoryState.Ready -> {
             val mac = state.macs.singleOrNull { it.recordID == opened }
             if (mac == null) {
                 MacRows(state.macs, statusOf, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
-                    notice = { if (removalError != null) androidx.compose.foundation.layout.Box(Modifier.padding(horizontal = Side, vertical = 16.dp)) { error() } })
+                    notice = error.takeIf { removalError != null })
                 return
             }
             val controls = routing(mac)
@@ -170,7 +177,11 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
             // The page checks once when it opens. After that the connection keeps its own pace.
             LaunchedEffect(mac.recordID) { if (!mac.setupIncomplete) controls.onRefresh() }
             var tried by remember(mac.recordID) { mutableStateOf(false) }
-            SubPage(mac.label, macLine(current.link, controls.model), solid = current.link == MacLink.CONNECTED || current.link == MacLink.CONNECTING, onBack = { removalError = null; opened = null }) {
+            SubPage(mac.label, macLine(current.link, controls.model), onBack = { removalError = null; opened = null }) {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    MacDrawing(macScreen(current.link), 112.dp)
+                    Rule(4.dp)
+                }
                 error()
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
@@ -180,18 +191,14 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                 current.repair?.let { Button(onClick = { tried = true; it.run() }, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
                 // An expired pairing gets no requests, so where they went does not matter.
                 if (!current.link.broken) {
-                    RoutingStatusContent(controls, mac.label, reachable = current.link.reaches)
+                    Panel { RoutingStatusContent(controls, mac.label, reachable = current.link.reaches) }
                     update(mac)
                 }
-                HorizontalDivider()
-                TextButton(onClick = { removal = mac }, enabled = !(checking && mac.setupIncomplete),
-                    modifier = Modifier.alignLabelToStart()) {
-                    Text(stringResource(when {
-                        !mac.setupIncomplete -> R.string.macs_remove_local
-                        mac.rePair -> R.string.macs_abandon_repair
-                        else -> R.string.macs_discard_setup
-                    }), color = MaterialTheme.colorScheme.error)
-                }
+                ListRow(stringResource(when {
+                    !mac.setupIncomplete -> R.string.macs_remove_local
+                    mac.rePair -> R.string.macs_abandon_repair
+                    else -> R.string.macs_discard_setup
+                }), minHeight = 56.dp, titleColor = MaterialTheme.colorScheme.error, enabled = !(checking && mac.setupIncomplete), onClick = { removal = mac })
             }
         }
     }

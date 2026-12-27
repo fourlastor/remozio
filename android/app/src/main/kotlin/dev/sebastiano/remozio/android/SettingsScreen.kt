@@ -1,5 +1,13 @@
 package dev.sebastiano.remozio.android
 
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.key
+import androidx.compose.ui.res.painterResource
+import dev.sebastiano.remozio.android.ui.Edge
+import dev.sebastiano.remozio.android.ui.Place
+import dev.sebastiano.remozio.android.ui.RowsHeading
+import dev.sebastiano.remozio.android.ui.TabPage
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -50,14 +58,11 @@ import dev.sebastiano.remozio.android.push.rememberNotificationAccess
 import dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest
 import dev.sebastiano.remozio.android.routing.RoutingWorkSettingsCard
 import dev.sebastiano.remozio.android.transport.LocalNetworkTimeoutCard
-import dev.sebastiano.remozio.android.ui.Band
-import dev.sebastiano.remozio.android.ui.BandScreen
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.activity
 import dev.sebastiano.remozio.android.updates.UpdateStatusCard
 import androidx.compose.foundation.layout.padding
-import dev.sebastiano.remozio.android.ui.Side
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
@@ -121,41 +126,47 @@ private fun SettingsHome(onAdvanced: () -> Unit, onUpdates: () -> Unit) {
         onNetwork = { problem = null; network.change() }, onAdvanced = onAdvanced, onUpdates = onUpdates)
 }
 
+private class Setting(val name: Int, val icon: Int, val onClick: () -> Unit, val value: String? = null, val support: String? = null, val warn: Boolean = false, val live: Boolean = false)
+
 /** Each row names one setting and its value now. The caller reads the values and does the work. */
 @Composable
 internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?, version: String?, updateWaits: Boolean, test: LocalNotificationResult?,
     problem: Int?, onNotifications: () -> Unit, onAlertStyle: () -> Unit, onTest: () -> Unit, onNetwork: () -> Unit, onAdvanced: () -> Unit, onUpdates: () -> Unit) {
     val off = notificationWarning(access) != NotificationWarning.NONE
-    val error = MaterialTheme.colorScheme.error
-    BandScreen {
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-            Band(stringResource(R.string.nav_settings), if (off) stringResource(R.string.notification_warning_requests) else null)
-            problem?.let { ListRow(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, titleColor = error) }
-            @Composable fun row(name: Int, value: String? = null, support: String? = null, warn: Boolean = false, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) =
-                ListRow(stringResource(name), modifier, minHeight = 56.dp, support = support, onClick = onClick, end = {
-                    if (value != null) Text(value, style = MaterialTheme.typography.bodySmall,
-                        color = if (warn) error else MaterialTheme.colorScheme.onSurfaceVariant)
-                })
-            row(R.string.notification_settings_title, warn = off || access == NotificationAccess.UNAVAILABLE, onClick = onNotifications, value = when {
-                access == null -> null
-                access == NotificationAccess.UNAVAILABLE -> stringResource(R.string.settings_unknown)
-                else -> stringResource(if (off || access == NotificationAccess.CHANNEL_MISSING) R.string.settings_off else R.string.settings_on)
-            })
-            if (access?.canTest == true) {
-                row(R.string.settings_alert_style, stringResource(if (access == NotificationAccess.QUIET) R.string.settings_alert_quiet else R.string.settings_alert_urgent),
-                    onClick = onAlertStyle)
-                row(R.string.notification_local_test, support = test?.let { stringResource(testLabel(it)) },
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, onClick = onTest)
-            }
-            row(R.string.lan_title, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
-                support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null, onClick = onNetwork)
-            row(R.string.settings_advanced, onClick = onAdvanced)
-            row(R.string.app_updates, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null, onClick = onUpdates)
-            if (version != null) Text(stringResource(R.string.settings_version, version), Modifier.padding(horizontal = Side, vertical = 16.dp),
+    TabPage(stringResource(R.string.nav_settings)) { insets ->
+        Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState()).padding(start = Edge, end = Edge, bottom = 24.dp)) {
+            problem?.let { Text(stringResource(it), Modifier.padding(horizontal = Edge, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error) }
+            RowsHeading(stringResource(R.string.nav_requests))
+            Settings(listOfNotNull(
+                Setting(R.string.notification_settings_title, R.drawable.ic_notifications, onNotifications, warn = off || access == NotificationAccess.UNAVAILABLE,
+                    support = if (off) stringResource(R.string.notification_warning_requests) else null, value = when {
+                        access == null -> null
+                        access == NotificationAccess.UNAVAILABLE -> stringResource(R.string.settings_unknown)
+                        else -> stringResource(if (off || access == NotificationAccess.CHANNEL_MISSING) R.string.settings_off else R.string.settings_on)
+                    }),
+                if (access?.canTest == true) Setting(R.string.settings_alert_style, R.drawable.ic_alert, onAlertStyle,
+                    stringResource(if (access == NotificationAccess.QUIET) R.string.settings_alert_quiet else R.string.settings_alert_urgent)) else null,
+                if (access?.canTest == true) Setting(R.string.notification_local_test, R.drawable.ic_send, onTest, support = test?.let { stringResource(testLabel(it)) }, live = true) else null,
+                Setting(R.string.lan_title, R.drawable.ic_network, onNetwork, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
+                    support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null),
+            ))
+            RowsHeading(stringResource(R.string.settings_app))
+            Settings(listOf(
+                Setting(R.string.app_updates, R.drawable.ic_update, onUpdates, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null),
+                Setting(R.string.settings_advanced, R.drawable.ic_advanced, onAdvanced),
+            ))
+            if (version != null) Text(stringResource(R.string.settings_version, version), Modifier.padding(horizontal = Edge, vertical = 16.dp),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
+
+@Composable
+private fun Settings(rows: List<Setting>) = rows.forEachIndexed { index, row -> key(row.name) {
+    ListRow(stringResource(row.name), if (row.live) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier, Place(index, rows.size), minHeight = 56.dp,
+        support = row.support, onClick = row.onClick, mark = { Icon(painterResource(row.icon), null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        end = row.value?.let { { Text(it, style = MaterialTheme.typography.bodySmall, color = if (row.warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) } })
+} }
 
 private fun testLabel(result: LocalNotificationResult): Int = when (result) {
     LocalNotificationResult.SUBMITTED -> R.string.notification_test_submitted

@@ -28,7 +28,8 @@ import java.time.ZoneId
 import java.util.Date
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.Mark
-import dev.sebastiano.remozio.android.ui.StateMark
+import dev.sebastiano.remozio.android.ui.MarkDisc
+import dev.sebastiano.remozio.android.ui.Place
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
@@ -146,18 +147,22 @@ internal fun requestTimeText(millis: Long, context: android.content.Context): St
 internal fun RowTime(text: String) = Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
     textAlign = androidx.compose.ui.text.style.TextAlign.End)
 
-/** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. */
+/** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. [dated]: the group already names the day. */
 @Composable
-internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>) {
+internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>,
+    place: Place = Place.Alone, dated: Boolean = false) {
     // The age grows with the clock, so the times are taken once and do not move.
     val times = remember(snapshot.status.revision, snapshot.timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
     val result = finishedResult(snapshot, phoneID)
     val failed = snapshot.status.phase == RequestPhase.FAILED
-    ListRow(stringResource(result.word), Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ListRow(stringResource(result.word), Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, place,
         support = (listOf(macName) + identity + listOfNotNull(result.detail?.let { stringResource(it) })).joinToString(" · "),
         supportColor = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { StateMark(result.mark) },
-        end = { if (times != null) RowTime(requestTimeText(times.ended, LocalContext.current)) })
+        mark = { MarkDisc(result.mark) },
+        end = times?.let { {
+            val context = LocalContext.current
+            RowTime(if (dated) android.text.format.DateFormat.getTimeFormat(context).format(Date(it.ended)) else requestTimeText(it.ended, context))
+        } })
 }
 
 internal class FinishedResult(val mark: Mark, val word: Int, val detail: Int?)

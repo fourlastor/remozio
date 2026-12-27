@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
+import android.text.format.DateUtils
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -7,7 +8,7 @@ import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -26,21 +27,23 @@ import dev.sebastiano.remozio.android.routing.rememberRoutingDisplay
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
-import dev.sebastiano.remozio.android.ui.Band
-import dev.sebastiano.remozio.android.ui.BandLine
-import dev.sebastiano.remozio.android.ui.BandScreen
+import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
-import dev.sebastiano.remozio.android.ui.Mark
+import dev.sebastiano.remozio.android.ui.MacDrawing
+import dev.sebastiano.remozio.android.ui.MacScreen
+import dev.sebastiano.remozio.android.ui.Place
+import dev.sebastiano.remozio.android.ui.StateCard
+import dev.sebastiano.remozio.android.ui.TabPage
 import dev.sebastiano.remozio.android.ui.RowsHeading
-import dev.sebastiano.remozio.android.ui.Side
-import dev.sebastiano.remozio.android.ui.StateMark
-import dev.sebastiano.remozio.android.ui.alignLabelToEnd
 import androidx.compose.ui.res.pluralStringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import dev.sebastiano.remozio.android.ui.Button
 import dev.sebastiano.remozio.android.ui.TextButton
 
@@ -94,59 +97,89 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
         answering.isEmpty() || unchecked -> InboxHeadline.CHECKING
         else -> InboxHeadline.NOTHING
     }
-    val solid = headline?.solid == true
-    val band: @Composable () -> Unit = {
-        InboxBand(state, headline, open.size, owners, answering, shown.filter { links.getValue(it).headline == headline }, routes, unfinished?.label)
+    // One Mac without a connection is what the card already says. Then only the way out follows, in the card.
+    val onlyTask = shown.singleOrNull().takeIf { answering.isEmpty() && open.isEmpty() }
+    val card: @Composable () -> Unit = {
+        InboxCard(state, headline, open, owners, answering, shown.filter { links.getValue(it).headline == headline }, routes, unfinished?.label,
+            screen = { owner -> when {
+                open.any { it.owner.recordID == owner.recordID } -> MacScreen.ASKS
+                links.getValue(owner).troubled -> MacScreen.OFF
+                else -> MacScreen.ON
+            } }, onOpen = { navigation.show(it) }, below = when {
+                state == ForegroundCommandState.Unavailable -> { { CardAction(R.string.macs_retry, onRetry) } }
+                ready && owners.isEmpty() -> { {
+                    if (unfinished != null) CardAction(R.string.pairing_check_again) { onCheck(unfinished.recordID) } else CardAction(pairLabel, onPair)
+                } }
+                onlyTask != null -> { { OnlyTask(onlyTask, links.getValue(onlyTask), onRetry, onReconnect, onRepair, manualRetry[onlyTask.recordID]) } }
+                else -> null
+            })
     }
-    // One Mac without a connection is what the band already says. Then only the way out follows.
-    val onlyTask = shown.size == 1 && answering.isEmpty() && open.isEmpty()
-    BandScreen(solid) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+    val finished = finishedDays(inbox.finished)
+    TabPage(stringResource(R.string.nav_requests)) { insets ->
+        BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
             val twoPanes = maxWidth >= 840.dp && inbox.finished.isNotEmpty()
-            fun LazyListScope.row(request: ScopedCommandRequest, finished: Boolean = false) = item(key = request.key) {
+            fun LazyListScope.row(request: ScopedCommandRequest, place: Place, finished: Boolean = false, dated: Boolean = false) = item(key = request.key) {
                 val macName = commandMacLabel(request.owner, owners)
-                CommandRequestRow(request, finished, macName, macName, request.connection.record.enrollment.phoneID,
-                    onOpen = { navigation.show(request) },
-                    accountName = commandReviewAccountSuffix(request.owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) },
-                    denying = isDenying(request, denying))
+                CommandRequestRow(request, finished, macName, request.connection.record.enrollment.phoneID, place,
+                    onOpen = { navigation.show(request) }, accountName = accountName(request.owner, owners), denying = isDenying(request, denying), dated = dated)
             }
             val waitingItems: LazyListScope.() -> Unit = {
-                open.forEach { row(it) }
-                if (open.isNotEmpty()) item(key = "closed") { BandLine(4.dp) }
+                // A list keeps its first row in place. The card stays first, so a new request never arrives above the screen.
+                item(key = "card") { card() }
                 item(key = "notices") {
-                    notificationWarning()
-                    Column(Modifier.widthIn(max = 720.dp).padding(horizontal = Side), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.widthIn(max = 720.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        notificationWarning()
                         InboxNotices(route, navigation)
                     }
                 }
-                others.forEach { row(it) }
-                if (state == ForegroundCommandState.Unavailable) item(key = "retry") { BandAction(R.string.macs_retry, onRetry) }
-                if (ready && owners.isEmpty()) item(key = "pair") {
-                    if (unfinished != null) BandAction(R.string.pairing_check_again) { onCheck(unfinished.recordID) }
-                    else BandAction(pairLabel, onPair)
-                }
-                items(shown, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
-                    CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, links.getValue(owner), onlyTask, manualRetry[owner.recordID])
+                if (others.isNotEmpty()) item(key = "others") { Spacer(Modifier.height(16.dp)) }
+                others.forEachIndexed { index, request -> row(request, Place(index, others.size)) }
+                val rest = shown.filter { it != onlyTask }
+                if (rest.isNotEmpty()) item(key = "macs") { Spacer(Modifier.height(16.dp)) }
+                itemsIndexed(rest, key = { _, owner -> "connection:${commandIdentityText(owner.recordID)}" }) { index, owner ->
+                    CommandPeerStatus(owner, owners, Place(index, rest.size), onRetry, onReconnect, onRepair, links.getValue(owner), manualRetry[owner.recordID])
                 }
             }
             val finishedItems: LazyListScope.() -> Unit = {
-                if (inbox.finished.isNotEmpty()) item(key = "finished") { RowsHeading(stringResource(R.string.commands_finished)) }
-                inbox.finished.forEach { row(it, finished = true) }
-            }
-            val end = PaddingValues(bottom = 16.dp)
-            if (twoPanes) Column {
-                band()
-                Row(Modifier.weight(1f)) {
-                    LazyColumn(Modifier.weight(.64f).fillMaxHeight(), contentPadding = end, content = waitingItems)
-                    LazyColumn(Modifier.weight(.36f).fillMaxHeight(), contentPadding = end, content = finishedItems)
+                finished.forEach { day ->
+                    item(key = "day:${day.requests.first().key}") { RowsHeading(day.name ?: stringResource(R.string.commands_finished)) }
+                    day.requests.forEachIndexed { index, request -> row(request, Place(index, day.requests.size), finished = true, dated = day.name != null) }
                 }
-            } else LazyColumn(Modifier.fillMaxSize(), contentPadding = end) {
-                // A list keeps its first row in place. The band stays first, so a new request never arrives above the screen.
-                item(key = "band") { band() }
+            }
+            val edges = PaddingValues(start = Edge, end = Edge, top = 8.dp, bottom = 24.dp)
+            if (twoPanes) Row(Modifier.fillMaxSize()) {
+                LazyColumn(Modifier.weight(.56f).fillMaxHeight(), contentPadding = edges, content = waitingItems)
+                LazyColumn(Modifier.weight(.44f).fillMaxHeight(), contentPadding = edges, content = finishedItems)
+            } else LazyColumn(Modifier.fillMaxSize(), contentPadding = edges) {
                 waitingItems()
                 finishedItems()
             }
         }
+    }
+}
+
+@Composable
+private fun accountName(owner: StoredCommandOwner, owners: List<StoredCommandOwner>) =
+    commandReviewAccountSuffix(owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) }
+
+/** [name] is null when the phone cannot place these requests in time. */
+private class FinishedDay(val name: String?, val requests: List<ScopedCommandRequest>)
+
+/** Neighbors that ended on the same day. The order of the requests stays the same. */
+@Composable
+private fun finishedDays(finished: List<ScopedCommandRequest>): List<FinishedDay> = remember(finished, LocalDate.now()) {
+    val now = System.currentTimeMillis()
+    val dated = finished.map { request ->
+        request to request.session.snapshot(RequestElapsedClock::now).status?.let { finishedRequestTimes(it, now)?.ended }
+    }
+    fun day(ended: Long?) = ended?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() }
+    val groups = mutableListOf<MutableList<Pair<ScopedCommandRequest, Long?>>>()
+    dated.forEach { entry ->
+        val last = groups.lastOrNull()
+        if (last != null && day(last.last().second) == day(entry.second)) last += entry else groups += mutableListOf(entry)
+    }
+    groups.map { group ->
+        FinishedDay(group.first().second?.let { DateUtils.getRelativeTimeSpanString(it, now, DateUtils.DAY_IN_MILLIS).toString() }, group.map { it.first })
     }
 }
 
@@ -166,16 +199,16 @@ private fun rememberInbox(owners: List<StoredCommandOwner>, denying: Set<String>
     return Inbox(open, others, sections.finished)
 }
 
-/** Reports the number that the band also shows, for the pages without the band. */
+/** Reports the number of requests that wait, for the pages that do not show them. */
 @Composable
 internal fun WaitingCount(state: ForegroundCommandState, denying: Set<String>, onCount: (Int) -> Unit) {
     val count = rememberInbox((state as? ForegroundCommandState.Ready)?.owners.orEmpty(), denying).waiting.size
     SideEffect { onCount(count) }
 }
 
-/** The most urgent one is first. Only [solid] ones say what waits, as far as the phone can tell. */
-internal enum class InboxHeadline(val solid: Boolean) {
-    WAITING(true), NEEDS_PAIRING(false), UNAVAILABLE(false), UNREACHABLE(false), INCOMPLETE(false), CHECKING(false), UNFINISHED(false), NO_MACS(true), NOTHING(true),
+/** The most urgent one is first. */
+internal enum class InboxHeadline {
+    WAITING, NEEDS_PAIRING, UNAVAILABLE, UNREACHABLE, INCOMPLETE, CHECKING, UNFINISHED, NO_MACS, NOTHING,
 }
 
 /** The keys of the requests that the phone can still answer. Time alone also changes them. */
@@ -191,19 +224,22 @@ private fun rememberAnswerable(waiting: List<ScopedCommandRequest>, denying: Set
 }
 
 @Composable
-private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, waiting: Int, owners: List<StoredCommandOwner>, answering: List<StoredCommandOwner>,
-    affected: List<StoredCommandOwner>, routes: List<MacRoutingDisplay?>, unfinished: String?) {
+private fun InboxCard(state: ForegroundCommandState, headline: InboxHeadline?, open: List<ScopedCommandRequest>, owners: List<StoredCommandOwner>, answering: List<StoredCommandOwner>,
+    affected: List<StoredCommandOwner>, routes: List<MacRoutingDisplay?>, unfinished: String?, screen: (StoredCommandOwner) -> MacScreen,
+    onOpen: (ScopedCommandRequest) -> Unit, below: (@Composable ColumnScope.() -> Unit)?) {
     val name = affected.singleOrNull()?.let { commandMacLabel(it, owners) }
     val macs = pluralStringResource(R.plurals.macs_count, affected.size, affected.size)
+    val only = open.singleOrNull()
     val title = when (headline) {
-        null -> stringResource(if (state == ForegroundCommandState.Unavailable) R.string.macs_unavailable else R.string.nav_requests)
-        InboxHeadline.WAITING -> pluralStringResource(R.plurals.commands_waiting, waiting, waiting)
+        null -> if (state == ForegroundCommandState.Unavailable) stringResource(R.string.macs_unavailable) else null
+        InboxHeadline.WAITING -> if (only != null) stringResource(R.string.commands_asking, commandMacLabel(only.owner, owners))
+            else pluralStringResource(R.plurals.commands_waiting, open.size, open.size)
         InboxHeadline.NEEDS_PAIRING -> stringResource(R.string.band_needs_pairing, name ?: macs)
         InboxHeadline.UNAVAILABLE -> stringResource(R.string.band_unavailable, name ?: macs)
         InboxHeadline.UNREACHABLE -> stringResource(R.string.band_unreachable, name ?: macs)
         InboxHeadline.INCOMPLETE -> stringResource(R.string.band_incomplete, name ?: macs)
-        // It makes no claim yet, and it needs nothing from the user.
-        InboxHeadline.CHECKING -> stringResource(R.string.nav_requests)
+        // The phone makes no claim yet, and it needs nothing from the user.
+        InboxHeadline.CHECKING -> null
         InboxHeadline.UNFINISHED -> stringResource(R.string.band_unfinished, unfinished.orEmpty())
         InboxHeadline.NO_MACS -> stringResource(R.string.no_macs_paired)
         // The phone speaks only for the Macs that answered.
@@ -237,7 +273,32 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
         }
         else -> null
     }
-    Band(title, support, solid = headline?.solid == true)
+    // More than two computers do not fit next to the words. Those that ask come first.
+    val drawn = owners.map(screen).sortedBy { it != MacScreen.ASKS }.take(2).ifEmpty { listOf(MacScreen.OFF) }
+    StateCard(title, support, asks = open.isNotEmpty(), drawing = { drawn.forEachIndexed { index, it -> MacDrawing(it, if (index > 0) 40.dp else if (it == MacScreen.ASKS) 72.dp else 56.dp) } },
+        detail = only?.let { { TimeToAnswer(it, accountName(it.owner, owners)) } },
+        below = when {
+            only != null -> { { CardAction(R.string.commands_review_short) { onOpen(only) } } }
+            open.isNotEmpty() -> { { open.forEach { request -> key(request.key) { WaitingRow(request, owners) { onOpen(request) } } } } }
+            else -> below
+        })
+}
+
+/** One of several requests that wait. */
+@Composable
+private fun WaitingRow(request: ScopedCommandRequest, owners: List<StoredCommandOwner>, onOpen: () -> Unit) =
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(commandMacLabel(request.owner, owners), style = MaterialTheme.typography.titleSmall)
+            TimeToAnswer(request, accountName(request.owner, owners))
+        }
+        Button(onOpen) { Text(stringResource(R.string.commands_review_short)) }
+    }
+
+@Composable
+private fun TimeToAnswer(request: ScopedCommandRequest, accountName: String?) {
+    if (accountName != null) Text(accountName, style = MaterialTheme.typography.bodySmall)
+    rememberRequestStatus(request, finished = false)?.status?.let { RequestTimeLeft(it, words = true); RequestStatusNote(it) }
 }
 
 @Composable
@@ -249,32 +310,35 @@ private fun InboxNotices(route: CommandNavigationState, navigation: CommandInbox
     if (route.unavailable) Text(stringResource(R.string.commands_notification_unavailable), Modifier.padding(vertical = 12.dp))
 }
 
-/** The one thing to do about what the band says. */
+/** The one thing to do about what the card says. */
 @Composable
-internal fun BandAction(label: Int, onClick: () -> Unit) =
-    Button(onClick, Modifier.padding(horizontal = Side, vertical = 16.dp).widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 52.dp)) { Text(stringResource(label)) }
+internal fun CardAction(label: Int, onClick: () -> Unit) =
+    Button(onClick, Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 52.dp)) { Text(stringResource(label)) }
 
-/** [onlyTask]: the band already names this Mac and its state, so only the action follows. */
+private fun problemText(link: MacLink, owner: StoredCommandOwner) = when (link) {
+    MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable
+    else -> link.missing ?: link.line
+}
+
+/** The card already names this Mac and its state, so only the action follows. */
 @Composable
-private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, onRetry: () -> Unit,
-    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, onlyTask: Boolean, failedAt: Long?) {
+private fun OnlyTask(owner: StoredCommandOwner, link: MacLink, onRetry: () -> Unit, onReconnect: (CommandConnection) -> Unit,
+    onRepair: ((CborValue.Bytes) -> Unit)?, failedAt: Long?) {
     val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } }, failedAt)
-    val detail = when (link) {
-        MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable
-        else -> link.missing ?: link.line
+    if (link.missing != null || link == MacLink.UNAVAILABLE) Text(stringResource(problemText(link, owner)))
+    if (action != null) {
+        CardAction(action.label, action.run)
+        LastAttempt(action)
     }
-    if (onlyTask) {
-        if (link.missing != null || link == MacLink.UNAVAILABLE) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
-        if (action != null) {
-            BandAction(action.label, action.run)
-            LastAttempt(action, Modifier.padding(horizontal = Side))
-        }
-        return
-    }
-    val account = commandReviewAccountSuffix(owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) }
-    ListRow(listOfNotNull(commandMacLabel(owner, owners), account).joinToString(" · "), minHeight = 72.dp,
+}
+
+@Composable
+private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, place: Place, onRetry: () -> Unit,
+    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, failedAt: Long?) {
+    val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } }, failedAt)
+    ListRow(listOfNotNull(commandMacLabel(owner, owners), accountName(owner, owners)).joinToString(" · "), minHeight = 72.dp, place = place,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        support = stringResource(detail), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { StateMark(Mark.UNREACHABLE, if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface) },
-        end = { if (action != null) TextButton(action.run, Modifier.alignLabelToEnd()) { Text(stringResource(action.label)) } })
+        support = stringResource(problemText(link, owner)), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        mark = { MacDrawing(if (link.reaches) MacScreen.ON else MacScreen.OFF, 36.dp) },
+        end = action?.let { { TextButton(it.run) { Text(stringResource(it.label)) } } })
 }
