@@ -23,14 +23,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.phone.audit.*
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.protocol.*
 import kotlinx.coroutines.flow.collect
-import java.security.KeyPairGenerator
-import java.security.Signature
-import java.security.spec.ECGenParameterSpec
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Disposable signed in-memory display data. No enrollment, files, Android Keystore or network operation. */
 open class AuditPreviewActivity : ComponentActivity() {
@@ -99,44 +96,20 @@ open class AuditPreviewActivity : ComponentActivity() {
             }
         }
     }
-    private fun id(n: Int) = ByteArray(16) { n.toByte() }
-    private fun previewScope(): CachedAuditScope {
-        fun archive(retired: Boolean): CachedAuditArchive {
-            val key = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-            val publicKey = key.public.encoded.takeLast(65).toByteArray()
-            val bound = CborLimits(65536, 8, 2048)
-            val events = (1..2).map { sequence -> AuditEventMetadata(id(sequence + 30), id(1), id(2), id(3), sequence.toULong(),
-                id(60), (3000 - sequence * 1000).toULong(), null, AuditEventKind.REQUEST_CREATED, AuditCategory.COMMAND,
-                null, null, AuditAuthentication.SYSTEM, AuditOutcome.PENDING,
-                if (retired) AuditReason.UNKNOWN else AuditReason.NONE, null, null).encode(bound) }
-            val body = DeterministicCbor.encode(CborValue.Fields(mapOf(
-                0uL to CborValue.Unsigned(1u), 1uL to CborValue.Bytes(id(1)), 2uL to CborValue.Bytes(id(2)),
-                3uL to CborValue.Bytes(id(3)), 4uL to CborValue.Unsigned(7u), 5uL to CborValue.Unsigned(0u),
-                6uL to CborValue.Unsigned(0u), 7uL to CborValue.Unsigned(4u), 8uL to CborValue.Bytes(ByteArray(32)),
-                9uL to CborValue.ArrayValue(events.map(CborValue::Bytes)),
-            )), bound)
-            val signature = P256SignatureEncoding.fromDer(Signature.getInstance("SHA256withECDSA").run {
-                initSign(key.private); update(AuditBatchSigningInput.make(1u, body, bound, bound)); sign()
-            })
-            val store = AuditEvidenceStore(id(1), id(2), publicKey,
-                AuditPageLimits(bound, bound, bound, 8, bound, bound), AuditEvidenceLimits(20, 100_000, 20, 10))
-            store.importEvidence(AuditEvidenceKind.PAGE, body, signature)
-            val snapshot = store.snapshot()
-            val content = when {
+    private fun previewScope() = previewAuditScope(getString(R.string.routing_preview_studio), listOf(false, true).map { retired ->
+        PreviewArchive((1..2).map { PreviewEvent(AuditEventKind.REQUEST_CREATED, AuditOutcome.PENDING, (3000 - it * 1000).toULong(),
+            if (retired) AuditReason.UNKNOWN else AuditReason.NONE) }, retired) { snapshot, history ->
+            when {
                 !retired && unavailable -> CachedAuditContent.Unavailable
                 !retired && missing -> CachedAuditContent.Missing
                 else -> {
                     val time = if (savedTimes) AuditLocalSyncTime(1_790_000_000_000L - if (retired) 86_400_000L else 0,
                         CborValue.Bytes(ByteArray(32) { if (retired) 9 else 7 })) else null
-                    CachedAuditContent.Loaded(snapshot, AuditHistory.list(listOf(snapshot)).single(),
-                        time?.let { AuditLocalSyncTimes(it, if (partialSavedTime) null else it) })
+                    CachedAuditContent.Loaded(snapshot, history, time?.let { AuditLocalSyncTimes(it, if (partialSavedTime) null else it) })
                 }
             }
-            return CachedAuditArchive(CborValue.Bytes(publicKey), retired, content)
         }
-        return CachedAuditScope(AuditHistoryScope(CborValue.Bytes(id(1)), CborValue.Bytes(id(2))),
-            getString(R.string.routing_preview_studio), listOf(archive(false), archive(true)))
-    }
+    })
 }
 class AuditDarkPreviewActivity : AuditPreviewActivity() { override val dark = true }
 class AuditLargeFontPreviewActivity : AuditPreviewActivity() { override val largeFont = true; override val archiveFocus = true }

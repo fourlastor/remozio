@@ -44,6 +44,7 @@ final class MachineBootstrapTests: XCTestCase {
                 macID: macID ?? seed.configuration.macID, maximumRecords: 2, initialize: initialize, didCommit: commitHook)
         }
         func run(verify: ((MachineBootstrap.Seed) throws -> Void)? = nil,
+                 willStage: (MachineBootstrap.FailureStage) -> Void = { _ in },
                  didStage: @escaping (MachineBootstrap.Stage) throws -> Void = { _ in }) throws -> AdministrativeSetupPublicationResult {
             try MachineBootstrap.run(directory: directory, owner: getuid(), fresh: { self.freshCalls += 1; return self.seed },
                 requireFreshStorage: {
@@ -55,7 +56,7 @@ final class MachineBootstrapTests: XCTestCase {
                 }, prepareStore: prepare, openStore: { try self.store($0, macID: $1) },
                 verify: verify ?? { value in
                     guard value.bytes == self.seed.bytes else { throw MachineBootstrapError.inconsistentState }
-                }, didStage: didStage)
+                }, willStage: willStage, didStage: didStage)
         }
         func write(_ bytes: Data, to kind: AdministrativeSetupPublication.File) throws {
             try bytes.write(to: file(kind)); guard chmod(file(kind).path, 0o600) == 0 else { throw JournalLeaseError.system(errno) }
@@ -93,6 +94,44 @@ final class MachineBootstrapTests: XCTestCase {
             }
         }
     }
+    func testBootstrapFailureReportsTheCurrentStageBeforeRethrow() throws {
+        try fixture { f in
+            var stage: MachineBootstrap.FailureStage?
+            XCTAssertThrowsError(try f.run(willStage: { stage = $0 }, didStage: {
+                if $0 == .filesPrepared { throw JournalLeaseError.system(ETIMEDOUT) }
+            })) { error in
+                XCTAssertEqual(stage, .prepareStoreFiles)
+                XCTAssertEqual(error as? JournalLeaseError, .system(ETIMEDOUT))
+                if let stage {
+                    XCTAssertEqual(MachineBootstrap.failureMessage(stage: stage, error: error),
+                        "machine_bootstrap_failed stage=prepare_store_files error_type=JournalLeaseError errno=\(ETIMEDOUT) error_case=system")
+                }
+            }
+        }
+    }
+
+    func testBootstrapFailureReportsTheLeaseCaseAndOnlyMatchingTreeDetails() {
+        let cases: [(JournalLeaseError, String)] = [
+            (.rootRequired, "root_required"), (.serviceIdentityRequired, "service_identity_required"),
+            (.invalidPath, "invalid_path"), (.busy, "busy"), (.unsafeMetadata, "unsafe_metadata"),
+            (.identityChanged, "identity_changed"), (.invalidated, "invalidated"), (.closed, "closed"),
+        ]
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        for (error, name) in cases {
+            let type = "error_type=JournalLeaseError error_case=\(name)"
+            XCTAssertEqual(MachineBootstrap.failureMessage(stage: .installedTree, treeFailure: detail, error: error),
+                "machine_bootstrap_failed stage=installed_tree \(type) reason=descent.ctime object=root")
+            XCTAssertEqual(MachineBootstrap.failureMessage(stage: .destinationLease, treeFailure: detail, error: error),
+                "machine_bootstrap_failed stage=destination_lease \(type)")
+        }
+    }
+
+    func testInstalledTreeRetryReportsFixedFields() {
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(MachineBootstrap.installedTreeRetryMessage(failure: detail, attempt: 1),
+            "machine_bootstrap_inspect_retry stage=installed_tree reason=descent.ctime object=root attempt=1")
+    }
+
     func testEveryInterruptedStageResumesTheSameIdentityWithoutReplacingInventory() throws {
         for interrupted in MachineBootstrap.Stage.allCases {
             try fixture { f in

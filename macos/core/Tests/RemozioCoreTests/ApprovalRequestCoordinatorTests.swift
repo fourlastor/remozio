@@ -24,9 +24,9 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             actions: [.init(choice: .execute, scope: .currentRequest), .init(choice: .decline, scope: .currentRequest)],
             firstObservedAt: now(100), deadlineMilliseconds: deadline, createdUnixMilliseconds: 1000, expiresUnixMilliseconds: 1100)
     }
-    private func descriptor(_ epoch: UInt8) throws -> AuditEpochDescriptor {
+    private func descriptor(_ epoch: UInt8, generation: UInt64? = nil) throws -> AuditEpochDescriptor {
         try .decode(DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(id(1)), 2: .bytes(id(2)), 3: .bytes(id(epoch)),
-            4: .unsigned(UInt64(epoch)), 5: .unsigned(1), 6: .null, 7: .null, 8: .null]), limits: limits), limits: limits)
+            4: .unsigned(generation ?? UInt64(epoch)), 5: .unsigned(1), 6: .null, 7: .null, 8: .null]), limits: limits), limits: limits)
     }
     private func open(_ fixture: Fixture, initialize: Bool, routingPolicy: RoutingJournalPolicy? = nil) throws -> JournalDatabase {
         try .init(lease: fixture.lease(), macID: id(1), accountID: id(2), recordLimits: limits, descriptorLimits: limits,
@@ -36,15 +36,18 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         let db = try open(fixture, initialize: true, routingPolicy: routingPolicy)
         let revision = try db.write { try $0.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract]) }
         let writer = try db.write { try $0.createEpoch(descriptor(3)) }
-        let enrollment = try StoredApprovalEnrollment(epoch: id(9), notificationTag: id(10, 32),
+        let enrollment = try fixtureEnrollment()
+        _ = try db.write { try $0.addApprovalEnrollment(enrollment, expectedTrustRevision: revision,
+            eventID: id(30), receiptTimeMs: 900, writer: writer, expectedAuditHead: 0) }
+        return (db, writer)
+    }
+    private func fixtureEnrollment() throws -> StoredApprovalEnrollment {
+        try StoredApprovalEnrollment(epoch: id(9), notificationTag: id(10, 32),
             identityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
             approval: ApprovalEnrollment(phoneID: id(5), active: true, capabilities: capabilities, keys: [
                 EnrolledApprovalKey(id: id(6), keyClass: .biometric, publicKey: key.publicKey.x963Representation),
                 EnrolledApprovalKey(id: id(7), keyClass: .decision, publicKey: decisionKey.publicKey.x963Representation),
             ]))
-        _ = try db.write { try $0.addApprovalEnrollment(enrollment, expectedTrustRevision: revision,
-            eventID: id(30), receiptTimeMs: 900, writer: writer, expectedAuditHead: 0) }
-        return (db, writer)
     }
     private func owner(_ db: JournalDatabase, _ writer: AuditEpochWriter, maximum: Int = 8, bytes: Int = 32768,
                        wakes: Int = 1024) throws -> ApprovalRequestCoordinator {
@@ -130,6 +133,31 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             account: gate.open(files, scope: .account(gate.account))))) {
             XCTAssertEqual($0 as? ApprovalCoordinatorError, .invalidConfiguration)
         }
+    }
+
+    func testAuthorizedUninstallCancelsPendingRequestsButKeepsOtherActivity() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), gate = try UpdateAdmissionTestFixture()
+        let requests = try owner(db, writer)
+        try requests.attachReleaseActivityBarrier(gate.activity.open())
+        let pending = try requests.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let otherWork = try gate.activity.open().acquireShared()
+        defer { otherWork.close() }
+        let preview = UninstallPreview(macID: id(1), installationID: id(2), inventoryRevision: id(3),
+            releaseDigest: id(4, 32), bundlePath: "/synthetic/Remozio.app",
+            bundleIdentity: .init(.init(device: 1, inode: 20)), protectedRootPath: "/synthetic",
+            applicationEntryIdentity: nil, accounts: [], dedicatedAccounts: [], recordedJobs: [])
+        let host = try UninstallDrainCoordinator.openOwned(anchor: gate.activity.root.path, relativeDirectory: "Machine",
+            expected: gate.identity, capture: { preview })
+        let peer = UninstallDrainCoordinator.Caller(peer: .init(processID: 456, userID: 501, auditSessionID: 9),
+            incarnation: UUID(), consoleUID: 501, directoryID: UUID())
+        let uninstall = try host.beginOwned(observe: { peer }) {}
+        defer { uninstall.close() }
+        try requests.retirePendingForUninstall(now: now(120), receiptTimeMs: nil)
+        XCTAssertEqual(try requests.state(requestID: pending.requestID).phase, .cancelled)
+        XCTAssertEqual(try uninstall.poll(), .waitingForActivity)
+        try otherWork.validate()
+        otherWork.close()
+        XCTAssertEqual(try uninstall.poll(), .activityQuiesced)
     }
 
     func testUpdateDrainBlocksPublicAdapterCreationButPreservesNormalPendingExpiry() throws {
@@ -300,11 +328,19 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         }
     }
     private func decision(_ request: IssuedRequestPayload, decline: Bool = false) throws -> (Data, Data) {
+        try Self.decision(request, decline: decline, signingKey: decline ? decisionKey : key, limits: limits)
+    }
+
+    private static func decision(_ request: IssuedRequestPayload, decline: Bool, signingKey: P256.Signing.PrivateKey,
+                                 limits: CBORLimits) throws -> (Data, Data) {
         let body = try DecisionPayload(macID: request.macID, accountID: request.accountID, requestID: request.requestID,
             requestDigest: request.requestDigest(bodyLimits: limits, signingLimits: limits), challenge: request.challenge,
-            phoneID: id(5), keyID: id(decline ? 7 : 6), action: request.permittedActions[decline ? 1 : 0]).encode(limits: limits)
-        return (body, try (decline ? decisionKey : key).signature(for: SigningInput.make(wireVersion: 1, messageType: .decision, purpose: decline ? .cancellation : .biometricAuthorization,
-            canonicalPayload: body, payloadLimits: limits, inputLimits: limits)).rawRepresentation)
+            phoneID: Data(repeating: 5, count: 16), keyID: Data(repeating: decline ? 7 : 6, count: 16),
+            action: request.permittedActions[decline ? 1 : 0]).encode(limits: limits)
+        let input = try SigningInput.make(wireVersion: 1, messageType: .decision,
+            purpose: decline ? .cancellation : .biometricAuthorization,
+            canonicalPayload: body, payloadLimits: limits, inputLimits: limits)
+        return (body, try signingKey.signature(for: input).rawRepresentation)
     }
     private func consume(_ owner: ApprovalRequestCoordinator, _ request: IssuedRequestPayload, time: UInt64 = 110) throws -> ConsumptionReceipt {
         let (body, signature) = try decision(request)
@@ -318,12 +354,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
     }
 
     private func checkpointedOwner(_ fixture: Fixture, _ db: JournalDatabase, _ writer: AuditEpochWriter) throws -> (ApprovalRequestCoordinator, ContinuityStore) {
-        let directory = fixture.root.appendingPathComponent("continuity")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        for name in ["writer.lock", "continuity.sqlite"] {
-            let fd = Darwin.open(directory.appendingPathComponent(name).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            guard fd >= 0 else { throw Failure.fixture }; Darwin.close(fd)
-        }
+        try fixture.createContinuityFiles()
         let initial = try db.read { try CheckpointedJournal.checkpoint(transaction: $0, epoch: writer.epoch,
             generation: 1, authorityGeneration: 3) }
         let store = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path, relativeDirectory: "continuity", owner: getuid()),
@@ -364,6 +395,172 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(outcome?.event.reason, .authorityRestarted)
         XCTAssertThrowsError(try restarted.withRequests { try $0.state(requestID: requestID) })
         try restarted.close()
+    }
+
+    private func seedStartupPages(_ owner: ApprovalRequestCoordinator, interrupted: Bool) throws -> [Data] {
+        let requests = try (0..<5).map { _ in try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil) }
+            .sorted { $0.requestID.lexicographicallyPrecedes($1.requestID) }
+        for (index, request) in requests.enumerated() {
+            if interrupted && (index == 1 || index == 3) {
+                _ = try consume(owner, request)
+                if index == 3 {
+                    _ = try owner.recordOutcome(requestID: request.requestID, expectedRevision: 0, event: .beginDispatch,
+                        now: now(), receiptTimeMs: nil)
+                }
+            } else {
+                let (body, signature) = try decision(request, decline: true)
+                _ = try owner.consume(canonicalDecision: body, signature: signature, authenticatedPhoneID: id(5),
+                    authenticatedEnrollmentEpoch: id(9), now: now(), receiptTimeMs: nil)
+            }
+        }
+        owner.close()
+        return requests.map(\.requestID)
+    }
+
+    func testStartupScansSettledPagesWithoutReconciliationWrites() throws {
+        for installReplay in [false, true] {
+            let fixture = try Fixture(), (db, _, owner, store) = try retirementFixture(fixture, installReplay: installReplay)
+            defer { try? db.close(); store.close() }
+            let requests = try seedStartupPages(owner, interrupted: false)
+            let startup = try JournalStartupRecovery(journal: db, continuity: store, maximumRecords: 1, maximumBytes: 16384)
+            let next = try descriptor(4, generation: store.read().committed.currentAuthorityGeneration)
+            guard case .recovering = try startup.start(descriptor: next) else { return XCTFail("startup did not begin") }
+            let afterEpoch = try store.read()
+            guard case .complete = try startup.advance() else { return XCTFail("settled scan did not finish") }
+            XCTAssertEqual(try store.read(), afterEpoch)
+            XCTAssertEqual(try startup.completedWriter().epoch, next.epoch)
+            try db.read { transaction in
+                for request in requests {
+                    XCTAssertEqual(try transaction.consumptionOutcome(requestID: request)?.phase, .declined)
+                }
+            }
+        }
+    }
+
+    func testStartupWritesOnlyPagesWithInterruptedOutcomes() throws {
+        for installReplay in [false, true] {
+            let fixture = try Fixture(), (db, _, owner, store) = try retirementFixture(fixture, installReplay: installReplay)
+            defer { try? db.close(); store.close() }
+            let requests = try seedStartupPages(owner, interrupted: true)
+            let startup = try JournalStartupRecovery(journal: db, continuity: store, maximumRecords: 1, maximumBytes: 16384)
+            let next = try descriptor(4, generation: store.read().committed.currentAuthorityGeneration)
+            guard case .recovering = try startup.start(descriptor: next) else { return XCTFail("startup did not begin") }
+            let afterEpoch = try store.read().committed.generation
+            for page in UInt64(1)...2 {
+                guard case .recovering = try startup.advance() else { return XCTFail("work page was skipped") }
+                XCTAssertEqual(try store.read().committed.generation, afterEpoch + page)
+                XCTAssertEqual(try store.read().committed.journalHead, page)
+                XCTAssertThrowsError(try startup.completedWriter())
+            }
+            guard case .complete = try startup.advance() else { return XCTFail("settled tail did not finish") }
+            XCTAssertEqual(try store.read().committed.generation, afterEpoch + 2)
+            XCTAssertEqual(try startup.completedWriter().epoch, next.epoch)
+            try db.read { transaction in
+                for (index, request) in requests.enumerated() {
+                    let outcome = try XCTUnwrap(transaction.consumptionOutcome(requestID: request))
+                    if index == 1 || index == 3 {
+                        XCTAssertEqual(outcome.phase, .unknown)
+                        XCTAssertEqual(outcome.event.reason, .authorityRestarted)
+                        XCTAssertEqual(outcome.event.journalEpoch, next.epoch)
+                    } else {
+                        XCTAssertEqual(outcome.phase, .declined)
+                    }
+                }
+            }
+        }
+    }
+
+    func testStartupReconciliationFailureKeepsAdmissionClosedUntilReopen() throws {
+        enum Cut: Error, CaseIterable { case beforePrepare, afterPrepare, afterCommit }
+        for cut in Cut.allCases {
+            let finalize = cut == .afterCommit
+            let fixture = try Fixture(), (db, _, owner, store) = try retirementFixture(fixture, installReplay: false)
+            defer { try? db.close(); store.close() }
+            let requests = try seedStartupPages(owner, interrupted: true)
+            let startup = try JournalStartupRecovery(journal: db, continuity: store, maximumRecords: 1, maximumBytes: 16384)
+            let next = try descriptor(4, generation: store.read().committed.currentAuthorityGeneration)
+            let before: ContinuityCheckpoint
+            if cut == .afterPrepare {
+                let commits = CheckpointedJournal(journal: db, continuity: store)
+                let writer = try commits.write(epoch: next.epoch) { try $0.createEpoch(next) }
+                before = try store.read().committed
+                XCTAssertThrowsError(try db.write { transaction in
+                    let page = try transaction.consumptionOutcomes(afterRequestID: requests[0],
+                        maximumRecords: 1, maximumBytes: 16384)
+                    let batch = try transaction.reconcileInterruptedConsumptions(afterRequestID: requests[0],
+                        maximumRecords: 1, maximumBytes: 16384, writer: writer, expectedHead: 0, expectedPage: page)
+                    XCTAssertEqual(batch.changedCount, 1)
+                    let digests = try transaction.continuityDigests()
+                    let candidate = try before.successor(authorityDigest: digests.authority,
+                        ledgerDigest: digests.ledger, journalEpoch: writer.epoch, journalHead: batch.journalHead)
+                    // Interrupt after the independent preparation and before SQLite commits the journal.
+                    try store.prepare(expected: before, candidate: candidate)
+                    throw Cut.afterPrepare
+                }) {
+                    XCTAssertEqual($0 as? Cut, .afterPrepare)
+                }
+                XCTAssertEqual(try db.read { try $0.consumptionOutcome(requestID: requests[1])?.phase }, .authorized)
+            } else {
+                guard case .recovering = try startup.start(descriptor: next) else { return XCTFail("startup did not begin") }
+                before = try store.read().committed
+                let condition = finalize ? "NEW.pending IS NULL" : "NEW.pending IS NOT NULL"
+                try fixture.sql("""
+                    CREATE TRIGGER fail_outcome_recovery BEFORE UPDATE ON continuity_v1 WHEN \(condition)
+                    BEGIN SELECT RAISE(ABORT,'injected'); END
+                    """, continuity: true)
+                XCTAssertThrowsError(try startup.advance())
+                try fixture.sql("DROP TRIGGER fail_outcome_recovery", continuity: true)
+                XCTAssertThrowsError(try startup.advance())
+            }
+            XCTAssertThrowsError(try startup.completedWriter())
+            let interrupted = try store.read()
+            XCTAssertEqual(interrupted.committed, before)
+            let expectedRecovery: JournalCheckpointRecovery.Result
+            let journalBoundary: ContinuityCheckpoint
+            switch cut {
+            case .beforePrepare:
+                XCTAssertNil(interrupted.pending)
+                expectedRecovery = .unchanged(before)
+                journalBoundary = before
+            case .afterPrepare:
+                let pending = try XCTUnwrap(interrupted.pending)
+                XCTAssertEqual(pending.journalHead, 1)
+                XCTAssertNotEqual(pending.ledgerDigest, before.ledgerDigest)
+                expectedRecovery = .discarded(before)
+                journalBoundary = before
+            case .afterCommit:
+                let pending = try XCTUnwrap(interrupted.pending)
+                XCTAssertEqual(pending.journalHead, 1)
+                expectedRecovery = .finalized(pending)
+                journalBoundary = pending
+            }
+            XCTAssertEqual(try db.read { transaction in
+                try CheckpointedJournal.checkpoint(transaction: transaction, epoch: next.epoch,
+                    generation: journalBoundary.generation, authorityGeneration: journalBoundary.authorityGeneration)
+            }, journalBoundary)
+            try db.close(); store.close()
+            let reopened = try open(fixture, initialize: false)
+            let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path,
+                relativeDirectory: "continuity", owner: getuid()), macID: id(1), accountID: id(2), initialize: nil)
+            defer { try? reopened.close(); continuity.close() }
+            XCTAssertEqual(try JournalCheckpointRecovery.reconcile(journal: reopened, continuity: continuity), expectedRecovery)
+            XCTAssertNil(try continuity.read().pending)
+            let restart = try JournalStartupRecovery(journal: reopened, continuity: continuity,
+                maximumRecords: 1, maximumBytes: 16384)
+            let retryEpoch = try descriptor(5, generation: before.currentAuthorityGeneration)
+            guard case .recovering = try restart.start(descriptor: retryEpoch) else { return XCTFail("retry did not begin") }
+            for _ in 0..<(finalize ? 1 : 2) {
+                guard case .recovering = try restart.advance() else { return XCTFail("retry skipped work") }
+            }
+            guard case .complete = try restart.advance() else { return XCTFail("retry did not finish") }
+            XCTAssertEqual(try continuity.read().committed.journalHead, finalize ? 1 : 2)
+            XCTAssertEqual(try restart.completedWriter().epoch, retryEpoch.epoch)
+            try reopened.read { transaction in
+                XCTAssertEqual(try transaction.consumptionOutcome(requestID: requests[1])?.event.journalEpoch,
+                    finalize ? next.epoch : retryEpoch.epoch)
+                XCTAssertEqual(try transaction.consumptionOutcome(requestID: requests[3])?.event.journalEpoch, retryEpoch.epoch)
+            }
+        }
     }
 
     private func pairingAttempt(_ db: JournalDatabase, authority: P256.Signing.PrivateKey,
@@ -561,6 +758,424 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         try assertCheckpoint(db, store, writer)
         XCTAssertEqual(try store.read().committed.generation, 5)
         XCTAssertEqual(try store.read().committed.currentAuthorityGeneration, 3)
+    }
+
+    func testPermanentReplaySeedsExistingSignedConsumptionAndAdvancesAuthorityGeneration() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture)
+        let policy = try AuthorityCodePolicy(entries: [.init(role: .authority, teamID: "ABCDEF1234",
+            identifier: "dev.sebastiano.remozio.macos.authority", installedGeneration: 1, minimumGeneration: 1,
+            codeDirectoryHash: id(8, 20), active: true)])
+        try db.write {
+            _ = try $0.installCodePolicy(policy, expectedRevision: nil)
+            try $0.installCommandSubmissionReplay()
+        }
+        let (legacy, store) = try checkpointedOwner(fixture, db, writer)
+        defer { try? db.close(); store.close() }
+        let oldRequest = try legacy.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let retained = try consume(legacy, oldRequest)
+        legacy.close()
+        let writerAfterMigration = CheckpointedJournal(journal: db, continuity: store)
+        XCTAssertEqual(try writerAfterMigration.installPermanentReplay(), .installed)
+        XCTAssertEqual(try writerAfterMigration.read { try $0.consumption(requestID: oldRequest.requestID) }, retained)
+        XCTAssertTrue(try writerAfterMigration.read { try $0.hasConsumed(requestID: oldRequest.requestID) })
+        // Construct a fresh request coordinator over the installed checkpoint.
+        let owner = try ApprovalRequestCoordinator(database: db, continuity: store, writer: writer, clockEpoch: clock,
+            maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits,
+            decisionLimits: limits, signingLimits: limits, auditLimits: limits)
+        let pending = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let independent = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let before = try store.read().committed
+        _ = try consume(owner, independent)
+        XCTAssertEqual(try store.read().committed.currentAuthorityGeneration, before.currentAuthorityGeneration + 1)
+        XCTAssertTrue(try writerAfterMigration.read { try $0.hasConsumed(requestID: independent.requestID) })
+        XCTAssertEqual(try owner.markPresented(requestID: pending.requestID, now: now(120), receiptTimeMs: nil).phase, .presented)
+        try assertCheckpoint(db, store, writer)
+    }
+
+    private func retirementFixture(_ fixture: Fixture, installReplay: Bool = true, maximumConsumptions: Int = 30,
+                                   maximumSubmissions: Int = 1_000_000,
+                                   replayCapacityDiagnostics: ReplayCapacityDiagnostics = .init()) throws
+        -> sending (JournalDatabase, AuditEpochWriter, ApprovalRequestCoordinator, ContinuityStore) {
+        let limits = try limits, capabilities = try capabilities, contract = try contract
+        let anchor = fixture.root.path, clock = clock, mac = id(1), account = id(2)
+        let descriptor = try descriptor(3), enrollment = try fixtureEnrollment(), enrollmentEvent = id(30)
+        let policy = try AuthorityCodePolicy(entries: [.init(role: .authority, teamID: "ABCDEF1234",
+            identifier: "dev.sebastiano.remozio.macos.authority", installedGeneration: 1, minimumGeneration: 1,
+            codeDirectoryHash: id(8, 20), active: true)])
+        try fixture.createContinuityFiles()
+        let db = try JournalDatabase(lease: ProtectedJournalLease(anchor: anchor, relativeDirectory: "store", owner: getuid()),
+            macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
+            maximumConsumptions: maximumConsumptions, busyMilliseconds: 100, initialize: true,
+            maximumCommandSubmissions: maximumSubmissions)
+        let writer = try db.write { transaction in
+            let revision = try transaction.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract])
+            let writer = try transaction.createEpoch(descriptor)
+            _ = try transaction.addApprovalEnrollment(enrollment, expectedTrustRevision: revision,
+                eventID: enrollmentEvent, receiptTimeMs: 900, writer: writer, expectedAuditHead: 0)
+            _ = try transaction.installCodePolicy(policy, expectedRevision: nil)
+            try transaction.installCommandSubmissionReplay()
+            return writer
+        }
+        let initial = try db.read { try CheckpointedJournal.checkpoint(transaction: $0, epoch: writer.epoch,
+            generation: 1, authorityGeneration: 3) }
+        let store = try ContinuityStore(lease: ProtectedContinuityLease(anchor: anchor, relativeDirectory: "continuity", owner: getuid()),
+            macID: mac, accountID: account, initialize: initial)
+        if installReplay {
+            let result = try CheckpointedJournal(journal: db, continuity: store).installPermanentReplay()
+            XCTAssertEqual(result, .installed)
+        }
+        let owner = try ApprovalRequestCoordinator(database: db, continuity: store, writer: writer, clockEpoch: clock,
+            maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits,
+            decisionLimits: limits, signingLimits: limits, auditLimits: limits,
+            replayCapacityDiagnostics: replayCapacityDiagnostics)
+        return (db, writer, owner, store)
+    }
+
+    private func retirementDecliner() throws -> @Sendable (ApprovalRequestCoordinator) throws -> (IssuedRequestPayload, ConsumptionReceipt) {
+        let draft = try draft(), time = now(), limits = try limits, signer = decisionKey
+        let phoneID = id(5), enrollmentEpoch = id(9)
+        return { owner in
+            let request = try owner.admitFixture(draft, now: time, receiptTimeMs: nil)
+            let (body, signature) = try Self.decision(request, decline: true, signingKey: signer, limits: limits)
+            let receipt = try owner.consume(canonicalDecision: body, signature: signature, authenticatedPhoneID: phoneID,
+                authenticatedEnrollmentEpoch: enrollmentEpoch, now: time, receiptTimeMs: nil)
+            return (request, receipt)
+        }
+    }
+
+    private func declineForRetirement(_ owner: ApprovalRequestCoordinator) throws -> (IssuedRequestPayload, ConsumptionReceipt) {
+        try retirementDecliner()(owner)
+    }
+
+    func testReplayCapacityAtRestartReportsOnlyTheHighestBandAndRefusesNewKeys() throws {
+        let fixture = try Fixture()
+        let messages = Mutex<[String]>([])
+        let report = ReplayCapacityDiagnostics { _, message in messages.withLock { $0.append(message) } }
+        let (db, writer, owner, store) = try retirementFixture(fixture, maximumConsumptions: 1, maximumSubmissions: 1,
+            replayCapacityDiagnostics: report)
+        let (consumed, _) = try declineForRetirement(owner)
+        let commits = CheckpointedJournal(journal: db, continuity: store)
+        let reserved = try CommandSubmissionReservation(macID: id(1), accountID: id(2),
+            submission: CapturedSubmission(id: id(40), nonce: id(41, 32), callerBinding: id(42)), captureDigest: id(43, 32))
+        _ = try commits.write(epoch: writer.epoch) { try $0.reserveCommandSubmission(reserved) }
+        let consumptionFull = "permanent_replay_capacity counter=consumed_requests count=1 limit=1 band=100"
+        let submissionFull = "permanent_replay_capacity counter=command_submissions count=1 limit=1 band=100"
+        XCTAssertEqual(messages.withLock { $0 }, [consumptionFull])
+        messages.withLock { $0.removeAll() }
+        owner.close()
+        try db.close()
+        store.close()
+
+        let reopened = try JournalDatabase(lease: fixture.lease(), macID: id(1), accountID: id(2),
+            recordLimits: limits, descriptorLimits: limits, decisionLimits: limits, maximumConsumptions: 1,
+            busyMilliseconds: 100, initialize: false, maximumCommandSubmissions: 1)
+        let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path,
+            relativeDirectory: "continuity", owner: getuid()), macID: id(1), accountID: id(2), initialize: nil)
+        defer { try? reopened.close(); continuity.close() }
+        let startup = try JournalStartupRecovery(journal: reopened, continuity: continuity,
+            maximumRecords: 10, maximumBytes: 16384)
+        let nextEpoch = try descriptor(4, generation: continuity.read().committed.currentAuthorityGeneration)
+        var progress = try startup.start(descriptor: nextEpoch)
+        while case .recovering = progress { progress = try startup.advance() }
+        guard case .complete = progress else { return XCTFail("Restart did not recover the journal") }
+        let restarted = try ApprovalRequestCoordinator(database: reopened, continuity: continuity,
+            writer: startup.completedWriter(), clockEpoch: clock,
+            maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits,
+            decisionLimits: limits, signingLimits: limits, auditLimits: limits, replayCapacityDiagnostics: report)
+        XCTAssertEqual(messages.withLock { $0 }, [consumptionFull, submissionFull])
+        let fresh = try restarted.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try consume(restarted, fresh)) { XCTAssertEqual($0 as? ConsumptionJournalError, .capacityExceeded) }
+        }
+        XCTAssertEqual(try restarted.state(requestID: fresh.requestID).phase, .queued)
+        let freshSubmission = try CommandSubmissionReservation(macID: id(1), accountID: id(2),
+            submission: CapturedSubmission(id: id(44), nonce: id(45, 32), callerBinding: id(42)), captureDigest: id(46, 32))
+        let checked = CheckpointedJournal(journal: reopened, continuity: continuity)
+        XCTAssertThrowsError(try checked.write(epoch: writer.epoch, recoverRejectedBody: true) {
+            try $0.reserveCommandSubmission(freshSubmission)
+        }) { XCTAssertEqual($0 as? CommandSubmissionReplayError, .capacityExceeded) }
+        try checked.read {
+            XCTAssertEqual(try $0.permanentReplayUsage(.consumedRequests)?.count, 1)
+            XCTAssertEqual(try $0.permanentReplayUsage(.commandSubmissions)?.count, 1)
+            XCTAssertTrue(try $0.hasConsumed(requestID: consumed.requestID))
+            XCTAssertFalse(try $0.hasConsumed(requestID: fresh.requestID))
+            XCTAssertNil(try $0.consumptionOutcome(requestID: fresh.requestID))
+            XCTAssertEqual(try $0.commandSubmissionReservation(submissionID: reserved.submission.id), reserved)
+            XCTAssertNil(try $0.commandSubmissionReservation(submissionID: freshSubmission.submission.id))
+        }
+        XCTAssertEqual(messages.withLock { $0 }, [consumptionFull, submissionFull])
+    }
+
+    func testReplayCapacityDoesNotReportAProvisionalConsumptionOrLegacyBand() throws {
+        for installReplay in [false, true] {
+            let fixture = try Fixture()
+            let messages = Mutex<[String]>([])
+            let report = ReplayCapacityDiagnostics { _, message in messages.withLock { $0.append(message) } }
+            let (db, writer, owner, store) = try retirementFixture(fixture, installReplay: installReplay, maximumConsumptions: 1,
+                replayCapacityDiagnostics: report)
+            defer { try? db.close(); store.close() }
+            let request = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+            if installReplay {
+                try fixture.sql("CREATE TRIGGER fail_replay_capacity BEFORE UPDATE ON continuity_v1 WHEN NEW.pending IS NOT NULL BEGIN SELECT RAISE(ABORT,'injected'); END", continuity: true)
+                XCTAssertThrowsError(try consume(owner, request))
+                try fixture.sql("DROP TRIGGER fail_replay_capacity", continuity: true)
+                let committedCount = try CheckpointedJournal(journal: db, continuity: store)
+                    .read { try $0.permanentReplayUsage(.consumedRequests)?.count }
+                XCTAssertEqual(committedCount, 0)
+                XCTAssertEqual(try store.read().committed.journalEpoch, writer.epoch)
+            } else {
+                _ = try consume(owner, request)
+            }
+            XCTAssertTrue(messages.withLock { $0.isEmpty })
+        }
+    }
+
+    func testDetailRetirementUsesIdleOwnerAndProtectsRetainedTerminalRequests() throws {
+        let fixture = try Fixture(), (_, _, owner, _) = try retirementFixture(fixture)
+        let authority = AuthorityJournal(requests: owner)
+        defer { try? authority.close() }
+        let (issued, receipt) = try authority.withRequests(retirementDecliner())
+        let request = issued.requestID
+        let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 10)
+        XCTAssertNil(try authority.retireDetailsIfIdle(policy: policy, executionIsIdle: { false }))
+        let protected = try XCTUnwrap(authority.retireDetailsIfIdle(policy: policy, executionIsIdle: { true }))
+        XCTAssertEqual(protected.result.protectedScanned, 1)
+        XCTAssertEqual(protected.result.observed, 0)
+        XCTAssertEqual(try authority.read { try $0.consumptionReceiptHistory(requestID: request) }, .present(receipt))
+
+        try authority.withRequests { try $0.forgetTerminal(requestID: request) }
+        let first = try XCTUnwrap(authority.retireDetailsIfIdle(policy: policy, executionIsIdle: { true }))
+        XCTAssertEqual(first.result.observed, 1)
+        XCTAssertEqual(first.result.retiredReceipts, 0)
+        XCTAssertEqual(try authority.read { try $0.consumptionReceiptHistory(requestID: request) }, .present(receipt))
+        let second = try XCTUnwrap(authority.retireDetailsIfIdle(policy: policy, executionIsIdle: { true }))
+        XCTAssertEqual(second.result.retiredReceipts, 1)
+        XCTAssertEqual(try authority.read { try $0.consumptionReceiptHistory(requestID: request) }, .retired)
+        XCTAssertEqual(try authority.withRequests { try $0.historicalOutcomeLookup(requestID: request) }, .retired)
+        XCTAssertGreaterThanOrEqual(second.fixedCost, .zero)
+    }
+
+    func testDetailRetirementSerializesAdmissionAfterLockedWrite() throws {
+        let fixture = try Fixture(), (_, _, owner, _) = try retirementFixture(fixture)
+        let authority = AuthorityJournal(requests: owner)
+        defer { try? authority.close() }
+        let decline = try retirementDecliner()
+        try authority.withRequests { owner in
+            let (retired, _) = try decline(owner)
+            try owner.forgetTerminal(requestID: retired.requestID)
+        }
+        let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 10)
+        XCTAssertEqual(try authority.retireDetailsIfIdle(policy: policy, executionIsIdle: { true })?.result.observed, 1)
+
+        let entered = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+        let accepted = Mutex<IssuedRequestPayload?>(nil)
+        let input = try draft(), time = now(120)
+        let batch = try XCTUnwrap(authority.retireDetailsIfIdle(policy: policy, executionIsIdle: {
+            DispatchQueue.global().async {
+                entered.signal()
+                defer { finished.signal() }
+                let issued = try? authority.withRequests { try $0.admitFixture(input, now: time, receiptTimeMs: nil) }
+                accepted.withLock { $0 = issued }
+            }
+            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(finished.wait(timeout: .now() + .milliseconds(50)), .timedOut)
+            return true
+        }))
+        XCTAssertEqual(batch.result.retiredReceipts, 1)
+        XCTAssertEqual(finished.wait(timeout: .now() + .seconds(2)), .success)
+        let issued = try XCTUnwrap(accepted.withLock { $0 })
+        XCTAssertEqual(try authority.withRequests { try $0.state(requestID: issued.requestID).phase }, .queued)
+    }
+
+    func testDetailRetirementPreservesPermanentRequestAndNonceAfterRestart() throws {
+        let fixture = try Fixture(), (db, writer, owner, store) = try retirementFixture(fixture)
+        let (request, receipt) = try declineForRetirement(owner)
+        let commits = CheckpointedJournal(journal: db, continuity: store)
+        let old = try CommandSubmissionReservation(macID: id(1), accountID: id(2),
+            submission: CapturedSubmission(id: id(40), nonce: id(41, 32), callerBinding: id(42)), captureDigest: id(43, 32))
+        try commits.write(epoch: writer.epoch) {
+            _ = try $0.reserveCommandSubmission(old)
+            try $0.bindCommandRetirement(submissionID: old.submission.id, requestID: request.requestID)
+        }
+        try owner.forgetTerminal(requestID: request.requestID)
+        let before = try store.read().committed
+        XCTAssertEqual(try commits.read { try $0.consumptionReceiptHistory(requestID: request.requestID) }, .present(receipt))
+        XCTAssertEqual(try commits.read { try $0.commandSubmissionHistory(submissionID: old.submission.id) }, .present(old))
+        let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 1)
+        let mark = try XCTUnwrap(commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: false))
+        XCTAssertEqual(mark.observed, 1)
+        XCTAssertEqual(mark.retiredReceipts, 0)
+        let retired = try XCTUnwrap(commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: true))
+        XCTAssertEqual(retired.retiredReceipts, 1)
+        XCTAssertEqual(retired.retiredSubmissions, 1)
+        XCTAssertEqual(try store.read().committed.authorityDigest, before.authorityDigest)
+
+        owner.close()
+        try db.close()
+        store.close()
+        let reopened = try open(fixture, initialize: false)
+        let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path,
+            relativeDirectory: "continuity", owner: getuid()), macID: id(1), accountID: id(2), initialize: nil)
+        defer { try? reopened.close(); continuity.close() }
+        let restarted = CheckpointedJournal(journal: reopened, continuity: continuity)
+        XCTAssertEqual(try restarted.read { try $0.consumptionOutcomeHistory(requestID: request.requestID) }, .retired)
+        XCTAssertEqual(try restarted.read { try $0.commandSubmissionHistory(submissionID: old.submission.id) }, .retired)
+        XCTAssertEqual(try restarted.read { try $0.commandSubmissionHistory(submissionID: id(44)) }, .absent)
+        XCTAssertTrue(try restarted.read { try $0.hasConsumed(requestID: request.requestID) })
+
+        let (body, signature) = try decision(request, decline: true)
+        let retained = try RetainedApprovalRequest(payload: request, phase: .queued, admittedAt: now(100), deadlineMilliseconds: 200)
+        let revision = try restarted.read { try $0.approvalTrustSnapshot().revision }
+        XCTAssertThrowsError(try restarted.write(epoch: writer.epoch, recoverRejectedBody: true) {
+            try $0.consume(canonicalDecision: body, signature: signature, retained: retained, expectedTrustRevision: revision,
+                now: now(), eventID: id(45), receiptTimeMs: nil, writer: writer,
+                expectedHead: try XCTUnwrap($0.epoch(writer.epoch)).head, requestLimits: limits, signingLimits: limits)
+        }) { XCTAssertEqual($0 as? ConsumptionJournalError, .alreadyConsumed) }
+
+        for (submission, nonce) in [(id(44), old.submission.nonce), (old.submission.id, id(46, 32))] {
+            let retry = try CommandSubmissionReservation(macID: old.macID, accountID: old.accountID,
+                submission: CapturedSubmission(id: submission, nonce: nonce, callerBinding: id(47)), captureDigest: id(48, 32))
+            XCTAssertThrowsError(try restarted.write(epoch: writer.epoch, recoverRejectedBody: true) {
+                try $0.reserveCommandSubmission(retry)
+            }) { XCTAssertEqual($0 as? CommandSubmissionReplayError, .alreadyReserved) }
+        }
+        XCTAssertEqual(try restarted.read { try $0.commandSubmissionHistory(submissionID: id(44)) }, .absent)
+        let fresh = try CommandSubmissionReservation(macID: old.macID, accountID: old.accountID,
+            submission: CapturedSubmission(id: id(44), nonce: id(46, 32), callerBinding: id(47)), captureDigest: id(48, 32))
+        XCTAssertEqual(try restarted.write(epoch: writer.epoch) { try $0.reserveCommandSubmission(fresh) }, fresh)
+    }
+
+    func testDetailRetirementLeavesLegacyReservationWithoutStartupWork() throws {
+        let fixture = try Fixture()
+        let (db, writer, owner, store) = try retirementFixture(fixture, installReplay: false)
+        let (request, receipt) = try declineForRetirement(owner)
+        let commits = CheckpointedJournal(journal: db, continuity: store)
+        let reservation = try CommandSubmissionReservation(macID: id(1), accountID: id(2),
+            submission: CapturedSubmission(id: id(40), nonce: id(41, 32), callerBinding: id(42)), captureDigest: id(43, 32))
+        XCTAssertFalse(try commits.read { try $0.hasPermanentReplayStorage() })
+        XCTAssertEqual(try commits.write(epoch: writer.epoch) { try $0.reserveCommandSubmission(reservation) }, reservation)
+        try owner.forgetTerminal(requestID: request.requestID)
+        owner.close()
+        XCTAssertEqual(try commits.installPermanentReplay(), .installed)
+        XCTAssertEqual(try commits.read { try $0.consumptionReceiptHistory(requestID: request.requestID) }, .present(receipt))
+
+        let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 10)
+        let marked = try XCTUnwrap(commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: false))
+        XCTAssertEqual(marked.observed, 1)
+        let retired = try XCTUnwrap(commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: true))
+        XCTAssertEqual(retired.retiredReceipts, 1)
+        XCTAssertEqual(retired.retiredSubmissions, 0)
+
+        try db.close()
+        store.close()
+        let reopened = try open(fixture, initialize: false)
+        let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path,
+            relativeDirectory: "continuity", owner: getuid()), macID: id(1), accountID: id(2), initialize: nil)
+        defer { try? reopened.close(); continuity.close() }
+        let startup = try JournalStartupRecovery(journal: reopened, continuity: continuity,
+            maximumRecords: 10, maximumBytes: 16384)
+        let nextEpoch = try descriptor(4, generation: continuity.read().committed.currentAuthorityGeneration)
+        guard case .recovering = try startup.start(descriptor: nextEpoch) else { return XCTFail("startup did not begin") }
+        guard case .complete = try startup.advance() else { return XCTFail("startup did not finish in one empty batch") }
+        let restartedWriter = try startup.completedWriter()
+        let checkpoint = try continuity.read().committed
+        XCTAssertEqual(restartedWriter.epoch, nextEpoch.epoch)
+        XCTAssertEqual(checkpoint.journalHead, 0)
+        try assertCheckpoint(reopened, continuity, restartedWriter)
+
+        let restarted = CheckpointedJournal(journal: reopened, continuity: continuity)
+        try restarted.read {
+            XCTAssertTrue(try $0.hasConsumed(requestID: request.requestID))
+            XCTAssertEqual(try $0.consumptionReceiptHistory(requestID: request.requestID), .retired)
+            XCTAssertEqual(try $0.consumptionOutcomeHistory(requestID: request.requestID), .retired)
+            XCTAssertEqual(try $0.commandSubmissionHistory(submissionID: reservation.submission.id), .present(reservation))
+            XCTAssertTrue(try $0.consumptionOutcomes(maximumRecords: 10, maximumBytes: 16384).outcomes.isEmpty)
+        }
+    }
+
+    func testDetailRetirementMissingHistoryDoesNotChangeReplayMembership() throws {
+        let fixture = try Fixture(), (db, writer, owner, store) = try retirementFixture(fixture)
+        defer { try? db.close(); store.close() }
+        let (request, _) = try declineForRetirement(owner)
+        try owner.forgetTerminal(requestID: request.requestID)
+        owner.close()
+        // Model lost receipt detail in the disposable ledger. The history recovery path records the gap.
+        try fixture.sql("DELETE FROM consumptions_v1")
+        let recovered = try JournalHistoryRecovery.recover(journal: db, continuity: store, macID: id(1), accountID: id(2))
+        XCTAssertNotEqual(recovered.journalEpoch, writer.epoch)
+        let commits = CheckpointedJournal(journal: db, continuity: store)
+        XCTAssertEqual(try commits.read { try $0.consumptionReceiptHistory(requestID: request.requestID) }, .unavailable)
+        XCTAssertEqual(try commits.read { try $0.consumptionOutcomeHistory(requestID: id(99)) }, .absent)
+        XCTAssertTrue(try commits.read { try $0.hasConsumed(requestID: request.requestID) })
+        let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 10)
+        XCTAssertNil(try commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: true))
+    }
+
+    func testDetailRetirementReconcilesInterruptedCheckpoint() throws {
+        enum Cut: Error, CaseIterable { case beforePrepare, afterPrepare, afterCommit }
+        for cut in Cut.allCases {
+            let fixture = try Fixture(), (db, writer, owner, store) = try retirementFixture(fixture)
+            let (request, receipt) = try declineForRetirement(owner)
+            try owner.forgetTerminal(requestID: request.requestID)
+            owner.close()
+            let commits = CheckpointedJournal(journal: db, continuity: store)
+            let policy = try DetailRetirement.Policy(target: 0, trigger: 1, maximumRecords: 10)
+            XCTAssertEqual(try commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: false)?.observed, 1)
+            let before = try store.read().committed
+            if cut == .afterPrepare {
+                let plan = try commits.read {
+                    try $0.planDetailRetirement(checkpoint: before, policy: policy, protecting: [],
+                        after: nil, continuing: true).plan
+                }
+                XCTAssertEqual(plan.deletions, [request.requestID])
+                XCTAssertThrowsError(try db.write { transaction in
+                    _ = try transaction.applyDetailRetirement(plan)
+                    let boundary = try XCTUnwrap(transaction.epoch(writer.epoch))
+                    let digests = try transaction.continuityDigests()
+                    let candidate = try before.successor(authorityDigest: digests.authority, ledgerDigest: digests.ledger,
+                        journalEpoch: writer.epoch, journalHead: boundary.head)
+                    // Commit the independent checkpoint, then interrupt the journal before its COMMIT.
+                    try store.prepare(expected: before, candidate: candidate)
+                    XCTAssertEqual(try store.read().pending, candidate)
+                    throw Cut.afterPrepare
+                }) {
+                    XCTAssertEqual($0 as? Cut, .afterPrepare)
+                }
+            } else {
+                let condition = cut == .beforePrepare ? "NEW.pending IS NOT NULL" : "NEW.pending IS NULL"
+                try fixture.sql("""
+                    CREATE TRIGGER fail_retirement BEFORE UPDATE ON continuity_v1 WHEN \(condition)
+                    BEGIN SELECT RAISE(ABORT,'injected'); END
+                    """, continuity: true)
+                XCTAssertThrowsError(try commits.retireDetails(policy: policy, protecting: [], after: nil, continuing: true))
+                try fixture.sql("DROP TRIGGER fail_retirement", continuity: true)
+            }
+            let pending = try store.read().pending
+            try db.close()
+            store.close()
+            let journal = try open(fixture, initialize: false)
+            let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: fixture.root.path,
+                relativeDirectory: "continuity", owner: getuid()), macID: id(1), accountID: id(2), initialize: nil)
+            defer { try? journal.close(); continuity.close() }
+            let recovered = try JournalCheckpointRecovery.reconcile(journal: journal, continuity: continuity)
+            switch cut {
+            case .beforePrepare:
+                XCTAssertNil(pending)
+                XCTAssertEqual(recovered, .unchanged(before))
+            case .afterPrepare:
+                XCTAssertNotEqual(try XCTUnwrap(pending).ledgerDigest, before.ledgerDigest)
+                XCTAssertEqual(recovered, .discarded(before))
+            case .afterCommit:
+                let candidate = try XCTUnwrap(pending)
+                XCTAssertNotEqual(candidate.ledgerDigest, before.ledgerDigest)
+                XCTAssertEqual(recovered, .finalized(candidate))
+            }
+            XCTAssertNil(try continuity.read().pending)
+            let restarted = CheckpointedJournal(journal: journal, continuity: continuity)
+            XCTAssertTrue(try restarted.read { try $0.hasConsumed(requestID: request.requestID) })
+            XCTAssertEqual(try restarted.read { try $0.consumptionReceiptHistory(requestID: request.requestID) },
+                cut == .afterCommit ? .retired : .present(receipt))
+        }
     }
 
     func testInvalidSignatureDoesNotRetireHealthyCheckpointedRequestOwner() throws {
@@ -938,9 +1553,11 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertFalse(try owner.acknowledgeWakeRegistration(grant, routing: routing(), now: now(140), receiptTimeMs: nil))
         let pending = try owner.reconcileWakePublications(routing: routing(), now: now(150), receiptTimeMs: nil)
         XCTAssertEqual(pending.withdrawals, [grant]); XCTAssertTrue(pending.readyDeliveryIDs.isEmpty)
+        XCTAssertEqual(pending.recalledDeliveryIDs, [grant.id], "A cancelled request ended without an answer from the phone")
         XCTAssertTrue(pending.registrations.isEmpty)
         XCTAssertTrue(try owner.acknowledgeWakeWithdrawal(grant)); XCTAssertFalse(try owner.acknowledgeWakeWithdrawal(grant))
-        XCTAssertTrue(try owner.reconcileWakePublications(routing: routing(), now: now(160), receiptTimeMs: nil).withdrawals.isEmpty)
+        let cleared = try owner.reconcileWakePublications(routing: routing(), now: now(160), receiptTimeMs: nil)
+        XCTAssertTrue(cleared.withdrawals.isEmpty); XCTAssertTrue(cleared.recalledDeliveryIDs.isEmpty)
     }
     func testWakeExpiryDuringRegistrationRetainsOriginalGrantForWithdrawal() throws {
         let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
@@ -950,6 +1567,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertFalse(try owner.acknowledgeWakeRegistration(grant, routing: routing(), now: now(201), receiptTimeMs: nil))
         let expired = try owner.reconcileWakePublications(routing: routing(), now: now(202), receiptTimeMs: nil)
         XCTAssertEqual(expired.withdrawals, [grant]); XCTAssertTrue(expired.readyDeliveryIDs.isEmpty)
+        XCTAssertTrue(expired.recalledDeliveryIDs.isEmpty, "The phone removes an expired request by itself")
         XCTAssertEqual(try owner.state(requestID: request.requestID).phase, .expired)
     }
     func testWakePresenceAndBoundedWithdrawalQueuePreserveIndependentOriginalRequests() throws {
@@ -1264,10 +1882,11 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
     }
     private func exchangeDecision(_ request: IssuedRequestPayload, phone: UInt8 = 5, keyID: UInt8 = 6,
                                   decline: Bool = false, purpose: SigningPurpose? = nil,
-                                  signer: P256.Signing.PrivateKey? = nil) throws -> Data {
+                                  signer: P256.Signing.PrivateKey? = nil, requestDigest: Data? = nil,
+                                  action: CapturedAction? = nil) throws -> Data {
         let body = try DecisionPayload(macID: request.macID, accountID: request.accountID, requestID: request.requestID,
-            requestDigest: request.requestDigest(bodyLimits: limits, signingLimits: limits), challenge: request.challenge,
-            phoneID: id(phone), keyID: id(keyID), action: request.permittedActions[decline ? 1 : 0]).encode(limits: limits)
+            requestDigest: requestDigest ?? request.requestDigest(bodyLimits: limits, signingLimits: limits), challenge: request.challenge,
+            phoneID: id(phone), keyID: id(keyID), action: action ?? request.permittedActions[decline ? 1 : 0]).encode(limits: limits)
         let purpose = purpose ?? (decline ? .cancellation : .biometricAuthorization)
         let signature = try (signer ?? (decline ? decisionKey : key)).signature(for: SigningInput.make(wireVersion: 1,
             messageType: .decision, purpose: purpose, canonicalPayload: body, payloadLimits: limits, inputLimits: limits)).rawRepresentation
@@ -1589,6 +2208,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             return Data([7])
         }
         XCTAssertEqual(result, Data([7]))
+        XCTAssertTrue(journal.connectedPhones.isEmpty)
         let discoveryRouting = try routing(), discoveryTime = now(120)
         let pending = try access.pendingRequestIDs(binding: binding) { requests, received in
             XCTAssertThrowsError(try journal.write { _ in XCTFail("Reentered discovery owner") }) {
@@ -1596,6 +2216,8 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             }
             return try requests.pendingDeliveryRequestIDs(binding: received, routing: discoveryRouting, now: discoveryTime)
         }
+        XCTAssertEqual(journal.connectedPhones,
+            [DeliveryRecipient(phoneID: binding.scope.phoneID, enrollmentEpoch: binding.scope.enrollmentEpoch)])
         XCTAssertEqual(pending, [payload.requestID])
         let stale = try AuthorityPeerBinding(scope: binding.scope, transportPublicKey: binding.transportPublicKey, revision: UUID())
         XCTAssertThrowsError(try access.requestFrame(binding: stale, requestID: payload.requestID) { _, _, _ in
@@ -1604,7 +2226,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertThrowsError(try access.pendingRequestIDs(binding: stale) { _, _ in
             XCTFail("Stale enrollment reached discovery"); return []
         }) { XCTAssertEqual($0 as? EnrollmentJournalError, .staleRevision) }
-        XCTAssertThrowsError(try access.exchangeRequest(binding: stale, requestID: payload.requestID, decisionFrame: nil) { _, _, _, _ in
+        XCTAssertThrowsError(try access.exchangeRequest(binding: stale, query: .init(requestID: payload.requestID, decisionFrame: nil, refusalAttempt: nil)) { _, _, _ in
             XCTFail("Stale enrollment reached exchange"); return nil
         }) { XCTAssertEqual($0 as? EnrollmentJournalError, .staleRevision) }
         let changed = try AuthorityCodeEntry(role: .transport, teamID: "ABCDEFGHIJ", identifier: "dev.sebastiano.remozio.macos.transport",
@@ -1616,7 +2238,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertThrowsError(try access.pendingRequestIDs(binding: binding) { _, _ in
             XCTFail("Obsolete transport reached discovery"); return []
         }) { XCTAssertEqual($0 as? AuthorityTransportAccessError, .policyMismatch) }
-        XCTAssertThrowsError(try access.exchangeRequest(binding: binding, requestID: payload.requestID, decisionFrame: nil) { _, _, _, _ in
+        XCTAssertThrowsError(try access.exchangeRequest(binding: binding, query: .init(requestID: payload.requestID, decisionFrame: nil, refusalAttempt: nil)) { _, _, _ in
             XCTFail("Obsolete transport reached exchange"); return nil
         }) { XCTAssertEqual($0 as? AuthorityTransportAccessError, .policyMismatch) }
 
@@ -1638,6 +2260,33 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         }
         deinit { try? FileManager.default.removeItem(at: root) }
         func lease() throws -> ProtectedJournalLease { try .init(anchor: root.path, relativeDirectory: "store", owner: getuid()) }
+        func createContinuityFiles() throws {
+            let directory = root.appendingPathComponent("continuity")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            for name in ["writer.lock", "continuity.sqlite"] {
+                let fd = Darwin.open(directory.appendingPathComponent(name).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                guard fd >= 0 else { throw Failure.fixture }; Darwin.close(fd)
+            }
+        }
+        func continuitySnapshot() throws -> ContinuityState {
+            let path = root.appendingPathComponent("continuity/continuity.sqlite").path
+            var connection: OpaquePointer?
+            defer { sqlite3_close(connection) }
+            guard sqlite3_open_v2(path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let connection else { throw Failure.fixture }
+            var query: OpaquePointer?
+            defer { sqlite3_finalize(query) }
+            guard sqlite3_prepare_v2(connection, "SELECT committed,pending,repair FROM continuity_v1 WHERE id=1", -1,
+                                     &query, nil) == SQLITE_OK,
+                  let query, sqlite3_step(query) == SQLITE_ROW else { throw Failure.fixture }
+            func checkpoint(_ column: Int32) throws -> ContinuityCheckpoint {
+                guard let bytes = sqlite3_column_blob(query, column) else { throw Failure.fixture }
+                return try ContinuityCheckpoint.decode(Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, column))))
+            }
+            let committed = try checkpoint(0)
+            let pending: ContinuityCheckpoint? = try sqlite3_column_type(query, 1) == SQLITE_NULL ? nil : checkpoint(1)
+            return try ContinuityState(committed: committed, pending: pending, recoveryRequired: sqlite3_column_int(query, 2) != 0)
+        }
         func sql(_ sql: String, continuity: Bool = false) throws {
             var db: OpaquePointer?
             guard sqlite3_open(continuity ? root.appendingPathComponent("continuity/continuity.sqlite").path : path, &db) == SQLITE_OK, let db else { throw Failure.fixture }
@@ -1698,12 +2347,12 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(try providers.pendingRequestIDs(owner, binding, clock), [request.requestID])
         let frame = try XCTUnwrap(providers.requestFrame(owner, binding, request.requestID, clock))
         _ = try verifyProviderFrame(frame, environment, type: .request)
-        let status = try XCTUnwrap(providers.exchangeRequest(owner, binding, request.requestID, nil, clock))
+        let status = try XCTUnwrap(providers.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
         _ = try verifyProviderFrame(status, environment, type: .status)
         let (body, signature) = try decision(request)
         let carrier = try ApprovalMessage(wireVersion: 1, type: .decision, purpose: .biometricAuthorization,
             body: body, signature: signature).encode(maximumBodyBytes: 3968)
-        let accepted = try XCTUnwrap(providers.exchangeRequest(owner, binding, request.requestID, carrier, clock))
+        let accepted = try XCTUnwrap(providers.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: carrier, refusalAttempt: nil), clock))
         let message = try verifyProviderFrame(accepted, environment, type: .status)
         XCTAssertEqual(try RequestStatusPayload.decode(message.body, limits: limits).phase, .authorized)
         XCTAssertEqual(try owner.state(requestID: request.requestID).decisionPhoneID, id(5))
@@ -1750,7 +2399,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertNil(try providers.requestFrame(owner, binding, second.requestID, clock))
         XCTAssertEqual(try owner.state(requestID: second.requestID).phase, .queued)
         XCTAssertEqual(environment.signatures, 2)
-        XCTAssertNotNil(try providers.exchangeRequest(owner, binding, first.requestID, nil, clock))
+        XCTAssertNotNil(try providers.exchangeRequest(owner, binding, .init(requestID: first.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
     }
 
     func testPublicHardwareBundleSignsRealRootRequestAndStatus() throws {
@@ -1775,7 +2424,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         let clock: @Sendable () throws -> AuthorityMoment = { environment.now() }
         let request = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil), binding = try frameBinding(db)
         let frame = try XCTUnwrap(bundle.requestFrame(owner, binding, request.requestID, clock))
-        let status = try XCTUnwrap(bundle.exchangeRequest(owner, binding, request.requestID, nil, clock))
+        let status = try XCTUnwrap(bundle.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
         for (bytes, type): (Data, ApprovalMessageType) in [(frame, .request), (status, .status)] {
             let message = try ApprovalMessage.decode(bytes, maximumBodyBytes: 3968)
             XCTAssertEqual(message.type, type)
@@ -1796,7 +2445,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(try providers.pendingRequestIDs(owner, binding, clock), [first.requestID])
         XCTAssertEqual(try providers.requestFrame(owner, binding, first.requestID, clock), frame)
         XCTAssertNil(try providers.requestFrame(owner, binding, second.requestID, clock))
-        XCTAssertNotNil(try providers.exchangeRequest(owner, binding, first.requestID, nil, clock))
+        XCTAssertNotNil(try providers.exchangeRequest(owner, binding, .init(requestID: first.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
         XCTAssertEqual(environment.signatures, 2)
     }
     func testProvidersResampleClockAndPresenceAfterNativeSigningBoundary() throws {
@@ -1822,7 +2471,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         environment.set(time: 200)
         XCTAssertEqual(try providers.expirePending(owner, clock: clock).map(\.requestID), [request.requestID])
         XCTAssertTrue(try providers.expirePending(owner, clock: clock).isEmpty)
-        let status = try XCTUnwrap(providers.exchangeRequest(owner, binding, request.requestID, nil, clock))
+        let status = try XCTUnwrap(providers.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
         let message = try verifyProviderFrame(status, environment, type: .status)
         let payload = try RequestStatusPayload.decode(message.body, limits: limits)
         XCTAssertEqual(payload.phase, .expired); XCTAssertEqual(payload.observedAgeMs, 100)
@@ -1864,11 +2513,11 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             let clock: @Sendable () throws -> AuthorityMoment = { environment.now() }
             environment.set(time: 200)
             if signingFails {
-                XCTAssertThrowsError(try bundle.exchangeRequest(owner, binding, request.requestID, nil, clock)) {
+                XCTAssertThrowsError(try bundle.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock)) {
                     guard case Failure.fixture = $0 else { return XCTFail("Unexpected signing failure") }
                 }
             } else {
-                let frame = try XCTUnwrap(bundle.exchangeRequest(owner, binding, request.requestID, nil, clock))
+                let frame = try XCTUnwrap(bundle.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
                 let message = try verifyProviderFrame(frame, environment, type: .status)
                 let status = try RequestStatusPayload.decode(message.body, limits: limits)
                 XCTAssertEqual(status.phase, .expired); XCTAssertEqual(status.observedAgeMs, 100)
@@ -1891,7 +2540,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         let decision = try ApprovalMessage(wireVersion: 1, type: .decision, purpose: .biometricAuthorization,
             body: body, signature: signature).encode(maximumBodyBytes: 3968)
         environment.set(time: 200)
-        XCTAssertThrowsError(try bundle.exchangeRequest(owner, binding, request.requestID, decision, clock)) {
+        XCTAssertThrowsError(try bundle.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: decision, refusalAttempt: nil), clock)) {
             XCTAssertEqual($0 as? DecisionVerificationError, .invalidSignature)
         }
         XCTAssertEqual(try bundle.expirePending(owner, clock: clock).map(\.requestID), [request.requestID])
@@ -2001,7 +2650,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         let clock: @Sendable () throws -> AuthorityMoment = { XCTFail("Wrong-scope clock"); return environment.now() }
         XCTAssertThrowsError(try providers.pendingRequestIDs(owner, binding, clock))
         XCTAssertThrowsError(try providers.requestFrame(owner, binding, request.requestID, clock))
-        XCTAssertThrowsError(try providers.exchangeRequest(owner, binding, request.requestID, nil, clock))
+        XCTAssertThrowsError(try providers.exchangeRequest(owner, binding, .init(requestID: request.requestID, decisionFrame: nil, refusalAttempt: nil), clock))
         XCTAssertEqual(environment.signatures, 0)
     }
     func testProviderBudgetRejectsRequestThatUsesReservedCarrierSpace() throws {
@@ -2043,6 +2692,65 @@ extension ApprovalRequestCoordinatorTests {
         return (access, AuthorityPeerBinding(peer: try XCTUnwrap(trust.peers.first), revision: trust.revision))
     }
 
+    func testAuthenticatedRefusalSignsTheExactDecisionWithoutConsumptionOrNotice() throws {
+        let fixture = try Fixture(), authorityKey = key
+        let enrollment = try StoredApprovalEnrollment(epoch: id(9), notificationTag: id(10, 32),
+            identityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
+            approval: ApprovalEnrollment(phoneID: id(5), active: true, capabilities: capabilities, keys: [
+                EnrolledApprovalKey(id: id(6), keyClass: .biometric, publicKey: key.publicKey.x963Representation),
+                EnrolledApprovalKey(id: id(7), keyClass: .decision, publicKey: decisionKey.publicKey.x963Representation)]))
+        let journal = try journalOwner(fixture, enrollment: enrollment); defer { try? journal.close() }
+        let (access, binding) = try noticeAccess(journal), draft = try draft(), observed = now(), moment = now(120)
+        let request = try journal.withRequests { try $0.admitFixture(draft, now: observed, receiptTimeMs: nil) }
+        let digest = try request.requestDigest(bodyLimits: limits, signingLimits: limits)
+        let attempt = try DecisionRefusalFrame.Attempt(sessionID: id(33, 32), sequence: 7)
+        let stale = id(34, 32)
+        let invalidAction = CapturedAction(choice: .unlockVault, scope: .currentRequest)
+        let decisions: [(Data, Data, DecisionRefusalFrame.Reason)] = [
+            (try exchangeDecision(request, requestDigest: stale), stale, .requestChanged),
+            (try exchangeDecision(request, action: invalidAction), digest, .actionUnavailable),
+        ]
+        let initial = try journal.withRequests { try $0.state(requestID: request.requestID) }
+        for (decision, submittedDigest, reason) in decisions {
+            let query = AuthorityRequestExchange.Query(requestID: request.requestID, decisionFrame: decision, refusalAttempt: attempt)
+            let bytes = try access.exchangeRequest(binding: binding, query: query, handler: { owner, authenticated, query in
+                try owner.exchangeRequest(binding: authenticated, requestID: query.requestID, decisionFrame: query.decisionFrame,
+                    refusalAttempt: query.refusalAttempt, authorityPublicKey: authorityKey.publicKey.x963Representation,
+                    maximumBodyBytes: 3968, now: { moment }, receiptTimeMs: nil,
+                    signer: { try authorityKey.signature(for: $0).rawRepresentation })
+            }, onCommandAuthorized: { _ in XCTFail("A refusal notified the executor") })
+            let result = try DecisionRefusalFrame.decode(XCTUnwrap(bytes))
+            XCTAssertTrue(try result.verify(authorityPublicKey: authorityKey.publicKey.x963Representation))
+            XCTAssertEqual(result.payload.scope, binding.scope)
+            XCTAssertEqual(result.payload.attempt, attempt)
+            XCTAssertEqual(result.payload.requestID, request.requestID)
+            XCTAssertEqual(result.payload.requestDigest, submittedDigest)
+            XCTAssertEqual(result.payload.decisionFrameDigest, Data(SHA256.hash(data: decision)))
+            XCTAssertEqual(result.payload.reason, reason)
+            XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID) }, initial)
+            XCTAssertNil(try journal.withRequests { try $0.historicalOutcome(requestID: request.requestID) })
+        }
+    }
+
+    func testDecisionRefusalDoesNotConvertBadSignatureOrAmbiguousCommitIntoAResponse() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
+        let request = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil), binding = try frameBinding(db)
+        let attempt = try DecisionRefusalFrame.Attempt(sessionID: id(33, 32), sequence: 7)
+        let forged = try exchangeDecision(request, signer: P256.Signing.PrivateKey(), requestDigest: id(34, 32))
+        XCTAssertThrowsError(try owner.exchangeRequest(binding: binding, requestID: request.requestID, decisionFrame: forged,
+            refusalAttempt: attempt, authorityPublicKey: key.publicKey.x963Representation, maximumBodyBytes: 3968,
+            now: { self.now(120) }, receiptTimeMs: nil, signer: { _ in XCTFail("Unauthenticated attempt signed"); throw Failure.fixture })) {
+                XCTAssertEqual($0 as? DecisionVerificationError, .invalidSignature)
+            }
+        XCTAssertNil(try owner.historicalOutcome(requestID: request.requestID))
+        let valid = try exchangeDecision(request)
+        XCTAssertThrowsError(try owner.exchangeRequest(binding: binding, requestID: request.requestID, decisionFrame: valid,
+            refusalAttempt: attempt, authorityPublicKey: key.publicKey.x963Representation, maximumBodyBytes: 3968,
+            now: { self.now(130) }, receiptTimeMs: nil, signer: { _ in throw Failure.fixture }))
+        XCTAssertEqual(try owner.historicalOutcome(requestID: request.requestID)?.phase, .authorized)
+        XCTAssertEqual(try exchangeStatus(exchange(owner, binding, request.requestID, time: 140)).phase, .authorized)
+    }
+
     func testCommandNoticeFollowsRealExchangeAndStatusSignerFailure() throws {
         for signingFailure in [false, true] {
             let fixture = try Fixture(), authorityKey = key
@@ -2056,9 +2764,9 @@ extension ApprovalRequestCoordinatorTests {
             let request = try journal.withRequests { try $0.admitFixture(draft, now: observed, receiptTimeMs: nil) }
             let decision = try exchangeDecision(request), notices = Mutex<[AuthorityCommandAuthorizationNotice]>([])
             let execute = {
-                try access.exchangeRequest(binding: binding, requestID: request.requestID, decisionFrame: decision,
-                    handler: { owner, authenticated, id, frame in
-                        try owner.exchangeRequest(binding: authenticated, requestID: id, decisionFrame: frame,
+                try access.exchangeRequest(binding: binding, query: .init(requestID: request.requestID, decisionFrame: decision, refusalAttempt: nil),
+                    handler: { owner, authenticated, query in
+                        try owner.exchangeRequest(binding: authenticated, requestID: query.requestID, decisionFrame: query.decisionFrame,
                             authorityPublicKey: authorityKey.publicKey.x963Representation, maximumBodyBytes: 3968,
                             now: { moment }, receiptTimeMs: nil, signer: {
                                 if signingFailure { throw Failure.fixture }
@@ -2073,9 +2781,9 @@ extension ApprovalRequestCoordinatorTests {
             XCTAssertEqual(notices.withLock { $0.first?.requestID }, request.requestID)
             XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID).phase }, .authorized)
             for frame: Data? in [nil, decision] {
-                let response = try access.exchangeRequest(binding: binding, requestID: request.requestID, decisionFrame: frame,
-                    handler: { owner, authenticated, id, frame in
-                        try owner.exchangeRequest(binding: authenticated, requestID: id, decisionFrame: frame,
+                let response = try access.exchangeRequest(binding: binding, query: .init(requestID: request.requestID, decisionFrame: frame, refusalAttempt: nil),
+                    handler: { owner, authenticated, query in
+                        try owner.exchangeRequest(binding: authenticated, requestID: query.requestID, decisionFrame: query.decisionFrame,
                             authorityPublicKey: authorityKey.publicKey.x963Representation, maximumBodyBytes: 3968,
                             now: { moment }, receiptTimeMs: nil, signer: { try authorityKey.signature(for: $0).rawRepresentation })
                     }, onCommandAuthorized: { _ in XCTFail("Status or repeated decision scheduled a second execution") })
@@ -2094,8 +2802,8 @@ extension ApprovalRequestCoordinatorTests {
         let journal = try journalOwner(fixture, enrollment: enrollment); defer { try? journal.close() }
         let (access, binding) = try noticeAccess(journal)
         let stale = try AuthorityPeerBinding(scope: binding.scope, transportPublicKey: binding.transportPublicKey, revision: UUID())
-        XCTAssertThrowsError(try access.exchangeRequest(binding: stale, requestID: id(20), decisionFrame: Data([1]),
-            handler: { _, _, _, _ in XCTFail("Stale enrollment reached exchange"); return nil },
+        XCTAssertThrowsError(try access.exchangeRequest(binding: stale, query: .init(requestID: id(20), decisionFrame: Data([1]), refusalAttempt: nil),
+            handler: { _, _, _ in XCTFail("Stale enrollment reached exchange"); return nil },
             onCommandAuthorized: { _ in XCTFail("Stale enrollment notified executor") })) {
                 XCTAssertEqual($0 as? EnrollmentJournalError, .staleRevision)
             }
@@ -2103,8 +2811,8 @@ extension ApprovalRequestCoordinatorTests {
         let changed = try AuthorityCodeEntry(role: .transport, teamID: "ABCDEFGHIJ", identifier: "dev.sebastiano.remozio.macos.transport",
             installedGeneration: 2, minimumGeneration: 2, codeDirectoryHash: id(4, 20), active: true)
         _ = try journal.write { try $0.installCodePolicy(AuthorityCodePolicy(entries: [changed]), expectedRevision: policy.revision) }
-        XCTAssertThrowsError(try access.exchangeRequest(binding: binding, requestID: id(20), decisionFrame: Data([1]),
-            handler: { _, _, _, _ in XCTFail("Retired transport reached exchange"); return nil },
+        XCTAssertThrowsError(try access.exchangeRequest(binding: binding, query: .init(requestID: id(20), decisionFrame: Data([1]), refusalAttempt: nil),
+            handler: { _, _, _ in XCTFail("Retired transport reached exchange"); return nil },
             onCommandAuthorized: { _ in XCTFail("Retired transport notified executor") })) {
                 XCTAssertEqual($0 as? AuthorityTransportAccessError, .policyMismatch)
             }
@@ -2152,9 +2860,9 @@ extension ApprovalRequestCoordinatorTests {
             let (access, binding) = try noticeAccess(journal)
             let decision = try exchangeDecision(request, keyID: decisionOnly ? 7 : 6,
                 purpose: decisionOnly ? .oneTimeUI : .biometricAuthorization, signer: decisionOnly ? decisionKey : key)
-            let response = try access.exchangeRequest(binding: binding, requestID: request.requestID, decisionFrame: decision,
-                handler: { owner, authenticated, id, frame in
-                    try owner.exchangeRequest(binding: authenticated, requestID: id, decisionFrame: frame,
+            let response = try access.exchangeRequest(binding: binding, query: .init(requestID: request.requestID, decisionFrame: decision, refusalAttempt: nil),
+                handler: { owner, authenticated, query in
+                    try owner.exchangeRequest(binding: authenticated, requestID: query.requestID, decisionFrame: query.decisionFrame,
                         authorityPublicKey: authorityKey.publicKey.x963Representation, maximumBodyBytes: 3968,
                         now: { moment }, receiptTimeMs: nil, signer: { try authorityKey.signature(for: $0).rawRepresentation })
                 }, onCommandAuthorized: { _ in XCTFail("UI authorization notified the command executor") })
@@ -2280,6 +2988,178 @@ extension ApprovalRequestCoordinatorTests {
         XCTAssertEqual(batch.queryNonce, nonce); XCTAssertEqual(batch.macID, id(1)); XCTAssertEqual(batch.accountID, id(2))
         return batch
     }
+    private func idleRetentionJournal(_ fixture: Fixture, cyclePolicy: AuditRetention.Policy? = nil)
+        throws -> (AuthorityJournal, AuthorityPeerBinding) {
+        let limits = try limits, capabilities = try capabilities, contract = try contract
+        let anchor = fixture.root.path, clock = clock, mac = id(1), account = id(2)
+        let original = try descriptor(3), enrollment = try fixtureEnrollment(), enrollmentEvent = id(30)
+        try fixture.createContinuityFiles()
+        let db = try JournalDatabase(lease: ProtectedJournalLease(anchor: anchor, relativeDirectory: "store", owner: getuid()),
+            macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits,
+            decisionLimits: limits, maximumConsumptions: 30, busyMilliseconds: 100, initialize: true)
+        let firstWriter = try db.write { transaction in
+            let revision = try transaction.configureApprovalAuthority(capabilities: capabilities, allowedContracts: [contract])
+            let writer = try transaction.createEpoch(original)
+            _ = try transaction.addApprovalEnrollment(enrollment, expectedTrustRevision: revision,
+                eventID: enrollmentEvent, receiptTimeMs: 900, writer: writer, expectedAuditHead: 0)
+            return writer
+        }
+        let writer: AuditEpochWriter
+        if let cyclePolicy {
+            let oldEvent = try AuditEventMetadata(eventID: id(80), macID: mac, accountID: account,
+                journalEpoch: original.epoch, sequence: 2, requestID: nil, eventTimeMs: nil,
+                authorityReceiptTimeMs: nil, kind: .requestCreated, category: .command, action: nil,
+                decisionPhoneID: nil, authentication: .system, outcome: .pending, reason: .none,
+                droppedEventCount: nil, peerDeviceID: nil).encode(limits: limits)
+            // The two empty epochs form a cycle. The checkpoint still matches the journal bytes.
+            func linked(_ epoch: UInt8, previous: UInt8) throws -> AuditEpochDescriptor {
+                try .decode(DeterministicCBOR.encode(.map([
+                    0: .unsigned(1), 1: .bytes(mac), 2: .bytes(account), 3: .bytes(Data(repeating: epoch, count: 16)),
+                    4: .unsigned(UInt64(epoch)), 5: .unsigned(AuditEpochCause.restart.rawValue),
+                    6: .bytes(Data(repeating: previous, count: 16)), 7: .unsigned(0), 8: .null,
+                ]), limits: limits), limits: limits)
+            }
+            let previous = try linked(4, previous: 5), active = try linked(5, previous: 4)
+            writer = try db.write { transaction in
+                try transaction.append(oldEvent, writer: firstWriter, expectedHead: 1)
+                _ = try transaction.createEpoch(previous)
+                return try transaction.createEpoch(active)
+            }
+            XCTAssertThrowsError(try db.read {
+                try AuditRetention.plan(transaction: $0, activeEpoch: active.epoch, policy: cyclePolicy, continuing: false)
+            }) {
+                XCTAssertEqual($0 as? AuditRetention.PlanningFailure, .cyclicLineage)
+            }
+        } else {
+            writer = firstWriter
+        }
+        let epoch = writer.epoch
+        let trust = try db.read { try $0.directApprovalTrust(maximumPayloadBytes: 4096) }
+        let binding = AuthorityPeerBinding(peer: try XCTUnwrap(trust.peers.first), revision: trust.revision)
+        let initial = try db.read { try CheckpointedJournal.checkpoint(transaction: $0, epoch: epoch,
+            generation: 1, authorityGeneration: 3) }
+        let continuity = try ContinuityStore(lease: ProtectedContinuityLease(anchor: anchor, relativeDirectory: "continuity", owner: getuid()),
+            macID: mac, accountID: account, initialize: initial)
+        let requests = try ApprovalRequestCoordinator(database: db, continuity: continuity, writer: writer, clockEpoch: clock,
+            maximumRequests: 8, maximumRetainedBytes: 32768, requestLimits: limits, captureLimits: limits,
+            decisionLimits: limits, signingLimits: limits, auditLimits: limits)
+        return (AuthorityJournal(requests: requests), binding)
+    }
+
+    func testIdleAuditRetentionSkipsRequestExchangeAndExecutionWork() throws {
+        let fixture = try Fixture()
+        let (journal, _) = try idleRetentionJournal(fixture)
+        defer { try? journal.close() }
+        let epoch = id(3), initial = now(), deadline = now(200), draft = try draft()
+        let policy = try AuditRetention.Policy(targetRows: 1, triggerRows: 3, maximumRowsPerBatch: 1)
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        _ = try journal.withRequests { try $0.admitFixture(draft, now: initial, receiptTimeMs: nil) }
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        _ = try journal.withRequests { try $0.expirePending(now: deadline, receiptTimeMs: nil) }
+        let before = try fixture.continuitySnapshot()
+        func whileExchangeActive(_ body: () throws -> Void) throws {
+            try journal.beginCommandExchange()
+            defer { journal.endCommandExchange() }
+            try body()
+        }
+        try whileExchangeActive { XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy)) }
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy, executionIsIdle: { false }))
+        try journal.withRequests { _ in
+            XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        }
+        XCTAssertEqual(try fixture.continuitySnapshot(), before)
+        XCTAssertEqual(try journal.pruneAuditHistoryIfIdle(policy: policy),
+                       .init(retainedRows: 2, prunedRows: 1, remainingEligibleExcess: 1, protectedExcess: 0))
+        XCTAssertEqual(try journal.pruneAuditHistoryIfIdle(policy: policy),
+                       .init(retainedRows: 1, prunedRows: 1, remainingEligibleExcess: 0, protectedExcess: 0))
+        XCTAssertEqual(try journal.read { try $0.epoch(epoch)?.retainedAfter }, 2)
+        let pruned = try fixture.continuitySnapshot()
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        XCTAssertEqual(try fixture.continuitySnapshot(), pruned)
+    }
+
+    func testIdleAuditRetentionSuspendsPlanningFailureAndKeepsRequestsAvailable() throws {
+        let fixture = try Fixture()
+        let policy = try AuditRetention.Policy(targetRows: 1, triggerRows: 2, maximumRowsPerBatch: 10)
+        let (journal, _) = try idleRetentionJournal(fixture, cyclePolicy: policy)
+        let before = try fixture.continuitySnapshot()
+        defer { try? journal.close() }
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        XCTAssertEqual(try fixture.continuitySnapshot(), before)
+
+        let draft = try draft(), initial = now(), deadline = now(210), epoch = id(5)
+        _ = try journal.withRequests { try $0.admitFixture(draft, now: initial, receiptTimeMs: nil) }
+        _ = try journal.withRequests { try $0.expirePending(now: deadline, receiptTimeMs: nil) }
+        let after = try fixture.continuitySnapshot()
+        XCTAssertEqual(after.committed.journalHead, 2)
+        // Appending broke the zero-head cycle. A new plan now has an eligible active prefix.
+        XCTAssertNil(try journal.pruneAuditHistoryIfIdle(policy: policy))
+        XCTAssertEqual(try fixture.continuitySnapshot(), after)
+        XCTAssertEqual(try journal.read { try $0.epoch(epoch)?.retainedAfter }, 0)
+    }
+
+    func testIdleAuditRetentionLeavesStorageAndIntegrityFailuresFailClosed() throws {
+        for changeJournal in [false, true] {
+            let fixture = try Fixture()
+            let (journal, _) = try idleRetentionJournal(fixture)
+            defer { try? journal.close() }
+            let draft = try draft(), initial = now(), deadline = now(210), later = now(220), epoch = id(3)
+            _ = try journal.withRequests { try $0.admitFixture(draft, now: initial, receiptTimeMs: nil) }
+            _ = try journal.withRequests { try $0.expirePending(now: deadline, receiptTimeMs: nil) }
+            let before = try fixture.continuitySnapshot()
+            if changeJournal {
+                try fixture.sql("DELETE FROM audit_records_v1 WHERE sequence = X'0000000000000001'")
+            } else {
+                try fixture.sql("""
+                    CREATE TRIGGER fail_prune_prepare BEFORE UPDATE ON continuity_v1 WHEN NEW.pending IS NOT NULL
+                    BEGIN SELECT RAISE(ABORT,'injected'); END
+                    """, continuity: true)
+            }
+            let policy = try AuditRetention.Policy(targetRows: 1, triggerRows: 3, maximumRowsPerBatch: 10)
+            XCTAssertThrowsError(try journal.pruneAuditHistoryIfIdle(policy: policy)) { error in
+                if changeJournal {
+                    XCTAssertEqual(error as? CheckpointedJournal.Failure, .boundaryMismatch)
+                } else if case .storage? = error as? ContinuityStoreError {
+                    // The independent prepare failed before SQLite could commit the prune.
+                } else {
+                    XCTFail("Expected continuity storage failure: \(error)")
+                }
+            }
+            XCTAssertTrue(try journal.withRequests { $0.retired })
+            XCTAssertThrowsError(try journal.withRequests { try $0.admitFixture(draft, now: later, receiptTimeMs: nil) })
+            XCTAssertEqual(try journal.read { try $0.epoch(epoch)?.retainedAfter }, 0)
+            XCTAssertEqual(try fixture.continuitySnapshot(), before)
+        }
+    }
+
+    func testIdleAuditRetentionTransfersVerifiedBoundaryAndRetainedRecords() throws {
+        let fixture = try Fixture(), signer = key
+        let (journal, binding) = try idleRetentionJournal(fixture)
+        defer { try? journal.close() }
+        let initial = now(), deadline = now(210), draft = try draft()
+        _ = try journal.withRequests { try $0.admitFixture(draft, now: initial, receiptTimeMs: nil) }
+        _ = try journal.withRequests { try $0.expirePending(now: deadline, receiptTimeMs: nil) }
+        func reply(_ query: PhoneAuditFrame) throws -> PhoneAuditFrame {
+            let frame = try journal.withRequests { owner in
+                try owner.phoneAudit(query, binding: binding, authorityPublicKey: signer.publicKey.x963Representation,
+                    maximumFrameBytes: 4096, now: { deadline }, signer: { try signer.signature(for: $0).rawRepresentation })
+            }
+            return try PhoneAuditFrame.decode(frame.encode())
+        }
+        let olderReply = try reply(auditQuery(page: true))
+        let saved = try olderReply.encode()
+        let original = try auditBatch(olderReply)
+        let policy = try AuditRetention.Policy(targetRows: 1, triggerRows: 3, maximumRowsPerBatch: 10)
+        XCTAssertEqual(try journal.pruneAuditHistoryIfIdle(policy: policy)?.prunedRows, 2)
+        let status = try auditStatus(reply(auditQuery()))
+        XCTAssertEqual(status.currentRetainedAfter, 2)
+        XCTAssertEqual(status.currentHead, original.head)
+        let page = try auditBatch(reply(auditQuery(page: true)))
+        XCTAssertTrue(page.retentionGap)
+        XCTAssertEqual(page.records, Array(original.records.suffix(1)))
+        XCTAssertEqual(try auditBatch(PhoneAuditFrame.decode(saved)).records, original.records)
+    }
+
     func testPhoneAuditReadsBothReplyKindsWithoutChangingHistoryOrContinuity() throws {
         for checkpointed in [false, true] {
             let fixture = try Fixture(), (db, writer) = try setup(fixture)
@@ -2451,5 +3331,46 @@ extension ApprovalRequestCoordinatorTests {
                 XCTAssertTrue(signed)
             }
         }
+    }
+}
+
+extension ApprovalRequestCoordinatorTests {
+    func testMaintenanceJournalObservationPreservesLiveRequestsClockAndActivity() throws {
+        let fixture = try Fixture(), journal = try journalOwner(fixture), gate = try UpdateAdmissionTestFixture()
+        defer { try? journal.close() }
+        try journal.attachReleaseActivityBarrier(gate.activity.open())
+        let draft = try draft(), at = now(), later = now(200)
+        let initial = try journal.maintenanceJournalWork()
+        XCTAssertEqual(initial.requests.liveRequests, 0)
+        let request = try journal.withRequests { try $0.admitFixture(draft, now: at, receiptTimeMs: nil) }
+        let before = try journal.withRequests { try $0.state(requestID: request.requestID) }
+        let observed = try journal.maintenanceJournalWork()
+        XCTAssertEqual(observed.requests.liveRequests, 1); XCTAssertEqual(observed.requests.activityOwners, 1)
+        XCTAssertEqual(observed.nativeExecutions, 0); XCTAssertEqual(observed.exchanges.active, 0)
+        XCTAssertFalse(observed.exchanges.stopped)
+        XCTAssertEqual(try journal.maintenanceJournalWork(), observed)
+        XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID) }, before)
+        XCTAssertThrowsError(try gate.activity.open().acquireExclusive())
+        _ = try journal.withRequests { try $0.expirePending(now: later, receiptTimeMs: nil) }
+        let settled = try journal.maintenanceJournalWork()
+        XCTAssertEqual(settled.requests.liveRequests, 0); XCTAssertEqual(settled.requests.activityOwners, 0)
+        XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID).phase }, .expired)
+        XCTAssertEqual(observed.requests.liveRequests, 1)
+        let activity = try gate.activity.open().acquireExclusive(); activity.close()
+    }
+    func testMaintenanceJournalObservationRefusesReentryAndClosedOwnership() throws {
+        let fixture = try Fixture(), journal = try journalOwner(fixture)
+        try journal.withRequests { _ in
+            XCTAssertThrowsError(try journal.maintenanceJournalWork()) {
+                XCTAssertEqual($0 as? JournalDatabaseError, .transactionActive)
+            }
+        }
+        try journal.read { _ in
+            XCTAssertThrowsError(try journal.maintenanceJournalWork()) {
+                XCTAssertEqual($0 as? JournalDatabaseError, .transactionActive)
+            }
+        }
+        XCTAssertEqual(try journal.maintenanceJournalWork().requests.liveRequests, 0)
+        try journal.close(); XCTAssertThrowsError(try journal.maintenanceJournalWork())
     }
 }

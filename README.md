@@ -8,6 +8,8 @@ The [accepted implementation limits](docs/design-decisions.md) record the threat
 
 The [Remozio specification](https://remozio-plan.seebrock3r.chatgpt.site/) describes the proposed architecture, app experience, and open questions.
 
+[PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md) and [MOTION.md](MOTION.md) say what both apps must do, how they look and how they move.
+
 ## Repository contents
 
 The repository contains experiments, protocol code, and partial native apps.
@@ -16,9 +18,10 @@ The repository contains experiments, protocol code, and partial native apps.
 - The [protocol modules](protocol/README.md) use shared encoding fixtures in Swift and Kotlin.
 - The [shared host core](host/shared-core/README.md) provides decision verification used by the Mac authority, with tests for both Mac and Linux.
 - The [Linux host proposal](docs/linux-host-contract.md) and [Linux validation guide](docs/linux-validation.md) track Ubuntu experiments and the remaining hardware and integration gates.
-- The [Android app](android/README.md) shows saved Mac records and cached audit history. It does not claim a live connection.
+- The [Android app](android/README.md) pairs with Macs and receives signed command requests and status over an authenticated connection. It supports biometric approval and decline without biometrics. Installed Mac and Pixel testing is pending.
+- [Mac audit retention](docs/macos-audit-retention.md) explains when the Mac removes older audit history and how the phone sees gaps.
 - The [native Mac app](macos/app/README.md) has a main window, a menu bar entry, and Settings.
-- The [iOS app](docs/ios-app.md) imports a pairing invitation and shows its claims. It does not connect yet.
+- The [iOS app](docs/ios-app.md) imports a pairing invitation, shows its claims, and can test the connection up to the comparison code. It does not pair yet.
 
 ## Local and pull request checks
 
@@ -41,8 +44,11 @@ from 3.13, and the supported Xcode toolchain. This command is a manual local gat
 no Git hook is installed.
 
 Pull requests use the repository's [babysit skill](.agents/skills/babysit-pr/SKILL.md).
-Required checks cover Python, Linux Swift protocol, Mac builds, Mac interoperability,
-Kotlin protocol tests, Android builds and lint, and Codex review. The
+CI covers Python, Linux Swift protocol, Mac builds, Mac interoperability,
+Kotlin protocol tests, and Android builds and lint. On a pull request it runs only
+the jobs that the change needs, and the watcher requires the Selected checks job,
+which passes only when every selected job passed. The watcher does not wait for a
+Codex review (`codex.enabled` is `false` in the skill's `config.json`). The
 [CI coverage table](docs/linux-validation.md#local-gate-and-ci-coverage) maps each
 local check to its CI job. Device-dependent and Mac GUI checks still require the
 interactive sessions named in their experiment procedures.

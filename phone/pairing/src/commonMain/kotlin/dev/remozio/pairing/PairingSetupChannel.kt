@@ -5,6 +5,7 @@ package dev.remozio.pairing
 import dev.remozio.protocol.*
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -20,9 +21,11 @@ class PairingSetupChannel private constructor(
     private val operationLock = Mutex()
     private var state = State.OPENING
     private var staged: PairingTranscript? = null
+    private var challenge: PairingSetupPreludeV2.Challenge? = null
     private var pending = ByteArray(0)
     private var offset = 0
     private val deadline: Job
+    private val expiresAt = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
     init {
         require(timeoutMillis in 1..300_000)
         proposal.validateMacScope(invitation)
@@ -33,37 +36,96 @@ class PairingSetupChannel private constructor(
         }
     }
     val transcript: PairingTranscript get() = checkNotNull(staged)
+    var requiresDecisionProof = false
+        private set
+
+    /** Remaining setup budget for the selected channel, including time spent opening it. */
+    fun remainingSetupMillis(): Long =
+        if (closed.load()) 0 else (-expiresAt.elapsedNow()).inWholeMilliseconds.coerceAtLeast(0)
 
     private suspend fun authenticate() = operation {
         check(state == State.OPENING)
         stream.awaitOpen(); active()
-        check(read() == PairingSetupFrame.Hello)
+        if (stream is PairingV2ByteStream) {
+            requiresDecisionProof = stream.requiresDecisionProof
+            challenge = PairingSetupPreludeV2.decode(readBytes(PairingSetupPreludeV2.MAXIMUM_BYTES))
+                as? PairingSetupPreludeV2.Challenge ?: throw IOException("Missing pairing challenge")
+        } else {
+            check(read() == PairingSetupFrame.Hello)
+        }
         state = State.AUTHENTICATED
     }
 
     /** Start the sole proposal only after selecting an authenticated route. Human setup has its own longer deadline. */
-    suspend fun awaitTranscript(): PairingTranscript = operation {
+    suspend fun awaitTranscript(beforeProposal: suspend () -> Unit = {}): PairingTranscript = operation {
         check(state == State.AUTHENTICATED)
+        check(stream !is PairingV2ByteStream)
+        beforeProposal()
         state = State.PROPOSAL_SENT
         write(PairingSetupFrame.Proposal(proposal))
+        readTranscript()
+    }
+
+    /** Only the selected connection sends a proof. V2 uses the proof's proposal for the rest of setup. */
+    suspend fun awaitTranscriptV2(invitationV2: PairingInvitationV2,
+        beforeProposal: suspend () -> Unit = {},
+    ): PairingTranscript = operation {
+        check(state == State.AUTHENTICATED)
+        val v2 = stream as? PairingV2ByteStream ?: throw IOException("Pairing v2 requires an authenticated v2 connection")
+        require(invitationV2.invitation.encode().contentEquals(invitation.encode()))
+        val challengeBytes = checkNotNull(challenge).value.copyBytes()
+        val exporter = v2.pairingExporter()
+        val proof = try { invitationV2.proof(proposal, challengeBytes, exporter) }
+            finally { exporter.fill(0) }
+        try {
+            beforeProposal()
+            state = State.PROPOSAL_SENT
+            challenge = null
+            writeBytes(PairingSetupPreludeV2.Proposal(proposal, proof).encode())
+        } finally {
+            proof.fill(0)
+        }
+        readTranscript()
+    }
+
+    private suspend fun readTranscript(): PairingTranscript {
         val frame = read() as? PairingSetupFrame.Transcript ?: throw IOException("Missing pairing transcript")
         invitation.validateMacClaims(frame.value); proposal.validate(frame.value)
         require(frame.value.selectedEnvelopeVersion == 1uL && frame.value.expiresAtUnixMillis - frame.value.issuedAtUnixMillis <= 300_000uL)
         staged = frame.value; state = State.STAGED
-        frame.value
+        return frame.value
     }
 
     /** Call once after human confirmation, durable PREPARED storage and a fresh hardware biometric proof.
      * A lost reply is ambiguous. This method never repeats the submission or activates an enrollment. */
-    suspend fun submitProof(confirmedDigest: ByteArray, biometricProof: ByteArray): ByteArray = operation {
-        check(state == State.STAGED)
+    suspend fun submitProof(confirmedDigest: ByteArray, biometricProof: ByteArray,
+        beforeProof: suspend () -> Unit = {}): ByteArray = submit(confirmedDigest, biometricProof, null, beforeProof)
+
+    /** Submit both proofs on a connection that authenticated the decision-proof setup profile. */
+    suspend fun submitDualProof(confirmedDigest: ByteArray, biometricProof: ByteArray, decisionProof: ByteArray,
+        beforeProof: suspend () -> Unit = {}): ByteArray = submit(confirmedDigest, biometricProof, decisionProof, beforeProof)
+
+    private suspend fun submit(confirmedDigest: ByteArray, biometricProof: ByteArray, decisionProof: ByteArray?,
+        beforeProof: suspend () -> Unit): ByteArray = operation {
+        check(state == State.STAGED && requiresDecisionProof == (decisionProof != null))
         val transcript = checkNotNull(staged)
-        require(confirmedDigest.contentEquals(transcript.digest()))
-        require(transcript.verify(biometricProof, transcript.biometricKey.publicKey.copyBytes(), PairingProofPurpose.PHONE_BIOMETRIC))
+        val digest = transcript.digest()
+        require(confirmedDigest.contentEquals(digest))
+        val biometric = biometricProof.copyOf()
+        require(transcript.verify(biometric, transcript.biometricKey.publicKey.copyBytes(), PairingProofPurpose.PHONE_BIOMETRIC))
+        val setup = transcript.setupID.copyBytes()
+        val frame = if (decisionProof == null) {
+            PairingSetupFrame.Proof(setup, digest, biometric)
+        } else {
+            val decision = decisionProof.copyOf()
+            require(transcript.verify(decision, transcript.decisionKey.publicKey.copyBytes(), PairingProofPurpose.PHONE_DECISION))
+            PairingSetupFrame.DualProof(setup, digest, biometric, decision)
+        }
+        beforeProof()
         state = State.PROOF_SUBMITTED
-        write(PairingSetupFrame.Proof(transcript.setupID.copyBytes(), transcript.digest(), biometricProof))
+        write(frame)
         val receipt = read() as? PairingSetupFrame.Receipt ?: throw IOException("Missing pairing receipt")
-        require(receipt.setupID == transcript.setupID && receipt.digest == CborValue.Bytes(transcript.digest()))
+        require(receipt.setupID == transcript.setupID && receipt.digest == CborValue.Bytes(digest))
         require(transcript.verify(receipt.signature.copyBytes(), invitation.authorityPublicKey.copyBytes(), PairingProofPurpose.MAC_COMMIT))
         state = State.FINISHED; deadline.cancel()
         receipt.signature.copyBytes()
@@ -81,8 +143,10 @@ class PairingSetupChannel private constructor(
         finally { operationLock.unlock() }
     }
     private suspend fun active() { currentCoroutineContext().ensureActive(); check(!closed.load()) }
-    private suspend fun write(frame: PairingSetupFrame) {
-        active(); val bytes = frame.encode(); val size = bytes.size
+    private suspend fun write(frame: PairingSetupFrame) = writeBytes(frame.encode())
+
+    private suspend fun writeBytes(bytes: ByteArray) {
+        active(); val size = bytes.size
         stream.send(byteArrayOf((size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte()))
         var position = 0
         while (position < size) {
@@ -90,11 +154,13 @@ class PairingSetupChannel private constructor(
             stream.send(bytes.copyOfRange(position, end)); active(); position = end
         }
     }
-    private suspend fun read(): PairingSetupFrame {
+    private suspend fun read(): PairingSetupFrame = PairingSetupFrame.decode(readBytes(PairingSetupFrame.MAXIMUM_BYTES))
+
+    private suspend fun readBytes(maximumBytes: Int): ByteArray {
         val header = exact(4)
         val length = header.fold(0L) { value, byte -> (value shl 8) or (byte.toLong() and 255) }
-        require(length in 1..PairingSetupFrame.MAXIMUM_BYTES.toLong())
-        return PairingSetupFrame.decode(exact(length.toInt()))
+        require(length in 1..maximumBytes.toLong())
+        return exact(length.toInt())
     }
     private suspend fun exact(size: Int): ByteArray {
         val result = ByteArray(size); var position = 0

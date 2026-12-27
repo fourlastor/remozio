@@ -32,6 +32,8 @@ class RoutingStatusResponse(
     val scope: ChannelScope, queryNonce: ByteArray, val outcome: RoutingStatusOutcome, clockEpoch: ByteArray,
     val sampledAtMilliseconds: ULong, val state: RoutingStatusState, canonicalChallenge: ByteArray? = null,
     controlDigest: ByteArray? = null, val appliedRevision: ULong? = null,
+    /** The model identifier of the Mac, such as `Mac16,8`. It only selects a picture. */
+    val macModel: String? = null,
 ) {
     val queryNonce = CborValue.Bytes(queryNonce)
     val clockEpoch = CborValue.Bytes(clockEpoch)
@@ -39,6 +41,7 @@ class RoutingStatusResponse(
     val controlDigest = controlDigest?.let { CborValue.Bytes(it) }
     init {
         require(this.queryNonce.size == 32 && this.clockEpoch.size == 16 && (this.controlDigest?.size ?: 32) == 32)
+        require(macModel == null || MAC_MODEL.matches(macModel))
         when (outcome) {
             RoutingStatusOutcome.STATUS -> require(canonicalChallenge == null && controlDigest == null && appliedRevision == null)
             RoutingStatusOutcome.CHALLENGE -> {
@@ -52,23 +55,25 @@ class RoutingStatusResponse(
     }
     fun encode(): ByteArray {
         val ids = scope.value.values
-        return DeterministicCbor.encode(CborValue.Fields(mapOf(
+        val fields = mapOf(
             0uL to CborValue.Unsigned(1u), 1uL to ids[0], 2uL to ids[1], 3uL to ids[2], 4uL to ids[3],
             5uL to queryNonce, 6uL to CborValue.Unsigned(outcome.tag), 7uL to clockEpoch, 8uL to CborValue.Unsigned(sampledAtMilliseconds),
             9uL to CborValue.Unsigned(state.mode.tag), 10uL to CborValue.Unsigned(state.revision), 11uL to CborValue.Unsigned(state.destination.tag),
             12uL to CborValue.Unsigned(state.reason.tag), 13uL to CborValue.Unsigned(if (state.detectionLimited) 1u else 0u),
             14uL to (canonicalChallenge ?: CborValue.Null), 15uL to (controlDigest ?: CborValue.Null),
             16uL to (appliedRevision?.let { CborValue.Unsigned(it) } ?: CborValue.Null),
-        )), LIMITS)
+        )
+        return DeterministicCbor.encode(CborValue.Fields(if (macModel == null) fields else fields + (17uL to CborValue.Text(macModel))), LIMITS)
     }
     override fun toString() = "RoutingStatusResponse(redacted)"
     companion object {
         const val MAXIMUM_BYTES = 3072
         val LIMITS = CborLimits(MAXIMUM_BYTES, 2, 40)
         private val CHALLENGE_LIMITS = CborLimits(1024, 2, 32)
+        private val MAC_MODEL = Regex("[A-Za-z0-9,]{1,32}")
         fun decode(bytes: ByteArray): RoutingStatusResponse {
             val f = (DeterministicCbor.decode(bytes, LIMITS) as? CborValue.Fields)?.values ?: throw IllegalArgumentException("Invalid routing status")
-            require(f.keys == (0uL..16uL).toSet() && f[0u] == CborValue.Unsigned(1u))
+            require(f.keys - 17uL == (0uL..16uL).toSet() && f[0u] == CborValue.Unsigned(1u))
             fun data(n: ULong) = (f[n] as? CborValue.Bytes)?.copyBytes() ?: throw IllegalArgumentException("Invalid routing bytes")
             fun uint(n: ULong) = (f[n] as? CborValue.Unsigned)?.value ?: throw IllegalArgumentException("Invalid routing number")
             require(uint(13u) <= 1uL)
@@ -77,7 +82,8 @@ class RoutingStatusResponse(
             val result = RoutingStatusResponse(ChannelScope(data(1u), data(2u), data(3u), data(4u)), data(5u),
                 RoutingStatusOutcome.entries.single { it.tag == uint(6u) }, data(7u), uint(8u), state,
                 if (f[14u] == CborValue.Null) null else data(14u), if (f[15u] == CborValue.Null) null else data(15u),
-                if (f[16u] == CborValue.Null) null else uint(16u))
+                if (f[16u] == CborValue.Null) null else uint(16u),
+                if (17uL in f) (f[17u] as? CborValue.Text)?.value ?: throw IllegalArgumentException("Invalid routing model") else null)
             require(result.encode().contentEquals(bytes)); return result
         }
     }

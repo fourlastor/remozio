@@ -13,12 +13,25 @@ import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 
 internal object RequestNotificationChannel {
-    const val ID = "pending_requests_v1"
+    /** Requests that wait for a decision. */
+    const val ID = "urgent_approval_requests"
+    /** Silent notes: the app is loading a request, or a request ended. */
+    const val RESULTS_ID = "request_results"
+    /** Android never changes the vibration of a channel that exists, so the urgent channel needed a new ID. */
+    private const val RETIRED_ID = "approval_requests"
+    private val VIBRATION = longArrayOf(0, 400, 200, 400, 200, 800)
+
     fun ensure(context: Context, manager: NotificationManager) {
-        manager.createNotificationChannel(NotificationChannel(ID,
-            context.getString(R.string.request_notification_channel), NotificationManager.IMPORTANCE_HIGH).apply {
-            description = context.getString(R.string.request_notification_channel_description)
-        })
+        manager.deleteNotificationChannel(RETIRED_ID)
+        fun channel(id: String, name: Int, description: Int, importance: Int) =
+            NotificationChannel(id, context.getString(name), importance).apply {
+                this.description = context.getString(description)
+            }
+        manager.createNotificationChannels(listOf(
+            channel(ID, R.string.request_notification_channel, R.string.request_notification_channel_description,
+                NotificationManager.IMPORTANCE_HIGH).apply { vibrationPattern = VIBRATION; enableVibration(true) },
+            channel(RESULTS_ID, R.string.request_results_channel, R.string.request_results_channel_description,
+                NotificationManager.IMPORTANCE_LOW)))
     }
 }
 
@@ -50,7 +63,7 @@ internal class AndroidNotificationSetup(context: Context) {
             val open = PendingIntent.getActivity(app, 1, Intent(app, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = NotificationCompat.Builder(app, RequestNotificationChannel.ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(app.getString(R.string.notification_test_title))
                 .setContentText(app.getString(R.string.notification_test_body))
                 .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
@@ -61,11 +74,6 @@ internal class AndroidNotificationSetup(context: Context) {
         } catch (_: SecurityException) { LocalNotificationResult.BLOCKED }
           catch (_: RuntimeException) { LocalNotificationResult.FAILED }
     }
-
-    fun clearLocalTest(): LocalNotificationResult = try {
-        manager.cancel(TEST_TAG, TEST_ID)
-        LocalNotificationResult.CLEARED
-    } catch (_: RuntimeException) { LocalNotificationResult.FAILED }
 
     private companion object {
         const val TEST_TAG = "remozio.local-notification-test"

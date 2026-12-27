@@ -154,7 +154,7 @@ struct SetupFilePreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Import setup file").font(.title2).accessibilityAddTraits(.isHeader)
+                Text("Import setup file").sheetTitle()
                 Text("Review shared configuration exported from another Mac.")
                     .foregroundStyle(Color.primary.opacity(0.8))
             }
@@ -179,6 +179,7 @@ struct SetupFilePreview: View {
         }
         .padding(24).frame(width: 540)
         .frame(minHeight: preview == nil ? 280 : 480, idealHeight: preview == nil ? 330 : 640, maxHeight: 760)
+        .fixedSize(horizontal: false, vertical: true)
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
             switch result {
             case let .success(url):
@@ -398,8 +399,6 @@ struct SetupFilePreview: View {
         guard (resource == nil ? canImport : canRetry), !isSnapshot, let reviewed, let controls else { return }
         failure = nil; paused = nil
         if rootCompleted { applyPreferences(reviewed, controls: controls); return }
-        do { _ = try preview?.appPreferences?.applicationValues(readExisting: { UserDefaults.standard.object(forKey: $0) }) }
-        catch { failure = "The imported command caller settings conflict with this Mac’s settings. Review Settings, then try again."; return }
         run {
             if let resource { await controls.retryImport(resource: resource, custody: choices) }
             else { await controls.importFile(custody: choices) }
@@ -414,10 +413,10 @@ struct SetupFilePreview: View {
         guard let progress = verifiedCompletion else { return }
         do {
             let defaults = UserDefaults.standard
-            let values = try reviewed.appPreferenceValues(completed: progress, readExisting: { defaults.object(forKey: $0) })
+            let values = try reviewed.appPreferenceValues(completed: progress)
             for key in values.keys.sorted() { defaults.set(values[key], forKey: key) }
             completed = true; paused = nil; failure = nil; reviewed.close()
-        } catch { failure = "Mac setup is saved, but app preferences could not be applied. Review Settings, then try again." }
+        } catch { failure = "Mac setup is saved, but app preferences could not be applied. Try again." }
     }
     private func releaseReview() {
         reviewed?.close(); controls?.close(); reviewed = nil; controls = nil; preview = nil
@@ -439,7 +438,7 @@ struct SetupScopePreview: View {
                             .foregroundStyle(Color.primary.opacity(0.8))
                     }
                     if preview.categories.contains(.appPreferences) {
-                        Label("App and command caller preferences", systemImage: "gearshape")
+                        Label("App preferences", systemImage: "gearshape")
                     }
                     if preview.categories.contains(.fcmCredentials) {
                         Label("Firebase push credentials", systemImage: "bell")
@@ -478,37 +477,13 @@ struct SetupScopePreview: View {
             if let shown = preferences.menuBarVisible {
                 LabeledContent("Menu bar") { Text(shown ? LocalizedStringKey("Shown") : LocalizedStringKey("Hidden")) }
             }
-            if preferences.menuBarVisible == nil && preferences.commandOverrides.isEmpty {
+            if preferences.menuBarVisible == nil {
                 Text("No app preference overrides are included.").foregroundStyle(Color.primary.opacity(0.8))
-            }
-            ForEach(PortableAppPreferences.commandKeys.filter { preferences.commandOverrides[$0] != nil }, id: \.self) { key in
-                if let value = preferences.commandOverrides[key] {
-                    LabeledContent(appPreferenceTitle(key)) {
-                        if key == CommandFrontendCallerSettings.modeKey {
-                            Text(value == "pty" ? LocalizedStringKey("Terminal (PTY)") : LocalizedStringKey("Pipes"))
-                        } else if key == CommandFrontendCallerSettings.disconnectKey {
-                            Text(value == "terminate" ? LocalizedStringKey("Terminate the command") : LocalizedStringKey("Let the command continue"))
-                        } else { Text(verbatim: value) }
-                    }
-                }
             }
             Text("Only listed app preferences are included. Unset values are absent.")
                 .foregroundStyle(Color.primary.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
             Text("Login registration and the current presence mode stay local.")
                 .foregroundStyle(Color.primary.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    private func appPreferenceTitle(_ key: String) -> LocalizedStringKey {
-        switch key {
-        case CommandFrontendCallerSettings.modeKey: "Default command I/O"
-        case CommandFrontendCallerSettings.disconnectKey: "If the caller disconnects"
-        case CommandFrontendCallerSettings.timeoutKey: "Readiness wait (ms)"
-        case CommandFrontendCallerSettings.initialBackoffKey: "Initial connection backoff (ms)"
-        case CommandFrontendCallerSettings.maximumBackoffKey: "Maximum connection backoff (ms)"
-        case CommandFrontendCallerSettings.controlTimeoutKey: "Control validation timeout (ms)"
-        case CommandFrontendCallerSettings.controlRetryKey: "Control retry interval (ms)"
-        case CommandFrontendCallerSettings.foregroundRetryKey: "Foreground retry interval (ms)"
-        default: "Command caller setting"
         }
     }
     private func scope(_ title: LocalizedStringKey, value: String) -> some View {

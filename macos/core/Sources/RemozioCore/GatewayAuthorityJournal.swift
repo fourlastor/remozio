@@ -53,6 +53,13 @@ public struct GatewayAuthorityEnvelope: Sendable, CustomStringConvertible, Custo
 public struct GatewayAcknowledgment: Equatable, Sendable {
     public let revision: UInt64
     public let operationID: Data?
+    public let abandonedGrant: Bool
+}
+
+enum GatewayGrantRetirement: Sendable, Equatable {
+    case none
+    case expiresBeforeRetirement
+    case eligible(GatewayControlTombstone)
 }
 
 public enum GatewayAcknowledgmentDisposition: Sendable, Equatable {
@@ -101,6 +108,7 @@ struct GatewayCurrentTokenState: Sendable, CustomStringConvertible, CustomDebugS
     let candidate: GatewayAuthorityEnvelope
     let activation: GatewayAuthorityEnvelope?
     let candidateExpired: Bool
+    let activationAbandonmentConfirmed: Bool
     var needsRenewal: Bool { activation == nil && candidateExpired }
     var description: String { "GatewayCurrentTokenState(redacted)" }
     var debugDescription: String { description }
@@ -109,14 +117,16 @@ struct GatewayCurrentTokenState: Sendable, CustomStringConvertible, CustomDebugS
 /// Private table owner. Every call runs within the journal owner's transaction and protected writer lease.
 final class GatewayAuthorityJournal {
     private let db: OpaquePointer
+    private let step: (OpaquePointer) -> Int32
     private let mac: Data
     private let account: Data
     private let policy: GatewayAuthorityPolicy
     private let run = UUID()
     private var lastMoment: UInt64?
 
-    init(connection: OpaquePointer, macID: Data, accountID: Data, policy: GatewayAuthorityPolicy) {
-        db = connection; mac = macID; account = accountID; self.policy = policy
+    init(connection: OpaquePointer, macID: Data, accountID: Data, policy: GatewayAuthorityPolicy,
+         step: @escaping (OpaquePointer) -> Int32 = sqlite3_step) {
+        db = connection; mac = macID; account = accountID; self.policy = policy; self.step = step
     }
 
     static func createSchema(_ db: OpaquePointer) throws {
@@ -194,13 +204,14 @@ final class GatewayAuthorityJournal {
             return result(.conflictingLocalHistory)
         }
         var missing = history.records[...]
+        var retainedBoundary: GatewayControlReceipt?
         if local > 0 {
             guard let boundary = missing.first, boundary.revision == local,
                   let retained = try envelope(boundary.operationID, identity: identity) else { return result(.conflictingLocalHistory) }
-            let kind = boundary.kind
-            guard retained.revision == local, retained.kind == kind, retained.canonicalPayload == boundary.canonicalPayload else {
+            guard retained.revision == local, try matchesRetainedControl(boundary, retained: retained, identity: identity) else {
                 return result(.conflictingLocalHistory)
             }
+            retainedBoundary = boundary
             missing = missing.dropFirst()
         }
         var submissionCredentials = Set<Data>()
@@ -209,6 +220,8 @@ final class GatewayAuthorityJournal {
             submissionCredentials = Set(try submissionEntries(identity).map { $0.receipt.control.credentialID })
         }
         var candidates: [Data?] = []
+        var firstRevocations = Set<RevokedEpoch>()
+        var retainedHistoryCount = 0
         for record in missing {
             if let recovered = try recoveredRevocation(operation: record.operationID, identity: identity) {
                 guard case .recipient(let receipt) = record, case .revocation(let value) = receipt.control,
@@ -216,6 +229,9 @@ final class GatewayAuthorityJournal {
             }
             let binding: GatewayTokenBinding
             switch record {
+            case .tombstone:
+                // An unknown tombstone never reconstructs a missing grant or grants local authority.
+                return result(.requiresTrustRecovery)
             case .submission(let receipt):
                 guard try envelope(record.operationID, identity: identity) == nil else { return result(.conflictingLocalHistory) }
                 let value = receipt.control
@@ -232,13 +248,18 @@ final class GatewayAuthorityJournal {
                 case .activation(let activation): binding = activation.binding
                 case .revocation(let revocation):
                     let phone = revocation.binding.phoneID, epoch = revocation.binding.enrollmentEpoch
-                    guard !enrollments.contains(where: { $0.approval.phoneID == phone && $0.epoch == epoch && $0.approval.active }),
-                          try latestRevocation(phone: phone, epoch: epoch, identity: identity) != nil ||
-                              recoveredRevocation(phone: phone, epoch: epoch, identity: identity) != nil else {
+                    let enrollment = enrollments.first { $0.approval.phoneID == phone && $0.epoch == epoch }
+                    guard enrollment?.approval.active != true else { return result(.requiresTrustRecovery) }
+                    let signed = try latestRevocation(phone: phone, epoch: epoch, identity: identity)
+                    guard try signed != nil || recoveredRevocation(phone: phone, epoch: epoch, identity: identity) != nil else {
                         return result(.requiresTrustRecovery)
                     }
                     guard try envelope(record.operationID, identity: identity) == nil else { return result(.conflictingLocalHistory) }
                     guard record.canonicalPayload.count <= policy.payloadLimits.maxBytes else { throw GatewayAuthorityError.capacityExceeded }
+                    let pair = RevokedEpoch(phone: phone, epoch: epoch)
+                    if enrollment == nil || signed != nil || !firstRevocations.insert(pair).inserted {
+                        retainedHistoryCount += 1
+                    }
                     candidates.append(nil)
                     continue
                 }
@@ -251,11 +272,14 @@ final class GatewayAuthorityJournal {
             guard record.canonicalPayload.count <= policy.payloadLimits.maxBytes else { throw GatewayAuthorityError.capacityExceeded }
             candidates.append(binding.candidateID)
         }
-        try capacity(additional: missing.count)
+        let deliveryCount = missing.count - firstRevocations.count - retainedHistoryCount
+        if deliveryCount > 0 { try requireCapacity(.delivery, additional: deliveryCount) }
+        if !firstRevocations.isEmpty { try requireCapacity(.firstRevocation, additional: firstRevocations.count) }
+        if retainedHistoryCount > 0 { try requireCapacity(.revocationHistory, additional: retainedHistoryCount) }
         for (record, candidate) in zip(missing, candidates) {
             if let candidate {
                 let kind: UInt64
-                switch record { case .candidate: kind = 1; case .recipient: kind = 2; case .submission: throw GatewayAuthorityError.corruptData }
+                switch record { case .candidate: kind = 1; case .recipient: kind = 2; case .submission, .tombstone: throw GatewayAuthorityError.corruptData }
                 try statement("INSERT INTO main.gateway_reconciled_controls_v1 VALUES(?,?,\(kind),?,?,?)",
                     [record.operationID, uint(record.revision), candidate, record.canonicalPayload, record.signature]) { try done($0) }
             } else {
@@ -272,12 +296,13 @@ final class GatewayAuthorityJournal {
                         [record.operationID, uint(record.revision), value.binding.phoneID, value.binding.enrollmentEpoch,
                          record.canonicalPayload, record.signature, Data(repeating: 0, count: 16), uint(0),
                          uint(value.expiresAtUnixMillis - value.issuedAtUnixMillis)]) { try done($0) }
-                case .candidate: throw GatewayAuthorityError.corruptData
+                case .candidate, .tombstone: throw GatewayAuthorityError.corruptData
                 }
             }
         }
         // Retain desired token material, but retire every old candidate and proof in the same transaction.
         try statement("UPDATE main.gateway_root_candidates_v1 SET run=zeroblob(16)", []) { try done($0) }
+        if let retainedBoundary { try resolveGrantAbandonment(retainedBoundary, registration: identity) }
         try advance(from: local, to: history.head.evidence.revision)
         guard try acknowledge(history.head).disposition == .recorded else { throw GatewayAuthorityError.corruptData }
         return result(.reconciled)
@@ -291,7 +316,7 @@ final class GatewayAuthorityJournal {
                 signature BLOB NOT NULL CHECK(length(signature)=64)
             ) STRICT, WITHOUT ROWID;
             """, nil, nil, nil)
-        guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+        guard result == SQLITE_OK else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
     }
 
     private func trustEvidence(kind: GatewayTrustEvidenceKind, payload: Data, signature: Data,
@@ -316,7 +341,7 @@ final class GatewayAuthorityJournal {
 
     func trustRestricted(phone: Data, identity: GatewayRegistrationIdentity) throws -> Bool {
         try statement("SELECT kind,operation,payload,signature FROM main.gateway_trust_restrictions_v1 WHERE phone=?", [phone]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return false }
             guard result == SQLITE_ROW, let raw = UInt64(exactly: sqlite3_column_int64($0, 0)),
                   let kind = GatewayTrustEvidenceKind(rawValue: raw) else { throw GatewayAuthorityError.corruptData }
@@ -338,10 +363,7 @@ final class GatewayAuthorityJournal {
         if enrollments.contains(where: { $0.approval.phoneID == phone && $0.epoch == binding.enrollmentEpoch && $0.notificationTag == binding.enrollmentTag }) {
             return (phone, .knownHistory)
         }
-        try capacity()
-        try statement("SELECT count(*) FROM main.gateway_trust_restrictions_v1", []) {
-            guard sqlite3_step($0) == SQLITE_ROW, sqlite3_column_int64($0, 0) < 1024 else { throw GatewayAuthorityError.capacityExceeded }
-        }
+        try requireCapacity(.trustRestriction)
         try statement("INSERT INTO main.gateway_trust_restrictions_v1 VALUES(?,\(kind.rawValue),?,?,?)",
             [phone, operation, payload, signature]) { try done($0) }
         try statement("UPDATE main.gateway_root_candidates_v1 SET run=zeroblob(16) WHERE phone=?", [phone]) { try done($0) }
@@ -356,7 +378,7 @@ final class GatewayAuthorityJournal {
                 signature BLOB NOT NULL CHECK(length(signature)=64), PRIMARY KEY(phone,enrollment)
             ) STRICT, WITHOUT ROWID;
             """, nil, nil, nil)
-        guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+        guard result == SQLITE_OK else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
     }
 
     /// Restrictive evidence is permanent. Its delivery expiry cannot restore a revoked enrollment.
@@ -372,7 +394,8 @@ final class GatewayAuthorityJournal {
         var changed = false
         if try latestRevocation(phone: phone, epoch: epoch, identity: identity) == nil,
            try recoveredRevocation(phone: phone, epoch: epoch, identity: identity) == nil {
-            try capacity()
+            let retained = try hasRetainedEnrollment(phone: phone, epoch: epoch)
+            try requireCapacity(retained ? .firstRecoveredRevocation : .otherRecoveredRevocation)
             try statement("INSERT INTO main.gateway_recovered_revocations_v1 VALUES(?,?,?,?,?)",
                 [phone, epoch, value.operationID, payload, signature]) { try done($0) }
             changed = true
@@ -390,7 +413,7 @@ final class GatewayAuthorityJournal {
 
     private func recoveredRevocation(operation: Data, identity: GatewayRegistrationIdentity) throws -> GatewayPhoneRevocation? {
         try statement("SELECT phone,enrollment FROM main.gateway_recovered_revocations_v1 WHERE operation=?", [operation]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
             guard result == SQLITE_ROW,
                   let value = try recoveredRevocation(phone: blob($0, 0, maximum: 16), epoch: blob($0, 1, maximum: 16), identity: identity),
@@ -401,9 +424,9 @@ final class GatewayAuthorityJournal {
 
     private func recoveredRevocation(phone: Data, epoch: Data, identity: GatewayRegistrationIdentity) throws -> GatewayPhoneRevocation? {
         try statement("SELECT operation,payload,signature FROM main.gateway_recovered_revocations_v1 WHERE phone=? AND enrollment=?", [phone, epoch]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let payload = try blob($0, 1, maximum: policy.payloadLimits.maxBytes), signature = try blob($0, 2, maximum: 64)
             guard let value = try? GatewayPhoneRevocation.decode(payload, limits: policy.payloadLimits),
                   try GatewayRecipientSignature.verify(signature: signature, publicKey: identity.rootPublicKey, wireVersion: 1,
@@ -417,18 +440,20 @@ final class GatewayAuthorityJournal {
     func acknowledgment(_ identity: GatewayRegistrationIdentity) throws -> GatewayAcknowledgment? {
         let local = try head(identity)
         return try statement("SELECT revision,operation FROM main.gateway_acknowledgment_v1 WHERE id=1", []) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let revision = try unsigned(blob($0, 0, maximum: 8))
             let operation = sqlite3_column_type($0, 1) == SQLITE_NULL ? nil : try blob($0, 1, maximum: 16)
             guard revision <= local, (revision == 0) == (operation == nil) else { throw GatewayAuthorityError.corruptData }
+            var abandoned = false
             if let operation {
                 guard let retained = try envelope(operation, identity: identity), retained.revision == revision else {
                     throw GatewayAuthorityError.corruptData
                 }
+                abandoned = try abandonedGrant(operation, registration: identity)?.resolution == .confirmed
             }
-            return GatewayAcknowledgment(revision: revision, operationID: operation)
+            return GatewayAcknowledgment(revision: revision, operationID: operation, abandonedGrant: abandoned)
         }
     }
 
@@ -440,24 +465,29 @@ final class GatewayAuthorityJournal {
             GatewayAcknowledgmentResult(disposition: disposition, acknowledged: value,
                 localRevision: local, reportedRevision: evidence.revision)
         }
+        var abandoned = false
         if let receipt = evidence.receipt {
             guard let retained = try envelope(receipt.operationID, identity: identity) else {
                 return result(.missingLocalHistory, previous)
             }
-            let kind = receipt.kind
-            guard retained.revision == evidence.revision, retained.kind == kind,
-                  retained.canonicalPayload == receipt.canonicalPayload else {
+            guard retained.revision == evidence.revision, try matchesRetainedControl(receipt, retained: retained, identity: identity) else {
                 return result(.conflictingLocalHistory, previous)
             }
+            if case .tombstone = receipt { abandoned = true }
         } else if evidence.revision != 0 { throw GatewayAuthorityError.corruptData }
         // Check receipt consistency before treating an old response as harmless reordering.
         if let previous {
             if evidence.revision < previous.revision { return result(.olderThanRecorded, previous) }
-            if evidence.revision == previous.revision { return result(.alreadyRecorded, previous) }
+            if evidence.revision == previous.revision {
+                return result(.alreadyRecorded, GatewayAcknowledgment(revision: previous.revision,
+                    operationID: previous.operationID, abandonedGrant: abandoned))
+            }
         }
         guard evidence.revision <= local else { return result(.missingLocalHistory, previous) }
-        let value = GatewayAcknowledgment(revision: evidence.revision, operationID: evidence.receipt?.operationID)
+        let value = GatewayAcknowledgment(revision: evidence.revision, operationID: evidence.receipt?.operationID,
+            abandonedGrant: abandoned)
         if !record { return result(.recorded, value) }
+        if let receipt = evidence.receipt { try resolveGrantAbandonment(receipt, registration: identity) }
         try statement("""
             INSERT INTO main.gateway_acknowledgment_v1 VALUES(1,?,?)
             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,operation=excluded.operation
@@ -465,13 +495,42 @@ final class GatewayAuthorityJournal {
         return result(.recorded, value)
     }
 
+    private func matchesRetainedControl(_ receipt: GatewayControlReceipt, retained: GatewayAuthorityEnvelope,
+                                        identity: GatewayRegistrationIdentity) throws -> Bool {
+        guard receipt.operationID == retained.operationID, receipt.revision == retained.revision else { return false }
+        let retirement = try abandonedGrant(retained.operationID, registration: identity)
+        if case .tombstone(let evidence) = receipt {
+            return retirement?.isRetired == true && retirement?.control == evidence.tombstone
+                && retirement?.signature == evidence.signature && evidence.tombstone.originalKind.rawValue == retained.kind
+                && evidence.tombstone.originalDigest == GatewayControlTombstone.digest(
+                    payload: retained.canonicalPayload, signature: retained.signature)
+        }
+        guard retirement?.resolution != .confirmed, receipt.kind == retained.kind,
+              receipt.canonicalPayload == retained.canonicalPayload else { return false }
+        return retirement == nil || receipt.signature == retained.signature
+    }
+
+    // Call only after the signed receipt has matched the exact retained control.
+    private func resolveGrantAbandonment(_ receipt: GatewayControlReceipt, registration: GatewayRegistrationIdentity) throws {
+        guard let retirement = try abandonedGrant(receipt.operationID, registration: registration),
+              retirement.resolution == .pending else { return }
+        let resolution: AbandonmentResolution
+        if case .tombstone = receipt { resolution = .confirmed }
+        else { resolution = .superseded }
+        try statement("UPDATE main.gateway_abandoned_grants_v1 SET resolution=\(resolution.rawValue) WHERE operation=? AND resolution=0",
+            [receipt.operationID]) { row in
+            try done(row)
+            guard sqlite3_changes(db) == 1 else { throw GatewayAuthorityError.corruptData }
+        }
+    }
+
     func configure(_ identity: GatewayRegistrationIdentity) throws {
         try scope(identity)
         let encoded = try identity.encode()
         if let previous = try statement("SELECT identity FROM main.gateway_authority_v1 WHERE id=1", [], { stmt -> Data? in
-            let result = sqlite3_step(stmt)
+            let result = step(stmt)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             return try blob(stmt, 0, maximum: 512)
         }) {
             guard previous == encoded else { throw GatewayAuthorityError.wrongScope }
@@ -479,7 +538,8 @@ final class GatewayAuthorityJournal {
         }
         let extra = try submissionCountSQL()
         try statement("SELECT (SELECT count(*) FROM main.gateway_outbox_v1)+(SELECT count(*) FROM main.gateway_root_candidates_v1)+(SELECT count(*) FROM main.gateway_desired_tokens_v1)+(SELECT count(*) FROM main.gateway_revocations_v1)+(SELECT count(*) FROM main.gateway_acknowledgment_v1)+(SELECT count(*) FROM main.gateway_reconciled_controls_v1)+(SELECT count(*) FROM main.gateway_recovered_revocations_v1)+(SELECT count(*) FROM main.gateway_trust_restrictions_v1)" + extra, []) {
-            guard sqlite3_step($0) == SQLITE_ROW, sqlite3_column_int64($0, 0) == 0 else { throw GatewayAuthorityError.corruptData }
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.corruptData)
+            guard sqlite3_column_int64($0, 0) == 0 else { throw GatewayAuthorityError.corruptData }
         }
         try statement("INSERT INTO main.gateway_authority_v1 VALUES(1,?,?)", [encoded, uint(0)]) { try done($0) }
     }
@@ -487,19 +547,21 @@ final class GatewayAuthorityJournal {
     func head(_ identity: GatewayRegistrationIdentity) throws -> UInt64 {
         try scope(identity)
         return try statement("SELECT identity,head FROM main.gateway_authority_v1 WHERE id=1", []) {
-            guard sqlite3_step($0) == SQLITE_ROW else { throw GatewayAuthorityError.unconfigured }
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.unconfigured)
             guard try blob($0, 0, maximum: 512) == identity.encode() else { throw GatewayAuthorityError.wrongScope }
             let value = try unsigned(blob($0, 1, maximum: 8))
             let extra = try submissionCountSQL()
             let count = try statement("SELECT (SELECT count(*) FROM main.gateway_outbox_v1)+(SELECT count(*) FROM main.gateway_revocations_v1)+(SELECT count(*) FROM main.gateway_reconciled_controls_v1)" + extra, []) { stmt -> UInt64 in
-                guard sqlite3_step(stmt) == SQLITE_ROW, let count = UInt64(exactly: sqlite3_column_int64(stmt, 0)) else { throw GatewayAuthorityError.corruptData }
+                try JournalDatabaseError.requireRow(step(stmt), on: db, missing: GatewayAuthorityError.corruptData)
+                guard let count = UInt64(exactly: sqlite3_column_int64(stmt, 0)) else { throw GatewayAuthorityError.corruptData }
                 return count
             }
             guard value == count else { throw GatewayAuthorityError.corruptData }
             if value > 0 {
-                let submission = try submissionSchemaVersion() >= 16 ? " UNION ALL SELECT operation,revision FROM main.gateway_submission_outbox_v1" : ""
+                let submission = try AuthorityJournalSchema.featureTier(on: db) >= 16 ? " UNION ALL SELECT operation,revision FROM main.gateway_submission_outbox_v1" : ""
                 try statement("SELECT operation,revision FROM main.gateway_outbox_v1 UNION ALL SELECT operation,revision FROM main.gateway_revocations_v1 UNION ALL SELECT operation,revision FROM main.gateway_reconciled_controls_v1" + submission + " ORDER BY revision DESC LIMIT 1", []) { stmt in
-                    guard sqlite3_step(stmt) == SQLITE_ROW, let latest = try envelope(blob(stmt, 0, maximum: 16), identity: identity),
+                    try JournalDatabaseError.requireRow(step(stmt), on: db, missing: GatewayAuthorityError.corruptData)
+                    guard let latest = try envelope(blob(stmt, 0, maximum: 16), identity: identity),
                           latest.revision == value else { throw GatewayAuthorityError.corruptData }
                 }
             }
@@ -507,18 +569,150 @@ final class GatewayAuthorityJournal {
         }
     }
 
+    static let abandonmentTable = "gateway_abandoned_grants_v1"
+
+    func abandonmentHistoryInstalled() throws -> Bool {
+        try AuthorityJournalSchema.featureTier(on: db) == 18
+    }
+
+    private enum AbandonmentResolution: Int32 { case pending, confirmed, superseded }
+
+    private struct AbandonedGrant {
+        let control: GatewayControlTombstone
+        let signature: Data?
+        let resolution: AbandonmentResolution
+        var isRetired: Bool { resolution != .superseded }
+    }
+
+    private func abandonedGrant(_ operation: Data, registration: GatewayRegistrationIdentity) throws -> AbandonedGrant? {
+        guard try abandonmentHistoryInstalled() else { return nil }
+        return try statement("SELECT revision,kind,digest,signature,resolution FROM main.gateway_abandoned_grants_v1 WHERE operation=?", [operation]) {
+            let result = step($0)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW, let kind = GatewayControlTombstone.GrantKind(rawValue: try unsigned(blob($0, 1, maximum: 8))) else {
+                throw GatewayAuthorityError.corruptData
+            }
+            let control = try GatewayControlTombstone(registration: registration, revision: unsigned(blob($0, 0, maximum: 8)),
+                originalKind: kind, operationID: operation, originalDigest: blob($0, 2, maximum: 32))
+            let signature = sqlite3_column_type($0, 3) == SQLITE_NULL ? nil : try blob($0, 3, maximum: 64)
+            if let signature {
+                do { _ = try GatewayControlTombstone.authenticate(control.encode(), signature: signature, registration: registration) }
+                catch { throw GatewayAuthorityError.corruptData }
+            }
+            guard let resolution = AbandonmentResolution(rawValue: sqlite3_column_int($0, 4)),
+                  resolution != .confirmed || signature != nil else { throw GatewayAuthorityError.corruptData }
+            return AbandonedGrant(control: control, signature: signature, resolution: resolution)
+        }
+    }
+
+    private func grant(at revision: UInt64, registration: GatewayRegistrationIdentity) throws -> GatewayAuthorityEnvelope? {
+        let operation = try statement("SELECT operation FROM main.gateway_outbox_v1 WHERE revision=?", [uint(revision)]) { row -> Data? in
+            let result = step(row)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
+            return try blob(row, 0, maximum: 16)
+        }
+        guard let operation else { return nil }
+        guard let value = try envelope(operation, identity: registration), value.revision == revision,
+              GatewayControlTombstone.GrantKind(rawValue: value.kind) != nil else { throw GatewayAuthorityError.corruptData }
+        return value
+    }
+
+    func grantRetirement(at revision: UInt64, registration: GatewayRegistrationIdentity,
+                         enrollments: [StoredApprovalEnrollment], wall: UInt64) throws -> GatewayGrantRetirement {
+        guard revision <= (try head(registration)), revision > (try acknowledgment(registration)?.revision ?? 0),
+              let original = try grant(at: revision, registration: registration),
+              let kind = GatewayControlTombstone.GrantKind(rawValue: original.kind) else { return .none }
+        let digest = GatewayControlTombstone.digest(payload: original.canonicalPayload, signature: original.signature)
+        let control = try GatewayControlTombstone(registration: registration, revision: revision, originalKind: kind,
+            operationID: original.operationID, originalDigest: digest)
+        if let retained = try abandonedGrant(original.operationID, registration: registration) {
+            guard retained.control == control else { throw GatewayAuthorityError.corruptData }
+            return retained.isRetired ? .eligible(control) : .none
+        }
+        let binding: GatewayTokenBinding, expiry: UInt64
+        switch kind {
+        case .candidate:
+            let value = try storedCandidate(original.canonicalPayload)
+            binding = value.binding; expiry = value.expiresAtUnixMillis
+        case .activation:
+            let value = try storedActivation(original.canonicalPayload)
+            binding = value.binding; expiry = value.expiresAtUnixMillis
+        }
+        guard let enrolled = enrollments.first(where: { $0.approval.phoneID == binding.phoneID && $0.epoch == binding.enrollmentEpoch }),
+              enrolled.notificationTag == binding.enrollmentTag else { return .none }
+        if !enrolled.approval.active || wall >= expiry { return .eligible(control) }
+        if let desired = try desiredCandidate(binding.phoneID), desired != binding.candidateID { return .expiresBeforeRetirement }
+        return .none
+    }
+
+    func stageGrantAbandonment(_ proposed: GatewayControlTombstone, enrollments: [StoredApprovalEnrollment], wall: UInt64) throws {
+        guard try grantRetirement(at: proposed.revision, registration: proposed.registration,
+            enrollments: enrollments, wall: wall) == .eligible(proposed) else { throw GatewayAuthorityError.wrongScope }
+        if try abandonedGrant(proposed.operationID, registration: proposed.registration) != nil { return }
+        if try !abandonmentHistoryInstalled() {
+            let version = try AuthorityJournalSchema.featureTier(on: db)
+            guard (15...17).contains(version) else { throw JournalDatabaseError.incompatibleStore }
+            if version < 17 { try UpdateSchedulingJournal.createStorage(connection: db, from: version) }
+            let result = sqlite3_exec(db, """
+                CREATE TABLE main.gateway_abandoned_grants_v1 (
+                    operation BLOB PRIMARY KEY REFERENCES gateway_outbox_v1(operation),
+                    revision BLOB NOT NULL UNIQUE CHECK(length(revision)=8),
+                    kind BLOB NOT NULL CHECK(length(kind)=8),
+                    digest BLOB NOT NULL CHECK(length(digest)=32),
+                    signature BLOB CHECK(signature IS NULL OR length(signature)=64),
+                    resolution INTEGER NOT NULL CHECK(resolution IN (0,1,2) AND (resolution!=1 OR signature IS NOT NULL)),
+                    first_unconfirmed_ms BLOB CHECK(first_unconfirmed_ms IS NULL OR
+                        (length(first_unconfirmed_ms)=8 AND signature IS NOT NULL))
+                ) STRICT, WITHOUT ROWID;
+                """, nil, nil, nil)
+            guard result == SQLITE_OK else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
+            try AuthorityJournalSchema.setFeatureTier(18, on: db)
+        }
+        try statement("INSERT INTO main.gateway_abandoned_grants_v1 VALUES(?,?,?,?,NULL,0,NULL)",
+            [proposed.operationID, uint(proposed.revision), uint(proposed.originalKind.rawValue), proposed.originalDigest]) { try done($0) }
+    }
+
+    func signedGrantAbandonment(_ proposed: GatewayControlTombstone) throws -> Data? {
+        guard let retained = try abandonedGrant(proposed.operationID, registration: proposed.registration),
+              retained.control == proposed, retained.isRetired else { return nil }
+        return retained.signature
+    }
+
+    func finishGrantAbandonment(_ proposed: GatewayControlTombstone, wall: UInt64, sign: (Data) throws -> Data) throws -> Data {
+        guard proposed.revision > (try acknowledgment(proposed.registration)?.revision ?? 0),
+              let original = try grant(at: proposed.revision, registration: proposed.registration),
+              GatewayControlTombstone.GrantKind(rawValue: original.kind) == proposed.originalKind,
+              original.operationID == proposed.operationID,
+              GatewayControlTombstone.digest(payload: original.canonicalPayload, signature: original.signature) == proposed.originalDigest,
+              let retained = try abandonedGrant(proposed.operationID, registration: proposed.registration),
+              retained.control == proposed, retained.resolution == .pending else { throw GatewayAuthorityError.wrongScope }
+        if let signature = retained.signature { return signature }
+        let payload = try proposed.encode()
+        let signature = try sign(GatewayControlTombstone.signingInput(payload))
+        _ = try GatewayControlTombstone.authenticate(payload, signature: signature, registration: proposed.registration)
+        // Once signed, the next network effect may succeed even if its reply is lost.
+        try statement("""
+            UPDATE main.gateway_abandoned_grants_v1 SET signature=?,first_unconfirmed_ms=?
+            WHERE operation=? AND resolution=0 AND signature IS NULL
+            """, [signature, uint(wall), proposed.operationID]) {
+            try done($0); guard sqlite3_changes(db) == 1 else { throw GatewayAuthorityError.corruptData }
+        }
+        return signature
+    }
+
     /// A registration publisher cannot skip another retained control, even after that control expires.
     /// Only a fresh verified gateway head can establish that this ordering barrier has passed.
     func firstNonRegistrationControl(after revision: UInt64, identity: GatewayRegistrationIdentity) throws -> UInt64? {
         guard revision <= (try head(identity)) else { throw GatewayAuthorityError.headMismatch }
-        let submission = try submissionSchemaVersion() >= 16
+        let submission = try AuthorityJournalSchema.featureTier(on: db) >= 16
             ? " UNION ALL SELECT operation,revision FROM main.gateway_submission_outbox_v1 WHERE revision>?" : ""
         var arguments = [uint(revision)]
         if !submission.isEmpty { arguments.append(uint(revision)) }
         return try statement("SELECT operation,revision FROM main.gateway_revocations_v1 WHERE revision>?" + submission + " ORDER BY revision LIMIT 1", arguments) { row in
-            let result = sqlite3_step(row)
+            let result = step(row)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let next = try unsigned(blob(row, 1, maximum: 8))
             guard let retained = try envelope(blob(row, 0, maximum: 16), identity: identity), retained.revision == next,
                   retained.kind == 3 || GatewaySubmissionKind(rawValue: retained.kind) != nil else { throw GatewayAuthorityError.corruptData }
@@ -540,7 +734,7 @@ final class GatewayAuthorityJournal {
         guard !overflow, !monoOverflow else { throw GatewayAuthorityError.invalidClock }
         let r = trust.registration, e = trust.enrollment, candidateID = uuid(UUID()), operation = uuid(UUID())
         let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: mac, accountID: account, gatewayID: r.gatewayID,
+        let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: mac, accountID: account, relaySenderID: r.gatewayID,
             lifecycleEpoch: r.lifecycleEpoch, phoneID: e.phoneID, enrollmentEpoch: e.epoch, candidateID: candidateID,
             tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: challenge, enrollmentTag: e.tag)
         let candidate = try GatewayTokenCandidate(binding: binding, revision: expectedHead + 1, operationID: operation,
@@ -569,8 +763,8 @@ final class GatewayAuthorityJournal {
             SELECT c.operation FROM main.gateway_desired_tokens_v1 d
             JOIN main.gateway_root_candidates_v1 c ON d.candidate=c.candidate WHERE d.phone=?
             """, [trust.enrollment.phoneID]) {
-            guard sqlite3_step($0) == SQLITE_ROW,
-                  let entry = try envelope(blob($0, 0, maximum: 16), identity: trust.registration), entry.kind == 1,
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.unconfigured)
+            guard let entry = try envelope(blob($0, 0, maximum: 16), identity: trust.registration), entry.kind == 1,
                   let token = entry.registrationToken else { throw GatewayAuthorityError.unconfigured }
             let candidate = try storedCandidate(entry.canonicalPayload)
             guard candidate.binding.phoneID == trust.enrollment.phoneID, candidate.binding.enrollmentEpoch == trust.enrollment.epoch,
@@ -614,10 +808,10 @@ final class GatewayAuthorityJournal {
         try clock(now); _ = try head(trust.registration)
         guard let envelope = try envelope(operationID, identity: trust.registration) else { return nil }
         let recovered = try statement("SELECT count(*) FROM main.gateway_reconciled_controls_v1 WHERE operation=?", [operationID]) {
-            guard sqlite3_step($0) == SQLITE_ROW else { throw GatewayAuthorityError.corruptData }
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.corruptData)
             return sqlite3_column_int64($0, 0) != 0
         }
-        if recovered { return nil }
+        if try recovered || abandonedGrant(operationID, registration: trust.registration)?.isRetired == true { return nil }
         guard envelope.kind != 3 else { throw GatewayAuthorityError.wrongScope }
         let candidateID: Data
         if envelope.kind == 1 { candidateID = try storedCandidate(envelope.canonicalPayload).binding.candidateID }
@@ -637,7 +831,7 @@ final class GatewayAuthorityJournal {
     func revoke(trust: GatewayAuthorityTrust, expectedHead: UInt64, wall: UInt64, now: AuthorityMoment,
                 sign: (GatewayPhoneRevocation) throws -> Data) throws -> GatewayAuthorityEnvelope {
         try scope(trust.registration); try clock(now); try requireHead(expectedHead, identity: trust.registration)
-        _ = try latestRevocation(trust: trust)
+        let previous = try latestRevocation(trust: trust)
         let (expiry, overflow) = wall.addingReportingOverflow(policy.candidateLifetimeMillis)
         let (deadline, monoOverflow) = now.milliseconds.addingReportingOverflow(policy.candidateLifetimeMillis)
         guard !overflow, !monoOverflow else { throw GatewayAuthorityError.invalidClock }
@@ -651,7 +845,8 @@ final class GatewayAuthorityJournal {
             kind: .phoneRevocation, canonicalPayload: payload, payloadLimits: policy.payloadLimits, inputLimits: policy.signingLimits) else {
             throw GatewayAuthorityError.invalidSignature
         }
-        try capacity()
+        let first = try previous == nil && hasRetainedEnrollment(phone: e.phoneID, epoch: e.epoch)
+        try requireCapacity(first ? .firstRevocation : .revocationHistory)
         try statement("INSERT INTO main.gateway_revocations_v1 VALUES(?,?,?,?,?,?,?,?,?)",
             [value.operationID, uint(value.revision), e.phoneID, e.epoch, payload, signature, uuid(run), uint(now.milliseconds), uint(deadline)]) { try done($0) }
         try statement("""
@@ -675,6 +870,27 @@ final class GatewayAuthorityJournal {
         return entry.envelope
     }
 
+    func localRevocation(for phone: DeliveryRecipient, registration: GatewayRegistrationIdentity) throws -> GatewayAuthorityEnvelope? {
+        _ = try head(registration)
+        return try latestRevocation(phone: phone.phoneID, epoch: phone.enrollmentEpoch, identity: registration)?.envelope
+    }
+
+    func localRevocation(at revision: UInt64, registration: GatewayRegistrationIdentity) throws -> GatewayAuthorityEnvelope? {
+        guard revision <= (try head(registration)) else { throw GatewayAuthorityError.headMismatch }
+        let operation = try statement("SELECT operation FROM main.gateway_revocations_v1 WHERE revision=?", [uint(revision)]) { row -> Data? in
+            let result = step(row)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
+            return try blob(row, 0, maximum: 16)
+        }
+        guard let operation else { return nil }
+        guard let entry = try revocation(operation, identity: registration), entry.value.revision == revision else {
+            throw GatewayAuthorityError.corruptData
+        }
+        // Recovery reuses the durable signed record, including its original lifetime and operation identity.
+        return entry.envelope
+    }
+
     private struct Revocation {
         let value: GatewayPhoneRevocation
         let envelope: GatewayAuthorityEnvelope
@@ -688,7 +904,7 @@ final class GatewayAuthorityJournal {
     private func latestRevocation(phone: Data, epoch: Data, identity: GatewayRegistrationIdentity) throws -> Revocation? {
         try statement("SELECT operation FROM main.gateway_revocations_v1 WHERE phone=? AND enrollment=? ORDER BY revision DESC LIMIT 1",
             [phone, epoch]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
             guard result == SQLITE_ROW, let entry = try revocation(blob($0, 0, maximum: 16), identity: identity),
                   entry.value.binding.phoneID == phone,
@@ -699,9 +915,9 @@ final class GatewayAuthorityJournal {
     private func revocation(_ operation: Data, identity: GatewayRegistrationIdentity) throws -> Revocation? {
         guard operation.count == 16 else { throw GatewayAuthorityError.wrongScope }
         return try statement("SELECT revision,phone,enrollment,payload,signature,run,started,deadline FROM main.gateway_revocations_v1 WHERE operation=?", [operation]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let payload = try blob($0, 3, maximum: policy.payloadLimits.maxBytes), signature = try blob($0, 4, maximum: 64)
             let value: GatewayPhoneRevocation
             do { value = try GatewayPhoneRevocation.decode(payload, limits: policy.payloadLimits) }
@@ -726,15 +942,17 @@ final class GatewayAuthorityJournal {
             SELECT c.phone,c.enrollment,c.operation,c.run,c.started,c.deadline,c.consumed,d.candidate
             FROM main.gateway_root_candidates_v1 c LEFT JOIN main.gateway_desired_tokens_v1 d ON c.phone=d.phone WHERE c.candidate=?
             """, [id]) {
-            guard sqlite3_step($0) == SQLITE_ROW else { throw GatewayAuthorityError.wrongScope }
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.wrongScope)
             guard try blob($0, 0, maximum: 16) == trust.enrollment.phoneID,
                   try blob($0, 1, maximum: 16) == trust.enrollment.epoch else { throw GatewayAuthorityError.wrongScope }
             guard try blob($0, 7, maximum: 16) == id else { throw GatewayAuthorityError.superseded }
             let sameRun = try blob($0, 3, maximum: 16) == uuid(run)
             let started = try unsigned(blob($0, 4, maximum: 8)), deadline = try unsigned(blob($0, 5, maximum: 8))
-            let liveMoment = sameRun && started <= now.milliseconds && now.milliseconds < deadline
+            let candidateOperation = try blob($0, 2, maximum: 16)
+            let candidateRetired = try abandonedGrant(candidateOperation, registration: trust.registration)?.isRetired == true
+            let liveMoment = sameRun && !candidateRetired && started <= now.milliseconds && now.milliseconds < deadline
             if !allowExpired && !liveMoment { throw GatewayAuthorityError.expired }
-            guard let entry = try envelope(blob($0, 2, maximum: 16), identity: trust.registration), entry.kind == 1,
+            guard let entry = try envelope(candidateOperation, identity: trust.registration), entry.kind == 1,
                   let token = entry.registrationToken else { throw GatewayAuthorityError.corruptData }
             let value = try storedCandidate(entry.canonicalPayload)
             guard value.binding.candidateID == id, value.binding.phoneID == trust.enrollment.phoneID,
@@ -747,18 +965,26 @@ final class GatewayAuthorityJournal {
             if !allowExpired && !liveWall { throw GatewayAuthorityError.expired }
             let consumed = sqlite3_column_type($0, 6) == SQLITE_NULL ? nil : try blob($0, 6, maximum: 16)
             let activation = try statement("SELECT operation FROM main.gateway_outbox_v1 WHERE candidate=? AND kind=2", [id]) { stmt -> GatewayAuthorityEnvelope? in
-                let result = sqlite3_step(stmt)
+                let result = step(stmt)
                 if result == SQLITE_DONE { return nil }
-                guard result == SQLITE_ROW, let entry = try envelope(blob(stmt, 0, maximum: 16), identity: trust.registration),
-                      sqlite3_step(stmt) == SQLITE_DONE else { throw GatewayAuthorityError.corruptData }
+                guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
+                guard let entry = try envelope(blob(stmt, 0, maximum: 16), identity: trust.registration) else {
+                    throw GatewayAuthorityError.corruptData
+                }
+                let trailing = step(stmt)
+                if trailing == SQLITE_ROW { throw GatewayAuthorityError.corruptData }
+                guard trailing == SQLITE_DONE else { throw JournalDatabaseError.sqliteFailure(trailing, on: db) }
                 let activation = try storedActivation(entry.canonicalPayload)
                 guard activation.binding == value.binding, activation.revision > value.revision,
                       activation.expiresAtUnixMillis == value.expiresAtUnixMillis else { throw GatewayAuthorityError.corruptData }
                 return entry
             }
             guard activation?.operationID == consumed else { throw GatewayAuthorityError.corruptData }
-            return Retained(value: value, consumed: consumed, state: GatewayCurrentTokenState(candidate: entry, activation: activation,
-                candidateExpired: !liveMoment || !liveWall))
+            let activationAbandonment = try activation.flatMap { try abandonedGrant($0.operationID, registration: trust.registration) }
+            let retired = candidateRetired || activationAbandonment?.isRetired == true
+            return Retained(value: value, consumed: consumed, state: GatewayCurrentTokenState(candidate: entry,
+                activation: retired ? nil : activation, candidateExpired: retired || !liveMoment || !liveWall,
+                activationAbandonmentConfirmed: activationAbandonment?.resolution == .confirmed && !candidateRetired))
         }
     }
 
@@ -777,9 +1003,9 @@ final class GatewayAuthorityJournal {
             JOIN main.gateway_outbox_v1 o ON o.operation=c.operation
             WHERE d.phone=? ORDER BY o.revision DESC LIMIT 1
             """, [phone]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let desired = try blob($0, 0, maximum: 16)
             guard desired.count == 16, try blob($0, 1, maximum: 16) == desired else { throw GatewayAuthorityError.corruptData }
             return desired
@@ -791,9 +1017,9 @@ final class GatewayAuthorityJournal {
         if let submission = try submissionEntry(operation, identity: identity) { return submission.envelope }
         if let revoked = try revocation(operation, identity: identity) { return revoked.envelope }
         return try statement("SELECT revision,kind,candidate,payload,signature,token,0 FROM main.gateway_outbox_v1 WHERE operation=? UNION ALL SELECT revision,kind,candidate,payload,signature,NULL,1 FROM main.gateway_reconciled_controls_v1 WHERE operation=?", [operation, operation]) {
-            let result = sqlite3_step($0)
+            let result = step($0)
             if result == SQLITE_DONE { return nil }
-            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
             let revision = try unsigned(blob($0, 0, maximum: 8))
             guard sqlite3_column_type($0, 1) == SQLITE_INTEGER, let kind = UInt64(exactly: sqlite3_column_int64($0, 1)) else { throw GatewayAuthorityError.corruptData }
             let payload = try blob($0, 3, maximum: policy.payloadLimits.maxBytes), signature = try blob($0, 4, maximum: 64)
@@ -833,15 +1059,76 @@ final class GatewayAuthorityJournal {
         catch { throw GatewayAuthorityError.corruptData }
     }
 
-    private func capacity(additional: Int = 1) throws {
-        let extra = try submissionCountSQL()
-        let count = try statement("SELECT (SELECT count(*) FROM main.gateway_outbox_v1)+(SELECT count(*) FROM main.gateway_revocations_v1)+(SELECT count(*) FROM main.gateway_reconciled_controls_v1)+(SELECT count(*) FROM main.gateway_recovered_revocations_v1)+(SELECT count(*) FROM main.gateway_trust_restrictions_v1)" + extra, []) { stmt in
-            guard sqlite3_step(stmt) == SQLITE_ROW else { throw GatewayAuthorityError.corruptData }; return sqlite3_column_int64(stmt, 0)
-        }
-        guard additional > 0, count <= policy.maximumControls, additional <= policy.maximumControls - Int(count) else { throw GatewayAuthorityError.capacityExceeded }
+    private struct RevokedEpoch: Hashable {
+        let phone: Data
+        let epoch: Data
     }
+
+    enum CapacityClass: CaseIterable {
+        case delivery, firstRevocation, firstRecoveredRevocation
+        case revocationHistory, otherRecoveredRevocation, trustRestriction
+    }
+
+    private static let firstRevocationCount = """
+        SELECT count(*) FROM main.approval_enrollments_v1 AS e
+        WHERE EXISTS (SELECT 1 FROM main.gateway_revocations_v1 AS r
+                      WHERE r.phone=e.phone AND r.enrollment=e.epoch)
+        """
+    private static let firstRecoveredRevocationCount = """
+        SELECT count(*) FROM main.approval_enrollments_v1 AS e
+        WHERE EXISTS (SELECT 1 FROM main.gateway_recovered_revocations_v1 AS r
+                      WHERE r.phone=e.phone AND r.enrollment=e.epoch)
+        """
+
+    private func hasRetainedEnrollment(phone: Data, epoch: Data) throws -> Bool {
+        try statement("SELECT 1 FROM main.approval_enrollments_v1 WHERE phone=? AND epoch=?", [phone, epoch]) {
+            let result = step($0)
+            switch result {
+            case SQLITE_ROW: return true
+            case SQLITE_DONE: return false
+            default: throw JournalDatabaseError.sqliteFailure(result, on: db)
+            }
+        }
+    }
+
+    // Count only the class that will grow. Legacy excess in another class cannot use this class's slots.
+    func requireCapacity(_ capacity: CapacityClass, additional: Int = 1) throws {
+        let query: String
+        let maximum: Int
+        switch capacity {
+        case .delivery:
+            query = "SELECT (SELECT count(*) FROM main.gateway_outbox_v1)+(SELECT count(*) FROM main.gateway_reconciled_controls_v1)" + (try submissionCountSQL())
+            maximum = policy.maximumControls
+        case .firstRevocation:
+            query = Self.firstRevocationCount
+            maximum = EnrollmentJournal.maximumRows
+        case .firstRecoveredRevocation:
+            query = Self.firstRecoveredRevocationCount
+            maximum = EnrollmentJournal.maximumRows
+        case .revocationHistory:
+            query = "SELECT (SELECT count(*) FROM main.gateway_revocations_v1)-(\(Self.firstRevocationCount))"
+            maximum = 4096
+        case .otherRecoveredRevocation:
+            query = "SELECT (SELECT count(*) FROM main.gateway_recovered_revocations_v1)-(\(Self.firstRecoveredRevocationCount))"
+            maximum = 1024
+        case .trustRestriction:
+            query = "SELECT count(*) FROM main.gateway_trust_restrictions_v1"
+            maximum = 1024
+        }
+        let count = try statement(query, []) {
+            try JournalDatabaseError.requireRow(step($0), on: db, missing: GatewayAuthorityError.corruptData)
+            guard let count = Int(exactly: sqlite3_column_int64($0, 0)), count >= 0 else {
+                throw GatewayAuthorityError.corruptData
+            }
+            return count
+        }
+        guard additional > 0, count <= maximum, additional <= maximum - count else {
+            throw GatewayAuthorityError.capacityExceeded
+        }
+    }
+
     private func insert(_ entry: GatewayAuthorityEnvelope, candidate: Data) throws {
-        try capacity()
+        try requireCapacity(.delivery)
         try statement("INSERT INTO main.gateway_outbox_v1 VALUES(?,?,\(entry.kind),?,?,?,?)",
             [entry.operationID, uint(entry.revision), candidate, entry.canonicalPayload, entry.signature, entry.registrationToken.map { Data($0.utf8) }]) { try done($0) }
     }
@@ -858,23 +1145,24 @@ final class GatewayAuthorityJournal {
                     deadline BLOB NOT NULL CHECK(length(deadline)=8)
                 ) STRICT, WITHOUT ROWID;
                 """, nil, nil, nil)
-        guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+        guard result == SQLITE_OK else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
     }
 
     /// Protected setup only. The host must commit the new authority digest to its continuity boundary before activation.
     func installSubmissionHistory(identity: GatewayRegistrationIdentity) throws {
         try scope(identity); _ = try head(identity)
         guard sqlite3_txn_state(db, "main") == SQLITE_TXN_WRITE else { throw JournalDatabaseError.readOnly }
-        let version = try submissionSchemaVersion()
-        guard version == 15 || version == 16 || version == 17 else { throw GatewayAuthorityError.unsupportedSubmissionControl }
+        let version = try AuthorityJournalSchema.featureTier(on: db)
+        guard (15...18).contains(version) else { throw GatewayAuthorityError.unsupportedSubmissionControl }
         guard try CodePolicyJournal(connection: db).read() != nil else { throw GatewayAuthorityError.unconfigured }
         if version == 15 {
             try Self.createSubmissionHistoryStorage(connection: db)
-            let result = sqlite3_exec(db, "PRAGMA main.user_version=16", nil, nil, nil)
-            guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+            try AuthorityJournalSchema.setFeatureTier(16, on: db)
         }
         try statement("SELECT operation,revision,kind,credential,payload,signature,run,started,deadline FROM main.gateway_submission_outbox_v1 LIMIT 0", []) {
-            guard sqlite3_step($0) == SQLITE_DONE else { throw GatewayAuthorityError.corruptData }
+            let result = step($0)
+            if result == SQLITE_ROW { throw GatewayAuthorityError.corruptData }
+            guard result == SQLITE_DONE else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
         }
     }
 
@@ -899,7 +1187,7 @@ final class GatewayAuthorityJournal {
                                  wall: UInt64, now: AuthorityMoment, sign: (GatewaySubmissionControl) throws -> Data) throws -> GatewayAuthorityEnvelope {
         try scope(identity); try clock(now); try requireHead(expectedHead, identity: identity)
         guard active else { throw GatewayAuthorityError.unavailableRegistration }
-        guard try (16...17).contains(submissionSchemaVersion()) else { throw GatewayAuthorityError.unsupportedSubmissionControl }
+        guard try (16...18).contains(AuthorityJournalSchema.featureTier(on: db)) else { throw GatewayAuthorityError.unsupportedSubmissionControl }
         guard credential.count == 16 else { throw GatewayAuthorityError.wrongScope }
         let (expiry, overflow) = wall.addingReportingOverflow(policy.candidateLifetimeMillis)
         let (deadline, monoOverflow) = now.milliseconds.addingReportingOverflow(policy.candidateLifetimeMillis)
@@ -915,7 +1203,7 @@ final class GatewayAuthorityJournal {
         let entries = try submissionEntries(identity)
         if kind == .rotation, entries.contains(where: { $0.receipt.control.credentialID == credential }) { throw GatewayAuthorityError.superseded }
         guard try envelope(value.operationID, identity: identity) == nil else { throw GatewayAuthorityError.corruptData }
-        try capacity()
+        try requireCapacity(.delivery)
         try statement("INSERT INTO main.gateway_submission_outbox_v1 VALUES(?,?,\(kind.rawValue),?,?,?,?,?,?)",
             [value.operationID, uint(value.revision), credential, payload, signature, uuid(run), uint(now.milliseconds), uint(deadline)]) { try done($0) }
         try advance(from: expectedHead, to: value.revision)
@@ -938,7 +1226,7 @@ final class GatewayAuthorityJournal {
                            wall: UInt64, now: AuthorityMoment) throws -> GatewayAuthorityEnvelope? {
         try clock(now); _ = try head(identity)
         guard active else { throw GatewayAuthorityError.unavailableRegistration }
-        guard try (16...17).contains(submissionSchemaVersion()) else { throw GatewayAuthorityError.unsupportedSubmissionControl }
+        guard try (16...18).contains(AuthorityJournalSchema.featureTier(on: db)) else { throw GatewayAuthorityError.unsupportedSubmissionControl }
         let entries = try submissionEntries(identity)
         guard let entry = entries.first(where: { $0.receipt.control.operationID == operationID }) else { return nil }
         let value = entry.receipt.control
@@ -984,11 +1272,11 @@ final class GatewayAuthorityJournal {
     }
 
     private func submissionEntry(_ operation: Data, identity: GatewayRegistrationIdentity) throws -> SubmissionEntry? {
-        guard try submissionSchemaVersion() >= 16 else { return nil }
+        guard try AuthorityJournalSchema.featureTier(on: db) >= 16 else { return nil }
         return try statement("SELECT revision,kind,credential,payload,signature,run,started,deadline FROM main.gateway_submission_outbox_v1 WHERE operation=?", [operation]) { row in
-            let rc = sqlite3_step(row)
+            let rc = step(row)
             if rc == SQLITE_DONE { return nil }
-            guard rc == SQLITE_ROW else { throw JournalDatabaseError.storage(rc) }
+            guard rc == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(rc, on: db) }
             let payload = try blob(row, 3, maximum: policy.payloadLimits.maxBytes), signature = try blob(row, 4, maximum: 64)
             let value: GatewaySubmissionControl
             do {
@@ -1008,13 +1296,13 @@ final class GatewayAuthorityJournal {
     }
 
     private func submissionEntries(_ identity: GatewayRegistrationIdentity) throws -> [SubmissionEntry] {
-        guard try submissionSchemaVersion() >= 16 else { return [] }
+        guard try AuthorityJournalSchema.featureTier(on: db) >= 16 else { return [] }
         let operations: [Data] = try statement("SELECT operation FROM main.gateway_submission_outbox_v1 ORDER BY revision", []) { row in
             var result: [Data] = []
             while true {
-                let rc = sqlite3_step(row)
+                let rc = step(row)
                 if rc == SQLITE_DONE { return result }
-                guard rc == SQLITE_ROW else { throw JournalDatabaseError.storage(rc) }
+                guard rc == SQLITE_ROW else { throw JournalDatabaseError.sqliteFailure(rc, on: db) }
                 guard result.count < policy.maximumControls else { throw GatewayAuthorityError.capacityExceeded }
                 result.append(try blob(row, 0, maximum: 16))
             }
@@ -1025,16 +1313,10 @@ final class GatewayAuthorityJournal {
         }
     }
 
-    func submissionHistoryInstalled() throws -> Bool { try (16...17).contains(submissionSchemaVersion()) }
+    func submissionHistoryInstalled() throws -> Bool { try (16...18).contains(AuthorityJournalSchema.featureTier(on: db)) }
 
-    private func submissionSchemaVersion() throws -> Int64 {
-        try statement("PRAGMA main.user_version", []) { row in
-            guard sqlite3_step(row) == SQLITE_ROW else { throw JournalDatabaseError.incompatibleStore }
-            return sqlite3_column_int64(row, 0)
-        }
-    }
     private func submissionCountSQL() throws -> String {
-        try submissionSchemaVersion() >= 16 ? "+(SELECT count(*) FROM main.gateway_submission_outbox_v1)" : ""
+        try AuthorityJournalSchema.featureTier(on: db) >= 16 ? "+(SELECT count(*) FROM main.gateway_submission_outbox_v1)" : ""
     }
 
     private func authenticate(phone: Data, epoch: Data, trust: GatewayAuthorityTrust) throws {
@@ -1062,17 +1344,20 @@ final class GatewayAuthorityJournal {
     private func statement<T>(_ sql: String, _ values: [Data?], _ body: (OpaquePointer) throws -> T) throws -> T {
         var stmt: OpaquePointer?
         let result = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-        guard result == SQLITE_OK, let stmt else { throw JournalDatabaseError.storage(result) }
+        guard result == SQLITE_OK, let stmt else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
         defer { sqlite3_finalize(stmt) }
         for (index, value) in values.enumerated() {
             let result: Int32
             if let value { result = value.withUnsafeBytes { sqlite3_bind_blob(stmt, Int32(index + 1), $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) } }
             else { result = sqlite3_bind_null(stmt, Int32(index + 1)) }
-            guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+            guard result == SQLITE_OK else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
         }
         return try body(stmt)
     }
-    private func done(_ stmt: OpaquePointer) throws { guard sqlite3_step(stmt) == SQLITE_DONE else { throw JournalDatabaseError.storage(sqlite3_errcode(db)) } }
+    private func done(_ stmt: OpaquePointer) throws {
+        let result = step(stmt)
+        guard result == SQLITE_DONE else { throw JournalDatabaseError.sqliteFailure(result, on: db) }
+    }
     private func blob(_ stmt: OpaquePointer, _ index: Int32, maximum: Int) throws -> Data {
         let count = Int(sqlite3_column_bytes(stmt, index))
         guard sqlite3_column_type(stmt, index) == SQLITE_BLOB, count > 0, count <= maximum,

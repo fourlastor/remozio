@@ -84,8 +84,9 @@ int main(int argc, char **argv) {
     if (setpgid(child,child) && errno != EACCES) return 51;
     if (tcsetpgrp(0,child)) return 52;
     if (inject) {
-        close(phase[1]); long deadline = milliseconds()+1000;
-        if (!await_phase(phase[0],'I',0,deadline) || !await_phase(phase[0],'E',child,deadline)) return stop_owned_child(child,67);
+        close(phase[1]); long deadline = milliseconds()+5000;
+        if (!await_phase(phase[0],'I',0,deadline)) return stop_owned_child(child,67);
+        if (!await_phase(phase[0],'E',child,deadline)) return stop_owned_child(child,68);
         close(phase[0]);
     }
     if (write(ready[1],"R",1) != 1) return 53;

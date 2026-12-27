@@ -10,7 +10,7 @@ import XCTest
 final class PairingTranscriptTests: XCTestCase {
     private struct Valid: Decodable { let name: String; let hex: String; let phoneInput: String; let macInput: String; let digest: String; let verificationCode: String }
     private struct Invalid: Decodable { let name: String; let hex: String }
-    private struct Vectors: Decodable { let valid: [Valid]; let invalid: [Invalid] }
+    private struct Vectors: Decodable { let valid: [Valid]; let named: [Valid]; let invalid: [Invalid] }
     private func vectors() throws -> Vectors {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -23,7 +23,8 @@ final class PairingTranscriptTests: XCTestCase {
         })
     }
     func testSharedAddAndReplacementTranscriptsAgree() throws {
-        for row in try vectors().valid {
+        let vectors = try vectors()
+        for row in vectors.valid + vectors.named {
             let transcript = try PairingTranscript.decode(hex(row.hex))
             XCTAssertEqual(try transcript.encode(), hex(row.hex))
             XCTAssertEqual(try transcript.signingInput(purpose: .phoneBiometric), hex(row.phoneInput))
@@ -31,6 +32,7 @@ final class PairingTranscriptTests: XCTestCase {
             XCTAssertEqual(try transcript.digest(), hex(row.digest))
             XCTAssertEqual(try transcript.verificationCode(), row.verificationCode)
             XCTAssertEqual(transcript.description, "PairingTranscript(redacted)")
+            XCTAssertEqual(transcript.phoneName != nil, vectors.named.contains { $0.hex == row.hex })
         }
     }
     func testMalformedAndIncompatibleTranscriptsFail() throws {

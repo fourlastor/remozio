@@ -22,6 +22,8 @@ public struct AuthorityCommandStartupConfiguration: Sendable, CustomStringConver
     public let receiveWaitMilliseconds: UInt32
     public let replyTimeoutMilliseconds: UInt32
     public let maximumAncestryEntries: Int
+    /// The time that a person has to decide. It starts when the Mac receives the command, and nothing extends it.
+    public static let defaultApprovalLifetimeMilliseconds: UInt64 = 300_000
     public let approvalLifetimeMilliseconds: UInt64
     public let execution: AuthorityCommandExecutionConfiguration?
     public let canonicalBytes: Data
@@ -43,12 +45,12 @@ public struct AuthorityCommandStartupConfiguration: Sendable, CustomStringConver
                 environment: [CapturedEnvironmentEntry], submissionLimits: CBORLimits, captureLimits: CBORLimits,
                 maximumSessions: Int = 32, receiveWaitMilliseconds: UInt32 = 250,
                 replyTimeoutMilliseconds: UInt32 = 5000, maximumAncestryEntries: Int = 16,
-                approvalLifetimeMilliseconds: UInt64 = 60_000, execution: AuthorityCommandExecutionConfiguration? = nil) throws {
+                approvalLifetimeMilliseconds: UInt64 = Self.defaultApprovalLifetimeMilliseconds, execution: AuthorityCommandExecutionConfiguration? = nil) throws {
         let service = presence.wake.request.service
         let parts = policyPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-        guard GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+        guard MacServiceNamespace.validServiceName(serviceName),
               serviceName.utf8.count < remozio_frontend_service_name_capacity(),
-              ![service.serviceName, presence.endpoint.serviceName, presence.wake.gatewayServiceName].contains(serviceName),
+              ![service.serviceName, presence.endpoint.serviceName].contains(serviceName),
               policyPath.hasPrefix("/"), policyPath.utf8.count < Int(PATH_MAX), !parts.isEmpty,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),
               policyPath != presence.wake.request.keyRecordPath,

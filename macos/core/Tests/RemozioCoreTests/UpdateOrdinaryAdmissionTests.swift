@@ -13,7 +13,7 @@ final class UpdateOrdinaryAdmissionTests: XCTestCase {
     }
     func testNativeOrdinaryEntryRefusesUnprivilegedIdentityBeforeOpeningAPath() throws {
         guard getuid() != 0 || geteuid() != 0 else { throw XCTSkip("This control requires an unprivileged caller.") }
-        XCTAssertThrowsError(try UpdateOrdinaryAdmissionLease.open(machineDirectory: "/unused", expected: .init(device: 1, inode: 1))) {
+        XCTAssertThrowsError(try UpdateOrdinaryAdmissionLease.open(machineDirectory: "/unused", expected: .init(testVolume: 1, fileID: 1))) {
             XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
         }
     }
@@ -73,7 +73,7 @@ final class UpdateOrdinaryAdmissionTests: XCTestCase {
         let owner = try lease(f); defer { owner.close() }
         try owner.withMachineAdmission { scope in
             XCTAssertThrowsError(try scope.validateMachineBoundary(directory: foreign, expected: f.identity))
-            XCTAssertThrowsError(try scope.validateMachineBoundary(directory: target, expected: .init(device: f.identity.device, inode: f.identity.inode ^ 1))) {
+            XCTAssertThrowsError(try scope.validateMachineBoundary(directory: target, expected: .init(volumeUUID: f.identity.volumeUUID!, fileID: f.identity.fileID ^ 1))) {
                 XCTAssertEqual($0 as? MachineUpdateActivationError, .wrongBoundary)
             }
             try scope.validateMachineBoundary(directory: target, expected: f.identity)
@@ -85,7 +85,7 @@ final class UpdateOrdinaryAdmissionTests: XCTestCase {
         let fd = Darwin.open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         XCTAssertGreaterThanOrEqual(fd, 0); guard fd >= 0 else { return }; defer { Darwin.close(fd) }
         var info = stat(); XCTAssertEqual(fstat(fd, &info), 0)
-        let identity = PreparationFileIdentity(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+        let identity = try UpdateAdmissionLockIdentity.read(from: fd)
         let account = try UpdateAdmissionBarrier(directory: directory(f), owner: getuid(), expected: identity, scope: scope)
         let token = try account.acquireAdmission(), target = try directory(f); defer { token.close(); target.close() }
         XCTAssertThrowsError(try token.validateMachineBoundary(directory: target, expected: identity)) {
@@ -136,12 +136,12 @@ final class UpdateOrdinaryAdmissionTests: XCTestCase {
     func testAccountBoundaryRequiresItsExactAccountFileAndDirectory() throws {
         let f = try UpdateAdmissionTestFixture(), first = Data(repeating: 51, count: 16), second = Data(repeating: 52, count: 16)
         let target = try directory(f); defer { target.close() }
-        func account(_ id: Data) throws -> (barrier: UpdateAdmissionBarrier, identity: PreparationFileIdentity) {
+        func account(_ id: Data) throws -> (barrier: UpdateAdmissionBarrier, identity: UpdateAdmissionLockIdentity) {
             let scope = UpdateAdmissionScope.account(id), path = f.activity.directory.appendingPathComponent(try scope.fileName).path
             let fd = Darwin.open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw JournalLeaseError.system(errno) }; defer { Darwin.close(fd) }
             var value = stat(); guard fstat(fd, &value) == 0 else { throw JournalLeaseError.system(errno) }
-            let identity = PreparationFileIdentity(device: UInt32(bitPattern: value.st_dev), inode: value.st_ino)
+            let identity = try UpdateAdmissionLockIdentity.read(from: fd)
             return (try UpdateAdmissionBarrier(directory: directory(f), owner: getuid(), expected: identity, scope: scope), identity)
         }
         let a = try account(first), b = try account(second), one = try a.barrier.acquireAdmission(), two = try b.barrier.acquireAdmission()

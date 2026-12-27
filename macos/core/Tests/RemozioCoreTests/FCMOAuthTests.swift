@@ -24,15 +24,15 @@ final class FCMOAuthTests: XCTestCase, @unchecked Sendable {
     }
     private func account() throws -> FCMServiceAccount { try FCMServiceAccount(json: json()) }
     private func client(_ fixture: AnyClass = OAuthSuccess.self) throws -> FCMOAuthClient {
-        try FCMOAuthClient(account: account(), transport: FCMHTTPTransport(timeoutSeconds: 5, protocolClasses: [fixture]))
+        try FCMOAuthClient(account: account(), transport: HTTPSTransport(timeoutSeconds: 5, protocolClasses: [fixture]))
     }
     private func decode(_ text: Substring) throws -> Data {
         var value = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         value += String(repeating: "=", count: (4 - value.count % 4) % 4)
         return try XCTUnwrap(Data(base64Encoded: value))
     }
-    private func reply(_ text: String, status: Int = 200) -> FCMHTTPReply {
-        FCMHTTPReply(status: status, retryAfter: nil, body: Data(text.utf8))
+    private func reply(_ text: String, status: Int = 200) -> HTTPSReply {
+        HTTPSReply(status: status, retryAfter: nil, body: Data(text.utf8))
     }
 
     func testRequestContainsOnlyFixedScopeAudienceAndVerifiableRS256Assertion() throws {
@@ -150,7 +150,7 @@ final class FCMOAuthTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual($0 as? FCMError, .invalidResponse)
             }
         }
-        XCTAssertThrowsError(try FCMOAuthClient.lease(FCMHTTPReply(status: 200, retryAfter: nil, body: Data(repeating: 32, count: 65537)), started: now, now: now)) {
+        XCTAssertThrowsError(try FCMOAuthClient.lease(HTTPSReply(status: 200, retryAfter: nil, body: Data(repeating: 32, count: 65537)), started: now, now: now)) {
             XCTAssertEqual($0 as? FCMError, .responseTooLarge)
         }
     }

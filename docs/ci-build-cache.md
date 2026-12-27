@@ -37,9 +37,10 @@ into one of those inputs, or back, still requires a cold build. A future build t
 consumes `docs/` must revisit this policy.
 
 The second narrow exemption is the helper's explicit `LINUX_ONLY_INPUT_MODES`
-table: 47 existing files in the Linux approval-command, composed caller-command,
-OS-capture, pairing-peer, native-TPM/TLS, caller, caller-monitor, storage-lease, placement-validator and
-TPM/TLS experiments, plus their 11 dedicated Linux check/coordinator/runner scripts.
+table: the existing files in the Linux approval-command, composed caller-command,
+OS-capture, pairing-peer, native-TPM/TLS, caller, caller-monitor, storage-lease, placement-validator,
+protected-launch, monitor-confinement, single-owner and TPM/TLS experiments, plus their dedicated Linux
+check/coordinator/runner scripts.
 A repository test requires every entry to be tracked at its recorded mode, so a move
 or deletion fails instead of silently narrowing the table. These exact regular files, at their recorded
 expected modes, are omitted only from native compatibility settings and discovery
@@ -60,7 +61,17 @@ workflow remain sensitive. Workflow edits confined to Linux jobs still start a
 cold compatibility namespace. If a future Mac build consumes an exempt input,
 revisit the table; do not extend it without auditing dependencies.
 
-Documentation and the audited Linux inputs remain in the exact content key,
+The third exemption covers the phone sources: regular files with mode 0644 under the
+top-level `android/` and `phone/` directories (`PHONE_ONLY_ROOTS`). Adding or removing
+one keeps the outputs. Before December 2026 it discarded them, and on main it also
+deleted the three Mac entries, although no cached Mac build reads these directories.
+A symlink or any other mode there still builds cold, and a package manifest or Xcode
+project there still changes the compatibility settings. A repository test searches
+every Swift package manifest, Xcode project other than the iOS one, and build script,
+and fails when one names these directories, also in a path that Python code puts
+together. If a Mac build starts to read them, remove the exemption.
+
+Documentation, phone sources and the audited Linux inputs remain in the exact content key,
 manifest, byte/mode/type checks, timestamp checks and save-stability check. Thus a change can reuse a compatible-prefix
 cache but cannot masquerade as identical input. Even a changed document with its
 old timestamp still triggers the conservative collision fallback. Symlink targets
@@ -80,6 +91,28 @@ Restoring the exact previous timestamp avoids that unnecessary change. Actions'
 cache archive uses POSIX extended tar format, which retains subsecond output times.
 See the [cache action](https://github.com/actions/cache) and
 [archive implementation](https://github.com/actions/toolkit/blob/main/packages/cache/src/internal/tar.ts).
+
+## When main replaces an entry
+
+Only main saves entries. A run saves one when it restored no usable entry. A push to
+main also replaces the `mac` entry when a file of `macos/app`, `macos/core`,
+`host/shared-core` or `protocol/swift` differs from the restored entry, Markdown
+excluded. Without this, each later run compiles the same change again. The new entry
+holds the result of an incremental build that passed every check of the job. The next
+change of the compatibility settings starts again from a clean build.
+
+The old and the new entry exist together until the cleanup job deletes the old one, so
+the 10 GB budget decides when a refresh may happen:
+
+- Only the `mac` scope is refreshed. On 27 December 2026 its entry had 2.08 GB and
+  main's other entries had 5.29 GB, so two generations need about 9.5 GB.
+- Only a push refreshes. The nightly run can overlap a push run.
+- A run whose Gradle key files differ from the restored entry does not refresh, because
+  it can also save 2.3 GB of new Gradle downloads. The next clean build ends this pause.
+- Outputs over 8.5 GB before compression are not refreshed. At that size, two entries
+  and the others still fit in 10 GB.
+
+The save step logs the decision as `reason`.
 
 ## Correctness control
 

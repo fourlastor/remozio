@@ -17,9 +17,9 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
             preparation: preparation(), generation: generation, selected: selected)
     }
     private func registration(accounts: [UpdateAdmissionRegistrationRecord.Account]? = nil,
-        machine: PreparationFileIdentity = .init(device: 1, inode: 10), owner: Data? = nil) throws -> UpdateAdmissionRegistrationRecord {
+        machine: UpdateAdmissionLockIdentity = .init(testVolume: 1, fileID: 10), owner: Data? = nil) throws -> UpdateAdmissionRegistrationRecord {
         try .init(macID: mac, installationID: installation, machine: machine,
-            accounts: accounts ?? [.init(accountID: account, identity: .init(device: 1, inode: 11))], designatedOwner: owner)
+            accounts: accounts ?? [.init(accountID: account, identity: .init(testVolume: 1, fileID: 11))], designatedOwner: owner)
     }
     private func mutate(_ bytes: Data, _ body: (inout [String: Any]) -> Void) throws -> Data {
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
@@ -61,8 +61,8 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
         }
     }
     func testRegistrationSortsAccountsAndPreservesExplicitOwnerSelection() throws {
-        let other = UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: 8, count: 16), identity: .init(device: 1, inode: 12))
-        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(device: 1, inode: 11))
+        let other = UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: 8, count: 16), identity: .init(testVolume: 1, fileID: 12))
+        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(testVolume: 1, fileID: 11))
         for owner in [nil, account, other.accountID] {
             let value = try registration(accounts: [other, first], owner: owner)
             XCTAssertEqual(value.accounts.map(\.accountID), [account, other.accountID])
@@ -74,7 +74,7 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
         XCTAssertNil(try registration().designatedOwner)
     }
     func testRegistrationRejectsAliasedFilesDuplicateAccountsAndAnUnknownOwner() throws {
-        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(device: 1, inode: 11))
+        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(testVolume: 1, fileID: 11))
         let alias = UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: 8, count: 16), identity: first.identity)
         XCTAssertThrowsError(try registration(accounts: [first, first]))
         XCTAssertThrowsError(try registration(accounts: [first, alias]))
@@ -84,24 +84,44 @@ final class UpdateSelectionRegistrationRecordTests: XCTestCase {
     func testRegistrationBoundsAccountsAndRejectsInvalidIdentities() throws {
         let accounts = (1...64).map { value in
             UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: UInt8(value), count: 16),
-                identity: .init(device: 1, inode: UInt64(value + 100)))
+                identity: .init(testVolume: 1, fileID: UInt64(value + 100)))
         }
         XCTAssertEqual(try registration(accounts: accounts).accounts.count, 64)
         XCTAssertThrowsError(try registration(accounts: []))
-        XCTAssertThrowsError(try registration(accounts: accounts + [.init(accountID: Data(repeating: 65, count: 16), identity: .init(device: 1, inode: 165))]))
-        XCTAssertThrowsError(try registration(machine: .init(device: 1, inode: 0)))
-        XCTAssertThrowsError(try registration(accounts: [.init(accountID: Data(repeating: 1, count: 15), identity: .init(device: 1, inode: 11))]))
-        XCTAssertThrowsError(try registration(accounts: [.init(accountID: account, identity: .init(device: 1, inode: 0))]))
+        XCTAssertThrowsError(try registration(accounts: accounts + [.init(accountID: Data(repeating: 65, count: 16), identity: .init(testVolume: 1, fileID: 165))]))
+        XCTAssertThrowsError(try registration(machine: .init(testVolume: 1, fileID: 0)))
+        XCTAssertThrowsError(try registration(accounts: [.init(accountID: Data(repeating: 1, count: 15), identity: .init(testVolume: 1, fileID: 11))]))
+        XCTAssertThrowsError(try registration(accounts: [.init(accountID: account, identity: .init(testVolume: 1, fileID: 0))]))
+    }
+    func testHistoricalRegistrationRoundTripsButCannotSupplyPersistentLocks() throws {
+        let bytes = try mutate(registration().encoded) { fields in
+            fields["formatVersion"] = 1
+            fields["machine"] = ["device": 7, "inode": 10]
+            let accounts = fields["accounts"] as! [[String: Any]]
+            fields["accounts"] = accounts.map { account in
+                var value = account
+                value["identity"] = ["device": 7, "inode": 11]
+                return value
+            }
+        }
+        // JSONSerialization does not use the record's canonical key order ("macID" before "machine"), so re-encode first.
+        let canonical = try JSONDecoder().decode(UpdateAdmissionRegistrationRecord.self, from: bytes).encoded
+        let historical = try UpdateAdmissionRegistrationRecord.decode(canonical)
+        XCTAssertEqual(historical.formatVersion, 1)
+        XCTAssertEqual(try historical.encoded, canonical)
+        XCTAssertThrowsError(try historical.requirePersistentLocks()) {
+            XCTAssertEqual($0 as? JournalLeaseError, .identityChanged)
+        }
     }
     func testRegistrationDecodeRejectsUnknownNoncanonicalAndUnsortedRecords() throws {
-        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(device: 1, inode: 11))
-        let other = UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: 8, count: 16), identity: .init(device: 1, inode: 12))
+        let first = UpdateAdmissionRegistrationRecord.Account(accountID: account, identity: .init(testVolume: 1, fileID: 11))
+        let other = UpdateAdmissionRegistrationRecord.Account(accountID: Data(repeating: 8, count: 16), identity: .init(testVolume: 1, fileID: 12))
         let bytes = try registration(accounts: [first, other]).encoded
         let reversed = try mutate(bytes) { fields in
             fields["accounts"] = (fields["accounts"] as! [Any]).reversed().map { $0 }
         }
         for invalid in [Data(), bytes + Data(" ".utf8), Data(repeating: 0, count: 32769), reversed,
-            try mutate(bytes) { $0["unknown"] = 1 }, try mutate(bytes) { $0["formatVersion"] = 2 }] {
+            try mutate(bytes) { $0["unknown"] = 1 }, try mutate(bytes) { $0["formatVersion"] = 3 }] {
             XCTAssertThrowsError(try UpdateAdmissionRegistrationRecord.decode(invalid))
         }
     }

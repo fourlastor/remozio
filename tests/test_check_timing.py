@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,8 @@ SPEC.loader.exec_module(CHECKS)
 
 
 class CheckStageTimingTests(unittest.TestCase):
-    def run_checks(self, system="Linux", github=False, fail_argument="", fail_command="", mac_part=None):
+    def run_checks(self, system="Linux", github=False, fail_argument="", fail_command="", mac_part=None,
+                   app_configurations=None, performance_cores="8", logical_cores="10"):
         with tempfile.TemporaryDirectory(prefix="timed checks ") as temporary:
             directory = Path(temporary)
             (directory / "repo/scripts").mkdir(parents=True)
@@ -26,6 +28,7 @@ class CheckStageTimingTests(unittest.TestCase):
             shutil.copy2(ROOT / "scripts/check.sh", directory / "repo/scripts/check.sh")
             stub = '''#!/bin/sh
 printf '%s %s\\n' "${0##*/}" "$*" >> "$CHECK_TIMING_LOG"
+printf '%s\\n' "${REMOZIO_MAC_APP_CONFIGURATIONS:-unset}" >> "$CHECK_TIMING_LOG.configurations"
 printf '%s\\n' 'child stdout'
 printf '%s\\n' 'child stderr' >&2
 if [ -n "${FAIL_ARGUMENT:-}" ] && [ "${1:-}" = "$FAIL_ARGUMENT" ]; then exit 23; fi
@@ -38,15 +41,32 @@ if [ -n "${FAIL_COMMAND:-}" ] && [ "${0##*/} $*" = "$FAIL_COMMAND" ]; then exit 
             uname = binary / "uname"
             uname.write_text('#!/bin/sh\nprintf "%s\\n" "$CHECK_SYSTEM"\n')
             uname.chmod(0o755)
+            sysctl = binary / "sysctl"
+            sysctl.write_text("""#!/bin/sh
+case "$2" in
+    hw.perflevel0.physicalcpu) value=$CHECK_PERFORMANCE_CORES ;;
+    hw.ncpu) value=$CHECK_LOGICAL_CORES ;;
+    *) exit 2 ;;
+esac
+[ "$value" != missing ] || exit 1
+printf '%s\\n' "$value"
+""")
+            sysctl.chmod(0o755)
             log = directory / "calls"
             env = os.environ | {"PATH": str(binary) + os.pathsep + os.environ["PATH"],
                                 "CHECK_SYSTEM": system, "CHECK_TIMING_LOG": str(log),
+                                "CHECK_PERFORMANCE_CORES": performance_cores, "CHECK_LOGICAL_CORES": logical_cores,
                                 "GITHUB_ACTIONS": "true" if github else "false", "FAIL_ARGUMENT": fail_argument, "FAIL_COMMAND": fail_command}
             env.pop("REMOZIO_CHECK_MAC_PART", None)
             if mac_part is not None:
                 env["REMOZIO_CHECK_MAC_PART"] = mac_part
+            env.pop("REMOZIO_MAC_APP_CONFIGURATIONS", None)
+            if app_configurations is not None:
+                env["REMOZIO_MAC_APP_CONFIGURATIONS"] = app_configurations
             result = subprocess.run(["/bin/sh", str(directory / "repo/scripts/check.sh")], cwd=directory,
                                     env=env, capture_output=True, text=True, timeout=10)
+            seen = log.with_name(log.name + ".configurations")
+            self.configurations_seen = set(seen.read_text().splitlines()) if seen.exists() else set()
             return result, log.read_text().splitlines() if log.exists() else []
 
     def test_local_timing_keeps_child_streams_and_command_arguments(self):
@@ -104,13 +124,49 @@ if [ -n "${FAIL_COMMAND:-}" ] && [ "${0##*/} $*" = "$FAIL_COMMAND" ]; then exit 
         self.assertEqual(experiments[:2], ["python3 -m unittest discover -s tests -p test_*.py",
                                            "python3 -m unittest discover -s .agents/skills/babysit-pr/scripts -p test_*.py"])
 
-    def test_local_mac_run_keeps_the_serial_core_suite_in_the_app_part(self):
-        _, every = self.run_checks("Darwin")
-        result, app = self.run_checks("Darwin", mac_part="app")
+    def test_a_debug_only_app_run_skips_only_the_release_signing_experiment(self):
+        _, both = self.run_checks("Darwin", github=True, mac_part="app")
+        self.assertEqual(self.configurations_seen, {"Debug,Release"})
+        result, debug = self.run_checks("Darwin", github=True, mac_part="app", app_configurations="Debug")
         self.assertEqual(result.returncode, 0, result.stderr)
-        core = "swift test --package-path macos/core --triple arm64-apple-macosx26.0"
-        self.assertIn(core, every)
-        self.assertIn(core, app)
+        self.assertEqual(self.configurations_seen, {"Debug"})
+        self.assertEqual(debug, [call for call in both if "run-macos-release-signing-experiment.py" not in call])
+        self.assertEqual(len(debug), len(both) - 1)
+        _, experiments = self.run_checks("Darwin", github=True, mac_part="experiments")
+        _, debug_experiments = self.run_checks("Darwin", github=True, mac_part="experiments", app_configurations="Debug")
+        self.assertEqual(debug_experiments, experiments)
+
+    def test_unknown_app_configurations_fail_before_any_stage(self):
+        for value in ("Release", "Debug,Release,Profile", "debug"):
+            with self.subTest(value=value):
+                result, calls = self.run_checks("Darwin", github=True, mac_part="app", app_configurations=value)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(calls, [])
+                self.assertIn(f"Unknown REMOZIO_MAC_APP_CONFIGURATIONS: {value}", result.stderr)
+
+    def test_local_mac_run_shards_the_full_core_suite_in_the_app_part(self):
+        _, every = self.run_checks("Darwin", performance_cores="4")
+        result, app = self.run_checks("Darwin", mac_part="app", performance_cores="4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        core = self.local_core_command(4)
+        self.assertEqual(every.count(core), 1)
+        self.assertEqual(app.count(core), 1)
+
+    def test_local_core_uses_cpu_fallback_and_caps_shards(self):
+        cases = (("missing", "6", 6), ("missing", "12", 8), ("12", "16", 8), ("missing", "missing", 1),
+                 ("", "10", 1), ("unknown", "10", 1), ("0", "10", 1))
+        for performance, logical, shards in cases:
+            with self.subTest(performance=performance, logical=logical):
+                result, app = self.run_checks("Darwin", mac_part="app", performance_cores=performance,
+                                              logical_cores=logical)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(self.local_core_command(shards), app)
+
+    @staticmethod
+    def local_core_command(shards):
+        return ("python3 scripts/run-xctest-shards.py --package-path macos/core "
+                f"--weights .github/macos-core-test-weights.json --shards {shards} --concurrent "
+                "-- --triple arm64-apple-macosx26.0 -Xswiftc -O")
 
     def test_other_hosts_ignore_the_mac_part(self):
         _, every = self.run_checks()
@@ -135,12 +191,26 @@ class CapturedBuildTimingTests(unittest.TestCase):
              patch.object(CHECKS.time, "monotonic", side_effect=[10.0, 12.5]), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertIs(CHECKS.run(*arguments), completed)
-        run.assert_called_once_with(arguments, text=True, capture_output=True)
+        run.assert_called_once_with(arguments, text=True, capture_output=True, umask=-1)
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "Command timing: swift build: 2.500s (exit 0)\n")
         self.assertNotIn("private", stderr.getvalue())
         self.assertEqual(completed.stdout, '{"structured":true}\n')
         self.assertEqual(completed.stderr, "private compiler output")
+
+    def test_build_child_can_override_the_private_parent_umask(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "build-product"
+            old = os.umask(0o077)
+            try:
+                CHECKS.run(sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+                           str(output), umask=0o022)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o644)
+                private_log = Path(temporary) / "private-log"
+                private_log.touch()
+                self.assertEqual(private_log.stat().st_mode & 0o777, 0o600)
+            finally:
+                os.umask(old)
 
     def test_failed_build_still_reports_duration_and_keeps_error_behavior(self):
         completed = subprocess.CompletedProcess(("xcodebuild", "build"), 9, "", "original diagnostic")

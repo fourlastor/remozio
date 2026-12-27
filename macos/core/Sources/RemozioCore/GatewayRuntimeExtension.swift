@@ -35,15 +35,13 @@ struct GatewayRuntimeExtension: Sendable, CustomStringConvertible, CustomDebugSt
         let services = material.runtime.services, request = base.command.presence.wake
         guard target == .authority, baseDigest == Data(SHA256.hash(data: base.canonicalBytes)), codePolicy == base.codePolicy,
               base.command.macID == services.macID, base.command.accountID == services.accountID,
-              base.command.callerUID == services.ownerUID, request.registration == material.runtime.gateway,
+              base.command.callerUID == services.ownerUID, request.relay.ownerID == material.runtime.gateway.ownerID,
+              request.relay.lifecycleEpoch == material.runtime.gateway.lifecycleEpoch,
               request.request.authorityPublicKey == services.authorityPublicKey,
               try base.command.presence.pairing?.transportPublicKey == material.runtime.transportPublicKeyX963,
-              request.phonePush == nil || request.phonePush?.canonicalBytes == material.phonePush.canonicalBytes,
               let transport = services.claims.first(where: { $0.role == .transport }),
-              let gateway = services.claims.first(where: { $0.role == .gateway }),
-              request.request.service.transportPolicy.expectedUserID == transport.number,
-              request.gatewayPolicy.expectedUserID == gateway.number else { throw GatewayPreparationError.changedScope }
-        _ = try material.phonePush.registrationPolicy(material.runtime.gateway)
+              request.request.service.transportPolicy.expectedUserID == transport.number else { throw GatewayPreparationError.changedScope }
+        try material.phonePush.requireDistinctReceiptKey(material.runtime.gateway)
     }
     func validate(transport base: TransportPairingStartupConfiguration) throws {
         let services = material.runtime.services, configuration = base.transport

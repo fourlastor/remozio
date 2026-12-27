@@ -18,7 +18,7 @@ final class GatewayCandidateVerifierTests: XCTestCase {
     }
     private func binding(_ fields: [Data]? = nil) throws -> GatewayTokenBinding {
         let f = fields ?? self.fields()
-        return try GatewayTokenBinding(ownerID: f[0], macID: f[1], accountID: f[2], gatewayID: f[3], lifecycleEpoch: f[4],
+        return try GatewayTokenBinding(ownerID: f[0], macID: f[1], accountID: f[2], relaySenderID: f[3], lifecycleEpoch: f[4],
             phoneID: f[5], enrollmentEpoch: f[6], candidateID: f[7], tokenDigest: f[8], challenge: f[9], enrollmentTag: f[10])
     }
     private func trust(active: Bool = true, enrollmentActive: Bool = true, revision: UInt64 = 4,

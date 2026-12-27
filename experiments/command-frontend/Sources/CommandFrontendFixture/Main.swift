@@ -201,7 +201,7 @@ private struct Probe {
                     try require(submission.binding.id != firstBinding.id && submission.binding.nonce != firstBinding.nonce &&
                         submission.binding.callerBinding != firstBinding.callerBinding, "reused binding")
                     let request = CommandAdmittedRequest(requestID: Data(repeating: 4, count: 16),
-                        requestDigest: Data(repeating: 5, count: 32), challenge: Data(repeating: 6, count: 32))
+                        requestToken: Data(repeating: 5, count: 32), challenge: Data(repeating: 6, count: 32))
                     guard let outputs = receipt.outputs else { throw Failure.assertion("outputs") }
                     let reply = try outputs.takeTerminalReply()
                     defer { reply.close() }
@@ -357,11 +357,10 @@ private struct Probe {
         else { relay = try terminal.map { try CommandFrontendRelay(session: session, terminal: $0) } ?? CommandFrontendRelay(pipeSession: session) }
         defer { try? relay.close() }
         try runtime.attach(session: session, terminal: terminal)
-        let settings = try CommandFrontendCallerSettings(preferences: [:], defaultIOMode: ptyMode ? .pty : .pipes,
-            defaultDisconnectBehavior: .terminate, defaultReadiness: configuration)
         var result: CommandFrontendExit
         do {
-            result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime, settings: settings)
+            result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
+                controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)
             try require(!failureMode, "connection failure was lost")
         } catch Failure.connectionFailed {
             try require(failureMode && !relay.needsTerminalRestoration && relay.terminalResult == nil,

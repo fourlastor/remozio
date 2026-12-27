@@ -12,6 +12,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
         let closePairing: @Sendable () async -> Void
         let closeRelay: @Sendable () async -> Void
         let closeDirect: @Sendable () async -> Void
+        var directStop: @Sendable () async -> any Error = { DirectHostError.authorityUnavailable }
     }
     private final class State: Sendable {
         struct Value { var retired = false; var cleanup: Task<Void, Never>? }
@@ -37,18 +38,21 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
     private nonisolated let state: State
     private let operations: Operations
     private let verifyCurrent: @Sendable () throws -> Void
+    private let verifyPolling: @Sendable () throws -> Void
     private let report: @Sendable (DirectHostState) -> Void
     private var started = false
     private var previous: DirectHostState?
 
     init(bootstrap: TransportSettingsConsumerBootstrap, verifyCurrent: @escaping @Sendable () throws -> Void,
+         verifyPolling: (@Sendable () throws -> Void)? = nil,
          report: @escaping @Sendable (DirectHostState) -> Void,
          reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void) throws {
         let configuration = bootstrap.base.transport
         try configuration.requireNativeProcess(); try verifyCurrent()
         let identity = try ApprovalTransportIdentity.load(configuration: configuration)
         try verifyCurrent()
-        let pairing = try TransportPairingXPCListener(configuration: bootstrap.base.control, identity: identity)
+        let pairing = try TransportPairingXPCListener(configuration: bootstrap.base.control, identity: identity,
+                                                      installedAuthority: configuration)
         let relay = try bootstrap.base.relayPort.map { port in
             try ApprovalRelayCoordinator(listenPort: port, maximumConnections: configuration.maximumConnections,
                 timeoutMilliseconds: configuration.timeoutMilliseconds, report: reportRelay)
@@ -58,22 +62,29 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
             requestRefreshMilliseconds: configuration.refreshMilliseconds)
+        try pairing.holdReceipts(until: service)
         try verifyCurrent()
         self.init(operations: .init(startDirect: { try await service.start() }, startPairing: { try pairing.start() },
             directState: { await service.state }, updateRelay: { try await relay?.update($0) },
             retirePairing: { pairing.close() }, closePairing: { await pairing.closeAndWait() },
-            closeRelay: { await relay?.close() }, closeDirect: { await service.closeAndWait() }),
-            verifyCurrent: verifyCurrent, report: report)
+            closeRelay: { await relay?.close() }, closeDirect: { await service.closeAndWait() },
+            directStop: { await service.stop }),
+            verifyCurrent: verifyCurrent, verifyPolling: verifyPolling, report: report)
     }
     /// Owned operations preserve the native lifecycle without simulating dedicated-account admission.
     init(operations: Operations, verifyCurrent: @escaping @Sendable () throws -> Void,
+         verifyPolling: (@Sendable () throws -> Void)? = nil,
          report: @escaping @Sendable (DirectHostState) -> Void = { _ in }) {
         self.operations = operations; state = State(operations); self.verifyCurrent = verifyCurrent; self.report = report
+        self.verifyPolling = verifyPolling ?? verifyCurrent
     }
-    private func requireCurrent() throws {
+    private func requireLive() throws {
         try Task.checkCancellation()
         guard !state.value.withLock({ $0.retired }) else { throw DirectHostError.stopped }
-        try verifyCurrent()
+    }
+    private func requireCurrent(polling: Bool = false) throws {
+        try requireLive()
+        try polling ? verifyPolling() : verifyCurrent()
         guard !state.value.withLock({ $0.retired }) else { throw DirectHostError.stopped }
     }
     func start() async throws {
@@ -84,14 +95,15 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
             try operations.startPairing(); try requireCurrent()
         } catch { retire(); throw error }
     }
+    /// The host checks the release before each poll. The check here protects the relay update, the only write.
     func poll() async throws {
         guard started else { throw DirectHostError.stopped }
-        try requireCurrent()
-        let current = await operations.directState(); try requireCurrent()
+        try requireLive()
+        let current = await operations.directState(); try requireCurrent(polling: true)
         if previous != current { report(current); previous = current }
-        try await operations.updateRelay(current); try requireCurrent()
+        try await operations.updateRelay(current); try requireLive()
         switch current {
-        case .stopped, .authorityUnavailable, .failed: throw DirectHostError.authorityUnavailable
+        case .stopped, .authorityUnavailable, .failed: throw await operations.directStop()
         case .noEligiblePhones, .starting, .ready: break
         }
     }

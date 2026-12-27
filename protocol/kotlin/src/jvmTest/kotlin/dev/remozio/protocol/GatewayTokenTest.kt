@@ -17,7 +17,7 @@ class GatewayTokenTest {
     private val limits = CborLimits(2048, 8, 128)
     private fun vectors() = Json.parseToJsonElement(File(checkNotNull(System.getProperty("remozio.gatewayTokenVectors"))).readText()).jsonObject
     private fun hex(text: String) = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-    private fun values(b: GatewayTokenBinding) = listOf(b.ownerID, b.macID, b.accountID, b.gatewayID, b.lifecycleEpoch,
+    private fun values(b: GatewayTokenBinding) = listOf(b.ownerID, b.macID, b.accountID, b.relaySenderID, b.lifecycleEpoch,
         b.phoneID, b.enrollmentEpoch, b.candidateID, b.tokenDigest, b.challenge, b.enrollmentTag)
     private fun binding(v: List<ByteArray>) = GatewayTokenBinding(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10])
 

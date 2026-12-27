@@ -10,11 +10,11 @@ final class UpdateAdmissionRegistrationTests: XCTestCase {
     private func enable(_ f: Fixture) throws {
         try UpdateAdmissionRegistrationStorage.enableInLease(installedRelease: f.release, policy: f.policy, store: f.store)
     }
-    private func record(_ f: Fixture, owner: Data? = nil, machine: PreparationFileIdentity = .init(device: 1, inode: 1),
+    private func record(_ f: Fixture, owner: Data? = nil, machine: UpdateAdmissionLockIdentity = .init(testVolume: 1, fileID: 1),
         accounts: [UpdateAdmissionRegistrationRecord.Account]? = nil) throws -> UpdateAdmissionRegistrationRecord {
         let inventory = try XCTUnwrap(f.store.inventory())
         return try .init(macID: f.mac, installationID: inventory.installationID, machine: machine,
-            accounts: accounts ?? [.init(accountID: f.account, identity: .init(device: 1, inode: 2))], designatedOwner: owner)
+            accounts: accounts ?? [.init(accountID: f.account, identity: .init(testVolume: 1, fileID: 2))], designatedOwner: owner)
     }
     @discardableResult
     private func retain(_ f: Fixture, _ value: UpdateAdmissionRegistrationRecord,
@@ -66,7 +66,7 @@ final class UpdateAdmissionRegistrationTests: XCTestCase {
         XCTAssertNil(try f.store.updateAdmissionRegistration())
         for role in [AuthorityCodeRole.authority, .setupController] {
             let registration = try XCTUnwrap(snapshot.requirements.formats.first { $0.role == role && $0.name == UpdateAdmissionRegistrationRecord.formatName })
-            XCTAssertEqual(registration.readVersions, [1]); XCTAssertEqual(registration.writeVersions, [1])
+            XCTAssertEqual(registration.readVersions, [1, 2]); XCTAssertEqual(registration.writeVersions, [2])
             XCTAssertTrue(try XCTUnwrap(snapshot.requirements.formats.first {
                 $0.role == role && $0.name == "authority.installation-preparation"
             }).readVersions.contains(16))
@@ -106,8 +106,8 @@ final class UpdateAdmissionRegistrationTests: XCTestCase {
     }
     func testPinnedMachineAccountAndDesignatedOwnerCannotBeReplaced() throws {
         let f = try Fixture(admission: true); try enable(f); let first = try record(f, owner: f.account); try retain(f, first)
-        let changedMachine = try record(f, owner: f.account, machine: .init(device: 1, inode: 3))
-        let changedAccount = try record(f, owner: f.account, accounts: [.init(accountID: f.account, identity: .init(device: 1, inode: 4))])
+        let changedMachine = try record(f, owner: f.account, machine: .init(testVolume: 1, fileID: 3))
+        let changedAccount = try record(f, owner: f.account, accounts: [.init(accountID: f.account, identity: .init(testVolume: 1, fileID: 4))])
         let removedOwner = try record(f)
         for value in [changedMachine, changedAccount, removedOwner] {
             XCTAssertThrowsError(try retain(f, value, replacing: first)) { XCTAssertEqual($0 as? PreparationStoreError, .invalidTransition) }
@@ -116,7 +116,7 @@ final class UpdateAdmissionRegistrationTests: XCTestCase {
     }
     func testNewAccountReferencesNeedCurrentInventoryAndPreserveAllPinnedReferences() throws {
         let f = try Fixture(admission: true); try enable(f); let first = try record(f); try retain(f, first)
-        let secondID = Data(repeating: 92, count: 16), second = UpdateAdmissionRegistrationRecord.Account(accountID: secondID, identity: .init(device: 1, inode: 3))
+        let secondID = Data(repeating: 92, count: 16), second = UpdateAdmissionRegistrationRecord.Account(accountID: secondID, identity: .init(testVolume: 1, fileID: 3))
         let extended = try record(f, owner: secondID, accounts: first.accounts + [second])
         XCTAssertThrowsError(try retain(f, extended, replacing: first))
         let inventory = try XCTUnwrap(f.store.inventory())

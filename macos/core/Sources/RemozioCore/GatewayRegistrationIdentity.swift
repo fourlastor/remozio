@@ -23,7 +23,7 @@ public struct GatewayRegistrationIdentity: Equatable, Sendable {
     }
     func matches(_ binding: GatewayTokenBinding) -> Bool {
         ownerID == binding.ownerID && macID == binding.macID && accountID == binding.accountID &&
-            gatewayID == binding.gatewayID && lifecycleEpoch == binding.lifecycleEpoch
+            gatewayID == binding.relaySenderID && lifecycleEpoch == binding.lifecycleEpoch
     }
     func encode() throws -> Data {
         let fields = [ownerID, macID, accountID, gatewayID, lifecycleEpoch, rootPublicKey]

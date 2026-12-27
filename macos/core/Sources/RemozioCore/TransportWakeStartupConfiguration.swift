@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import RemozioProtocol
 
-/// Root-owned metadata for the direct transport and its optional wake companion. No private key is embedded here.
+/// Root-owned metadata for the direct transport and its retired wake companion. Transport no longer runs the wake companion.
 public struct TransportWakeStartupConfiguration: Sendable, CustomStringConvertible {
     public let transport: ApprovalTransportConfiguration
     public let wake: GatewayWakeSignerConfiguration
@@ -31,24 +31,6 @@ public struct TransportWakeStartupConfiguration: Sendable, CustomStringConvertib
             wake: GatewayWakeSignerConfiguration.decode(wake), pollMilliseconds: poll)
         guard result.canonicalBytes == bytes else { throw ApprovalTransportStartupError.invalidConfiguration }
         return result
-    }
-    /// Loads only the configured protected key. Failure never generates a replacement or changes custody.
-    public func makeRuntime() throws -> TransportWakeRuntime {
-        try makeRuntime(verifyCurrent: {})
-    }
-    /// The consumer keeps this guard through key restoration, channel operations and challenged signing.
-    func makeRuntime(verifyCurrent: @escaping @Sendable () throws -> Void) throws -> TransportWakeRuntime {
-        try transport.requireNativeProcess()
-        try verifyCurrent()
-        let signer = try GatewayWakeSigner.load(configuration: wake)
-        try verifyCurrent()
-        let hints = try AuthorityWakeHintChannel(serviceName: transport.authorityServiceName, transportUID: transport.serviceUID,
-            authorityPolicy: transport.authorityPolicy, binding: wake.binding, timeoutMilliseconds: wake.timeoutMilliseconds,
-            verifyCurrent: verifyCurrent)
-        let gateway = try GatewayWakeChannel(serviceName: wake.serviceName, transportUID: wake.transportUID,
-            gatewayPolicy: wake.gatewayPolicy, timeoutMilliseconds: wake.timeoutMilliseconds, verifyCurrent: verifyCurrent)
-        try verifyCurrent()
-        return try TransportWakeRuntime(hints: hints, gateway: gateway, signer: signer, verifyCurrent: verifyCurrent)
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: ProtectedServiceConfiguration.maximumBytes, maxDepth: 1, maxItems: 9) } }
 }

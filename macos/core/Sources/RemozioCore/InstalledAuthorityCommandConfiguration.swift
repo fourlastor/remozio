@@ -13,6 +13,8 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
     public static let supportedVersions: Set<UInt64> = [1, 2, 3, 4]
     public static let executablePath = "Contents/Library/LaunchServices/RemozioAuthority"
     public let formatVersion: UInt64
+    /// Whether the Root job also offers the gateway settings control Mach service. Setup still sets it for installs
+    /// that use the gateway settings fence. It goes away when Setup stops installing the gateway (#1185).
     public let gatewaySettingsControlEnabled: Bool
     public let installedReadinessEnabled: Bool
     public let jobPlacement: InstalledCommandJobPlacement
@@ -35,8 +37,8 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) && $0.utf8.count <= 255 }),
               installationID.count == 16, releaseDigest.count == 32, command.execution != nil,
               command.presence.wake.request.service.continuityDirectory != nil,
-              GatewayWakeEndpointConfiguration.validServiceName(label),
-              GatewayWakeEndpointConfiguration.validServiceName(plistName), plistName.hasSuffix(".plist") else {
+              MacServiceNamespace.validServiceName(label),
+              MacServiceNamespace.validServiceName(plistName), plistName.hasSuffix(".plist") else {
             throw InstalledAuthorityCommandError.invalidConfiguration
         }
         guard (!gatewaySettingsControlEnabled || jobPlacement == .systemAccount),
@@ -58,7 +60,6 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
         }
         try requirePolicy(command.presence.endpoint.appPolicy, role: .app)
         try requirePolicy(command.presence.wake.request.service.transportPolicy, role: .transport)
-        try requirePolicy(command.presence.wake.gatewayPolicy, role: .notificationGateway)
         if jobPlacement == .systemAccount {
             let paths = try RuntimePreparationPaths(accountID: command.accountID)
             guard machineDirectory == MachineBootstrap.machineDirectory,

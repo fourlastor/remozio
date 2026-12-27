@@ -1,7 +1,7 @@
 # Audit history setup in the Mac app
 
-The main window shows an "Audit history setup…" button when the setup service is enabled.
-The button opens an optional panel.
+The Setup menu has an "Audit history setup…" item. It is available when the setup service is enabled.
+The item opens an optional panel.
 The existing command setup, pairing and setup file import routes do not change.
 The panel reads saved progress before it enables an explicit upgrade or resume action.
 A read never requests administrator rights.
@@ -76,16 +76,17 @@ The panel uses ordinary SwiftUI controls and a scrollable body.
 The footer buttons stay outside the scroll view.
 Account identifiers stay in an expandable details section.
 
-## Settings
+## Waits
 
-Settings shows a "Setup waits" section with a read wait and a result wait.
-See [setup wait settings](audit-upgrade-settings.md).
-The driver captures both values for each new connection.
+The driver waits up to 60 seconds for a read and up to 60 seconds for a result. Both values are fixed in the code.
+They do not change approval expiry or command runtime.
+A result timeout does not undo work that the endpoint already performed.
+After an unknown result, the user must read saved progress again before another change.
 
 ## Synthetic previews
 
 `SetupPreviewSnapshots` accepts an optional `--audit-only` argument.
-With it, the tool renders inert panel states, two sizing cases and the settings section.
+With it, the tool renders inert panel states and two sizing cases.
 These previews use synthetic progress and an owned preferences domain.
 They open no service connection.
 
@@ -93,10 +94,9 @@ They open no service connection.
 
 This change was prepared as source only.
 No build, test run, snapshot render or app launch happened for it.
-The new test files are `MacAuditUpgradeControlsTests.swift` and `MacAuditUpgradeSettingsTests.swift`.
-They cover read-only inspection, scope changes before approval, peer changes during approval,
-rights disposal, cancellation before and after a possible send, busy controls, late results after close
-and invalid wait settings.
+The new test file is `MacAuditUpgradeControlsTests.swift`.
+Its tests cover read-only inspection, scope changes before approval, peer changes during approval,
+rights disposal, cancellation before and after a possible send, busy controls and late results after close.
 These tests use fake drivers, fake channels and fake rights.
 
 The tests do not qualify native administrator approval, real XPC, Root execution or installed recovery.

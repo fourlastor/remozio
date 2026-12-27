@@ -20,6 +20,7 @@ class CommandSnapshotReceiver private constructor(
         coroutineContext.ensureActive()
         snapshot.requireComplete()
         if (receiver.capacityOmitted) throw IOException("Snapshot exceeded request capacity")
+        if (receiver.captureOmitted) throw IOException("Snapshot contains an unreadable command capture")
     }
     override fun close() = receiver.close()
     override fun toString() = "CommandSnapshotReceiver(redacted)"
@@ -51,7 +52,7 @@ class CommandSnapshotReceiver private constructor(
             val query = try {
                 val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
                 PendingRequestSnapshotFrame.Query(nonce, maximumFrames, maximumBytes,
-                    enrollment.sessions().map { it.identity.requestID.copyBytes() })
+                    enrollment.snapshotStatusIDs())
             } catch (failure: Exception) { channel.close(); throw failure }
             val snapshot = PendingSnapshotMessageChannel(channel, query)
             val receiver = CommandRequestReceiver.bind(enrollment, snapshot, phoneID, enrollmentEpoch,

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build and inspect the Mac app without launching it or registering services."""
+from importlib import import_module
 from pathlib import Path
 import plistlib
 import os
+import shutil
 import subprocess
 
 from macos_build_checks import require, run, verify_executable
@@ -10,13 +12,22 @@ from cloudflared_artifact import PRODUCT, RELATIVE_PATH, PIN_DIRECTORY, pin, sig
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / '.build' / 'macos-app'
+# scripts/check.sh validates REMOZIO_MAC_APP_CONFIGURATIONS; CI sets "Debug" for a pull request that changes no
+# Release input (scripts/ci-pr-jobs.py). Every other run builds and inspects both configurations.
+CONFIGURATIONS = {'Debug,Release': ('Debug', 'Release'), 'Debug': ('Debug',)}
+
+
+def configurations(environment):
+    value = environment.get('REMOZIO_MAC_APP_CONFIGURATIONS', 'Debug,Release')
+    require(value in CONFIGURATIONS, f'Unknown REMOZIO_MAC_APP_CONFIGURATIONS: {value}')
+    return CONFIGURATIONS[value]
 
 
 def check(configuration):
     result = run('xcodebuild', '-project', str(ROOT / 'macos/app/Remozio.xcodeproj'),
                  '-scheme', 'Remozio', '-configuration', configuration,
                  '-destination', 'generic/platform=macOS', '-derivedDataPath', str(BUILD / 'DerivedData'),
-                 'build', check=False)
+                 'build', check=False, umask=0o022)
     log = BUILD / f'xcodebuild-{configuration.lower()}.log'
     log.write_text(result.stdout + result.stderr)
     require(result.returncode == 0, f'Mac app build failed; see {log}')
@@ -25,6 +36,8 @@ def check(configuration):
 
 def inspect_built_app(configuration):
     app = BUILD / f'DerivedData/Build/Products/{configuration}/Remozio.app'
+    if configuration == 'Release':
+        import_module('run-macos-release-signing-experiment').installable_fingerprint(app)
     identity = 'dev.sebastiano.remozio.macos.debug' if configuration == 'Debug' else 'dev.sebastiano.remozio.macos'
     run('codesign', '--verify', '--deep', '--strict', str(app))
     verify_executable(app / 'Contents/MacOS/Remozio', identity)
@@ -53,7 +66,8 @@ def inspect_built_app(configuration):
                               *([(['--configuration', '/private/test-path'], 77),
                                  (['--bootstrap-installation', 'ABCDEFGHIJ'], 77),
                                  *[([mode, 'ABCDEFGHIJ:' + '00' * 20 + ':' + '00' * 32], 77)
-                                   for mode in ('--prepare-package', '--inspect-package', '--ensure-app-entry')]] if os.geteuid() != 0 else [])):
+                                   for mode in ('--prepare-package', '--inspect-package', '--ensure-app-entry', '--preview-uninstall',
+                                                '--recover-uninstall-package')]] if os.geteuid() != 0 else [])):
         read_descriptor, write_descriptor = os.pipe()
         try:
             original_input = b'unread setup input\x00\xff'
@@ -73,7 +87,6 @@ def inspect_built_app(configuration):
     transport_original = BUILD / f'DerivedData/Build/Products/{configuration}/RemozioTransport'
     require(transport.read_bytes() == transport_original.read_bytes(), 'Embedding changed the signed transport')
     for arguments, status in (([], 64), (['--configuration', '/nonexistent/remozio-transport.cbor'], 78),
-                              (['--wake-configuration', '/nonexistent/remozio-wake.cbor'], 78),
                               (['--remote-configuration', '/nonexistent/remozio-remote.cbor'], 78),
                               (['--pairing-configuration', '/nonexistent/remozio-pairing.cbor'], 78)):
         read_descriptor, write_descriptor = os.pipe()
@@ -193,7 +206,10 @@ def inspect_built_app(configuration):
     require(not info.get('LSUIElement', False), 'The app must remain reachable after hiding its menu item')
     strings = app / 'Contents/Resources/en.lproj/Localizable.strings'
     resources = plistlib.loads(run('plutil', '-convert', 'xml1', '-o', '-', str(strings)).stdout.encode())
-    require(resources.get('This Mac is not configured') == 'This Mac is not configured', 'Missing application strings')
+    require(resources.get('Set up Remozio to start.') == 'Set up Remozio to start.', 'Missing application strings')
+    require(info.get('CFBundleIconFile') == 'Remozio', 'Missing application icon name')
+    for name in ('Remozio.icns', 'IBMPlexMono-Bold.otf', 'IBMPlexMono-License.txt'):
+        require((app / 'Contents/Resources' / name).is_file(), f'Missing application resource {name}')
     daemon_directory = app / 'Contents/Library/LaunchDaemons'
     require({p.name for p in daemon_directory.iterdir()} == {'dev.sebastiano.remozio.macos.setup.plist', 'dev.sebastiano.remozio.macos.authority.plist'}, 'Unexpected bundled daemon manifests')
     job = plistlib.loads((daemon_directory / 'dev.sebastiano.remozio.macos.setup.plist').read_bytes())
@@ -210,5 +226,12 @@ def inspect_built_app(configuration):
 
 if __name__ == '__main__':
     BUILD.mkdir(parents=True, exist_ok=True)
+    chosen = configurations(os.environ)
     for configuration in ('Debug', 'Release'):
-        check(configuration)
+        if configuration in chosen:
+            check(configuration)
+        else:
+            # A restored build cache can hold main's app for this configuration. Remove it, so that no later stage
+            # inspects an app that this checkout did not build.
+            shutil.rmtree(BUILD / f'DerivedData/Build/Products/{configuration}', ignore_errors=True)
+            print(f'Mac app {configuration}: not built in this run.')

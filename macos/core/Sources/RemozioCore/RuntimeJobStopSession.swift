@@ -67,6 +67,11 @@ final class RuntimeJobStopSession {
         try verifyCurrent()
         return observed
     }
+    // Capture the process before the first call that can remove this exact registration.
+    func requireRunning() throws {
+        guard getpid() == ownerPID, case .matching(.some) = try observe() else { throw RuntimeActivationError.unavailable }
+    }
+
     /// Fresh validation only. Never issue bootout, capture another process, or infer exit from absence here.
     func requireRemoved() throws {
         guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
@@ -92,6 +97,16 @@ final class RuntimeJobStopSession {
                 observed = try observe()
             }
         }
+        return try removalProgress(observed)
+    }
+
+    /// Keep watching the same registration and process witnesses after a removal request.
+    func observeRemoval() throws -> Progress {
+        guard getpid() == ownerPID else { throw RuntimeActivationError.unavailable }
+        return try removalProgress(observe())
+    }
+
+    private func removalProgress(_ observed: Observation) throws -> Progress {
         guard observed == .absent else { return .removingRegistration }
         var allExited = true
         for witness in witnesses { if try !witness.hasExited() { allExited = false } }

@@ -30,6 +30,7 @@ import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Manual, synthetic signing experiment. Never receives a Remozio approval request. */
 class BiometricProbeActivity : ComponentActivity() {

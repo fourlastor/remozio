@@ -11,9 +11,9 @@ final class CloudflareTunnelInspectionClientTests: XCTestCase, @unchecked Sendab
     }
     private actor Probe {
         var requests: [URLRequest] = []
-        let replies: [FCMHTTPReply]
+        let replies: [HTTPSReply]
         init(_ bodies: [Data], status: Int = 200) { replies = bodies.map { .init(status: status, retryAfter: nil, body: $0) } }
-        func send(_ request: URLRequest) throws -> FCMHTTPReply {
+        func send(_ request: URLRequest) throws -> HTTPSReply {
             requests.append(request)
             guard requests.count <= replies.count else { throw URLError(.cannotConnectToHost) }
             return replies[requests.count - 1]
@@ -177,7 +177,7 @@ final class CloudflareTunnelInspectionClientTests: XCTestCase, @unchecked Sendab
     }
     func testResponseAndAggregateByteLimitsDoNotReturnAFalseAbsence() async throws {
         let selected = try input()
-        try await failure(.responseTooLarge, selected: selected, probe: Probe([Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1)]))
+        try await failure(.responseTooLarge, selected: selected, probe: Probe([Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1)]))
         var pages: [Data] = []
         for page in 1...10 {
             let id = String(format: "%08x-1111-4111-8111-111111111111", page)

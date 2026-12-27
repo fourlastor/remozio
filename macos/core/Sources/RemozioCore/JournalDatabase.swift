@@ -1,10 +1,29 @@
 import Foundation
+import RemozioHostCore
 import RemozioProtocol
 import SQLite3
 
 public enum JournalDatabaseError: Error, Equatable {
     case invalidConfiguration, incompatibleStore, wrongScope, closed, unavailable, transactionActive, expiredTransaction, readOnly, transactionFailed
     case storage(Int32)
+    case databaseIntegrity(Int32)
+
+    static func sqliteFailure(_ result: Int32, on db: OpaquePointer) -> Self {
+        let primary = result & 0xff
+        let extended = sqlite3_extended_errcode(db)
+        let code = result == primary && extended & 0xff == primary ? extended : result
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? .databaseIntegrity(code) : .storage(code)
+    }
+
+    static func requireRow(_ result: Int32, on db: OpaquePointer, missing: any Error) throws {
+        if result == SQLITE_DONE { throw missing }
+        guard result == SQLITE_ROW else { throw sqliteFailure(result, on: db) }
+    }
+
+    fileprivate var isDatabaseIntegrityFailure: Bool {
+        if case .databaseIntegrity = self { return true }
+        return false
+    }
 }
 
 /// One Mac/account's journal connection. The root authority owns this object and serializes its calls.
@@ -14,8 +33,30 @@ public final class JournalDatabase {
     func directoryIdentities() throws -> [ProtectedStorageLease.DirectoryIdentity] {
         try lease.directoryIdentities()
     }
+    func retainPhoneRepairNotice(_ notice: PhoneRepairNoticeFrame, decisionKey: Data) throws {
+        guard !readOnlyForCutover, !retired else { throw JournalDatabaseError.readOnly }
+        try validateLease()
+        do {
+            try lease.phoneRepairNotices.retain(notice, decisionKey: decisionKey, verify: validateLease)
+        } catch {
+            if !retired { try validateLease() }
+            throw error
+        }
+    }
+
+    func readPhoneRepairNotice(scope: ChannelScope, decisionKey: Data) throws -> PhoneRepairNoticeFrame.Reason? {
+        try validateLease()
+        // An unreadable or invalid advisory must leave the paired phone list usable.
+        let reason = try? lease.phoneRepairNotices.read(scope: scope, decisionKey: decisionKey)
+        try validateLease()
+        return reason
+    }
+
     let readOnlyForCutover: Bool
     private let lease: ProtectedJournalLease
+    private let journalStep: (OpaquePointer) -> Int32
+    private let maximumConsumptions: Int
+    private let maximumCommandSubmissions: Int
     private var db: OpaquePointer?
     private var tables: AuditJournalTables?
     private var consumption: ConsumptionJournal?
@@ -28,6 +69,8 @@ public final class JournalDatabase {
     private var configuredUpdateSchedulingPolicy: UpdateSchedulingJournalPolicy?
     private let recordLimits: CBORLimits
     private let descriptorLimits: CBORLimits
+    private let macID: Data
+    private let accountID: Data
     private var active: UUID?
     private var unavailable = false
 
@@ -56,10 +99,16 @@ public final class JournalDatabase {
          maximumConsumptions: Int, busyMilliseconds: UInt32, initialize: Bool, migrateFromVersion: Int64? = nil, gatewayPolicy: GatewayAuthorityPolicy? = nil, routingPolicy: RoutingJournalPolicy? = nil,
          maximumCommandSubmissions: Int = 1_000_000, initialAuthority: AuthorityJournalInitialization? = nil,
          updateSchedulingPolicy: UpdateSchedulingJournalPolicy? = nil,
-         didInitializeAuthority: (AuthorityJournalInitialization.Stage) throws -> Void = { _ in }, readOnlyForCutover: Bool = false) throws {
+         didInitializeAuthority: (AuthorityJournalInitialization.Stage) throws -> Void = { _ in }, readOnlyForCutover: Bool = false,
+         journalStep: @escaping (OpaquePointer) -> Int32 = sqlite3_step) throws {
         self.lease = lease; self.readOnlyForCutover = readOnlyForCutover
+        self.journalStep = journalStep
+        self.maximumConsumptions = maximumConsumptions
+        self.maximumCommandSubmissions = maximumCommandSubmissions
         self.recordLimits = recordLimits
         self.descriptorLimits = descriptorLimits
+        self.macID = macID
+        self.accountID = accountID
         do {
             guard !readOnlyForCutover || (!initialize && migrateFromVersion == nil && initialAuthority == nil),
                   macID.count == 16, accountID.count == 16, busyMilliseconds <= 60_000,
@@ -88,6 +137,9 @@ public final class JournalDatabase {
             _ = sqlite3_limit(connection, SQLITE_LIMIT_LENGTH, Int32(max(max(recordLimits.maxBytes + decisionLimits.maxBytes, descriptorLimits.maxBytes) + 4096, max((gatewayPolicy?.payloadLimits.maxBytes ?? 0) + 32768, 136096))))
             try exec("PRAGMA trusted_schema=OFF")
             try exec("PRAGMA foreign_keys=ON")
+            guard try integer(SQLiteSchemaCatalog.containsUnsupportedObjectsSQL) == 0 else {
+                throw JournalDatabaseError.incompatibleStore
+            }
             if initialize { try requireEmptyStore() }
             else { try validateIdentity(macID: macID, accountID: accountID, version: migrateFromVersion) }
             if readOnlyForCutover { try exec("PRAGMA query_only=ON") }
@@ -104,10 +156,15 @@ public final class JournalDatabase {
                 decisionLimits: decisionLimits, recordLimits: recordLimits, maximumRows: maximumConsumptions)
             self.consumption = consumption
             commandReplay = try CommandSubmissionReplayJournal(connection: connection, macID: macID, accountID: accountID, maximumRows: maximumCommandSubmissions)
-            enrollment = EnrollmentJournal(connection: connection, macID: macID, accountID: accountID)
-            if let routingPolicy { routing = RoutingJournal(connection: connection, macID: macID, accountID: accountID, policy: routingPolicy) }
+            enrollment = EnrollmentJournal(connection: connection, macID: macID, accountID: accountID, step: journalStep)
+            if let routingPolicy {
+                routing = RoutingJournal(connection: connection, macID: macID, accountID: accountID, policy: routingPolicy, step: journalStep)
+            }
             if let updateSchedulingPolicy { updateScheduling = UpdateSchedulingJournal(connection: connection, macID: macID, accountID: accountID, policy: updateSchedulingPolicy); configuredUpdateSchedulingPolicy = updateSchedulingPolicy }
-            if let gatewayPolicy { gateway = GatewayAuthorityJournal(connection: connection, macID: macID, accountID: accountID, policy: gatewayPolicy); configuredGatewayPolicy = gatewayPolicy }
+            if let gatewayPolicy {
+                gateway = GatewayAuthorityJournal(connection: connection, macID: macID, accountID: accountID, policy: gatewayPolicy, step: journalStep)
+                configuredGatewayPolicy = gatewayPolicy
+            }
             if initialize {
                 try create(macID: macID, accountID: accountID, tables: tables, consumption: consumption,
                     initialAuthority: initialAuthority, didInitializeAuthority: didInitializeAuthority)
@@ -136,7 +193,7 @@ public final class JournalDatabase {
             guard current.sameConfiguration(as: policy) else { throw GatewayAuthorityError.invalidConfiguration }
             return false
         }
-        gateway = GatewayAuthorityJournal(connection: connection, macID: macID, accountID: accountID, policy: policy)
+        gateway = GatewayAuthorityJournal(connection: connection, macID: macID, accountID: accountID, policy: policy, step: journalStep)
         configuredGatewayPolicy = policy
         return true
     }
@@ -199,14 +256,57 @@ public final class JournalDatabase {
         return tables
     }
 
-    fileprivate func storageSchemaVersion(_ token: UUID) throws -> UInt64 {
+    fileprivate func storageFormatVersion(_ token: UUID) throws -> UInt64 {
         _ = try access(token)
-        let version = try integer("PRAGMA user_version")
-        guard (12...17).contains(version) else {
+        let version = try formatVersion()
+        guard AuthorityJournalSchema.supportedFormats.contains(version) else {
             unavailable = true
             throw JournalDatabaseError.incompatibleStore
         }
         return UInt64(version)
+    }
+
+    fileprivate func featureTier(_ token: UUID) throws -> UInt64 {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        let tier = try AuthorityJournalSchema.featureTier(on: db)
+        guard (12...18).contains(tier) else {
+            unavailable = true
+            throw JournalDatabaseError.incompatibleStore
+        }
+        return UInt64(tier)
+    }
+
+    fileprivate func pairingRecoveryStages(_ token: UUID, install: Bool) throws -> PairingRecoveryStageJournal? {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        if install { try AuthorityJournalSchema.installRecoveryFormat(on: db) }
+        guard try AuthorityJournalSchema.recoveryFormatInstalled(on: db) else { return nil }
+        return PairingRecoveryStageJournal(db: db)
+    }
+
+    /// Nil until the first push relay write creates the relay tables.
+    fileprivate func pushRelay(_ token: UUID, install: Bool) throws -> PushRelayJournal? {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        if install { try AuthorityJournalSchema.installPushRelayTables(on: db) }
+        guard try AuthorityJournalSchema.pushRelayInstalled(on: db) else { return nil }
+        return PushRelayJournal(db: db)
+    }
+
+    fileprivate func firstUnconfirmedGrantAbandonment(_ token: UUID) throws -> UInt64? {
+        guard try featureTier(token) >= 18 else { return nil }
+        return try statement("""
+            SELECT first_unconfirmed_ms FROM main.gateway_abandoned_grants_v1
+            WHERE resolution=0 AND first_unconfirmed_ms IS NOT NULL ORDER BY first_unconfirmed_ms LIMIT 1
+            """) { row in
+            let result = sqlite3_step(row)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else { throw JournalDatabaseError.storage(result) }
+            guard sqlite3_column_type(row, 0) == SQLITE_BLOB, sqlite3_column_bytes(row, 0) == 8,
+                  let bytes = sqlite3_column_blob(row, 0) else { throw JournalDatabaseError.incompatibleStore }
+            return UInt64(bigEndian: bytes.loadUnaligned(as: UInt64.self))
+        }
     }
 
     func requireInitializationPath(_ path: String) throws {
@@ -216,7 +316,7 @@ public final class JournalDatabase {
     func initialAuthorityCheckpoint(initial: AuthorityJournalInitialization, databasePath: String) throws -> ContinuityCheckpoint {
         try requireInitializationPath(databasePath)
         return try read { transaction in
-            guard try transaction.storageSchemaVersion == (initial.installCommandReplay ? 15 : 13),
+            guard try transaction.featureTier == (initial.installCommandReplay ? 15 : 13),
                   let boundary = try transaction.epoch(initial.descriptor.epoch), boundary.head == 0, boundary.retainedAfter == 0,
                   try boundary.descriptor.encode(limits: self.descriptorLimits) == initial.descriptor.encode(limits: self.descriptorLimits),
                   try transaction.codePolicy()?.policy == initial.codePolicy else { throw AuthorityInitializationError.invalidBoundary }
@@ -257,6 +357,50 @@ public final class JournalDatabase {
         _ = try access(token)
         guard let db else { throw JournalDatabaseError.expiredTransaction }
         return try JournalContinuityDigest.read(db)
+    }
+
+    fileprivate func hasRecordedHistoryGap(_ token: UUID) throws -> Bool {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        if try AuthorityJournalSchema.featureTierInTransaction(on: db) < 14 { return false }
+        return try PermanentReplayJournal.hasRecordedHistoryGap(on: db)
+    }
+
+    fileprivate func hasPermanentReplayStorage(_ token: UUID) throws -> Bool {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        return try AuthorityJournalSchema.permanentReplayInstalled(on: db)
+    }
+
+    fileprivate func permanentReplayUsage(_ counter: ReplayCapacityDiagnostics.Counter, token: UUID) throws -> ReplayCapacityDiagnostics.Usage? {
+        _ = try access(token)
+        guard let db, try AuthorityJournalSchema.permanentReplayInstalled(on: db) else { return nil }
+        let counters = PermanentReplayCounters(connection: db, macID: macID, accountID: accountID)
+        switch counter {
+        case .consumedRequests:
+            return try .init(counter: counter, count: counters.count(.consumedRequests), limit: Int64(maximumConsumptions))
+        case .commandSubmissions:
+            return try .init(counter: counter, count: counters.count(.commandSubmissions), limit: Int64(maximumCommandSubmissions))
+        }
+    }
+
+    fileprivate func validatePermanentReplayStorage(_ token: UUID) throws {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        guard try AuthorityJournalSchema.permanentReplayInstalled(on: db) else { return }
+        try PermanentReplayJournal.validateStorage(on: db)
+    }
+
+    fileprivate func installPermanentReplay(_ token: UUID) throws {
+        _ = try access(token)
+        guard let db else { throw JournalDatabaseError.expiredTransaction }
+        try AuthorityJournalSchema.installPermanentReplayFormat(on: db)
+    }
+
+    fileprivate func replayDetailLedger(_ token: UUID) throws -> ReplayDetailJournal {
+        _ = try access(token)
+        guard let db, try AuthorityJournalSchema.permanentReplayInstalled(on: db) else { throw JournalDatabaseError.incompatibleStore }
+        return ReplayDetailJournal(connection: db, macID: macID, accountID: accountID)
     }
 
     fileprivate func ledger(_ token: UUID) throws -> ConsumptionJournal {
@@ -349,7 +493,7 @@ public final class JournalDatabase {
             try GatewayAuthorityJournal.createTrustRestrictionsSchema(db!)
             try EnrollmentJournal.createPairingSchema(db!)
             try exec("PRAGMA application_id=\(Self.applicationID)")
-            try exec("PRAGMA user_version=12")
+            try AuthorityJournalSchema.setFeatureTier(12, on: db!)
             if let initialAuthority {
                 let token = UUID(); active = token
                 defer { active = nil }
@@ -377,24 +521,42 @@ public final class JournalDatabase {
             if version < 10 { try GatewayAuthorityJournal.createRecoveredRevocationsSchema(db!) }
             if version < 11 { try GatewayAuthorityJournal.createTrustRestrictionsSchema(db!) }
             try EnrollmentJournal.createPairingSchema(db!)
-            try exec("PRAGMA user_version=12")
+            try AuthorityJournalSchema.setFeatureTier(12, on: db!)
             try lease.validate()
             try exec("COMMIT")
         } catch { _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil); throw error }
     }
 
+    private func formatVersion() throws -> Int64 {
+        guard let db else { throw JournalDatabaseError.unavailable }
+        return try AuthorityJournalSchema.formatVersion(on: db)
+    }
+
     private func requireEmptyStore() throws {
-        guard try integer("PRAGMA application_id") == 0, try integer("PRAGMA user_version") == 0,
+        guard try integer("PRAGMA application_id") == 0, try formatVersion() == 0,
               try integer("SELECT count(*) FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite_%'") == 0 else {
             throw JournalDatabaseError.incompatibleStore
         }
     }
 
     private func validateIdentity(macID: Data, accountID: Data, version expectedVersion: Int64? = nil) throws {
-        let version = try integer("PRAGMA user_version")
+        let format = try formatVersion()
         guard try integer("PRAGMA application_id") == Self.applicationID,
-              expectedVersion.map({ version == $0 }) ?? (12...17).contains(version) else {
+              expectedVersion.map({ format == $0 }) ?? AuthorityJournalSchema.supportedFormats.contains(format), let db else {
             throw JournalDatabaseError.incompatibleStore
+        }
+        let version = try expectedVersion ?? AuthorityJournalSchema.featureTier(on: db)
+        if format >= AuthorityJournalSchema.recoveryFormat {
+            _ = try JournalContinuityDigest.requireCatalog(db, recoveryFormat: true, tier: version,
+                permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat,
+                pushRelay: AuthorityJournalSchema.pushRelayInstalled(on: db))
+            try PairingRecoveryStageJournal.validateStorage(on: db)
+        } else {
+            try statement("""
+                SELECT 1 FROM main.sqlite_schema WHERE name IN ('\(AuthorityJournalSchema.tierTable)', '\(PairingRecoveryStageJournal.table)')
+                """) {
+                guard sqlite3_step($0) == SQLITE_DONE else { throw JournalDatabaseError.incompatibleStore }
+            }
         }
         try statement("SELECT id,mac,account FROM main.journal_identity_v1") { stmt in
             guard sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_int64(stmt, 0) == 1 else { throw JournalDatabaseError.incompatibleStore }
@@ -436,6 +598,9 @@ public final class JournalDatabase {
         if version >= 17 {
             queries += ["SELECT update_id,generation,revision,action FROM main.update_scheduling_state_v1 LIMIT 0",
                         "SELECT operation,payload,trust,run,started,deadline,consumed FROM main.update_scheduling_operations_v1 LIMIT 0"]
+        }
+        if version >= 18 {
+            queries.append("SELECT operation,revision,kind,digest,signature,resolution,first_unconfirmed_ms FROM main.gateway_abandoned_grants_v1 LIMIT 0")
         }
         for query in queries {
             try statement(query) { guard sqlite3_step($0) == SQLITE_DONE else { throw JournalDatabaseError.incompatibleStore } }
@@ -498,19 +663,146 @@ public final class JournalTransaction {
         guard !write || writable else { throw JournalDatabaseError.readOnly }
         return try owner.access(token)
     }
-    /// Observes the current protected schema under the live transaction. This does not authorize installation or migration.
-    public var storageSchemaVersion: UInt64 {
+    /// Observes the outer storage format under the live transaction.
+    public var storageSchemaVersion: UInt64 { get throws { try storageFormatVersion } }
+
+    var storageFormatVersion: UInt64 {
         get throws {
             guard let owner else { throw JournalDatabaseError.expiredTransaction }
-            do { return try owner.storageSchemaVersion(token) }
+            do { return try owner.storageFormatVersion(token) }
             catch { failed = true; throw error }
         }
+    }
+
+    var featureTier: UInt64 {
+        get throws {
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            do { return try owner.featureTier(token) }
+            catch { failed = true; throw error }
+        }
+    }
+
+    func recoveryStage(setupID: Data) throws -> PairingRecoveryStage? {
+        try withRecoveryStages { try $0?.stage(setupID: setupID) }
+    }
+
+    func hasPairingRecoveryFormat() throws -> Bool {
+        try withRecoveryStages { $0 != nil }
+    }
+
+    func pendingRecoveryStage(phoneID: Data) throws -> PairingRecoveryStage? {
+        try withRecoveryStages { try $0?.pending(phoneID: phoneID) }
+    }
+
+    func reserveRecoveryStage(_ stage: PairingRecoveryStage, now: AuthorityMoment) throws {
+        try withRecoveryStages(write: true, install: true) { storage in
+            guard let storage else { throw JournalDatabaseError.incompatibleStore }
+            try storage.expireDueStages(now: now)
+            try storage.reserve(stage)
+        }
+    }
+
+    func expireRecoveryStage(_ stage: PairingRecoveryStage) throws {
+        try withRecoveryStages(write: true) { storage in
+            guard let storage else { throw PairingRecoveryStageError.noPendingStage }
+            try storage.expire(stage)
+        }
+    }
+
+    func removePendingRecoveryStage(_ stage: PairingRecoveryStage) throws {
+        try withRecoveryStages(write: true) { storage in
+            guard let storage else { throw PairingRecoveryStageError.noPendingStage }
+            try storage.removePending(stage)
+        }
+    }
+
+    func hasDueRecoveryStages(now: AuthorityMoment) throws -> Bool {
+        try withRecoveryStages { try $0?.hasDueStages(now: now) ?? false }
+    }
+
+    func expireDueRecoveryStages(now: AuthorityMoment) throws {
+        try withRecoveryStages(write: true) { try $0?.expireDueStages(now: now) }
+    }
+
+    func hasRetiredRecoveryStages(incarnation: UUID) throws -> Bool {
+        try withRecoveryStages { try $0?.hasRetiredStages(incarnation: incarnation) ?? false }
+    }
+
+    func closeRetiredRecoveryStages(incarnation: UUID) throws {
+        try withRecoveryStages(write: true) { try $0?.closeRetiredStages(incarnation: incarnation) }
+    }
+
+    @discardableResult
+    func discardExpiredRecoveryStage(setupID: Data, digest: Data) throws -> Data {
+        try withRecoveryStages(write: true) { storage in
+            guard let storage else { throw PairingRecoveryStageError.notExpired }
+            return try storage.discardExpired(setupID: setupID, digest: digest)
+        }
+    }
+
+    func expiredRePairStages() throws -> [PairingRecoveryStage] {
+        try withRecoveryStages { try $0?.expiredStages() ?? [] }
+    }
+
+    private func withRecoveryStages<Value>(write: Bool = false, install: Bool = false,
+                                           _ body: (PairingRecoveryStageJournal?) throws -> Value) throws -> Value {
+        do {
+            _ = try tables(write: write)
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            return try body(owner.pairingRecoveryStages(token, install: install))
+        } catch { failed = true; throw error }
+    }
+
+    /// Reads push relay state. A journal without the relay format has no relay and no relay phones.
+    func withPushRelay<Value>(_ body: (PushRelayJournal?) throws -> Value) throws -> Value {
+        do {
+            _ = try tables()
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            return try body(owner.pushRelay(token, install: false))
+        } catch { failed = true; throw error }
+    }
+
+    /// Changes push relay state. The first change installs the relay format in this transaction.
+    func updatePushRelay<Value>(_ body: (PushRelayJournal) throws -> Value) throws -> Value {
+        do {
+            _ = try tables(write: true)
+            guard let owner, let relay = try owner.pushRelay(token, install: true) else { throw JournalDatabaseError.expiredTransaction }
+            return try body(relay)
+        } catch { failed = true; throw error }
     }
 
     /// Includes uncommitted writes in this transaction. Publish only after both durable stores commit.
     public func continuityDigests() throws -> JournalContinuityDigests {
         guard let owner else { throw JournalDatabaseError.expiredTransaction }
         return try owner.continuityDigests(token)
+    }
+
+    func hasRecordedHistoryGap() throws -> Bool {
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.hasRecordedHistoryGap(token)
+    }
+
+    func hasPermanentReplayStorage() throws -> Bool {
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.hasPermanentReplayStorage(token)
+    }
+
+    func permanentReplayUsage(_ counter: ReplayCapacityDiagnostics.Counter) throws -> ReplayCapacityDiagnostics.Usage? {
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.permanentReplayUsage(counter, token: token)
+    }
+
+    /// Check the committed replay mapping before starting request recovery.
+    func validatePermanentReplayStorage() throws {
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        try owner.validatePermanentReplayStorage(token)
+    }
+
+    func installPermanentReplay() throws {
+        try mutate { _ in
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            try owner.installPermanentReplay(token)
+        }
     }
 
     /// Explicit protected installation. Commit the schema change through CheckpointedJournal before accepting commands.
@@ -526,6 +818,52 @@ public final class JournalTransaction {
 
     public func commandSubmissionReservation(submissionID: Data) throws -> CommandSubmissionReservation? {
         try withCommandReplay(write: false) { try $0.read(submissionID: submissionID) }
+    }
+
+    public func commandSubmissionHistory(submissionID: Data) throws -> HistoricalJournalLookup<CommandSubmissionReservation> {
+        guard submissionID.count == 16 else { throw CommandSubmissionReplayError.invalidConfiguration }
+        guard try featureTier >= 15 else { return .unavailable }
+        return try classifyHistory(commandSubmissionReservation(submissionID: submissionID)) {
+            try withCommandReplay(write: false) { try $0.containsPermanentSubmission(id: submissionID) }
+        }
+    }
+
+    func bindCommandRetirement(submissionID: Data, requestID: Data) throws {
+        guard try hasPermanentReplayStorage() else { return }
+        try withReplayDetails(write: true) { try $0.bindSubmission(submissionID, to: requestID) }
+    }
+
+    func planDetailRetirement(checkpoint: ContinuityCheckpoint, policy: DetailRetirement.Policy,
+                              protecting: Set<Data>, after: Data?, continuing: Bool) throws
+        -> (plan: DetailRetirement.Plan, liveCountTime: Duration, planning: Duration) {
+        try withReplayDetails(write: false) { storage in
+            let countStart = ContinuousClock.now
+            let live = try storage.liveCount()
+            let planningStart = ContinuousClock.now
+            let plan = try DetailRetirement.plan(self, storage: storage, checkpoint: checkpoint, live: live,
+                policy: policy, protecting: protecting, after: after, continuing: continuing)
+            return (plan, countStart.duration(to: planningStart), planningStart.duration(to: .now))
+        }
+    }
+
+    func applyDetailRetirement(_ plan: DetailRetirement.Plan) throws -> Int {
+        try withReplayDetails(write: true) { storage in
+            for (request, mark) in plan.observations { try storage.observe(request, mark: mark) }
+            return try plan.deletions.reduce(0) { count, request in count + (try storage.retire(request)) }
+        }
+    }
+
+    func recountLiveReceiptsAfterHistoryLoss() throws {
+        guard try hasPermanentReplayStorage() else { return }
+        try withReplayDetails(write: true) { try $0.recountLiveReceipts() }
+    }
+
+    private func withReplayDetails<Value>(write: Bool, _ body: (ReplayDetailJournal) throws -> Value) throws -> Value {
+        do {
+            _ = try tables(write: write)
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            return try body(owner.replayDetailLedger(token))
+        } catch { failed = true; throw error }
     }
 
     /// Internal observation through the current protected transaction. The admission owner must validate continuity and scope.
@@ -566,9 +904,8 @@ public final class JournalTransaction {
     func retainedUpdateSchedulingIntentForAdmission() throws -> UpdateSchedulingIntent? {
         do {
             _ = try tables()
-            let version = try storageSchemaVersion
+            let version = try featureTier
             if version < 17 { return nil }
-            guard version == 17 else { throw UpdateSchedulingJournalError.unavailableSchema }
             guard let owner else { throw JournalDatabaseError.expiredTransaction }
             return try owner.retainedUpdateSchedulingIntentForAdmission(token)
         } catch {
@@ -672,6 +1009,7 @@ public final class JournalTransaction {
     }
 
     public func epoch(_ id: Data) throws -> AuditEpochRead? { try tables().epoch(id) }
+    func auditEpochs() throws -> [AuditEpochRead] { try tables().epochs() }
     public func page(epoch: Data, after: UInt64, maximumRecords: Int, maximumBytes: Int) throws -> AuditJournalPage {
         try tables().page(epoch: epoch, after: after, maximumRecords: maximumRecords, maximumBytes: maximumBytes)
     }
@@ -703,7 +1041,8 @@ public final class JournalTransaction {
             return try body(owner.enrollmentLedger(token))
         } catch {
             failed = true
-            if error as? EnrollmentJournalError == .corruptData || error as? AuditJournalError == .headMismatch { headMismatch = true }
+            if (error as? JournalDatabaseError)?.isDatabaseIntegrityFailure == true ||
+                error as? EnrollmentJournalError == .corruptData || error as? AuditJournalError == .headMismatch { headMismatch = true }
             throw error
         }
     }
@@ -722,12 +1061,13 @@ public final class JournalTransaction {
     }
     /// One protected read for a listener incarnation. The host supplies current local protocol policy and resource limits.
     public func directApprovalTrust(maximumPayloadBytes: Int, minimumEnvelopeVersion: UInt64 = 1,
-                                    auditVersions: Set<UInt64> = []) throws -> DirectApprovalTrust {
+                                    auditVersions: Set<UInt64> = [], supportsPhoneRepairNotices: Bool = false) throws -> DirectApprovalTrust {
         guard (1...16_777_216).contains(maximumPayloadBytes), minimumEnvelopeVersion > 0,
               auditVersions.count <= 16, !auditVersions.contains(0) else { throw DirectListenerError.invalidConfiguration }
         return try withEnrollment(write: false) {
             try $0.directApprovalTrust(maximumPayloadBytes: maximumPayloadBytes,
-                minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions)
+                minimumEnvelopeVersion: minimumEnvelopeVersion, auditVersions: auditVersions,
+                supportsPhoneRepairNotices: supportsPhoneRepairNotices)
         }
     }
     /// Rechecks the protected revision and peer binding. It grants no approval or execution authority.
@@ -738,8 +1078,26 @@ public final class JournalTransaction {
     public func requireDirectApprovalBinding(_ binding: AuthorityPeerBinding) throws {
         try withEnrollment(write: false) { try $0.requireDirectBinding(binding) }
     }
+    func hasApprovalGateway() throws -> Bool {
+        try withEnrollment(write: false) { try $0.hasGateway() }
+    }
+
     public func approvalEnrollments() throws -> [StoredApprovalEnrollment] {
         try withEnrollment(write: false) { ledger in _ = try ledger.snapshot(); return try ledger.all() }
+    }
+
+    func phoneRepairNotice(scope: ChannelScope, decisionKey: Data) throws -> PhoneRepairNoticeFrame.Reason? {
+        _ = try tables()
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.readPhoneRepairNotice(scope: scope, decisionKey: decisionKey)
+    }
+
+    func rePairPredecessors(in rows: [StoredApprovalEnrollment]) throws -> [DeliveryRecipient] {
+        try withEnrollment(write: false) { try $0.rePairPredecessors(in: rows) }
+    }
+
+    func phoneNames(in rows: [StoredApprovalEnrollment]) throws -> [Data: String] {
+        try withEnrollment(write: false) { try $0.phoneNames(in: rows) }
     }
 
     /// Returns receipt material only for an active enrollment on an authenticated phone channel.
@@ -762,11 +1120,62 @@ public final class JournalTransaction {
         }
     }
 
+    func revokeManagedPhone(_ phone: DeliveryRecipient, expectedTrustRevision: UUID, eventID: Data,
+                            writer: AuditEpochWriter, expectedAuditHead: UInt64) throws -> PhoneRevocationStatus {
+        let status: PhoneRevocationStatus = try withEnrollment(write: true) { ledger in
+            let registration = try ledger.gatewayRegistration()
+            _ = try ledger.revoke(phone: phone.phoneID, epoch: phone.enrollmentEpoch, expected: expectedTrustRevision,
+                gatewayIntent: registration)
+            try enrollmentEvent(phone: phone.phoneID, added: false, eventID: eventID, receiptTimeMs: nil,
+                writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
+            return registration == nil ? .revokedOnMac : .gatewayPending
+        }
+        try removePushRelayPhone(phone.phoneID)
+        return status
+    }
+
+    /// The phone stops being a wake target in the same transaction. The relay deletes its token later.
+    private func removePushRelayPhone(_ phoneID: Data) throws {
+        do {
+            _ = try tables(write: true)
+            guard let owner else { throw JournalDatabaseError.expiredTransaction }
+            try owner.pushRelay(token, install: false)?.remove(phoneID: phoneID)
+        } catch { failed = true; throw error }
+    }
+
+    func removeRecoveryStageForRevocation(phoneID: Data, enrollmentEpoch: Data, writer: AuditEpochWriter) throws -> Bool {
+        let removed = try withRecoveryStages(write: true) { stages in
+            try stages?.removeForRevocation(phoneID: phoneID, enrollmentEpoch: enrollmentEpoch)
+        }
+        guard let removed else { return false }
+        let kind: AuditEventKind = removed == .pending ? .recovery : .cancelled
+        try appendRecoveryStageEvent(phoneID: phoneID, writer: writer, authentication: .localAdministrator, kind: kind, reason: .revoked)
+        return true
+    }
+
+    func appendRecoveryStageEvent(phoneID: Data, writer: AuditEpochWriter, authentication: AuditAuthentication,
+                                  kind: AuditEventKind = .recovery, reason: AuditReason) throws {
+        let scope = try approvalTrustSnapshot()
+        guard let current = try epoch(writer.epoch), current.head < UInt64.max else { throw AuditJournalError.headMismatch }
+        let event = try AuditEventMetadata(eventID: GatewayHostSnapshot.bytes(UUID()), macID: scope.macID,
+            accountID: scope.accountID, journalEpoch: writer.epoch, sequence: current.head + 1,
+            requestID: nil, eventTimeMs: nil, authorityReceiptTimeMs: nil, kind: kind, category: .enrollment,
+            action: nil, decisionPhoneID: nil, authentication: authentication, outcome: .accepted, reason: reason,
+            droppedEventCount: nil, peerDeviceID: phoneID)
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        try owner.appendEnrollmentEvent(event, token: token, writer: writer, expectedHead: current.head)
+    }
+
+    func recordGatewayRevocation(_ phone: DeliveryRecipient, registration: GatewayRegistrationIdentity,
+                                 progress: GatewayRevocationProgress) throws {
+        try withEnrollment(write: true) { try $0.updateGatewayRevocation(phone, registration: registration, progress: progress) }
+    }
+
     /// Removal and its audit event share the transaction with the signed gateway control when a gateway is configured.
     public func revokeApprovalEnrollment(phoneID: Data, epoch: Data, expectedTrustRevision: UUID,
                                          eventID: Data, receiptTimeMs: UInt64?, writer: AuditEpochWriter, expectedAuditHead: UInt64,
                                          gateway: EnrollmentGatewayRemoval? = nil) throws -> (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) {
-        try withEnrollment(write: true) { ledger in
+        let result: (revision: UUID, gatewayControl: GatewayAuthorityEnvelope?) = try withEnrollment(write: true) { ledger in
             if try ledger.hasGateway(), gateway == nil { throw EnrollmentJournalError.gatewayRequired }
             let (old, next) = try ledger.revoke(phone: phoneID, epoch: epoch, expected: expectedTrustRevision)
             var control: GatewayAuthorityEnvelope?
@@ -779,11 +1188,13 @@ public final class JournalTransaction {
                 writer: writer, expectedHead: expectedAuditHead, snapshot: ledger.snapshot())
             return (next, control)
         }
+        try removePushRelayPhone(phoneID)
+        return result
     }
 
     /// Root-signed revocation evidence can only restrict authority. Expired delivery envelopes remain valid evidence.
     /// The host closes affected admission until this transaction and its continuity checkpoint have committed.
-    /// A changed return revision means that a system recovery event was appended at expectedAuditHead + 1.
+    /// A changed return revision means that a system recovery event was appended. Pairing stages stay untouched.
     public func recoverGatewayRevocation(canonicalPayload: Data, signature: Data, registration: GatewayRegistrationIdentity,
                                          expectedTrustRevision: UUID, eventID: Data, receiptTimeMs: UInt64?,
                                          writer: AuditEpochWriter, expectedAuditHead: UInt64) throws -> UUID {
@@ -870,6 +1281,9 @@ public final class JournalTransaction {
                 let eventID = withUnsafeBytes(of: &eventUUID) { Data($0) }
                 let next: UUID, phone: Data
                 switch record {
+                case .tombstone:
+                    // Restrictive history only. A tombstone never changes enrollment or reconstructs a grant.
+                    continue
                 case .submission:
                     guard try withGateway(write: false, { try $0.submissionHistoryInstalled() }) else {
                         throw GatewayAuthorityError.unsupportedSubmissionControl
@@ -895,7 +1309,9 @@ public final class JournalTransaction {
                             receiptTimeMs: receiptTimeMs, writer: writer, expectedAuditHead: auditHead)
                     }
                 }
-                if next != revision { changed.insert(phone); auditHead += 1; revision = next }
+                guard let head = try epoch(writer.epoch)?.head else { throw AuditJournalError.unavailableEpoch }
+                auditHead = head
+                if next != revision { changed.insert(phone); revision = next }
             }
             return GatewayTrustEvidenceRecovery(trustRevision: revision, auditHead: auditHead,
                 changedPhoneIDs: changed, restrictedPhoneIDs: try ledger.restrictedPhones())
@@ -932,9 +1348,32 @@ public final class JournalTransaction {
         }
     }
 
+    func hasConsumed(requestID: Data) throws -> Bool {
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.ledger(token).hasConsumed(requestID: requestID)
+    }
+
     public func consumption(requestID: Data) throws -> ConsumptionReceipt? {
         guard let owner else { throw JournalDatabaseError.expiredTransaction }
         return try owner.ledger(token).receipt(requestID: requestID)
+    }
+
+    public func consumptionReceiptHistory(requestID: Data) throws -> HistoricalJournalLookup<ConsumptionReceipt> {
+        try classifyHistory(consumption(requestID: requestID)) { try hasConsumed(requestID: requestID) }
+    }
+
+    public func consumptionOutcomeHistory(requestID: Data) throws -> HistoricalJournalLookup<ConsumptionOutcome> {
+        try classifyHistory(consumptionOutcome(requestID: requestID)) { try hasConsumed(requestID: requestID) }
+    }
+
+    private func classifyHistory<Value: Sendable>(_ detail: Value?,
+                                                  membership: () throws -> Bool) throws -> HistoricalJournalLookup<Value> {
+        if let detail { return .present(detail) }
+        if try hasPermanentReplayStorage() {
+            guard try membership() else { return .absent }
+            return try hasRecordedHistoryGap() ? .unavailable : .retired
+        }
+        return try hasRecordedHistoryGap() ? .unavailable : .absent
     }
 
     /// Record a controller-verified observation. No transition grants permission to execute or retry an action.
@@ -955,10 +1394,12 @@ public final class JournalTransaction {
 
     /// Startup only, after authority continuity checks and fresh epoch creation. Never use for live requests.
     func reconcileInterruptedConsumptions(afterRequestID: Data? = nil, maximumRecords: Int, maximumBytes: Int,
-                                          writer: AuditEpochWriter, expectedHead: UInt64) throws -> ConsumptionRecoveryBatch {
+                                          writer: AuditEpochWriter, expectedHead: UInt64,
+                                          expectedPage: ConsumptionOutcomePage? = nil) throws -> ConsumptionRecoveryBatch {
         try mutate { audit in
             guard try audit.epoch(writer.epoch)?.head == expectedHead else { throw AuditJournalError.headMismatch }
             let page = try consumptionOutcomes(afterRequestID: afterRequestID, maximumRecords: maximumRecords, maximumBytes: maximumBytes)
+            if let expectedPage, page != expectedPage { throw ConsumptionOutcomeError.staleRevision }
             let unresolved = page.outcomes.filter { $0.phase == .authorized || $0.phase == .executing }
             guard unresolved.allSatisfy({ $0.event.journalEpoch != writer.epoch }) else {
                 throw ConsumptionJournalError.invalidConfiguration
@@ -987,7 +1428,8 @@ public final class JournalTransaction {
             return try body(owner.routingLedger(token))
         } catch {
             failed = true
-            if error as? RoutingJournalError == .corruptData || error as? RoutingJournalError == .invalidClock ||
+            if (error as? JournalDatabaseError)?.isDatabaseIntegrityFailure == true ||
+                error as? RoutingJournalError == .corruptData || error as? RoutingJournalError == .invalidClock ||
                 error as? AuditJournalError == .headMismatch { headMismatch = true }
             throw error
         }
@@ -1060,7 +1502,11 @@ public final class JournalTransaction {
             return try body(owner.gatewayLedger(token))
         } catch {
             failed = true
-            if let error = error as? GatewayAuthorityError, [.headMismatch, .invalidClock, .corruptData].contains(error) { headMismatch = true }
+            if (error as? JournalDatabaseError)?.isDatabaseIntegrityFailure == true {
+                headMismatch = true
+            } else if let error = error as? GatewayAuthorityError, [.headMismatch, .invalidClock, .corruptData].contains(error) {
+                headMismatch = true
+            }
             throw error
         }
     }
@@ -1109,6 +1555,41 @@ public final class JournalTransaction {
 
     public func gatewayAuthorityHead(_ identity: GatewayRegistrationIdentity) throws -> UInt64 {
         try withGateway(write: false) { try $0.head(identity) }
+    }
+
+    func gatewayGrantRetirement(at revision: UInt64, registration: GatewayRegistrationIdentity,
+                                wall: UInt64) throws -> GatewayGrantRetirement {
+        let enrollments = try approvalEnrollments()
+        return try withGateway(write: false) { try $0.grantRetirement(at: revision, registration: registration,
+            enrollments: enrollments, wall: wall) }
+    }
+
+    func stageGatewayGrantAbandonment(_ control: GatewayControlTombstone, wall: UInt64) throws {
+        let enrollments = try approvalEnrollments()
+        if try featureTier < 15 { try installCommandSubmissionReplay() }
+        try withGateway(write: true) { try $0.stageGrantAbandonment(control, enrollments: enrollments, wall: wall) }
+    }
+
+    func signedGatewayGrantAbandonment(_ control: GatewayControlTombstone) throws -> Data? {
+        try withGateway(write: false) { try $0.signedGrantAbandonment(control) }
+    }
+
+    func finishGatewayGrantAbandonment(_ control: GatewayControlTombstone, wall: UInt64, sign: (Data) throws -> Data) throws -> Data {
+        try withGateway(write: true) { try $0.finishGrantAbandonment(control, wall: wall, sign: sign) }
+    }
+
+    func firstUnconfirmedGrantAbandonment() throws -> UInt64? {
+        _ = try tables()
+        guard let owner else { throw JournalDatabaseError.expiredTransaction }
+        return try owner.firstUnconfirmedGrantAbandonment(token)
+    }
+
+    func gatewayLocalRevocation(for phone: DeliveryRecipient, registration: GatewayRegistrationIdentity) throws -> GatewayAuthorityEnvelope? {
+        try withGateway(write: false) { try $0.localRevocation(for: phone, registration: registration) }
+    }
+
+    func gatewayLocalRevocation(at revision: UInt64, registration: GatewayRegistrationIdentity) throws -> GatewayAuthorityEnvelope? {
+        try withGateway(write: false) { try $0.localRevocation(at: revision, registration: registration) }
     }
 
     func firstGatewayNonRegistrationControl(after revision: UInt64, registration: GatewayRegistrationIdentity) throws -> UInt64? {

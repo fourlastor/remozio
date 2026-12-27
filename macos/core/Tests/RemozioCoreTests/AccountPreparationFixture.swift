@@ -13,8 +13,9 @@ final class AccountPreparationFixture {
     let release: Data
     private let ownedInstalledBundle: Bool
     let identity = LocalAccountIdentity(uid: getuid(), primaryGroupID: getgid(), directoryID: UUID())
-    // Public fixture pin only. This does not claim hardware key provisioning.
-    let key = P256.Signing.PrivateKey().publicKey.x963Representation
+    // Owned test key. This does not claim hardware key provisioning.
+    let signingKey = P256.Signing.PrivateKey()
+    var key: Data { signingKey.publicKey.x963Representation }
     let policy: AuthorityCodePolicy
     let limits = try! CBORLimits(maxBytes: 16384, maxDepth: 8, maxItems: 512)
     init(policy suppliedPolicy: AuthorityCodePolicy? = nil, releaseDigest: Data? = nil, ownedInstalledBundle: Bool = false) throws {
@@ -59,9 +60,9 @@ final class AccountPreparationFixture {
             allowedContracts: [contract], installCommandReplay: replay)
     }
     func begin(_ machine: PreparationIntentStore, identity: LocalAccountIdentity? = nil, targets: Set<UInt32> = [0],
-               accepted: Bool = true) throws -> AccountPreparationIntent {
+               accepted: Bool = true, pairingPolicy: SetupPairingPolicy = .disabled) throws -> AccountPreparationIntent {
         try machine.beginAccountPreparation(owner: identity ?? self.identity, allowedTargetUIDs: targets, disclosureAccepted: accepted,
-            expectedInventoryRevision: XCTUnwrap(machine.inventory()).revision, makeInitial: { try self.initial(mac: $0, account: $1) })
+            expectedInventoryRevision: XCTUnwrap(machine.inventory()).revision, pairingPolicy: pairingPolicy, makeInitial: { try self.initial(mac: $0, account: $1) })
     }
     func directory(_ value: AccountPreparationIntent) -> String { value.accountID.map { String(format: "%02x", $0) }.joined() }
     func beginStores(_ machine: PreparationIntentStore, _ value: AccountPreparationIntent) throws -> AuthorityInitializationIntent {
@@ -96,9 +97,10 @@ final class AccountPreparationFixture {
             })
     }
     func resume(_ machine: PreparationIntentStore, _ expected: AccountPreparationIntent,
-                verify: () throws -> Void = {}, provision: ((AccountPreparationIntent) throws -> Data)? = nil,
+                verify: () throws -> Void = {}, verifyBoundary: (() throws -> Void)? = nil, provision: ((AccountPreparationIntent) throws -> Data)? = nil,
                 stage: (AccountPreparationController.Stage) throws -> Void = { _ in }) throws -> AccountPreparationIntent {
         try AccountPreparationController.resume(machine: machine, expected: expected, verifyCurrent: verify,
+            verifyBoundary: { if let verifyBoundary { try verifyBoundary() } else { try verify() } },
             provisionKey: provision ?? { _ in self.key }, beginInitialization: { try self.beginStores(machine, $0) },
             resumeInitialization: { try self.resumeStores(machine, $0) }, didStage: stage)
     }

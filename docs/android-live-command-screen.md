@@ -20,9 +20,14 @@ flowchart TD
     K --> D
 ```
 
-The connection label does not claim Mac presence. Offline requests retain their last observed status, including the existing age and authorization countdown. Reconnect never resends a decision automatically. A replacement connection waits for the previous run to release its wire.
+The connection label does not claim Mac presence. Offline requests retain their last observed status, including the existing age and authorization countdown. Reconnect never resends an approval automatically. A denial needs no connection: the sheet closes at once, and the app sends the denial in the background until the Mac confirms it or the request runs out of time. The app shows a notification only when the Mac did not confirm the denial. A request that the user denied cannot be approved on that phone any more. A replacement connection waits for the previous run to release its wire.
 
 The screen uses the existing Material 3 controls and adaptive command inspector. It shows full command details in the inspector. List rows identify individual requests and display signed status. Prepared enrollments cannot open a connection.
+
+The live command inspector sets `FLAG_SECURE` on both its compact sheet and its expanded dialog.
+It hides non-system overlays on the inspector window before it shows request details or decisions.
+If it cannot apply the overlay setting, it offers Close details. The synthetic debug preview remains available for screenshots.
+Check capture, task thumbnails, overlay visibility and closing behavior on the supported device. [Android window protections](https://developer.android.com/security/fraud-prevention/activities)
 
 ## Initial capture limits
 
@@ -35,6 +40,12 @@ Tests parse the measured large argument and collection counts without truncation
 The application shares an 8 MiB canonical-capture budget and a 262,144 retained-element budget across all Mac connections. Each request also reserves metadata capacity. Parsed byte arrays add heap overhead beyond canonical bytes; the element budget bounds collection growth separately. One shared parsing monitor prevents concurrent request parsing from multiplying transient allocations. The capture decoder rejects oversized collection counts before constructing their elements. Its 262,144-item bound also limits temporary parsing; envelope decoders allow only 4,096 items.
 
 A signed terminal status releases capture capacity. Retirement or enrollment closure also releases metadata capacity. Duplicate requests reuse their reservation. At capacity, the app retains existing requests and shows a distinct capacity message. It discards the new capture and continues receiving authenticated statuses. It does not accumulate a queue or a set of omitted request IDs. Statuses for unowned requests are authenticated and discarded after a capacity rejection; they cannot create owners or grant action authority. The message remains visible for that connection attempt, even if later delivery succeeds. Reconnect starts another attempt and clears the message; a repeated capacity rejection shows it again. This is not a claim that a complete request snapshot was received. It does not silently evict pending requests or resend decisions. These accounting bounds are not a measured Android heap-size guarantee.
+
+## Unreadable captures
+
+The receiver verifies the request signature, enrolled scope and capture digest before it classifies an unreadable capture. It omits a capture when it exceeds the local capture budget or the capture decoder rejects it. Later requests can arrive on the same connection. Authentication failures, invalid framing and identity conflicts still close the connection.
+
+Each connection retains up to 128 refused request IDs and digests so it can verify their signed statuses. Reaching the limit and receiving another distinct refusal closes the connection. The local log records the request ID, digest and reason code. The phone does not send a refusal frame. A pending snapshot with an unreadable capture reports incomplete delivery. A matching live or retired request keeps its existing outcome.
 
 ## Remaining integration
 

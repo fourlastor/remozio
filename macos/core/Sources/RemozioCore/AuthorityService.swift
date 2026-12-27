@@ -1,4 +1,5 @@
 import Foundation
+import RemozioHostCore
 import RemozioProtocol
 
 /// Trusted root provider. Use the supplied clock for request checks, including a fresh sample after signing.
@@ -13,7 +14,7 @@ public typealias AuthorityPendingRequestsProvider = @Sendable (
 
 /// Trusted state/decision provider. Use the supplied authority clock and the configured body budget.
 public typealias AuthorityRequestExchangeProvider = @Sendable (
-    ApprovalRequestCoordinator, AuthorityPeerBinding, Data, Data?, @Sendable () throws -> AuthorityMoment
+    ApprovalRequestCoordinator, AuthorityPeerBinding, AuthorityRequestExchange.Query, @Sendable () throws -> AuthorityMoment
 ) throws -> Data?
 
 /// Owns one authority listener and its journal for a single service lifetime.
@@ -23,6 +24,7 @@ public final class AuthorityService: @unchecked Sendable {
     private let journal: AuthorityJournal
     private let listener: AuthorityXPCListener
     private var maintenance: AuthorityMaintenanceLoop?
+    private var auditMaintenance: AuthorityMaintenanceLoop?
     private let requestClock: @Sendable () throws -> AuthorityMoment
     private let onMaintenanceFailure: @Sendable () -> Void
     private var started = false
@@ -81,7 +83,8 @@ public final class AuthorityService: @unchecked Sendable {
             journal = try AuthorityJournal(database: JournalDatabase.open(directoryPath: configuration.journalDirectory,
                 macID: configuration.macID, accountID: configuration.accountID,
                 recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                maximumConsumptions: 1_000_000, busyMilliseconds: 5000, gatewayPolicy: gatewayPolicy, routingPolicy: routingPolicy))
+                maximumConsumptions: ConsumptionJournalTables.maximumLiveReceipts, busyMilliseconds: 5000,
+                gatewayPolicy: gatewayPolicy, routingPolicy: routingPolicy))
         }
         return journal
     }
@@ -130,9 +133,9 @@ public final class AuthorityService: @unchecked Sendable {
          phonePushRegistration: AuthorityPhonePushRegistrationProvider? = nil,
          phonePushRecovery: AuthorityPhonePushRecoveryProvider? = nil,
          phoneUpdateScheduling: AuthorityPhoneUpdateSchedulingProvider? = nil,
-         wakeHintFeed: AuthorityWakeHintFeed? = nil,
-         wakeHints: (@Sendable () throws -> AuthorityWakeHints)? = nil,
+         pushRelay: PushRelayRoot? = nil,
          reconcileExpired: (@Sendable ([ApprovalRequestState]) throws -> Void)? = nil,
+         auditExecutionIsIdle: @escaping @Sendable () -> Bool = { true },
          onMaintenanceFailure: @escaping @Sendable () -> Void = {},
          onCommandAuthorized: @escaping @Sendable (AuthorityCommandAuthorizationNotice) -> Void = { _ in }) throws {
         self.journal = journal
@@ -162,9 +165,9 @@ public final class AuthorityService: @unchecked Sendable {
             if let selectedPending {
                 pendingHandler = { owner, binding in try selectedPending(owner, binding, frameClock) }
             } else { pendingHandler = nil }
-            let exchangeHandler: (@Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, Data, Data?) throws -> Data?)?
+            let exchangeHandler: (@Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, AuthorityRequestExchange.Query) throws -> Data?)?
             if let selectedExchange {
-                exchangeHandler = { owner, binding, id, decision in try selectedExchange(owner, binding, id, decision, frameClock) }
+                exchangeHandler = { owner, binding, query in try selectedExchange(owner, binding, query, frameClock) }
             } else { exchangeHandler = nil }
             let auditHandler: (@Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, PhoneAuditFrame,
                                         @Sendable (JournalTransaction) throws -> Void) throws -> PhoneAuditFrame)?
@@ -175,11 +178,6 @@ public final class AuthorityService: @unchecked Sendable {
             if let selectedRouting = requestProviders?.phoneRouting {
                 routingHandler = { owner, binding, frame in try selectedRouting(owner, binding, frame, frameClock) }
             } else { routingHandler = nil }
-            let hintHandler: (@Sendable () throws -> AuthorityWakeHints)?
-            guard wakeHintFeed == nil || wakeHints == nil else { throw AuthorityServiceConfigurationError.invalidConfiguration }
-            if let wakeHints { hintHandler = wakeHints }
-            else if let wakeHintFeed { hintHandler = { try wakeHintFeed.current() } }
-            else { hintHandler = nil }
             listener = try AuthorityXPCListener(serviceName: configuration.serviceName,
                 peerPolicy: configuration.transportPolicy, macID: configuration.macID,
                 accountID: configuration.accountID, journal: journal,
@@ -190,8 +188,9 @@ public final class AuthorityService: @unchecked Sendable {
                 handshakeTimeoutMilliseconds: configuration.handshakeTimeoutMilliseconds,
                 maximumOperations: configuration.maximumOperations, requestFrame: frameHandler, pendingRequestIDs: pendingHandler,
                 exchangeRequest: exchangeHandler, pairingReceipt: requestProviders?.pairingReceipt,
+                pairingLookup: requestProviders?.pairingLookupProvider(clock: self.requestClock),
                 phonePushRegistration: phonePushRegistration, phonePushRecovery: phonePushRecovery, phoneAudit: auditHandler, phoneRouting: routingHandler,
-                phoneUpdateScheduling: phoneUpdateScheduling, wakeHints: hintHandler, onCommandAuthorized: onCommandAuthorized)
+                phoneUpdateScheduling: phoneUpdateScheduling, pushRelay: pushRelay, onCommandAuthorized: onCommandAuthorized)
             let requestEpoch = try self.requestClock().epoch
             try journal.prepareRequests(clockEpoch: requestEpoch, maximumPayloadBytes: configuration.maximumPayloadBytes)
             if let requestProviders, let reconcileExpired {
@@ -201,6 +200,10 @@ public final class AuthorityService: @unchecked Sendable {
                         let states = try requestProviders.expirePending(owner, clock: clock)
                         try reconcileExpired(states)
                     }
+                }, failed: { [weak self] in self?.maintenanceDidFail() })
+                let policy = try AuditRetention.Policy(maximumRowsPerBatch: 10_000)
+                auditMaintenance = try AuthorityMaintenanceLoop(intervalMilliseconds: 60_000, runImmediately: false, work: {
+                    _ = try journal.pruneAuditHistoryIfIdle(policy: policy, executionIsIdle: auditExecutionIsIdle)
                 }, failed: { [weak self] in self?.maintenanceDidFail() })
             } else if let maintain {
                 maintenance = try AuthorityMaintenanceLoop(intervalMilliseconds: maintenanceIntervalMilliseconds,
@@ -250,7 +253,11 @@ public final class AuthorityService: @unchecked Sendable {
             onCommandAuthorized: onCommandAuthorized)
     }
 
-    deinit { maintenance?.close(); listener.close(); try? journal.close() }
+    deinit { auditMaintenance?.close(); maintenance?.close(); listener.close(); try? journal.close() }
+
+    func preparePairingProofs(access: AuthorityPairingSetupAccess, owners: AuthorityMaintenancePairingOwners) throws {
+        try listener.preparePairingProofs(access: access, owners: owners)
+    }
 
     /// A failed start retires this instance. Recovery requires a new protected startup.
     public func start() throws {
@@ -259,9 +266,11 @@ public final class AuthorityService: @unchecked Sendable {
             do {
                 try listener.start()
                 try maintenance?.start()
+                try auditMaintenance?.start()
                 started = true
             } catch {
                 closed = true
+                auditMaintenance?.close()
                 maintenance?.close()
                 listener.close()
                 try? journal.close()
@@ -285,6 +294,7 @@ public final class AuthorityService: @unchecked Sendable {
     public func close() throws {
         try lock.withLock {
             closed = true
+            auditMaintenance?.close()
             maintenance?.close()
             listener.close()
             try journal.close()

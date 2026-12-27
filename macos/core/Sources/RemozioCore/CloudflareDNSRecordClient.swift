@@ -41,9 +41,9 @@ struct CloudflareDNSRecordClient: Sendable {
         try Task.checkCancellation()
         let request = try configuration.dnsCreationRequest(expected: expected, plan: plan, createdTunnel: createdTunnel,
             application: application, dispatched: dispatched)
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) } catch { return .unknown }
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { return .unknown }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { return .unknown }
         switch reply.status {
         case 200: break
         case 401, 403: return .rejected(.unauthorized)
@@ -74,7 +74,7 @@ struct CloudflareDNSRecordClient: Sendable {
         try Task.checkCancellation()
         return .init(identity: selected, recordDigest: Data(SHA256.hash(data: record.bytes)))
     }
-    private func emptyList(_ reply: FCMHTTPReply) throws {
+    private func emptyList(_ reply: HTTPSReply) throws {
         guard let envelope = try? JSONDecoder().decode(ListEnvelope.self, from: reply.body) else { throw CloudflareProvisioningError.invalidResponse }
         guard envelope.success, envelope.errors.isEmpty else { throw CloudflareProvisioningError.providerRejected }
         guard envelope.result.isEmpty else { throw CloudflareProvisioningError.wrongScope }

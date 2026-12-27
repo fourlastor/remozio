@@ -50,12 +50,15 @@ public struct RoutingStatusResponse: Equatable, Sendable, CustomStringConvertibl
     public let canonicalChallenge: Data?
     public let controlDigest: Data?
     public let appliedRevision: UInt64?
+    /// The model identifier of the Mac, such as `Mac16,8`. It only selects a picture on the phone.
+    public let macModel: String?
     public static let maximumBytes = 3072
     public static var limits: CBORLimits { get throws { try .init(maxBytes: maximumBytes, maxDepth: 2, maxItems: 40) } }
     public init(scope: ChannelScope, queryNonce: Data, outcome: RoutingStatusOutcome, clockEpoch: Data,
                 sampledAtMilliseconds: UInt64, state: RoutingStatusState, canonicalChallenge: Data? = nil,
-                controlDigest: Data? = nil, appliedRevision: UInt64? = nil) throws {
-        guard queryNonce.count == 32, clockEpoch.count == 16, controlDigest.map({ $0.count == 32 }) ?? true else {
+                controlDigest: Data? = nil, appliedRevision: UInt64? = nil, macModel: String? = nil) throws {
+        guard queryNonce.count == 32, clockEpoch.count == 16, controlDigest.map({ $0.count == 32 }) ?? true,
+              macModel.map(Self.isMacModel) ?? true else {
             throw RoutingStatusError.invalidMessage
         }
         switch outcome {
@@ -78,33 +81,47 @@ public struct RoutingStatusResponse: Equatable, Sendable, CustomStringConvertibl
         }
         self.scope = scope; self.queryNonce = queryNonce; self.outcome = outcome; self.clockEpoch = clockEpoch
         self.sampledAtMilliseconds = sampledAtMilliseconds; self.state = state; self.canonicalChallenge = canonicalChallenge
-        self.controlDigest = controlDigest; self.appliedRevision = appliedRevision
+        self.controlDigest = controlDigest; self.appliedRevision = appliedRevision; self.macModel = macModel
+    }
+    /// 1 to 32 ASCII letters, digits and commas.
+    public static func isMacModel(_ text: String) -> Bool {
+        (1...32).contains(text.utf8.count) && text.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || $0 == 0x2C
+        }
     }
     public var description: String { "RoutingStatusResponse(redacted)" }
     public var debugDescription: String { description }
     public func encode() throws -> Data {
-        try DeterministicCBOR.encode(.map([
+        var fields: [UInt64: CBORValue] = [
             0: .unsigned(1), 1: .bytes(scope.macID), 2: .bytes(scope.accountID), 3: .bytes(scope.phoneID), 4: .bytes(scope.enrollmentEpoch),
             5: .bytes(queryNonce), 6: .unsigned(outcome.rawValue), 7: .bytes(clockEpoch), 8: .unsigned(sampledAtMilliseconds),
             9: .unsigned(state.mode.rawValue), 10: .unsigned(state.revision), 11: .unsigned(state.destination.rawValue),
             12: .unsigned(state.reason.rawValue), 13: .unsigned(state.detectionLimited ? 1 : 0),
             14: canonicalChallenge.map(CBORValue.bytes) ?? .null, 15: controlDigest.map(CBORValue.bytes) ?? .null,
             16: appliedRevision.map(CBORValue.unsigned) ?? .null,
-        ]), limits: Self.limits)
+        ]
+        if let macModel { fields[17] = .text(macModel) }
+        return try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
     public static func decode(_ bytes: Data) throws -> Self {
         guard case let .map(f) = try DeterministicCBOR.decode(bytes, limits: limits),
-              Set(f.keys) == Set(UInt64(0)...16), f[0] == .unsigned(1) else { throw RoutingStatusError.invalidMessage }
+              Set(f.keys).subtracting([17]) == Set(UInt64(0)...16), f[0] == .unsigned(1) else { throw RoutingStatusError.invalidMessage }
         func data(_ n: UInt64) throws -> Data { guard case let .bytes(v) = f[n] else { throw RoutingStatusError.invalidMessage }; return v }
         func uint(_ n: UInt64) throws -> UInt64 { guard case let .unsigned(v) = f[n] else { throw RoutingStatusError.invalidMessage }; return v }
         guard let outcome = RoutingStatusOutcome(rawValue: try uint(6)), let mode = RoutingStatusMode(rawValue: try uint(9)),
               let destination = RoutingStatusDestination(rawValue: try uint(11)), let reason = RoutingStatusReason(rawValue: try uint(12)),
               try uint(13) <= 1 else { throw RoutingStatusError.invalidMessage }
         let state = try RoutingStatusState(mode: mode, revision: uint(10), destination: destination, reason: reason, detectionLimited: uint(13) == 1)
+        let model: String?
+        switch f[17] {
+        case nil: model = nil
+        case let .text(value): model = value
+        default: throw RoutingStatusError.invalidMessage
+        }
         let result = try Self(scope: .init(macID: data(1), accountID: data(2), phoneID: data(3), enrollmentEpoch: data(4)),
             queryNonce: data(5), outcome: outcome, clockEpoch: data(7), sampledAtMilliseconds: uint(8), state: state,
             canonicalChallenge: f[14] == .null ? nil : data(14), controlDigest: f[15] == .null ? nil : data(15),
-            appliedRevision: f[16] == .null ? nil : uint(16))
+            appliedRevision: f[16] == .null ? nil : uint(16), macModel: model)
         guard try result.encode() == bytes else { throw RoutingStatusError.invalidMessage }; return result
     }
     private static var challengeLimits: CBORLimits { get throws { try .init(maxBytes: 1024, maxDepth: 2, maxItems: 32) } }

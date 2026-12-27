@@ -58,6 +58,12 @@ flowchart TD
     F --> E
 ```
 
+## Messages on stderr
+
+The CLI writes its own messages to stderr. After the authority admits a command, it writes `Waiting for approval on your phone, for up to 5 minutes.`
+
+A message must not change the command. The runtime routes `SIGPIPE`, so a write to a pipe without a reader would cancel the command. The CLI therefore skips a message when `poll` reports such a pipe. It also blocks `SIGTTOU` during the write, so that a background job with `tostop` can write its message.
+
 ## Cooperative local stop
 
 ```mermaid

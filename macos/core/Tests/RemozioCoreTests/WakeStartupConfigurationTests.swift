@@ -13,10 +13,7 @@ final class WakeStartupConfigurationTests: XCTestCase {
             serviceName: "dev.sebastiano.remozio.macos.authority", teamID: "TEAMID1234", transportIdentifier: "dev.sebastiano.remozio.macos.transport",
             transportHashes: [id(3, count: 20)], transportUID: 401, maximumPayloadBytes: 4096, continuityDirectory: "/Library/Remozio/continuity")
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: "/Library/Remozio/root/key.cbor", authorityPublicKey: key)
-        let registration = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4),
-            lifecycleEpoch: id(5), rootPublicKey: key)
-        return try .init(request: request, registration: registration, gatewayServiceName: "dev.remozio.gateway.root", gatewayUID: 402,
-            teamID: "TEAMID1234", gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, count: 20)])
+        return try .init(request: request, ownerID: id(3), lifecycleEpoch: id(5), relaySenderID: id(7))
     }
     private func transport(owner: UInt32 = 501, mac: UInt8 = 1) throws -> ApprovalTransportConfiguration {
         try .init(macID: id(mac), accountID: id(2), ownerUID: owner, serviceUID: 401, authorityServiceName: "dev.sebastiano.remozio.macos.authority",
@@ -29,23 +26,22 @@ final class WakeStartupConfigurationTests: XCTestCase {
             gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, count: 20)], custody: .protectedFile,
             keyRecordPath: "/Library/Remozio/transport/wake.cbor", publicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
     }
-    func testRootCanonicalConfigurationPinsHardwareIdentityScopeAndBoundedLease() throws {
+    func testRootCanonicalConfigurationPinsTheRelayBindingAndBoundedPoll() throws {
         let original = try root(), decoded = try AuthorityWakeStartupConfiguration.decode(original.canonicalBytes)
         XCTAssertEqual(decoded.canonicalBytes, original.canonicalBytes)
-        XCTAssertEqual(decoded.registration.rootPublicKey, decoded.request.authorityPublicKey)
-        XCTAssertEqual(decoded.gatewayPolicy.expectedUserID, 402)
-        XCTAssertEqual(decoded.leaseMilliseconds, 10_000); XCTAssertEqual(decoded.pollMilliseconds, 1000)
+        XCTAssertEqual(decoded.relay, try PushRelayBindingIdentity(ownerID: id(3), macID: id(1), accountID: id(2),
+            relaySenderID: id(7), lifecycleEpoch: id(5)))
+        XCTAssertEqual(decoded.relaySenderID, id(7)); XCTAssertEqual(decoded.pollMilliseconds, 1000)
         let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 128)
         guard case .map(let fields) = try DeterministicCBOR.decode(original.canonicalBytes, limits: limits) else { return XCTFail() }
-        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (4, .unsigned(401)), (8, .unsigned(0)),
-            (8, .unsigned(60_001)), (9, .unsigned(5001)), (10, .unsigned(5001)), (11, .null)] {
+        XCTAssertEqual(fields[0], .unsigned(3), "Keys 2 to 5 changed meaning, so the format is new")
+        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(1)), (0, .unsigned(2)), (2, .bytes(id(3, count: 15))), (3, .bytes(id(5, count: 17))),
+            (4, .bytes(id(7, count: 15))), (4, .null), (5, .unsigned(99)), (5, .unsigned(5001)), (6, .null)] {
             var changed = fields; changed[field] = value
             XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(changed), limits: limits)))
         }
-        let other = try GatewayRegistrationIdentity(ownerID: id(3), macID: id(1), accountID: id(2), gatewayID: id(4), lifecycleEpoch: id(5),
-            rootPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
-        var changed = fields; changed[2] = .bytes(try other.encode())
-        XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(changed), limits: limits)))
+        var missing = fields; missing[4] = nil
+        XCTAssertThrowsError(try AuthorityWakeStartupConfiguration.decode(DeterministicCBOR.encode(.map(missing), limits: limits)))
     }
     func testTransportCanonicalCompositionRejectsWrongMachineOrAccountOwner() throws {
         let transport = try transport(), wake = try wake(), original = try TransportWakeStartupConfiguration(transport: transport, wake: wake, pollMilliseconds: 250)
@@ -83,13 +79,33 @@ final class WakeStartupConfigurationTests: XCTestCase {
         XCTAssertEqual(decoded.endpoint.appPolicy.expectedUserID, 501)
         let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 128)
         guard case .map(let fields) = try DeterministicCBOR.decode(original.canonicalBytes, limits: limits) else { return XCTFail() }
-        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (2, .unsigned(0)), (2, .unsigned(401)), (2, .unsigned(402)),
-            (2, .unsigned(UInt64(UInt32.max))), (3, .text(wake.request.service.serviceName)), (3, .text(wake.gatewayServiceName)),
+        for (field, value): (UInt64, CBORValue) in [(0, .unsigned(2)), (2, .unsigned(0)), (2, .unsigned(401)),
+            (2, .unsigned(UInt64(UInt32.max))), (3, .text(wake.request.service.serviceName)),
             (7, .unsigned(0)), (8, .unsigned(60_001)), (9, .unsigned(60_001)), (10, .null)] {
             var changed = fields; changed[field] = value
             XCTAssertThrowsError(try AuthorityPresenceStartupConfiguration.decode(DeterministicCBOR.encode(.map(changed), limits: limits)))
         }
     }
+    func testPresenceStartupPreservesTheProtectedPairingActivationPayload() throws {
+        let wake = try root(), key = P256.Signing.PrivateKey().publicKey.x963Representation
+        let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 128)
+        for flag: Bool? in [nil, false, true] {
+            let pairing = try AuthorityPairingSetupConfiguration(transportPublicKey: key, v2ActivationEnabled: flag)
+            let original = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: 501,
+                appServiceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234",
+                appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [id(7, count: 20)],
+                policy: .init(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000), pairing: pairing)
+            let decoded = try AuthorityPresenceStartupConfiguration.decode(original.canonicalBytes)
+            XCTAssertEqual(decoded.canonicalBytes, original.canonicalBytes)
+            XCTAssertEqual(decoded.pairing?.v2ActivationEnabled, flag)
+            guard case .map(let fields) = try DeterministicCBOR.decode(original.canonicalBytes, limits: limits) else {
+                return XCTFail("Map required")
+            }
+            XCTAssertEqual(fields[0], .unsigned(2))
+            XCTAssertEqual(fields[10], .bytes(pairing.canonicalBytes))
+        }
+    }
+
     func testPublicPresenceClientConfigurationPinsRootAndRejectsMalformedMetadata() throws {
         let original = try AuthorityPresenceClientConfiguration(macID: id(1), accountID: id(2), ownerUID: 501,
             serviceName: "dev.sebastiano.remozio.macos.presence", teamID: "TEAMID1234", rootIdentifier: "dev.sebastiano.remozio.macos.authority", rootHashes: [id(7, count: 20)])
@@ -115,12 +131,6 @@ final class WakeStartupConfigurationTests: XCTestCase {
             appEndpoint: .init(serviceName: "dev.remozio.presence.test", appPolicy: .init(teamID: "ABCDEFGHIJ",
                 componentIdentifier: "dev.remozio.app", approvedCodeDirectoryHashes: [Data(repeating: 8, count: 20)], expectedUserID: presence.ownerUID)),
             reconcileExpired: { _ in XCTFail("Wrong account reached presence cleanup") })) {
-            XCTAssertEqual($0 as? GatewayServiceError, .wrongAccount)
-        }
-        XCTAssertThrowsError(try AuthorityWakeService.open(configuration: root(), routing: {
-            XCTFail("Wrong account reached presence")
-            throw AuthorityWakePublisherError.closed
-        }, reconcileExpired: { _ in XCTFail("Wrong account reached request cleanup") })) {
             XCTAssertEqual($0 as? GatewayServiceError, .wrongAccount)
         }
     }

@@ -8,16 +8,25 @@ kotlin { jvmToolchain(21) }
 dependencies {
     implementation(project(":protocol-kotlin"))
     api(project(":phone-pairing"))
+    api(project(":phone-enrollment"))
     testFixturesImplementation(project(":protocol-kotlin"))
     implementation(libs.ktor.websockets)
     implementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.bouncycastle.bcprov)
+    // The Linux pairing test needs an SSLEngine TLS exporter that JDK 21 does not expose.
+    testImplementation(libs.conscrypt.openjdk)
     testImplementation(libs.okhttp.mockwebserver3)
     testImplementation(libs.okhttp.tls)
     testImplementation(kotlin("test-junit"))
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.serialization.json)
+}
+
+// The enrollment model moved to a multiplatform module for iOS. This module keeps its access to the internal members,
+// and the Android app still has none.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    friendPaths.from(libraries.filter { it.name.startsWith("phone-enrollment") })
 }
 
 val capture = rootProject.layout.projectDirectory.file("android/app/src/debug/res/raw/sample_command.cbor")
@@ -41,7 +50,11 @@ tasks.withType<Test>().configureEach {
     systemProperty("remozio.test.commandCapture", capture.asFile.absolutePath)
 }
 
-tasks.test { exclude("**/ApprovalFlowTest.class", "**/AuditFlowTest.class", "**/HPKEInteropTest.class", "**/TLSInteropTest.class", "**/PairingSetupInteropTest.class", "**/LinuxPairToolLoopbackTest.class") }
+tasks.test {
+    exclude("**/ApprovalFlowTest.class", "**/AuditFlowTest.class", "**/HPKEInteropTest.class", "**/TLSInteropTest.class",
+        "**/PairingSetupInteropTest.class", "**/LinuxPairToolLoopbackTest.class")
+    systemProperty("remozio.test.phoneCoreClasses", sourceSets.main.get().output.classesDirs.asPath)
+}
 
 // Linux only: pairs the JVM phone client with the software-key remozio-linux-pair experiment over loopback.
 // scripts/check-linux-pairing-peer.sh builds the binary; REMOZIO_LINUX_PAIR_TOOL overrides its path.

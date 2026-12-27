@@ -35,9 +35,9 @@ struct CloudflareAccessApplicationClient: Sendable {
                 dispatched: SharedSetupAccessApplicationRecord) async throws -> CloudflareAccessApplicationCreationOutcome {
         try Task.checkCancellation()
         let request = try configuration.accessApplicationCreationRequest(expected: expected, plan: plan, createdTunnel: createdTunnel, dispatched: dispatched)
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) } catch { return .unknown }
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { return .unknown }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { return .unknown }
         switch reply.status {
         case 200: break
         case 401, 403: return .rejected(.unauthorized)
@@ -69,9 +69,9 @@ struct CloudflareAccessApplicationClient: Sendable {
         try emptyList(policies); try Task.checkCancellation()
         return .init(identity: selected, planDigest: Data(SHA256.hash(data: plan.bytes)))
     }
-    func read(_ request: URLRequest) async throws -> FCMHTTPReply {
+    func read(_ request: URLRequest) async throws -> HTTPSReply {
         try Task.checkCancellation()
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -79,7 +79,7 @@ struct CloudflareAccessApplicationClient: Sendable {
             throw CloudflareProvisioningError.unavailable
         }
         try Task.checkCancellation()
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
         switch reply.status {
         case 200: return reply
         case 401, 403: throw CloudflareProvisioningError.unauthorized
@@ -88,7 +88,7 @@ struct CloudflareAccessApplicationClient: Sendable {
         default: throw CloudflareProvisioningError.unavailable
         }
     }
-    private func emptyList(_ reply: FCMHTTPReply) throws {
+    private func emptyList(_ reply: HTTPSReply) throws {
         guard let envelope = try? JSONDecoder().decode(ListEnvelope.self, from: reply.body) else { throw CloudflareProvisioningError.invalidResponse }
         guard envelope.success, envelope.errors.isEmpty else { throw CloudflareProvisioningError.providerRejected }
         guard envelope.result.isEmpty else { throw CloudflareProvisioningError.wrongScope }

@@ -40,11 +40,12 @@ final class AuthorityTransportAccess: Sendable {
         try journal.read { try self.requireCurrent($0) }
     }
 
-    func snapshot() throws -> DirectApprovalTrust {
+    func snapshot(supportsPhoneRepairNotices: Bool = false) throws -> DirectApprovalTrust {
         try journal.read { transaction in
             try self.requireCurrent(transaction)
             return try transaction.directApprovalTrust(maximumPayloadBytes: self.maximumPayloadBytes,
-                minimumEnvelopeVersion: self.minimumEnvelopeVersion, auditVersions: self.auditVersions)
+                minimumEnvelopeVersion: self.minimumEnvelopeVersion, auditVersions: self.auditVersions,
+                supportsPhoneRepairNotices: supportsPhoneRepairNotices)
         }
     }
 
@@ -67,22 +68,29 @@ final class AuthorityTransportAccess: Sendable {
         }, body: { try handler($0, binding, requestID) })
     }
 
+    /// A phone asks for its pending requests when it opens an approval connection.
     func pendingRequestIDs(binding: AuthorityPeerBinding,
                            handler: @Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding) throws -> [Data]) throws -> [Data] {
-        try journal.withValidatedRequests(validate: { transaction in
+        let ids = try journal.withValidatedRequests(validate: { transaction in
             try self.requireCurrent(transaction)
             try transaction.requireDirectApprovalBinding(binding)
         }, body: { try handler($0, binding) })
+        journal.recordConnection(of: DeliveryRecipient(phoneID: binding.scope.phoneID, enrollmentEpoch: binding.scope.enrollmentEpoch))
+        return ids
     }
 
-    func exchangeRequest(binding: AuthorityPeerBinding, requestID: Data, decisionFrame: Data?,
-                         handler: @Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, Data, Data?) throws -> Data?,
+    func exchangeRequest(binding: AuthorityPeerBinding, query: AuthorityRequestExchange.Query,
+                         handler: @Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, AuthorityRequestExchange.Query) throws -> Data?,
                          onCommandAuthorized: @Sendable (AuthorityCommandAuthorizationNotice) -> Void = { _ in }) throws -> Data? {
-        try journal.withValidatedCommandExchange(requestID: requestID, decisionSupplied: decisionFrame != nil,
+        try journal.withValidatedCommandExchange(requestID: query.requestID, decisionSupplied: query.decisionFrame != nil,
             validate: { transaction in
                 try self.requireCurrent(transaction)
                 try transaction.requireDirectApprovalBinding(binding)
-            }, body: { try handler($0, binding, requestID, decisionFrame) }, onCommandAuthorized: onCommandAuthorized)
+            }, body: { try handler($0, binding, query) }, onCommandAuthorized: onCommandAuthorized)
+    }
+
+    func recordPhoneRepairNotice(binding: AuthorityPeerBinding, notice: PhoneRepairNoticeFrame) throws -> Bool {
+        try journal.retainPhoneRepairNotice(notice, binding: binding, validateTransport: requireCurrent)
     }
 
     func pairingReceipt(binding: AuthorityPeerBinding, setupID: Data,
@@ -97,6 +105,19 @@ final class AuthorityTransportAccess: Sendable {
                 try transaction.requireDirectApprovalBinding(binding)
             })
         })
+    }
+
+    func pairingLookupHandler(_ provider: @escaping AuthorityPairingLookupProvider) -> AuthorityPairingLookupHandler {
+        { query, input, proof in
+            try self.pairingLookup(query, signingInput: input, proof: proof, handler: provider)
+        }
+    }
+
+    private func pairingLookup(_ query: PairingRecoveryQuery, signingInput: Data, proof: Data,
+                       handler: AuthorityPairingLookupProvider) throws -> PairingRecoveryFrame {
+        try journal.withValidatedRequests(validate: { try self.requireCurrent($0) }) { owner in
+            try handler(owner, query, signingInput, proof, { try self.requireCurrent($0) })
+        }
     }
 
     func phonePushRegistration(binding: AuthorityPeerBinding, frame: PhonePushRegistrationFrame,
@@ -168,7 +189,7 @@ final class AuthorityTransportAccess: Sendable {
         return result
     }
 
-    private func requireCurrent(_ transaction: JournalTransaction) throws {
+    func requireCurrent(_ transaction: JournalTransaction) throws {
         guard let snapshot = try transaction.codePolicy(), snapshot.roleRevisions[.transport] == roleRevision,
               snapshot.policy.entries.first(where: { $0.role == .transport }) == entry else {
             throw AuthorityTransportAccessError.policyMismatch

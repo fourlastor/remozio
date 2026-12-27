@@ -1,14 +1,24 @@
 # Linux protected services: activation proposal
 
-Status: **unapproved proposal**, 29 October 2026. Nothing here is accepted policy.
+Status: **unapproved proposal**, 29 October 2026, except for the owner decisions
+recorded here. On 13 November 2026 the Linux host owner chose decisions 7 and 8,
+chose the direction for decision 5 (strict first) and put decisions 4 and 6 behind
+written gates (see [Decisions](#decisions)). On 15 November 2026 the owner adopted
+the measured protected-launch candidate for decision 5. On 25 November 2026 the
+owner chose decisions 1 (reading B), 2 (a narrowly privileged execution identity)
+and 3 (an unsandboxed execution unit). Decisions 4 and 6 stay behind their gates.
+Nothing else here is accepted policy.
 It proposes concrete service identities, paths, ownership and modes, IPC peers,
 startup refusals, recovery behavior and operator gates for the
 [contributor guide's](https://gist.github.com/rock3r/ef069bbc6f931b83febf2e1c159cdbfa)
 Phase 3. It does not approve production activation, change any contract, claim
-hardware key custody, or choose the open
-[line 67 handoff](linux-host-contract.md#candidate-strict-admission-profile).
-Every name, path, mode and limit below is a reviewable proposal. Nothing has been
-installed, started or provisioned, and no service code exists yet.
+hardware key custody, or design the
+[line 67 handoff](linux-host-contract.md#candidate-strict-admission-profile):
+decision 1 selects reading B, and its design is still to come.
+Account, unit and path names are chosen (decision 8). Decision 2 chooses the
+kind of execution identity; its account name is still to be proposed. Every mode
+and limit below is still a reviewable proposal. Nothing has been installed,
+started or provisioned, and no service code exists yet.
 
 The inputs are the [Phase 0 contract](linux-host-contract.md), whose platform table
 (Ubuntu 25.10, x86_64, kernel 6.17, systemd, `SOCK_SEQPACKET`, TPM 2.0 P-256,
@@ -28,9 +38,9 @@ the least required access (line 155).
 | --- | --- | --- | --- |
 | Authority | `remozio-authority.service`, system user `remozio-authority`, no login shell, no capabilities | Journal, continuity store, checkpoints and recovery marker; decision verification and atomic consumption; grants reading; authority TPM key; dispatch permits | Execute commands; open network sockets; read the transport key |
 | Transport | `remozio-transport.service`, system user `remozio-transport`, no capabilities | Network listener, pinned TLS with its own TPM key, framing to and from the authority | Sign arbitrary bytes with the authority key, consume decisions, reach authority state, execute, reach pairing administration |
-| Execution | `remozio-exec.service`; identity and privilege are an open decision (below) | Receiving one-use dispatch permits from the authority and starting the target command with the retained streams | Accept anything but an authority-issued permit; decide; retry an uncertain dispatch |
-| Caller monitor | Placement is an open decision (below) | Trace ownership of the frontend from protected launch, the kernel-checked submission carrier | Release a stop across the dispatch handoff without the acknowledged protocol |
-| Frontend | `/usr/libexec/remozio/remozio` invoked by the user; launch path is the contract's largest open gate | Submitting one bounded request with its streams | Execute the target itself |
+| Execution | `remozio-exec.service`; a dedicated service user with only `CAP_SETUID` and `CAP_SETGID` (decision 2), account name still to be proposed | Receiving one-use dispatch permits from the authority and starting the target command with the retained streams | Accept anything but an authority-issued permit; decide; retry an uncertain dispatch |
+| Caller monitor | Placement is an open decision (below); candidate: a dedicated system user (decision 2) that keeps only `CAP_SYS_PTRACE`, the capability set of the adopted decision 5 design; its confinement is not measured | Trace ownership of the frontend from protected launch, the kernel-checked submission carrier | Release a stop across the dispatch handoff without the acknowledged protocol |
+| Frontend | `/usr/libexec/remozio/remozio` invoked by the user; launch path is the contract's largest open gate; adopted design: static, set-group-ID to `remozio-frontend` (decision 5) | Submitting one bounded request with its streams | Execute the target itself |
 | Session | `remozio-session.service` as a systemd user unit, the interactive user's identity | Presence observations and read-only status | Modify authority state (contract line 156) |
 
 Mac comparison: the Mac authority and its command helpers run as Root inside one
@@ -43,8 +53,9 @@ for it; the authority itself needs no Root privilege.
 The proposal starts with one machine-wide instance of each system service. The Mac
 host runs per-account jobs (`dev.remozio.account.<hex>.authority`); a per-account
 template (`remozio-authority@<hex>.service`) is the natural Linux extension once a
-second local account is in scope. User names follow Ubuntu's plain
-`<package>-<role>` style and are placeholders until review. Stable, preallocated
+second local account is in scope (decision 7). User names follow Ubuntu's plain
+`<package>-<role>` style (decision 8); the execution identity stays open
+(decision 2). Stable, preallocated
 system UIDs are required because state ownership is checked against them, so
 `DynamicUser=` is not used.
 
@@ -53,7 +64,8 @@ system UIDs are required because state ownership is checked against them, so
 | Path | Owner:group | Mode | Contents |
 | --- | --- | --- | --- |
 | `/usr/libexec/remozio/` | `root:root` | 0755 | Service and helper binaries |
-| `/usr/libexec/remozio/*` | `root:root` | 0755 | Regular files, one link, no set-ID bits, no `security.capability` |
+| `/usr/libexec/remozio/*` | `root:root` | 0755 | Regular files, one link, no set-ID bits except the frontend below, no `security.capability` |
+| `/usr/libexec/remozio/remozio` | `root:remozio-frontend` | 2755 | Frontend, adopted design (decision 5): static, no program interpreter, the one set-group-ID exception; the `remozio-frontend` group has no members |
 | `/usr/lib/systemd/system/remozio-*.{service,socket}` | `root:root` | 0644 | Units |
 | `/usr/share/remozio/install/{sysusers.conf,state-tmpfiles.conf}` | `root:root` | 0644 | Installer-only account and persistent-state declarations, outside the `sysusers.d` and `tmpfiles.d` discovery directories |
 | `/usr/lib/tmpfiles.d/remozio-runtime.conf` | `root:root` | 0644 | Boot declaration for `/run/remozio` and its socket parents only, with no persistent path |
@@ -112,7 +124,7 @@ ownership is then established by Root, not by the service that serves it.
 
 | Endpoint | Socket owner:group, mode | Parent directory | Connects | Served by | Peer check |
 | --- | --- | --- | --- | --- | --- |
-| `/run/remozio/commands/socket` | `root:root` 0666 | `root:root` 0755 | Frontend, any local user | Caller monitor / authority admission | Per-message `SCM_CREDENTIALS` and kernel pidfd matching the retained admitted process (contract line 68); no other control messages; exact stream descriptor count |
+| `/run/remozio/commands/socket` | `root:remozio-frontend` 0660, adopted design (decision 5) | `root:root` 0755 | The frontend only, through its set-group-ID launch | Caller monitor / authority admission | `SO_PEERPIDFD` required; effective GID `remozio-frontend`, real GID not, group absent from the supplementary list; per-message `SCM_CREDENTIALS` and kernel pidfd matching the retained admitted process (contract line 68); no other control messages; exact stream descriptor count |
 | `/run/remozio/transport/socket` | `root:remozio-transport` 0660 | `root:remozio-transport` 0750 | Transport | Authority | `SO_PEERCRED` UID equals `remozio-transport`, rechecked per message; bounded request frames only |
 | `/run/remozio/exec/socket` | `root:remozio-authority` 0660 | `root:remozio-authority` 0750 | Authority | Execution | `SO_PEERCRED` UID equals `remozio-authority`; one-use permits only |
 | `/run/remozio/status/socket` | `root:root` 0666 | `root:root` 0755 | Session component, any local user | Authority | Requesting UID scopes the read-only answer; no state change |
@@ -188,18 +200,22 @@ on the target machine:
 
 | Setting | Authority | Transport | Execution |
 | --- | --- | --- | --- |
-| `NoNewPrivileges=yes`, `UMask=0077`, `LockPersonality=yes` | yes | yes | see open decision 3 |
-| `ProtectSystem=strict`, `ReadWritePaths=` own state only | yes | yes | see open decision 3 |
+| `NoNewPrivileges=yes`, `UMask=0077`, `LockPersonality=yes` | yes | yes | no (decision 3) |
+| `ProtectSystem=strict`, `ReadWritePaths=` own state only | yes | yes | no (decision 3) |
 | `ProtectHome=yes` | yes | yes | no; commands run in the user's directories |
-| `RestrictAddressFamilies=` | `AF_UNIX` | `AF_UNIX AF_INET AF_INET6` | `AF_UNIX` |
-| `IPAddressDeny=any` | yes | no | yes |
-| Device namespace and TPM exposure | unresolved, open decision 4 | unresolved, open decision 4 | `PrivateDevices=yes`, no TPM |
-| `CapabilityBoundingSet=` | empty | empty | open decision 2 |
-| `SystemCallFilter=@system-service` | yes | yes | open decision 3 |
+| `RestrictAddressFamilies=` | `AF_UNIX` | `AF_UNIX AF_INET AF_INET6` | none (decision 3) |
+| `IPAddressDeny=any` | yes | no | no (decision 3) |
+| Device namespace and TPM exposure | unresolved, open decision 4 | unresolved, open decision 4 | no `PrivateDevices=` (decision 3); the execution user is not in the TPM device group (`tss` on Ubuntu), so `/dev/tpmrm0` stays closed to the service, and an approved command has only the TPM access its caller already has |
+| `CapabilityBoundingSet=` | empty | empty | `CAP_SETUID CAP_SETGID` (decision 2) |
+| `SystemCallFilter=@system-service` | yes | yes | no (decision 3) |
 
-## Open decisions
+## Decisions
 
-These are listed so review can choose them; this proposal chooses none.
+On 13 November 2026 the Linux host owner chose decisions 7 and 8, chose the
+direction for decision 5 and put decisions 4 and 6 behind written gates. On 15
+November 2026 the owner adopted the measured candidate for decision 5. On 25
+November 2026 the owner chose decisions 1, 2 and 3 as recorded below. Decisions 4
+and 6 stay behind their gates, and this proposal chooses neither.
 
 1. **Line 67 handoff.** [Contract line 67](linux-host-contract.md#candidate-strict-admission-profile)
    requires the monitor to own and confirm the caller's stop while committing the
@@ -208,6 +224,12 @@ These are listed so review can choose them; this proposal chooses none.
    candidate readings (A: detect and record, as in the fixture; B: a single owner
    holds the stop and spawns; C: pause until a production design exists) remain
    open, and nothing here selects one.
+   **Chosen on 25 November 2026: reading B.** One owner holds the caller's stop and
+   spawns the command, so the stop cannot be lost in the handoff interval. This
+   keeps the Mac guarantee, as the strict-first direction of decision 5 requires.
+   Reading A (detect and record) is not enough for production. The design of the
+   single owner is the next work item; until it is measured, production execution
+   stays off.
 2. **Monitor and execution privilege.** Ptrace access is checked in layers. Ubuntu's
    default Yama mode adds an ancestry rule: without `CAP_SYS_PTRACE`, a tracer may
    attach only to its descendants. Being the frontend's parent satisfies only that
@@ -219,6 +241,37 @@ These are listed so review can choose them; this proposal chooses none.
    design stays open. Starting a command as the target user needs
    `CAP_SETUID` and `CAP_SETGID`, or Root. The contract already flags that a
    narrowly privileged monitor needs its own review (lines 110–114).
+   **Open.** It depends on the protected-launch design (decision 5) and on where
+   the monitor runs. Candidate for the monitor, from the adopted decision 5 design: a
+   dedicated system service user that keeps only `CAP_SYS_PTRACE`. The protected
+   launch experiment measured that this capability set is enough for every check
+   except an outside reading of the frontend's personality, which the frontend
+   reports itself. That capability can trace Root processes, so production also
+   needs confinement to the frontend peer, a separate experiment. The
+   [monitor confinement experiment](experiments/linux-monitor-confinement.md)
+   measured an AppArmor ptrace peer policy for it on one host (2026-11-18): with the
+   profile applied through `aa-exec` before the monitor's self-drop, the monitor
+   reached only the frontend label, and Root processes, other users' processes and
+   unlabeled copies were refused. Applied through systemd's `AppArmorProfile=` under
+   `NoNewPrivileges=yes`, the profile is stacked on the unconfined label and the
+   frontend peer rule no longer matches, so the candidate unit starts the monitor
+   through `aa-exec`. A Root process that runs the installed frontend also has the
+   frontend label; that limit is still a decision for the Linux host owner.
+   **Chosen on 25 November 2026.** Approved commands run through a dedicated
+   execution service user that keeps only `CAP_SETUID` and `CAP_SETGID`, not
+   Root. Its account name is still to be proposed. The owner accepts the limit
+   above: a Root process that runs the installed frontend also gets the frontend
+   label, but Root can already bypass every control on the host.
+   The separate identity limits what the service does by mistake or by design. It
+   does not limit an attacker who controls the service: `CAP_SETUID` allows
+   `setuid(0)`, and decision 3 removes `NoNewPrivileges=` and the system call
+   filter, so a compromised execution service is equivalent to Root. Against that
+   case the protection is the authority's one-use dispatch permit, not the
+   identity.
+   The capabilities never reach a command. The unit sets no
+   `AmbientCapabilities=`, and before `exec` the service calls `setgid`,
+   `initgroups` and `setuid` for the caller's identity, so the command starts with
+   the caller's credentials and an empty capability set.
 3. **Execution sandbox inheritance.** A command started directly by
    `remozio-exec.service` inherits the unit's sandbox: `NoNewPrivileges=` would
    break `sudo` inside the command, and `ProtectSystem=` would make system paths
@@ -226,6 +279,14 @@ These are listed so review can choose them; this proposal chooses none.
    capability set, or commands start as transient units through PID 1 with the
    retained descriptors passed as standard streams. The second changes how stream
    retention and the line 67 handoff are proved.
+   **Chosen on 25 November 2026: unsandboxed execution unit.** The execution unit
+   keeps only its capability set, with no `NoNewPrivileges=` and no
+   `ProtectSystem=`, so `sudo` and system writes work inside approved commands.
+   The protection for a command is the approval, not a sandbox. Transient units
+   are not used. "Unsandboxed" covers every execution row of the hardening table,
+   not only these two settings, because an approved command can need the network,
+   devices and the usual system calls. It also covers `UMask=0077`: commands work
+   in the user's directories and keep the user's normal file modes.
 4. **TPM role isolation.** On Ubuntu `/dev/tpmrm0` is shared by group. Any account
    allowed to open it can use any object whose authorization it holds, so role
    separation would rest on per-role key authorization stored in each role's 0600
@@ -235,13 +296,43 @@ These are listed so review can choose them; this proposal chooses none.
    is unresolved too: `PrivateDevices=yes` gives a unit a private `/dev` without
    physical device nodes, and `DeviceAllow=` grants access without adding the node,
    so a TPM-using role needs an explicitly reviewed exposure and device policy.
+   **Open behind a gate.** No service uses the TPM until per-role key authorization
+   and the device exposure policy are measured on the target hardware in an
+   attended session, under the
+   [hardware gate rules](linux-validation.md#human-testing-boundary).
 5. **Protected frontend launch and code policy.** The contract's largest open gate
    (lines 95–108). The frontend path above is placement only.
+   **Direction chosen: strict first.** The Linux host keeps the Mac guarantee. The
+   next work is a protected-launch design and an experiment on Ubuntu. Production
+   execution stays off until that experiment passes. If it shows that Ubuntu
+   cannot meet the claim, the capability is reported as unsupported, and a
+   narrower guarantee needs the separately reviewed contract decision that the
+   contract already requires.
+   **Adopted on 15 November 2026, measured on one host.** The Linux host owner
+   adopted this candidate as the design for production work: a static frontend
+   installed set-group-ID to
+   `remozio-frontend`, a group with no members; a command socket that only that
+   group can open; a code policy that the frontend applies before it reads its
+   arguments; and a monitor that keeps only `CAP_SYS_PTRACE` and seizes and checks
+   the frontend from outside. The
+   [protected launch experiment](experiments/linux-protected-launch.md) passed all
+   14 cases in one supervised Root run on Ubuntu 25.10 (kernel `6.17.0-41`) on
+   2026-11-13. Adoption does not turn production execution on. It stays off until
+   monitor confinement, the production frontend, the stopped handoff (decision 1)
+   and the installed services are measured.
 6. **Package and update trust.** Release manifests, version floors and update
    serialization have no Linux design yet. Updates must also avoid a
    `systemd-tmpfiles --create` run that would repair live `/run/remozio` paths.
+   **Open behind a gate.** Installation stays a manual, attended operator step
+   (see [Operator gates](#operator-gates)) until a design for release manifests,
+   version floors and update serialization exists.
 7. **Instances.** Machine-wide services first, or per-account templates from the start.
+   **Chosen:** one machine-wide instance of each system service first, and a
+   per-account template (`remozio-authority@<hex>.service`) once a second local
+   account is in scope.
 8. **Names.** Account, unit and path names.
+   **Chosen:** the account, unit and path names in the tables above. The execution
+   identity itself stays with decision 2.
 
 ## Operator gates
 

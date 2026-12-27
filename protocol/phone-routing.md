@@ -50,7 +50,9 @@ An unsigned failure can only mark work unavailable. It cannot establish a mode, 
 
 ## Authority response
 
-`RoutingStatusResponse` uses exactly keys 0 through 16, at most 3072 bytes, depth 2 and 40 items.
+`RoutingStatusResponse` uses keys 0 through 16, and key 17 when the Mac knows its model. No other key is allowed. It has at most 3072 bytes, depth 2 and 40 items.
+
+A phone app from before key 17 rejects a response that has it. It then shows that routing is not available, and it cannot change the routing. Approvals still work. Nobody uses Remozio yet, so the Mac does not check the phone version. Update the phone app before the Mac.
 
 | Key | Field |
 | --- | --- |
@@ -68,6 +70,10 @@ An unsigned failure can only mark work unavailable. It cannot establish a mode, 
 | 14 | Canonical Away challenge bytes, or null |
 | 15 | SHA-256 digest of the submitted canonical control, or null |
 | 16 | Historical applied revision, or null |
+| 17 | Optional model identifier of the Mac, text. 1 to 32 ASCII letters, digits and commas, such as `Mac16,8` |
+
+The model only selects a picture on the phone. No security decision uses it.
+Without a valid model, the Mac leaves the key out.
 
 Reason tags are 0 manual Present, 1 manual Away, 2 remote desktop, 3 locked, 4 displays off,
 5 displays dark, 6 idle, 7 active and 8 detector unavailable.
@@ -104,7 +110,7 @@ Set Away still uses the enrolled decision key, with no extra biometric or confir
 
 ## Evidence and remaining integration
 
-Swift and Kotlin share 17 valid response vectors, 105 signed invalid response vectors,
+Swift and Kotlin share 19 valid response vectors, 113 signed invalid response vectors,
 23 valid carrier vectors and 20 invalid carrier vectors.
 The tests cover purpose/key/domain separation, every signed field, strict shapes, unsigned limits, resource limits and mutable ownership.
 They include a historical Away receipt with a current Present mode and an outer/inner nonce mismatch.

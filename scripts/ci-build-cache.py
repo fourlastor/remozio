@@ -73,6 +73,8 @@ LINUX_ONLY_INPUT_MODES = {
     'experiments/linux-composed-caller-command/Sources/LinuxComposedCallerCommand/main.swift': 0o644,
     'experiments/linux-composed-caller-command/composed.py': 0o644,
     'experiments/linux-composed-caller-command/frontend.c': 0o644,
+    'experiments/linux-monitor-confinement/probe.c': 0o644,
+    'experiments/linux-monitor-confinement/profiles.in': 0o644,
     'experiments/linux-native-tpm-tls/Package.swift': 0o644,
     'experiments/linux-native-tpm-tls/README.md': 0o644,
     'experiments/linux-native-tpm-tls/Sources/CNativeTPMProbe/include/NativeTPMProbe.h': 0o644,
@@ -104,6 +106,21 @@ LINUX_ONLY_INPUT_MODES = {
     'experiments/linux-placement-validator/controls.c': 0o644,
     'experiments/linux-placement-validator/placement.c': 0o644,
     'experiments/linux-placement-validator/placement.h': 0o644,
+    'experiments/linux-protected-launch/attacker.c': 0o644,
+    'experiments/linux-protected-launch/frontend.c': 0o644,
+    'experiments/linux-protected-launch/monitor.c': 0o644,
+    'experiments/linux-single-owner/README.md': 0o644,
+    'experiments/linux-single-owner/apparmor.in': 0o644,
+    'experiments/linux-single-owner/authority/Package.resolved': 0o644,
+    'experiments/linux-single-owner/authority/Package.swift': 0o644,
+    'experiments/linux-single-owner/authority/Sources/CSingleOwnerAuthority/include/single_owner_authority.h': 0o644,
+    'experiments/linux-single-owner/authority/Sources/CSingleOwnerAuthority/single_owner_authority.c': 0o644,
+    'experiments/linux-single-owner/authority/Sources/LinuxSingleOwnerAuthority/main.swift': 0o644,
+    'experiments/linux-single-owner/command2.c': 0o644,
+    'experiments/linux-single-owner/fdshim.c': 0o644,
+    'experiments/linux-single-owner/frontend.c': 0o644,
+    'experiments/linux-single-owner/owner.c': 0o644,
+    'experiments/linux-single-owner/probe.c': 0o644,
     'experiments/linux-storage-lease/README.md': 0o644,
     'experiments/linux-storage-lease/controls.c': 0o644,
     'experiments/linux-storage-lease/descriptor-walk.c': 0o644,
@@ -119,12 +136,33 @@ LINUX_ONLY_INPUT_MODES = {
     'scripts/run-linux-caller-experiment.py': 0o644,
     'scripts/run-linux-caller-monitor-experiment.py': 0o755,
     'scripts/run-linux-composed-caller-command-experiment.py': 0o644,
+    'scripts/run-linux-monitor-confinement-experiment.py': 0o755,
     'scripts/run-linux-native-tpm-tls-experiment.py': 0o644,
     'scripts/run-linux-os-capture-experiment.py': 0o755,
     'scripts/run-linux-placement-validator-experiment.py': 0o644,
+    'scripts/run-linux-protected-launch-experiment.py': 0o755,
+    'scripts/run-linux-single-owner-experiment.py': 0o755,
+    'scripts/run-linux-single-owner-pr2-experiment.py': 0o755,
     'scripts/run-linux-storage-lease-experiment.py': 0o644,
     'scripts/run-linux-tpm-tls-experiment.py': 0o755,
 }
+
+# The phone sources: Kotlin, resources and Gradle files. No cached Mac package, project or build script reads them, so
+# adding or removing one cannot change what a Mac build discovers. tests/test_ci_build_cache.py fails when one starts to.
+# They stay in the content key and the manifest, and only ordinary files qualify: a symlink or another mode stays
+# conservative, and a package manifest or Xcode project here still partitions the compatibility identity.
+PHONE_ONLY_ROOTS = ('android', 'phone')
+
+# On main, a push whose Mac sources differ from the restored entry replaces that entry; otherwise every later run
+# compiles the same change again. Only the `mac` scope: both generations exist until cache-cleanup deletes the old one,
+# and the budget has room for one extra scope. These are the packages that the `mac` output roots compile.
+REFRESH_ROOTS = ('macos/app', 'macos/core', 'host/shared-core', 'protocol/swift')
+# A push that changes these also saves new Gradle downloads (2.3 GB) next to the old ones, so the Mac entry must wait.
+# The same files are in the Gradle cache keys of .github/workflows/checks.yml.
+GRADLE_KEY_FILES = ('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties')
+# Measured in December 2026: 7.6 GB of `mac` outputs compress to 2.09 GB, and main's other entries hold 5.3 GB. At
+# this limit an old and a new entry of 2.34 GB each still fit in 10 GB.
+REFRESH_MAX_OUTPUT_BYTES = 8_500_000_000
 
 
 def digest(value):
@@ -179,15 +217,20 @@ def linux_only_input(name, entry):
             and entry['mode'] == LINUX_ONLY_INPUT_MODES[name])
 
 
+def phone_only_input(name, entry):
+    return (PurePosixPath(name).parts[0] in PHONE_ONLY_ROOTS and len(PurePosixPath(name).parts) > 1
+            and entry['kind'] == 'file' and entry['mode'] == 0o644)
+
+
 def discovery_paths(inputs):
     # Top-level documentation Markdown is not discovered by the cached native
     # builds. Keep it in the full inventory/key and every other validation; only
-    # adding/removing these ordinary files and the exact audited Linux-only
-    # inputs is exempt from graph invalidation.
+    # adding/removing these ordinary files, the phone sources and the exact
+    # audited Linux-only inputs is exempt from graph invalidation.
     # Classify old and new inventories separately so type/mode transitions stay
     # conservative. Markdown in package resources is still a build input.
     return {name for name, entry in inputs.items()
-            if not linux_only_input(name, entry)
+            if not linux_only_input(name, entry) and not phone_only_input(name, entry)
             and not (PurePosixPath(name).parts[0] == 'docs' and name.endswith('.md')
                     and entry['kind'] == 'file' and entry['mode'] & 0o7111 == 0)}
 
@@ -242,19 +285,80 @@ def restore_inputs(root, inputs):
     return counts
 
 
+def changed_names(old, new):
+    old, new = content_inventory(old), content_inventory(new)
+    return {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+
+
+def refresh_decision(scope, event, changed, output_bytes):
+    """Whether a run that restored a usable entry replaces it, and why. `changed` is None when that is unknown."""
+    if scope != 'mac' or event != 'push' or changed is None or not any(
+            name.startswith(tuple(f'{root}/' for root in REFRESH_ROOTS)) and not name.endswith('.md') for name in changed):
+        return False, 'compatible-entry-restored'
+    # The comparison is with the restored entry, not with the previous push: main's concurrency group can replace a
+    # waiting run, so one run can carry the changes of several pushes.
+    if any(name in GRADLE_KEY_FILES or name.endswith('.gradle.kts') for name in changed):
+        return False, 'gradle-inputs-changed'
+    if output_bytes > REFRESH_MAX_OUTPUT_BYTES:
+        return False, 'outputs-over-refresh-limit'
+    return True, 'mac-inputs-changed'
+
+
 def xcode_phase_input(name, entry):
     return (name in XCODE_PHASE_INPUT_MODES and entry['kind'] == 'file'
             and entry['mode'] == XCODE_PHASE_INPUT_MODES[name])
 
 
+def settings_input(name, entry):
+    return (not linux_only_input(name, entry) and not xcode_phase_input(name, entry)
+            and (name.startswith(('scripts/', '.github/workflows/'))
+                 or Path(name).name in ('Package.swift', 'Package.resolved')
+                 or '.xcodeproj/' in name or '.xcworkspace/' in name or name.endswith('.xcconfig')))
+
+
 def settings_inventory(inputs):
     # Changed commands, package graphs, lockfiles, Xcode settings, or cache code
     # start a new compatibility namespace, including fallback restores.
-    return content_inventory({name: entry for name, entry in inputs.items()
-        if not linux_only_input(name, entry) and not xcode_phase_input(name, entry)
-        and (name.startswith(('scripts/', '.github/workflows/'))
-        or Path(name).name in ('Package.swift', 'Package.resolved')
-        or '.xcodeproj/' in name or '.xcworkspace/' in name or name.endswith('.xcconfig'))})
+    return content_inventory({name: entry for name, entry in inputs.items() if settings_input(name, entry)})
+
+
+GIT_MODES = {'100644': ('file', 0o644), '100755': ('file', 0o755), '120000': ('symlink', 0o777)}
+
+
+def tree_entries(root, revision):
+    raw = subprocess.check_output(['git', '-C', str(root), 'ls-tree', '-r', '-z', '--full-tree', revision])
+    result = {}
+    for record in raw.split(b'\0'):
+        if record:
+            meta, name = record.split(b'\t', 1)
+            mode, _, object_id = meta.decode().split(' ')
+            result[os.fsdecode(name)] = (mode, object_id)
+    return result
+
+
+def settings_changed(root, base, head='HEAD'):
+    """Whether a Mac job of the head commit may save a new generation: the settings half of every identity
+    differs, or the file set changed in a way that forces a cold build.
+
+    Runs on Linux: the toolchain half of the identity is known only on the Mac runner, so a runner image or Xcode
+    change is not seen here. Any unknown git mode, or a base that cannot be read, counts as changed."""
+    try:
+        old, new = tree_entries(root, base), tree_entries(root, head)
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return True
+    if any(mode not in GIT_MODES for mode, _ in (*old.values(), *new.values())):
+        return True
+    old_entries = {name: dict(zip(('kind', 'mode'), GIT_MODES[mode])) for name, (mode, _) in old.items()}
+    new_entries = {name: dict(zip(('kind', 'mode'), GIT_MODES[mode])) for name, (mode, _) in new.items()}
+    for name in old.keys() | new.keys():
+        if old.get(name) != new.get(name) and any(
+                settings_input(name, entries[name]) for entries in (old_entries, new_entries) if name in entries):
+            return True
+    # The same file-set rule as restore_inputs: such a change forces a cold build, and that run saves anew.
+    added = discovery_paths(new_entries) - discovery_paths(old_entries)
+    removed = discovery_paths(old_entries) - discovery_paths(new_entries)
+    return (not all(package_source_file(name, new_entries[name]) for name in added)
+            or not all(package_source_file(name, old_entries[name]) for name in removed))
 
 
 def command(*args):
@@ -304,6 +408,12 @@ def clear_outputs(root, scope):
 
 def run(args, root=ROOT):
     started = time.monotonic()
+    if args.operation == 'settings-changed':
+        changed = settings_changed(root, args.base)
+        outputs(args.github_output, {'changed': str(changed).lower()})
+        report = {'operation': 'settings-changed', 'base': args.base, 'changed': changed}
+        print(json.dumps(report, sort_keys=True), flush=True)
+        return report
     scope = args.scope
     context_path = root / f'.build/ci-cache-context/{scope}.json'
     manifest_path = root / f'.build/ci-cache/{scope}.json'
@@ -327,23 +437,41 @@ def run(args, root=ROOT):
                 if manifest['version'] != VERSION or manifest['identity'] != context['identity']:
                     raise ValueError('incompatible cache manifest')
                 counts = restore_inputs(root, manifest['inputs'])
+                changed = sorted(changed_names(manifest['inputs'], context['inputs']))
                 report.update(counts)
                 report['result'] = 'cold-input-change' if counts['requires_clean_build'] else 'restored'
+                context['changed_since_entry'] = changed
                 if counts['requires_clean_build']:
                     clear_outputs(root, scope)
             except (OSError, ValueError, KeyError, TypeError, OverflowError):
                 clear_outputs(root, scope)
                 report['result'] = 'cold-missing-or-invalid-manifest'
+            # The save step reads this to decide whether the entry needs a new generation.
+            context['restore_result'] = report['result']
+            write_json(context_path, context)
         else:
             inputs = capture_inputs(root)
             stable = content_inventory(inputs) == content_inventory(context['inputs'])
             if stable:
                 write_json(manifest_path, {'version': VERSION, 'identity': context['identity'], 'inputs': inputs})
-            outputs(args.github_output, {'save': str(stable).lower()})
-            report = {'operation': 'save', 'scope': scope, 'saved_manifest': stable,
-                      'reason': 'stable-inputs' if stable else 'inputs-changed-during-checks'}
-            report['output_bytes'] = sum(path.stat().st_size for name in CACHE_PATHS[scope]
+            output_bytes = sum(path.stat().st_size for name in CACHE_PATHS[scope]
                 for path in (root / name).rglob('*') if path.is_file() and not path.is_symlink())
+            # The content half of the key hashes every tracked file, so it changes on every commit. Saving each one
+            # put a 4.3 GB Mac generation next to the old one and overflowed the 10 GB budget. The workflow's
+            # cache-prepare job deletes the old generation when the settings identity changes. A restored entry of
+            # the same compatibility identity already serves later runs (its manifest backdates only unchanged
+            # inputs), so save only when no usable entry was restored (a new identity, a miss, an invalid manifest,
+            # or a file-set change that forced a cold build), or when refresh_decision replaces a stale `mac` entry.
+            if context.get('restore_result') != 'restored':
+                save, reason = True, 'new-generation'
+            else:
+                save, reason = refresh_decision(scope, os.environ.get('GITHUB_EVENT_NAME'),
+                                                context.get('changed_since_entry'), output_bytes)
+            if not stable:
+                save, reason = False, 'inputs-changed-during-checks'
+            outputs(args.github_output, {'save': str(save).lower()})
+            report = {'operation': 'save', 'scope': scope, 'saved_manifest': stable, 'save_entry': save,
+                      'reason': reason, 'output_bytes': output_bytes}
     report['seconds'] = round(time.monotonic() - started, 3)
     print(json.dumps(report, sort_keys=True), flush=True)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
@@ -354,10 +482,14 @@ def run(args, root=ROOT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('key', 'restore', 'save'))
-    parser.add_argument('--scope', choices=tuple(CACHE_PATHS), required=True)
+    parser.add_argument('operation', choices=('key', 'restore', 'save', 'settings-changed'))
+    parser.add_argument('--scope', choices=tuple(CACHE_PATHS))
+    parser.add_argument('--base', help='settings-changed: the commit to compare HEAD with')
     parser.add_argument('--github-output', type=Path)
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if (args.operation == 'settings-changed') != (args.scope is None) or (args.operation == 'settings-changed') != bool(args.base):
+        parser.error('settings-changed takes --base and no --scope; the other operations take --scope')
+    run(args)
 
 
 if __name__ == '__main__':

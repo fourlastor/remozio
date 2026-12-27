@@ -1,14 +1,59 @@
 name: Checks
+# Pull requests are a fast sanity check. They run only the jobs whose inputs they change, and the Mac core tests job
+# runs only the macos/core tests that they add or change plus a smoke set (scripts/ci-pr-jobs.py explains the rules).
+# The Mac build job builds the Release app on a pull request only when the pull request changes a Release input.
+# Pushes to main, the nightly run and manual runs run every job and the full suite, so the nightly run of the full
+# matrix catches an input or a test that the selection misses.
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: checks-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # The event is part of the group, so a push to main never cancels the nightly run of main, nor the reverse.
+  # A new pull request push cancels its older run. A push to main never cancels the run in progress, so each main
+  # push run can finish; the group still keeps only the newest waiting run and replaces older waiting ones.
+  group: checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Each other job except the Python checks needs this one and runs when its output is 'true' or the event is not a
+  # pull request. Its `!cancelled()` keeps it running on main when this job fails; on a pull request, a failure here
+  # skips the jobs and fails the run.
+  changes:
+    name: Select jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      linux: ${{ steps.select.outputs.linux }}
+      mac: ${{ steps.select.outputs.mac }}
+      mac_experiments: ${{ steps.select.outputs.mac_experiments }}
+      mac_core: ${{ steps.select.outputs.mac_core }}
+      mac_interop: ${{ steps.select.outputs.mac_interop }}
+      ios: ${{ steps.select.outputs.ios }}
+      kotlin: ${{ steps.select.outputs.kotlin }}
+      android: ${{ steps.select.outputs.android }}
+      push_relay: ${{ steps.select.outputs.push_relay }}
+      mac_core_mode: ${{ steps.select.outputs.mac_core_mode }}
+      mac_core_parts: ${{ steps.select.outputs.mac_core_parts }}
+      mac_core_tests: ${{ steps.select.outputs.mac_core_tests }}
+      mac_release: ${{ steps.select.outputs.mac_release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # A pull request checks out its merge commit. Depth 2 also fetches the base it was merged onto.
+          fetch-depth: 2
+      - name: Select the jobs and macos/core tests that the changed paths need
+        id: select
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 scripts/ci-pr-jobs.py --merge-commit HEAD --github-output "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci-pr-jobs.py --all --github-output "$GITHUB_OUTPUT"
+          fi
   python:
     name: Python checks
     runs-on: ubuntu-latest
@@ -18,8 +63,12 @@ jobs:
       - run: ./scripts/check.sh
   linux-protocol:
     name: Linux Swift protocol
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Ubuntu mirror lookups failed for about an hour on 2026-11-11; with apt retries the
+    # packages still arrived, in about 16 minutes instead of under one.
+    timeout-minutes: 45
     outputs:
       gradle-key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
     steps:
@@ -28,8 +77,8 @@ jobs:
         env:
           SWIFT_ARCHIVE_SHA256: 15608c4fa0364ef906014343d81639cf58169e8a40de2b2d3503c3f35a8bb66d
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libxml2 libicu74 libsqlite3-dev libssl-dev
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install --yes --no-install-recommends libxml2 libicu74 libsqlite3-dev libssl-dev
           curl --fail --location --retry 3 --max-time 300 \
             https://download.swift.org/swift-6.2.4-release/ubuntu2404/swift-6.2.4-RELEASE/swift-6.2.4-RELEASE-ubuntu24.04.tar.gz \
             --output "$RUNNER_TEMP/remozio-swift.tar.gz"
@@ -64,10 +113,13 @@ jobs:
           key: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties', '**/*.gradle.kts') }}
           restore-keys: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-
       - name: Pair the JVM phone client with the Linux software-key pairing tool
+        id: gradle
         run: ./gradlew :phone-core:linuxPairToolTest
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
+        # every Gradle step to have succeeded: a failed one may have stopped partway through a download.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.gradle.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -77,11 +129,11 @@ jobs:
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
       - name: Prepare private native TPM simulator dependencies
         run: |
-          sudo apt-get install --yes --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=5 install --yes --no-install-recommends \
             pkg-config libssl-dev tpm2-openssl swtpm tpm2-tools libtss2-tcti-tabrmd0 dbus-daemon
           mkdir -p "$RUNNER_TEMP/remozio-native-tpm-debs" "$RUNNER_TEMP/remozio-native-tpm-runtime"
           cd "$RUNNER_TEMP/remozio-native-tpm-debs"
-          apt-get download tpm2-abrmd=3.0.0-1ubuntu2
+          apt-get -o Acquire::Retries=5 download tpm2-abrmd=3.0.0-1ubuntu2
           printf '%s  %s\n' \
             bd65b246104f6feac832c1cfcb100378be9b885b98a980441f77a7ccb0bf3241 \
             tpm2-abrmd_3.0.0-1ubuntu2_amd64.deb | sha256sum --check -
@@ -110,14 +162,51 @@ jobs:
             > "$RUNNER_TEMP/remozio-native-tpm-report.json"
       - name: Retain sanitized native TPM simulator evidence
         if: always()
+        # A failed upload loses only these logs, not a test result, so it must not fail the job.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-tpm-simulator-${{ github.run_attempt }}
           path: ${{ runner.temp }}/remozio-native-tpm-report.json
           if-no-files-found: ignore
           retention-days: 7
+  cache-prepare:
+    name: Free the budget for a new Mac cache generation
+    # The only job besides cache-cleanup with actions: write, and it runs no repository build or test code. A Mac job
+    # saves a new generation only when it restored no usable entry, mostly when its identity changed. Two
+    # generations exceed the 10 GB budget, so this deletes main's Mac entries first when this push changed the
+    # settings half of the identity or the file set in a way that forces a cold build (scripts/ci-build-cache.py
+    # settings-changed). The toolchain half is known only on the Mac runner: a runner image or Xcode change is not
+    # seen here, so that push can overflow the budget once before cache-cleanup prunes.
+    # The Mac jobs need this job but still run when it is skipped or fails.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compare the Mac cache settings with the previous main commit
+        id: settings
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || echo "::warning::Could not fetch $BEFORE; treating the settings as changed."
+          python3 scripts/ci-build-cache.py settings-changed --base "$BEFORE" --github-output "$GITHUB_OUTPUT"
+      - name: Delete main's superseded Mac cache entries
+        if: steps.settings.outputs.changed == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for scope in mac experiments interop; do
+            python3 scripts/prune-ci-caches.py --repository "$GITHUB_REPOSITORY" --replace "mac-build-v1-$scope-"
+          done
   mac:
     name: Mac build
+    needs: [changes, cache-prepare]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac == 'true') }}
     runs-on: macos-26
     timeout-minutes: 120
     outputs:
@@ -146,23 +235,34 @@ jobs:
       - name: Build the app and run the stages that inspect it or macos/core
         env:
           REMOZIO_CHECK_MAC_PART: app
+          # A pull request that changes no Release input builds and inspects only the Debug app, and skips the
+          # release-signing experiment that needs the Release app. Every other run, and a missing output, builds both.
+          REMOZIO_MAC_APP_CONFIGURATIONS: ${{ github.event_name == 'pull_request' && needs.changes.outputs.mac_release == 'false' && 'Debug' || 'Debug,Release' }}
         run: ./scripts/check.sh
       - name: Record validated Mac cache inputs
         id: build-cache-manifest
         run: python3 scripts/ci-build-cache.py save --scope mac --github-output "$GITHUB_OUTPUT"
       - name: Save validated Mac compiler outputs
+        id: build-cache-save
         timeout-minutes: 5
-        # Only main writes. A 3.5 GB entry per pull request evicted main's entry from the 10 GB budget.
+        # Only main writes. A 3.5 GB entry per pull request evicted main's entry from the 10 GB budget. The nightly run
+        # writes too: a new runner image changes the identity, and until a main run saves, every run builds cold.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.build-cache-key.outputs.paths }}
           key: ${{ steps.build-cache-key.outputs.key }}
+      - name: Report a missing main Mac build cache
+        if: always() && steps.build-cache-save.outcome == 'failure'
+        env:
+          KEY: ${{ steps.build-cache-key.outputs.key }}
+        run: echo "::warning::Saving $KEY failed, so main may have no cache for this scope until a main run saves one. Runs build cold meanwhile."
       - name: Retain cache validation and native build logs
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-build-cache-${{ github.run_attempt }}
@@ -195,6 +295,8 @@ jobs:
           PYTHON
   mac-experiments:
     name: Mac experiments
+    needs: [changes, cache-prepare]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_experiments == 'true') }}
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
@@ -216,30 +318,74 @@ jobs:
         env:
           REMOZIO_CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
         run: python3 scripts/ci-build-cache.py restore --scope experiments
+      # SwiftPM keeps downloaded binary targets in its shared cache. Sparkle ships as one,
+      # and GitHub release downloads from the runner sometimes fail with status 618.
+      - name: Restore Sparkle binary artifacts
+        id: sparkle-artifacts
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/artifacts
+          key: sparkle-artifacts-${{ hashFiles('experiments/sparkle-probe/Package.resolved', 'experiments/sparkle-boundary/Package.resolved') }}
       - name: Run the Mac stages that need neither the app nor macos/core
         env:
           REMOZIO_CHECK_MAC_PART: experiments
         run: ./scripts/check.sh
+      - name: Save Sparkle binary artifacts
+        timeout-minutes: 5
+        continue-on-error: true
+        # Only main writes, as for the other Mac caches. Save even when a later stage
+        # failed: the download already happened, and a cold cache is what we avoid.
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sparkle-artifacts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/artifacts
+          key: sparkle-artifacts-${{ hashFiles('experiments/sparkle-probe/Package.resolved', 'experiments/sparkle-boundary/Package.resolved') }}
       - name: Record validated Mac experiments cache inputs
         id: build-cache-manifest
         run: python3 scripts/ci-build-cache.py save --scope experiments --github-output "$GITHUB_OUTPUT"
       - name: Save validated Mac experiments compiler outputs
+        id: build-cache-save
         timeout-minutes: 5
         # Only main writes, as for the Mac build cache.
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.build-cache-key.outputs.paths }}
           key: ${{ steps.build-cache-key.outputs.key }}
+      - name: Report a missing main Mac experiments cache
+        if: always() && steps.build-cache-save.outcome == 'failure'
+        env:
+          KEY: ${{ steps.build-cache-key.outputs.key }}
+        run: echo "::warning::Saving $KEY failed, so main may have no cache for this scope until a main run saves one. Runs build cold meanwhile."
   mac-core:
-    name: Mac core tests
+    name: Mac core tests (${{ matrix.part }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_core == 'true') }}
     runs-on: macos-26
-    timeout-minutes: 60
+    # The full suite took 54 to 58 minutes on main in November 2026, close to the old 60-minute limit. 90 minutes
+    # leaves room for new tests and slow runners; a hung test still ends the job.
+    timeout-minutes: 90
+    # The full suite, and a large pull request selection, run six class shards on two runners: three concurrent
+    # xctest processes on each runner's three CPUs. Both runners build the same tests and compute the same partition,
+    # and part N runs shards 3(N-1) to 3(N-1)+2. A small pull request selection runs three shards on one runner.
+    # scripts/ci-pr-jobs.py chooses the mode, the parts and the selected tests; without its outputs, the job runs
+    # the full suite.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.changes.outputs.mac_core_parts || '[1, 2]') }}
     steps:
+      # Crash reports written after this time belong to this job; see the crash summary steps below.
+      - name: Record the job start
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Depth 2 also fetches the base a pull request was merged onto, for the duration check's changed paths.
+          fetch-depth: 2
       - name: Identify compatible Mac build cache
         id: build-cache-key
         run: python3 scripts/ci-build-cache.py key --scope mac --github-output "$GITHUB_OUTPUT"
@@ -255,24 +401,74 @@ jobs:
         env:
           REMOZIO_CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
         run: python3 scripts/ci-build-cache.py restore --scope mac
-      # Whole classes in three concurrent xctest processes. The Mac build job runs the classes that need the built app,
-      # so a skip here other than the GUI-session control means a test silently lost its fixture.
-      - name: Run macos/core tests in three concurrent class shards
+      # Whole classes in three concurrent xctest processes. The Mac build job runs the classes that need the built app.
+      # Only the GUI-session control and the privileged PTY fixture may skip here.
+      # Any other skip means a test silently lost its fixture.
+      - name: Run macos/core class shards concurrently
+        env:
+          PART: ${{ matrix.part }}
+          PARTS: ${{ needs.changes.outputs.mac_core_parts || '[1, 2]' }}
+          MODE: ${{ needs.changes.outputs.mac_core_mode || 'full' }}
+          SELECTED_TESTS: ${{ needs.changes.outputs.mac_core_tests }}
         run: |
+          if [ "$PARTS" = '[1]' ]; then
+            set -- --shards 3 --concurrent
+          else
+            first=$(( (PART - 1) * 3 ))
+            set -- --shards 6 --index "$first" --index "$((first + 1))" --index "$((first + 2))"
+          fi
+          if [ "$MODE" = selected ]; then
+            set -- "$@" --only "$SELECTED_TESTS"
+          fi
           python3 scripts/run-xctest-shards.py --package-path macos/core \
-            --weights .github/macos-core-test-weights.json --shards 3 --concurrent --app-dependent exclude \
-            --allowed-skips RemozioCoreTests.LiveOwnedJobInspectionTests/testOwnedGUIJobReconciliation \
+            --weights .github/macos-core-test-weights.json "$@" --app-dependent exclude \
+            --allowed-skips RemozioCoreTests.LiveOwnedJobInspectionTests/testOwnedGUIJobReconciliation,RemozioCoreTests.CommandPTYTests/testPrivilegedPTYTransfersOwnershipAndTargetCanReopenSlave \
+            -- --triple arm64-apple-macosx26.0 -Xswiftc -O
+      # Fails on a test over 20 s (or over its cap in .github/macos-core-slow-tests.json) that is still slow when
+      # re-run alone, and on a pull request whose selected or changed classes outgrow their weights. It reads the
+      # shard logs and changes neither the selection nor the shards; see scripts/core-test-time-guard.py.
+      - name: Check macos/core test durations
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PARTS: ${{ needs.changes.outputs.mac_core_parts || '[1, 2]' }}
+          MODE: ${{ needs.changes.outputs.mac_core_mode || 'full' }}
+          SELECTED_TESTS: ${{ needs.changes.outputs.mac_core_tests }}
+        run: |
+          parts=1
+          if [ "$PARTS" != '[1]' ]; then parts=2; fi
+          python3 scripts/core-test-time-guard.py --package-path macos/core --event "$EVENT_NAME" --base "$BASE_SHA" \
+            --mode "$MODE" --selected-tests "$SELECTED_TESTS" --parts "$parts" \
             -- --triple arm64-apple-macosx26.0 -Xswiftc -O
       - name: Retain shard logs
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mac-core-shards-${{ github.run_attempt }}
+          name: mac-core-shards-${{ matrix.part }}-${{ github.run_attempt }}
           path: .build/xctest-shards/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+      # A crashed xctest process leaves only its "started" line in the shard log, and the runner is gone after the
+      # job. On failure, keep the crashed thread of each xctest crash report from this job. The script copies no
+      # report as is: it drops other threads, registers, paths and every unnamed field, since the logs are public.
+      - name: Summarize xctest crash reports
+        if: failure()
+        continue-on-error: true
+        run: python3 scripts/collect-xctest-crashes.py --since "$JOB_STARTED_AT" --output .build/xctest-crashes
+      - name: Retain xctest crash summaries
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-core-crashes-${{ matrix.part }}-${{ github.run_attempt }}
+          path: .build/xctest-crashes/*.txt
           if-no-files-found: ignore
           retention-days: 7
   mac-interop:
     name: Mac interoperability
+    needs: [changes, cache-prepare]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_interop == 'true') }}
     runs-on: macos-26
     timeout-minutes: 20
     outputs:
@@ -322,10 +518,14 @@ jobs:
             ~/.gradle/caches/modules-2
           key: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties', '**/*.gradle.kts') }}
           restore-keys: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-
-      - run: ./gradlew :phone-core:test :phone-core:approvalFlowTest
+      - name: Run the phone-core and approval-flow Gradle tests
+        id: gradle
+        run: ./gradlew :phone-core:test :phone-core:approvalFlowTest
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
+        # every Gradle step to have succeeded: a failed one may have stopped partway through a download.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.gradle.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -337,16 +537,23 @@ jobs:
         id: build-cache-manifest
         run: python3 scripts/ci-build-cache.py save --scope interop --github-output "$GITHUB_OUTPUT"
       - name: Save validated interoperability compiler outputs
+        id: build-cache-save
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' &&
           steps.build-cache.outputs.cache-hit != 'true' && steps.build-cache-manifest.outputs.save == 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.build-cache-key.outputs.paths }}
           key: ${{ steps.build-cache-key.outputs.key }}
+      - name: Report a missing main interoperability cache
+        if: always() && steps.build-cache-save.outcome == 'failure'
+        env:
+          KEY: ${{ steps.build-cache-key.outputs.key }}
+        run: echo "::warning::Saving $KEY failed, so main may have no cache for this scope until a main run saves one. Runs build cold meanwhile."
       - name: Retain cache smoke logs
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-cache-smoke-${{ github.run_attempt }}
@@ -358,6 +565,8 @@ jobs:
           retention-days: 7
   ios:
     name: iOS build
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.ios == 'true') }}
     runs-on: macos-26
     timeout-minutes: 45
     outputs:
@@ -388,14 +597,23 @@ jobs:
           key: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties', '**/*.gradle.kts') }}
           restore-keys: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-
       - name: Kotlin tests on the iOS simulator
-        run: ./gradlew :protocol-kotlin:iosSimulatorArm64Test :phone-pairing:iosSimulatorArm64Test :phone-ui:iosSimulatorArm64Test
+        id: gradle
+        run: ./gradlew :protocol-kotlin:iosSimulatorArm64Test :phone-pairing:iosSimulatorArm64Test :phone-enrollment:iosSimulatorArm64Test :phone-ui:iosSimulatorArm64Test
       - name: Build the iOS app for the simulator
+        # The app's Xcode phase runs ./gradlew :phone-ui:embedAndSignAppleFrameworkForXcode.
+        id: gradle-app
         env:
           REMOZIO_IOS_DERIVED_DATA: ${{ runner.temp }}/remozio-ios
         run: ./scripts/build-ios-app.sh
+      - name: Native iOS tests on the simulator
+        env:
+          REMOZIO_IOS_DERIVED_DATA: ${{ runner.temp }}/remozio-ios
+        run: ./scripts/test-ios-app.sh
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
+        # every Gradle step to have succeeded: a failed one may have stopped partway through a download.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.gradle.outcome == 'success' && steps.gradle-app.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -405,6 +623,8 @@ jobs:
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
   kotlin:
     name: Kotlin protocol
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.kotlin == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -433,10 +653,14 @@ jobs:
             ~/.gradle/caches/modules-2
           key: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties', '**/*.gradle.kts') }}
           restore-keys: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-
-      - run: ./gradlew :protocol-kotlin:jvmTest :phone-pairing:jvmTest :phone-core:test :phone-ui:jvmTest :dev-invitation:test
+      - name: Run the Kotlin protocol and phone tests
+        id: gradle
+        run: ./gradlew :protocol-kotlin:jvmTest :phone-pairing:jvmTest :phone-enrollment:jvmTest :phone-core:test :phone-ui:jvmTest :dev-invitation:test
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
+        # every Gradle step to have succeeded: a failed one may have stopped partway through a download.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.gradle.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -446,6 +670,8 @@ jobs:
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
   android:
     name: Android build
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.android == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -476,10 +702,14 @@ jobs:
           restore-keys: gradle-downloads-v1-${{ github.job }}-${{ runner.os }}-
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"'
-      - run: ./gradlew :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug :android-app:assembleRelease
+      - name: Build, test and lint the Android app
+        id: gradle
+        run: ./gradlew :android-app:testDebugUnitTest :android-app:assembleDebug :android-app:lintDebug :android-app:assembleRelease :overlay-fixture:assembleDebug :overlay-fixture:lintDebug
       - name: Save Gradle downloads
         # Pull requests only restore, so a pull request cannot change the entries that main and other pull requests read.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        # Saves even when a later step failed, so one failure does not cost the next run a cold download. A save needs
+        # every Gradle step to have succeeded: a failed one may have stopped partway through a download.
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true' && steps.gradle.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -487,13 +717,45 @@ jobs:
             ~/.gradle/wrapper/dists
             ~/.gradle/caches/modules-2
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+  push-relay:
+    name: Push relay Worker
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.push_relay == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: ./scripts/check-push-relay.sh
+  selected-checks:
+    name: Selected checks
+    # The PR watcher requires this check rather than each job: a pull request skips the jobs it does not need, and the
+    # Mac core tests job runs on one or two runners. scripts/ci-pr-jobs.py --verify-needs fails this check when the
+    # selection failed, when a selected job did not pass, or when a job that the selection needs was skipped.
+    needs: [changes, python, linux-protocol, mac, mac-experiments, mac-core, mac-interop, ios, kotlin, android, push-relay]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts/ci-pr-jobs.py
+          sparse-checkout-cone-mode: false
+      - name: Require each selected job to pass and each other job to be skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-pr-jobs.py --verify-needs
   cache-cleanup:
     name: Prune superseded main caches
     # Each main push saves new Mac outputs, and Gradle downloads when build files change. Two generations exceed the
     # 10 GB budget, so GitHub evicted entries, sometimes the Gradle ones that keep services.gradle.org out of a run.
     # This keeps the newest entry of each family plus every key this run saved, and deletes only main's entries.
+    # The nightly run saves Mac outputs only when it restored none. It prunes a family only when its own key is on
+    # main (--require-kept), so a failed save deletes nothing.
     needs: [linux-protocol, mac, mac-experiments, mac-interop, ios, kotlin, android]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -519,5 +781,6 @@ jobs:
             ${{ needs.android.outputs.gradle-key }}
         run: |
           set -- --repository "$GITHUB_REPOSITORY"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then set -- "$@" --require-kept; fi
           for key in $KEEP_KEYS; do set -- "$@" --keep "$key"; done
           python3 scripts/prune-ci-caches.py "$@"

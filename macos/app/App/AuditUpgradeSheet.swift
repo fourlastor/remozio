@@ -36,7 +36,7 @@ struct AuditUpgradeContent: View {
         VStack(alignment: .leading, spacing: 20) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Audit history setup").font(.title2).accessibilityAddTraits(.isHeader)
+                    Text("Audit history setup").sheetTitle()
                     Text("Let paired phones read this account’s existing audit history.")
                         .foregroundStyle(.secondary)
                     GroupBox {
@@ -94,7 +94,8 @@ struct AuditUpgradeContent: View {
                 Button(progress?.stage == .ready ? "Upgrade audit history…" : "Resume audit upgrade…", action: onUpgrade)
                     .disabled(!canUpgrade || working).keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(minWidth: 480, idealWidth: 560, maxWidth: 640, minHeight: 440, idealHeight: 560)
+        }.padding(24).frame(width: 560).frame(minHeight: 440, idealHeight: 560)
+            .fixedSize(horizontal: false, vertical: true)
     }
     private func identifier(_ bytes: Data) -> some View {
         Text(bytes.map { String(format: "%02x", $0) }.joined())
@@ -102,7 +103,6 @@ struct AuditUpgradeContent: View {
     }
     private func noticeText(_ notice: MacAuditUpgradeNotice) -> Text {
         switch notice {
-        case .invalidSettings: Text("Correct the setup waits in Settings, then refresh this panel.")
         case .refreshFailed: Text("Could not read saved setup. Check that this Remozio release and its setup service are available, then refresh.")
         case .progressUnavailable: Text("New changes stay disabled until a fresh read succeeds.")
         case .notSubmitted: Text("This attempt did not submit an upgrade. Refresh before trying again.")
@@ -143,28 +143,6 @@ struct AuditUpgradeContent: View {
         case .waitingForActivity, .waitingForMachine, .waitingForQuiescence: "pause.circle"
         case .filesChanging: "exclamationmark.triangle"
         default: "list.bullet.rectangle"
-        }
-    }
-}
-
-struct AuditUpgradeSettingsSection: View {
-    @AppStorage(MacAuditUpgradeSettings.readTimeoutKey) private var readTimeout = "60000"
-    @AppStorage(MacAuditUpgradeSettings.operationTimeoutKey) private var operationTimeout = "60000"
-    private var valid: Bool {
-        (try? MacAuditUpgradeSettings(preferences: [MacAuditUpgradeSettings.readTimeoutKey: readTimeout,
-            MacAuditUpgradeSettings.operationTimeoutKey: operationTimeout])) != nil
-    }
-    var body: some View {
-        Section("Setup waits") {
-            TextField("Setup read timeout (ms)", text: $readTimeout)
-            TextField("Setup result timeout (ms)", text: $operationTimeout)
-            Text("These waits apply to new audit maintenance requests. A timeout does not undo completed work. Refresh after an unknown result.")
-                .foregroundStyle(.secondary)
-            if !valid {
-                Label("Use whole milliseconds: 1–60000 for reads and 1–300000 for setup results.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            Button("Reset setup waits") { readTimeout = "60000"; operationTimeout = "60000" }
         }
     }
 }

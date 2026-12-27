@@ -5,21 +5,21 @@ class GatewayTokenException(val reason: GatewayTokenFailure) : IllegalArgumentEx
 
 /** A candidate binding, not enrollment authority. The challenge must reach the phone through the provider only. */
 class GatewayTokenBinding(
-    ownerID: ByteArray, macID: ByteArray, accountID: ByteArray, gatewayID: ByteArray, lifecycleEpoch: ByteArray,
+    ownerID: ByteArray, macID: ByteArray, accountID: ByteArray, relaySenderID: ByteArray, lifecycleEpoch: ByteArray,
     phoneID: ByteArray, enrollmentEpoch: ByteArray, candidateID: ByteArray, tokenDigest: ByteArray,
     challenge: ByteArray, enrollmentTag: ByteArray,
 ) {
     init {
-        val sizes = listOf(ownerID.size, macID.size, accountID.size, gatewayID.size, lifecycleEpoch.size, phoneID.size,
+        val sizes = listOf(ownerID.size, macID.size, accountID.size, relaySenderID.size, lifecycleEpoch.size, phoneID.size,
             enrollmentEpoch.size, candidateID.size, tokenDigest.size, challenge.size, enrollmentTag.size)
         sizes.forEachIndexed { index, size -> gatewayRequire(size == if (index < 8) 16 else 32, GatewayTokenFailure.INVALID_BYTES) }
     }
-    private val bytes = listOf(ownerID, macID, accountID, gatewayID, lifecycleEpoch, phoneID, enrollmentEpoch,
+    private val bytes = listOf(ownerID, macID, accountID, relaySenderID, lifecycleEpoch, phoneID, enrollmentEpoch,
         candidateID, tokenDigest, challenge, enrollmentTag).map { CborValue.Bytes(it) }
     val ownerID: ByteArray get() = bytes[0].copyBytes()
     val macID: ByteArray get() = bytes[1].copyBytes()
     val accountID: ByteArray get() = bytes[2].copyBytes()
-    val gatewayID: ByteArray get() = bytes[3].copyBytes()
+    val relaySenderID: ByteArray get() = bytes[3].copyBytes()
     val lifecycleEpoch: ByteArray get() = bytes[4].copyBytes()
     val phoneID: ByteArray get() = bytes[5].copyBytes()
     val enrollmentEpoch: ByteArray get() = bytes[6].copyBytes()

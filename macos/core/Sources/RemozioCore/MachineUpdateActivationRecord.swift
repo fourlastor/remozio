@@ -10,7 +10,8 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     }
     static let formatName = "authority.machine-update-activation"
     static let maximumBytes = 4096
-    let formatVersion: UInt64
+    private let wireVersion: UInt64
+    var formatVersion: UInt64 { wireVersion >= 5 ? wireVersion - 4 : wireVersion }
     let attemptID: UUID
     let revision: UUID
     let macID: Data
@@ -20,9 +21,26 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     let candidateDigest: Data
     let inventoryDigest: Data
     let admissionDigest: Data
-    let machineAdmission: PreparationFileIdentity
+    let machineAdmission: UpdateAdmissionLockIdentity
     let phase: Phase
     let policyPreflightDigest: Data?
+    /// Excluded from CodingKeys and from equality. The bytes are a pure function of the fields above.
+    private let canonicalCache = CanonicalBytesCache()
+    private enum CodingKeys: String, CodingKey {
+        case wireVersion = "formatVersion"
+        case attemptID
+        case revision
+        case macID
+        case installationID
+        case updateID
+        case generation
+        case candidateDigest
+        case inventoryDigest
+        case admissionDigest
+        case machineAdmission
+        case phase
+        case policyPreflightDigest
+    }
     var description: String { "MachineUpdateActivationRecord(redacted)" }
     var debugDescription: String { description }
 
@@ -31,14 +49,16 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
         guard candidate.selected, candidate.macID == inventory.macID, candidate.installationID == inventory.installationID,
               candidate.inventoryRevision == inventory.revision, admission.macID == inventory.macID,
               admission.installationID == inventory.installationID else { throw MachineUpdateActivationError.changedScope }
-        formatVersion = 1; self.attemptID = attemptID; revision = UUID(); macID = inventory.macID
+        try admission.requirePersistentLocks()
+        wireVersion = 5; self.attemptID = attemptID; revision = UUID(); macID = inventory.macID
         installationID = inventory.installationID; updateID = candidate.updateID; generation = candidate.generation
         candidateDigest = try Self.digest(candidate.encoded); inventoryDigest = Self.digest(inventory.canonicalBytes)
         admissionDigest = try Self.digest(admission.encoded); machineAdmission = admission.machine; phase = .draining; policyPreflightDigest = nil
         try validate()
     }
     private init(_ previous: Self, phase: Phase, policyPreflightDigest: Data? = nil) {
-        formatVersion = phase == .completed ? 4 : (phase == .finishing ? 3 : (policyPreflightDigest == nil ? previous.formatVersion : 2))
+        let phaseVersion: UInt64 = phase == .completed ? 4 : (phase == .finishing ? 3 : (policyPreflightDigest == nil ? previous.formatVersion : 2))
+        wireVersion = previous.machineAdmission.isValid ? phaseVersion + 4 : phaseVersion
         attemptID = previous.attemptID; revision = UUID()
         macID = previous.macID; installationID = previous.installationID; updateID = previous.updateID
         generation = previous.generation; candidateDigest = previous.candidateDigest; inventoryDigest = previous.inventoryDigest
@@ -88,7 +108,7 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     }
     static var completionRequirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].map { role in
-            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2, 3, 4], writeVersions: [4])
+            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2, 3, 4, 5, 6, 7, 8], writeVersions: [8])
         }
     } }
     static func requireCompletionFormats(_ release: SignedReleaseEvidence) throws {
@@ -101,12 +121,13 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     }
     static var finalizationRequirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].map { role in
-            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2, 3], writeVersions: [3])
+            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2, 3, 5, 6, 7], writeVersions: [7])
         }
     } }
     func requireScope(candidate: UpdateSchedulingCandidateRecord, inventory: InstallationInventory,
                       admission: UpdateAdmissionRegistrationRecord) throws {
-        guard candidate.selected, macID == inventory.macID, installationID == inventory.installationID,
+        try admission.requirePersistentLocks()
+        guard machineAdmission.isValid, candidate.selected, macID == inventory.macID, installationID == inventory.installationID,
               candidate.macID == macID, candidate.installationID == installationID,
               candidate.inventoryRevision == inventory.revision, candidate.updateID == updateID, candidate.generation == generation,
               try candidateDigest == Self.digest(candidate.encoded), inventoryDigest == Self.digest(inventory.canonicalBytes),
@@ -120,14 +141,15 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
                formatVersion == 3 && policyPreflightDigest?.count == 32 && phase == .finishing ||
                formatVersion == 4 && policyPreflightDigest?.count == 32 && phase == .completed), macID.count == 16, installationID.count == 16, generation > 0,
               [updateID, candidateDigest, inventoryDigest, admissionDigest].allSatisfy({ $0.count == 32 }),
-              machineAdmission.inode > 0 else { throw PreparationStoreError.corruptRecord }
+              ((1...4).contains(wireVersion) && machineAdmission.isHistorical ||
+               (5...8).contains(wireVersion) && machineAdmission.isValid) else { throw PreparationStoreError.corruptRecord }
     }
-    var encoded: Data { get throws {
+    var encoded: Data { get throws { try canonicalCache.bytes {
         try validate(); let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let bytes = try encoder.encode(self)
         guard !bytes.isEmpty, bytes.count <= Self.maximumBytes else { throw PreparationStoreError.corruptRecord }
         return bytes
-    } }
+    } } }
     static func decode(_ bytes: Data) throws -> Self {
         do {
             guard !bytes.isEmpty, bytes.count <= maximumBytes else { throw PreparationStoreError.corruptRecord }
@@ -138,7 +160,7 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     static func digest(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }
     static var preflightRequirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].map { role in
-            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2], writeVersions: [2])
+            try RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 2, 5, 6], writeVersions: [6])
         }
     } }
     static func requirePreflightFormats(_ release: SignedReleaseEvidence) throws {
@@ -152,7 +174,7 @@ struct MachineUpdateActivationRecord: Codable, Equatable, Sendable, CustomString
     static var requirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].flatMap { role in
             try [RetainedReleaseFormat(role: role, name: "authority.installation-preparation", readVersions: [17], writeVersions: [17]),
-                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [1], writeVersions: [1])]
+                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, 5], writeVersions: [5])]
         }
     } }
 }

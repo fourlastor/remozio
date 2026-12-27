@@ -269,11 +269,56 @@ final class PackageBootstrapTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: f.machine.path))
         } }
     }
+    func testPackageFailureMessagesContainOnlyFixedOperationAndStageLabels() {
+        XCTAssertEqual(PackageBootstrap.Operation.prepare.failureMessage(stage: .profileArgument),
+            "package_prepare_failed stage=profile_argument")
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .destinationLease),
+            "package_inspect_failed stage=destination_lease")
+        XCTAssertEqual(PackageBootstrap.Operation.ensureEntry.failureMessage(stage: .installedTreeRecheck),
+            "package_ensure_entry_failed stage=installed_tree_recheck")
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .installedTree, treeFailure: detail),
+            "package_inspect_failed stage=installed_tree reason=descent.ctime object=root")
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .destinationLease, treeFailure: detail),
+            "package_inspect_failed stage=destination_lease")
+    }
+
+    func testUnclassifiedFailureDoesNotBlameCallerIdentity() {
+        XCTAssertEqual(PackageBootstrap.Operation.prepare.failureMessage(stage: .unclassified, error: PackageBootstrapError.invalidState),
+            "package_prepare_failed stage=unclassified error_type=PackageBootstrapError")
+    }
+
+    func testFailureMessagesOmitErrorPayloadsAndDescriptions() {
+        struct DiagnosticFixtureError: LocalizedError {
+            let errorDescription: String? = "/Users/private/token-should-not-appear"
+        }
+        let failure = DiagnosticFixtureError()
+        XCTAssertEqual(PackageBootstrap.Operation.prepare.failureMessage(stage: .payloadState, error: failure),
+            "package_prepare_failed stage=payload_state error_type=DiagnosticFixtureError")
+        XCTAssertEqual(MachineBootstrap.failureMessage(stage: .publishConfiguration, error: failure),
+            "machine_bootstrap_failed stage=publish_configuration error_type=DiagnosticFixtureError")
+        let detail = InstalledTreeFailure(point: .descent, field: .ctime, object: .root)
+        XCTAssertEqual(PackageBootstrap.Operation.inspect.failureMessage(stage: .installedTree, treeFailure: detail, error: failure),
+            "package_inspect_failed stage=installed_tree error_type=DiagnosticFixtureError reason=descent.ctime object=root")
+    }
+
     func testPublicPackageOperationsRejectOrdinaryUserBeforeProtectedPaths() throws {
         guard getuid() != 0, geteuid() != 0 else { throw XCTSkip("Ordinary-user refusal") }
         let value = try profile()
-        XCTAssertThrowsError(try PackageBootstrap.preparePayload(value)) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
-        XCTAssertThrowsError(try PackageBootstrap.inspectInstalled(value)) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
-        XCTAssertThrowsError(try PackageBootstrap.ensureApplicationEntry(value)) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
+        var events: [String] = []
+        func report(_ operation: PackageBootstrap.Operation) -> (PackageBootstrap.FailureStage) -> Void {
+            { events.append(operation.failureMessage(stage: $0)) }
+        }
+        XCTAssertThrowsError(try PackageBootstrap.preparePayload(value, onFailure: report(.prepare))) {
+            XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+        }
+        XCTAssertThrowsError(try PackageBootstrap.inspectInstalled(value, onFailure: report(.inspect))) {
+            XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+        }
+        XCTAssertThrowsError(try PackageBootstrap.ensureApplicationEntry(value, onFailure: report(.ensureEntry))) {
+            XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+        }
+        XCTAssertEqual(events, ["package_prepare_failed stage=caller_identity", "package_inspect_failed stage=caller_identity",
+            "package_ensure_entry_failed stage=caller_identity"])
     }
 }

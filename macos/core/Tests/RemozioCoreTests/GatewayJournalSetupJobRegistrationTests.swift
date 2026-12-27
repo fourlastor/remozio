@@ -65,6 +65,15 @@ final class GatewayJournalSetupJobRegistrationTests: XCTestCase {
         var reads = 0
         XCTAssertFalse(try Registration.reconcileCleanup(verifyCurrent: {}, inspect: { reads += 1; return reads == 1 ? .matchingStopped : .matchingActive }, bootout: { XCTFail("A new process appeared") }))
     }
+    func testUninstallStopBootsOutARunningListenerAndCountsOnlyAbsence() throws {
+        var reads = 0, removals = 0
+        XCTAssertTrue(try Registration.reconcileUninstallStop(verifyCurrent: {}, inspect: { reads += 1; return reads < 3 ? .matchingActive : .absent },
+            bootout: { removals += 1; throw LostReply() }))
+        XCTAssertEqual(reads, 3); XCTAssertEqual(removals, 1)
+        XCTAssertFalse(try Registration.reconcileUninstallStop(verifyCurrent: {}, inspect: { .matchingActive }, bootout: {}))
+        XCTAssertTrue(try Registration.reconcileUninstallStop(verifyCurrent: {}, inspect: { .absent }, bootout: { XCTFail() }))
+        XCTAssertThrowsError(try Registration.reconcileUninstallStop(verifyCurrent: {}, inspect: { .conflicting }, bootout: { XCTFail() }))
+    }
     func testExactStoppedJobReconcilesALostBootoutReplyAndAbsentCleanupIsIdempotent() throws {
         var reads = 0, removals = 0
         XCTAssertTrue(try Registration.reconcileCleanup(verifyCurrent: {}, inspect: { reads += 1; return reads < 3 ? .matchingStopped : .absent },

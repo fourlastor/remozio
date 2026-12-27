@@ -5,7 +5,7 @@ import XCTest
 
 final class UpdateAdmissionTestFixture {
     let activity: ReleaseActivityFixture
-    let identity: PreparationFileIdentity
+    let identity: UpdateAdmissionLockIdentity
     var path: String { activity.directory.appendingPathComponent(UpdateAdmissionBarrier.fileName).path }
     init() throws {
         activity = try ReleaseActivityFixture()
@@ -15,9 +15,9 @@ final class UpdateAdmissionTestFixture {
         defer { Darwin.close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw JournalLeaseError.system(errno) }
-        identity = .init(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+        identity = try UpdateAdmissionLockIdentity.read(from: fd)
     }
-    func provisionAccount(_ id: Data) throws -> (UpdateAdmissionBarrier, PreparationFileIdentity) {
+    func provisionAccount(_ id: Data) throws -> (UpdateAdmissionBarrier, UpdateAdmissionLockIdentity) {
         let scope = UpdateAdmissionScope.account(id)
         let path = activity.directory.appendingPathComponent(try scope.fileName).path
         let fd = Darwin.open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -25,11 +25,11 @@ final class UpdateAdmissionTestFixture {
         defer { Darwin.close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw JournalLeaseError.system(errno) }
-        let identity = PreparationFileIdentity(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+        let identity = try UpdateAdmissionLockIdentity.read(from: fd)
         let directory = try ReleaseDestinationLease(anchor: activity.root.path, relativeDirectory: "Machine", owner: getuid())
         return (try .init(directory: directory, owner: getuid(), expected: identity, scope: scope), identity)
     }
-    func open(expected: PreparationFileIdentity? = nil) throws -> UpdateAdmissionBarrier {
+    func open(expected: UpdateAdmissionLockIdentity? = nil) throws -> UpdateAdmissionBarrier {
         try .init(directory: ReleaseDestinationLease(anchor: activity.root.path, relativeDirectory: "Machine", owner: getuid()),
             owner: getuid(), expected: expected ?? identity)
     }
@@ -45,7 +45,7 @@ final class UpdateAdmissionBarrierTests: XCTestCase {
     }
     func testRootEntryRefusesOrdinaryIdentityBeforeOpeningAnyPath() throws {
         XCTAssertNotEqual(getuid(), 0)
-        XCTAssertThrowsError(try UpdateAdmissionBarrier.open(machineDirectory: "/missing", expected: .init(device: 1, inode: 1))) {
+        XCTAssertThrowsError(try UpdateAdmissionBarrier.open(machineDirectory: "/missing", expected: .init(testVolume: 1, fileID: 1))) {
             XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
         }
     }
@@ -108,7 +108,7 @@ final class UpdateAdmissionBarrierTests: XCTestCase {
     }
     func testPinnedIdentityRefusesAReplacementEvenBeforeTheFirstAcquire() throws {
         let f = try Fixture()
-        let wrong = PreparationFileIdentity(device: f.identity.device, inode: f.identity.inode ^ 1)
+        let wrong = UpdateAdmissionLockIdentity(volumeUUID: f.identity.volumeUUID!, fileID: f.identity.fileID ^ 1)
         XCTAssertThrowsError(try f.open(expected: wrong)) { XCTAssertEqual($0 as? JournalLeaseError, .identityChanged) }
         let original = try f.open()
         XCTAssertEqual(rename(f.path, f.path + ".old"), 0)
@@ -219,7 +219,7 @@ final class UpdateAdmissionBarrierTests: XCTestCase {
             }
         }
         XCTAssertThrowsError(try token.validateAccountBoundary(directory: directory, accountID: id,
-            expected: .init(device: identity.device, inode: identity.inode ^ 1))) {
+            expected: .init(volumeUUID: identity.volumeUUID!, fileID: identity.fileID ^ 1))) {
             XCTAssertEqual($0 as? MachineUpdateActivationError, .wrongBoundary)
         }
         XCTAssertThrowsError(try token.validateAccountBoundary(directory: otherDirectory, accountID: id, expected: identity)) {

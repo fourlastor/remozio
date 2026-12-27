@@ -2,6 +2,8 @@ package dev.sebastiano.remozio.android
 
 import android.app.Application
 import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import dev.sebastiano.remozio.android.routing.*
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.remozio.phone.transport.PhoneRoutingChallenge
@@ -18,20 +20,31 @@ import dev.sebastiano.remozio.android.audit.ForegroundAuditConnections
 import dev.sebastiano.remozio.android.enrollment.AndroidPairingAttempt
 import dev.sebastiano.remozio.android.enrollment.AndroidEnrollmentStore
 import dev.sebastiano.remozio.android.enrollment.validatePairingKeys
+import dev.sebastiano.remozio.android.enrollment.AndroidRePairKeyCleanup
+import dev.sebastiano.remozio.android.transport.AndroidTransportLeaves
+import dev.sebastiano.remozio.android.transport.networkArrivals
 import dev.sebastiano.remozio.android.enrollment.StoredPairingHost
 import dev.sebastiano.remozio.android.enrollment.StoredMacReader
 import dev.sebastiano.remozio.android.enrollment.PairingReceiptRecovery
 import dev.sebastiano.remozio.android.enrollment.androidPairingReceiptWire
+import dev.sebastiano.remozio.android.enrollment.androidRePairRecoveryWire
 import dev.sebastiano.remozio.android.updates.androidUpdateHost
 import dev.sebastiano.remozio.android.updates.MacUpdateProgressConnection
 import dev.sebastiano.remozio.android.updates.MacUpdateSchedulingConnection
 import dev.sebastiano.remozio.android.updates.androidMacUpdateProgressConnections
 import dev.sebastiano.remozio.android.updates.androidMacUpdateSchedulingConnections
 import dev.sebastiano.remozio.android.updates.applicationMacUpdateScheduling
+import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.protocol.UpdateSchedulingAction
+import dev.sebastiano.remozio.android.requests.CommandConnectionState
+import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandRequestNotifications
+import dev.sebastiano.remozio.android.requests.MissedRequests
+import dev.sebastiano.remozio.android.requests.PendingDenials
+import dev.sebastiano.remozio.android.requests.runWhileNeeded
 import dev.sebastiano.remozio.android.requests.RequestElapsedClock
+import dev.sebastiano.remozio.android.requests.ForegroundCommandState
 import dev.sebastiano.remozio.android.requests.ForegroundCommandConnections
 import dev.sebastiano.remozio.android.requests.StoredCommandConnections
 import dev.sebastiano.remozio.android.requests.androidCommandConnection
@@ -42,6 +55,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class RemozioApplication : Application() {
@@ -73,23 +88,70 @@ class RemozioApplication : Application() {
         StoredWakeFetches(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, wakeDemand, { commands.acquire(it) },
-            { wakeWorkSettings.read().snapshotSeconds * 1000L },
+            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = {
+                try { commandNotifications.removeLeftovers(it) } finally { wakeHints.finished(it.record.enrollment.recordID) }
+            },
         )
     }
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
-    private val notificationPublisher by lazy { AndroidWakeNotifications(this, 60_000) }
-    private val commandNotifications by lazy {
-        CommandRequestNotifications(RequestElapsedClock::now,
-            { target, timeout -> notificationPublisher.postRequest(target, timeout) }, notificationPublisher::cancelRequest)
+    private val notificationPublisher by lazy { AndroidWakeNotifications(this) }
+    private val commandNotifications: CommandRequestNotifications by lazy {
+        CommandRequestNotifications(RequestElapsedClock::now, { notice ->
+            notificationPublisher.postRequest(notice).also {
+                if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
+            }
+        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) },
+            endedElsewhere = { wakeHints.requestEnded(it) }, shown = notificationPublisher::shownRequests)
+    }
+    internal val missedRequests: MissedRequests by lazy {
+        MissedRequests(
+            { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
+            enrollmentAccess,
+            ask = { target ->
+                commands.acquire(target.recordID).askStatus(target.requestID, target.digest,
+                    wakeWorkSettings.read().snapshotSeconds * 1000L)
+            },
+            jobs = AndroidMissedRequestWork(this, scope),
+            notices = AndroidMissedNotices(this, notificationPublisher),
+        )
+    }
+    internal val denials: PendingDenials by lazy {
+        PendingDenials(CoroutineScope(scope.coroutineContext + Dispatchers.IO), AndroidDenialStore(this),
+            schedule = { AndroidDenialWork.schedule(this, it) },
+            connect = { commands.acquire(it) },
+            reconnect = { foregroundCommands.reconnect(it) },
+            sign = { connection, session ->
+                AndroidDecisionIdentities.load(connection.record).use {
+                    it.declineSession(session, RequestElapsedClock::now, connection.limits)
+                }
+            },
+            notifyFailure = { target, mac, result -> notificationPublisher.postDenialFailed(target, mac, result) },
+            onDenied = { target ->
+                try { missedRequests.settle(target) } finally { notificationPublisher.cancelRequest(target) }
+            },
+            askTimeoutMillis = { wakeWorkSettings.read().snapshotSeconds * 1000L },
+            clock = RequestElapsedClock::now, boot = { AndroidMissedRequestWork.bootCount(this) })
+    }
+    internal val wakeHints by lazy {
+        WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
+            notificationPublisher::clearHints, showsRequest = { notificationPublisher.shownRequests(it).isNotEmpty() },
+            connected = { recordID ->
+                (foregroundCommands.state.value as? ForegroundCommandState.Ready)?.owners?.firstOrNull { it.recordID == recordID }
+                    ?.connection?.connectionState?.value == CommandConnectionState.CONNECTED
+            })
     }
     internal val wakeNotifications by lazy {
         val notifications = notificationPublisher
         StoredWakeNotifications(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, { ElapsedInstant(1, SystemClock.elapsedRealtime().toULong()) },
-            notifications::postForRecord, notifications::cancelRecord,
+            // WakeHints limits its own alerts, because this first note is always silent.
+            { recordID, _ -> wakeHints.received(recordID) },
+            wakeHints::finished, { recordID ->
+                try { missedRequests.forgetRecord(recordID) } finally { notifications.cancelRecord(recordID) }
+            },
             admit = { generation, selected, active ->
                 wakeDemand.admit(generation, selected.enrollment.enrollmentTag, active.map { it.enrollment.enrollmentTag }.toSet())
             },
@@ -97,23 +159,38 @@ class RemozioApplication : Application() {
     }
     override fun onCreate() {
         super.onCreate()
+        scope.launch { AndroidNotificationSetup(this@RemozioApplication).prepare() }
         pushClient.restore()
         wakeWork.start(scope)
         pushRegistrationWork.start(scope)
+        scope.launch { pairing.reconcileRePairOnStartup() }
+        scope.launch(Dispatchers.IO) { denials.resume() }
+        scope.launch(Dispatchers.Main.immediate) {
+            val visible = ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
+            runWhileNeeded(visible, denials.pending.map { it.isNotEmpty() }) {
+                coroutineScope {
+                    launch { networkArrivals(this@RemozioApplication).collect { foregroundCommands.networkAvailable() } }
+                    foregroundCommands.runForeground()
+                }
+            }
+        }
     }
     internal val macs by lazy {
-        StoredMacReader({ AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) }, enrollmentAccess = enrollmentAccess)
+        StoredMacReader({ AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
+            enrollmentAccess = enrollmentAccess)
     }
     private val commandMemory = CommandMemoryBudget(8_388_608, 262_144)
-    internal val commands by lazy {
+    internal val commands: StoredCommandConnections by lazy {
         StoredCommandConnections(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
-            { androidCommandConnection(this, it, commandRequestLimits(), commandMemory).also { owner ->
+            { androidCommandConnection(this, it, commandRequestLimits(), commandMemory,
+                onDecision = { session -> missedRequests.settle(CommandNotificationTarget.from(it, session)) },
+                isDenied = { session -> denials.isDenied(CommandNotificationTarget.from(it, session)) }).also { owner ->
                 commandNotifications.observe(CoroutineScope(scope.coroutineContext + Dispatchers.IO), owner)
             } }, enrollmentAccess,
         )
     }
-    internal val foregroundCommands by lazy { ForegroundCommandConnections(commands::acquireActive) }
+    internal val foregroundCommands by lazy { ForegroundCommandConnections(acquireActive = commands::acquireActive) }
     internal val routingWorkSettings by lazy { RoutingWorkSettings(this) }
     internal val routing by lazy {
         StoredRoutingConnections(
@@ -130,7 +207,8 @@ class RemozioApplication : Application() {
                 timeoutMillis = { routingWorkSettings.read().operationSeconds * 1000L }) }, enrollmentAccess,
         )
     }
-    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive) { routingWorkSettings.read().refreshSeconds * 1000L } }
+    internal val macModels by lazy { dev.sebastiano.remozio.android.routing.MacModels(this) }
+    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels) { routingWorkSettings.read().refreshSeconds * 1000L } }
 
     /** The application owns explicit routing work across navigation and activity replacement. */
     internal fun setRoutingAway(connection: MacRoutingConnection): kotlinx.coroutines.Deferred<Boolean> =
@@ -171,7 +249,12 @@ class RemozioApplication : Application() {
                     try { macUpdateScheduling.invalidateRecordsLocked(ids) }
                     finally { retireEnrollmentConnectionsLocked(ids) }
                 }
-            }, ::validatePairingKeys, onChanged = {
+            }, { validatePairingKeys(this, it) },
+            rePairKeys = AndroidRePairKeyCleanup(
+                hasRetainedLeaf = { AndroidTransportLeaves.hasArtifacts(this, it) },
+                onRetired = { AndroidTransportLeaves.retire(this, it) },
+            ),
+            onChanged = {
                 foregroundCommands.refresh()
                 foregroundRouting.refresh()
                 foregroundAudits.enrollmentsChanged()
@@ -197,7 +280,9 @@ class RemozioApplication : Application() {
         }
     }
     internal val pairingReceipts by lazy {
-        PairingReceiptRecovery(pairing, { parent, record -> androidPairingReceiptWire(this, parent, record) })
+        PairingReceiptRecovery(pairing, { parent, record -> androidPairingReceiptWire(this, parent, record) },
+            openRePair = { parent, access, budget -> androidRePairRecoveryWire(this, parent, pairing, access, budget) },
+            onSlowJoin = { elapsed -> android.util.Log.w("RemozioPairing", "Recovery I/O cleanup exceeded its attempt budget ($elapsed ms)") })
     }
     internal fun retirePairing(attempt: AndroidPairingAttempt): kotlinx.coroutines.Deferred<Result<Unit>> {
         attempt.close()

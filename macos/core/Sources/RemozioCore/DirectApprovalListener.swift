@@ -47,17 +47,20 @@ public struct DirectApprovalPeer: Sendable {
 struct DirectPeerSnapshot: Sendable {
     let macID: Data
     private let peers: [Data: DirectApprovalPeer]
-    init(_ values: [DirectApprovalPeer]) throws {
-        guard let first = values.first, values.count <= 1024 else { throw DirectListenerError.invalidConfiguration }
+    init(_ values: [DirectApprovalPeer], recoveryMacID: Data? = nil) throws {
+        let scope = values.first?.scope
+        guard let macID = scope?.macID ?? recoveryMacID, macID.count == 16, values.count <= 1024 else {
+            throw DirectListenerError.invalidConfiguration
+        }
         var peers: [Data: DirectApprovalPeer] = [:]
         var phones = Set<Data>()
         for peer in values {
-            guard peer.scope.macID == first.scope.macID, peer.scope.accountID == first.scope.accountID,
+            guard peer.scope.macID == macID, peer.scope.accountID == scope?.accountID,
                   phones.insert(peer.scope.phoneID).inserted else { throw DirectListenerError.invalidConfiguration }
             let point = try P256.Signing.PublicKey(derRepresentation: peer.transportPublicKey).x963Representation
             guard peers.updateValue(peer, forKey: point) == nil else { throw DirectListenerError.invalidConfiguration }
         }
-        macID = first.scope.macID; self.peers = peers
+        self.macID = macID; self.peers = peers
     }
     var serviceName: String { "Remozio-" + LowercaseHexadecimal.encode(macID) }
 
@@ -98,6 +101,7 @@ struct DirectPeerSnapshot: Sendable {
 /// The handler must recheck current enrollment and request authority; TLS grants neither approval nor execution.
 public final class DirectApprovalListener: @unchecked Sendable {
     public enum Binding: Sendable { case localNetwork, loopback }
+    typealias RecoveryHandler = @Sendable (NetworkByteChannel, Data, UInt64, ContinuousClock.Instant) async throws -> Void
     private final class Slot: @unchecked Sendable {
         let channel: NetworkByteChannel
         let work: OwnedTaskHandoff
@@ -119,7 +123,10 @@ public final class DirectApprovalListener: @unchecked Sendable {
     private let peers: DirectPeerSnapshot
     private let maximumConnections: Int
     private let connectionBudget: AuthorityXPCWorkBudget
+    private let recoveryBudget: AuthorityXPCWorkBudget?
+    private let recovery: RecoveryHandler?
     private let timeoutMilliseconds: UInt64
+    private let enableRequestDeliveryResults: Bool
     private let handler: @Sendable (DirectApprovalPeer, NegotiatedNetworkChannel) async throws -> Void
     private let event: @Sendable (DirectListenerEvent) -> Void
     private var slots: [UUID: Slot] = [:]
@@ -145,16 +152,26 @@ public final class DirectApprovalListener: @unchecked Sendable {
     }
     init(identity: SecIdentity, peers: [DirectApprovalPeer], binding: Binding = .localNetwork,
          maximumConnections: Int = 8, timeoutMilliseconds: UInt64 = 15000, enablePhoneRouting: Bool = false, enablePhoneAudit: Bool = false, enablePhoneUpdateScheduling: Bool = false,
+         enableRequestDeliveryResults: Bool = false,
          event: @escaping @Sendable (DirectListenerEvent) -> Void,
          handler: @escaping @Sendable (DirectApprovalPeer, NegotiatedNetworkChannel) async throws -> Void,
-         sharedWorkBudget: AuthorityXPCWorkBudget) throws {
+         sharedWorkBudget: AuthorityXPCWorkBudget, recoveryMacID: Data? = nil,
+         sharedRecoveryBudget: AuthorityXPCWorkBudget? = nil, recovery: RecoveryHandler? = nil) throws {
         connectionBudget = sharedWorkBudget
         guard (1...64).contains(maximumConnections), (1...60_000).contains(timeoutMilliseconds) else {
             throw DirectListenerError.invalidConfiguration
         }
-        let snapshot = try DirectPeerSnapshot(peers)
+        self.recovery = recovery
+        recoveryBudget = recovery == nil ? nil : sharedRecoveryBudget
+        if recovery != nil {
+            guard let recoveryBudget, maximumConnections > recoveryBudget.maximum else {
+                throw DirectListenerError.invalidConfiguration
+            }
+        }
+        let snapshot = try DirectPeerSnapshot(peers, recoveryMacID: recoveryMacID)
         self.peers = snapshot; self.maximumConnections = maximumConnections
         self.timeoutMilliseconds = timeoutMilliseconds; self.handler = handler; self.event = event
+        self.enableRequestDeliveryResults = enableRequestDeliveryResults
         let tls = NWProtocolTLS.Options(), options = tls.securityProtocolOptions
         guard let local = sec_identity_create(identity) else { throw DirectListenerError.invalidIdentity }
         sec_protocol_options_set_local_identity(options, local)
@@ -167,8 +184,16 @@ public final class DirectApprovalListener: @unchecked Sendable {
                                      enablePhoneUpdateScheduling: enablePhoneUpdateScheduling) {
             sec_protocol_options_add_tls_application_protocol(options, purpose.applicationProtocol)
         }
+        if recovery != nil {
+            sec_protocol_options_add_tls_application_protocol(options, PairingRecoveryFrame.applicationProtocol)
+        }
+        let recoveryEnabled = recovery != nil
         sec_protocol_options_set_verify_block(options, { metadata, _, complete in
-            complete(snapshot.peer(metadata: metadata) != nil)
+            if recoveryEnabled && PairingRecoveryTLS.isRecovery(metadata) {
+                complete(PairingSetupListener.candidatePoint(metadata: metadata) != nil)
+            } else {
+                complete(snapshot.peer(metadata: metadata) != nil)
+            }
         }, queue)
         let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
         if binding == .loopback { parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any) }
@@ -182,6 +207,27 @@ public final class DirectApprovalListener: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.accept(connection)
+        }
+    }
+
+    static func requestCapabilities(_ requests: [ChannelRequestCapability], purpose: EnrolledChannelPurpose,
+                                    enableDeliveryResults: Bool, enableDecisionRefusals: Bool = false,
+                                    enablePhoneRepairNotices: Bool = false)
+        throws -> [ChannelRequestCapability] {
+        try requests.map { capability in
+            let notice = PhoneRepairNoticeFrame.capability
+            var features = capability.features.subtracting([notice])
+            if capability.kind == 0, capability.wireVersion == 1 {
+                let delivery = RequestDeliveryResult.capability, refusal = DecisionRefusalFrame.capability
+                features.subtract([delivery, refusal])
+                if purpose == .approvals {
+                    if enableDeliveryResults, features.count < 64 { features.insert(delivery) }
+                    if enableDecisionRefusals, features.count < 64 { features.insert(refusal) }
+                    if enablePhoneRepairNotices, capability.features.contains(notice), features.count < 64 { features.insert(notice) }
+                }
+            }
+            return try .init(kind: capability.kind, wireVersion: capability.wireVersion,
+                schemaVersion: capability.schemaVersion, features: features)
         }
     }
 
@@ -224,10 +270,17 @@ public final class DirectApprovalListener: @unchecked Sendable {
     }
     private func accept(_ connection: NWConnection) {
         let snapshot = peers
+        let recovery = recovery, recoveryBudget = recoveryBudget
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutMilliseconds)))
+        let uptimeDeadline = DispatchTime.now().uptimeNanoseconds + timeoutMilliseconds * 1_000_000
         let id = UUID()
         let owned = lock.withLock { () -> Slot? in
             guard started, !closed, slots.count < maximumConnections, connectionBudget.acquire() else { return nil }
-            let slot = Slot(NetworkByteChannel(connection: connection) { snapshot.peer(connection: $0) != nil }, budget: connectionBudget)
+            let channel = NetworkByteChannel(connection: connection) { connection in
+                if recovery != nil, PairingRecoveryTLS.metadata(connection) != nil { return true }
+                return snapshot.peer(connection: connection) != nil
+            }
+            let slot = Slot(channel, budget: connectionBudget)
             slots[id] = slot; return slot
         }
         guard let slot = owned else { connection.cancel(); return }
@@ -237,12 +290,24 @@ public final class DirectApprovalListener: @unchecked Sendable {
             do {
                 try await channel.start(timeoutMilliseconds: timeout)
                 try Task.checkCancellation()
+                if let recovery, let metadata = PairingRecoveryTLS.metadata(connection) {
+                    guard let recoveryBudget, recoveryBudget.acquire() else { throw DirectListenerError.invalidConfiguration }
+                    defer { recoveryBudget.release() }
+                    let exporter = try PairingRecoveryTLS.exporter(metadata)
+                    try await recovery(channel, exporter, uptimeDeadline, deadline)
+                    await channel.close()
+                    return
+                }
                 guard let peer = snapshot.peer(connection: connection), let purpose = snapshot.purpose(connection: connection) else {
                     throw DirectListenerError.invalidIdentity
                 }
                 if purpose == .audit, !peer.auditVersions.contains(1) { throw DirectListenerError.invalidConfiguration }
+                let requests = try Self.requestCapabilities(peer.requests, purpose: purpose,
+                    enableDeliveryResults: enableRequestDeliveryResults,
+                    enableDecisionRefusals: enableRequestDeliveryResults && peer.maximumPayloadBytes >= DecisionRefusalFrame.maximumBytes,
+                    enablePhoneRepairNotices: enableRequestDeliveryResults && peer.maximumPayloadBytes >= PhoneRepairNoticeFrame.maximumBytes)
                 let framed = try await NegotiatedNetworkChannel.acceptStarted(channel: channel, scope: peer.scope,
-                    requests: (purpose == .pushRegistration || purpose == .pushRecovery || purpose == .routing || purpose == .audit || purpose == .updateScheduling) ? [] : peer.requests,
+                    requests: (purpose == .pushRegistration || purpose == .pushRecovery || purpose == .routing || purpose == .audit || purpose == .updateScheduling) ? [] : requests,
                     auditVersions: purpose == .audit ? [1] : ((purpose == .pushRegistration || purpose == .pushRecovery || purpose == .routing || purpose == .updateScheduling) ? [] : peer.auditVersions),
                     maximumPayloadBytes: peer.channelMaximumPayloadBytes(for: purpose),
                     trustedMinimum: peer.minimumEnvelopeVersion, timeoutMilliseconds: timeout, purpose: purpose)

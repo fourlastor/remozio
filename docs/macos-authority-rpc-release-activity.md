@@ -35,7 +35,7 @@ The installed command runtime attaches its barrier before it starts these listen
 Raw component constructors can omit the journal or activity provider; they do not establish installed behavior.
 
 All existing selectors, protocol versions and response payloads remain unchanged.
-The transport scope covers hello, capability queries, discovery, request frames, decision exchanges, pairing receipts, wake hints and trust checks.
+The transport scope covers hello, capability queries, discovery, request frames, decision exchanges, pairing receipts, push relay forwarding and trust checks.
 The presence scope covers hello, status, observations and manual mode changes.
 A retained request and native command execution keep their independent activity references.
 

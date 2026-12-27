@@ -4,7 +4,7 @@ import RemozioProtocol
 
 /// Historical import state only. It grants no administrator right and does not assert live service health.
 public struct SetupPortableImportProgress: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-    public enum Phase: UInt64, Sendable { case retained, runtimePublished, gatewayPrepared, relayPrepared, rootComplete }
+    public enum Phase: UInt64, Sendable { case retained = 0, runtimePublished = 1, gatewayPrepared = 2, relayPrepared = 3, rootComplete = 4 }
     public static let formatName = "setup.shared-import-progress"
     public static let supportedVersions: Set<UInt64> = [1]
     public static let maximumByteCount = 1024

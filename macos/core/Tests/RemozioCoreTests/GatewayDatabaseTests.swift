@@ -23,7 +23,7 @@ final class GatewayDatabaseTests: XCTestCase {
     }
     private func candidate(_ n: UInt8 = 1, revision: UInt64 = 1, phone: UInt8 = 6, operation: UInt8? = nil,
                            issued: UInt64 = 1000, expires: UInt64 = 2000, challenge: UInt8? = nil, phoneEpoch: UInt8 = 7) throws -> GatewayTokenCandidate {
-        try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+        try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
             lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(phoneEpoch), candidateID: id(n),
             tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: id(challenge ?? n, 32), enrollmentTag: id(phone, 32)),
             revision: revision, operationID: id(operation ?? n), issuedAtUnixMillis: issued, expiresAtUnixMillis: expires)
@@ -38,14 +38,50 @@ final class GatewayDatabaseTests: XCTestCase {
             nowUnixMillis: wall, now: AuthorityMoment(epoch: clock ?? epoch, milliseconds: monotonic))
     }
     private func open(_ fixture: Fixture, initialize: Bool = false, owner: UInt8 = 1, maximum: Int = 10, pending: Int = 2,
-                      lifetime: UInt64 = 1000, busy: UInt32 = 100, registration: GatewayRegistrationIdentity? = nil, migrate: Bool = false, probePolicy: GatewayProbePolicy? = nil, health: Bool = false) throws -> GatewayDatabase {
+                      lifetime: UInt64 = 1000, busy: UInt32 = 100, registration: GatewayRegistrationIdentity? = nil, migrate: Bool = false, probePolicy: GatewayProbePolicy? = nil, health: Bool = false,
+                      reportTombstoneCapacityRefusal: ((String) -> Void)? = nil) throws -> GatewayDatabase {
         try GatewayDatabase(lease: fixture.lease(), identity: registration ?? identity(owner: owner), payloadLimits: limits, signingLimits: limits,
             maximumOperations: maximum, maximumPendingPerEnrollment: pending, maximumLifetimeMillis: lifetime,
             clockEpoch: epoch, busyMilliseconds: busy, initialize: initialize, migrateLegacyStore: migrate, probePolicy: probePolicy,
-            readOnlyForUpdateHealth: health)
+            readOnlyForUpdateHealth: health, reportTombstoneCapacityRefusal: reportTombstoneCapacityRefusal)
     }
     private func fails(_ expected: GatewayDatabaseError, _ action: () throws -> Any, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertThrowsError(try action(), file: file, line: line) { XCTAssertEqual($0 as? GatewayDatabaseError, expected, file: file, line: line) }
+    }
+
+    func testOpenRejectsUnsupportedSchemaObjectsWithoutChangingTheStore() throws {
+        let unsupportedObjects = [
+            "CREATE TRIGGER fixture_trigger BEFORE UPDATE ON gateway_identity_v1 BEGIN SELECT 1; END",
+            "CREATE VIEW fixture_view AS SELECT 1 AS value",
+            "CREATE VIRTUAL TABLE fixture_search USING fts5(value)",
+        ]
+        for sql in unsupportedObjects {
+            let fixture = try Fixture()
+            let db = try open(fixture, initialize: true)
+            _ = try admit(db)
+            try db.close()
+            try fixture.sql(sql)
+            let file = URL(fileURLWithPath: fixture.path)
+            let before = try Data(contentsOf: file)
+            for health in [false, true] {
+                XCTAssertThrowsError(try open(fixture, health: health), sql) {
+                    XCTAssertEqual($0 as? GatewayDatabaseError, .incompatibleStore, sql)
+                }
+                XCTAssertEqual(try Data(contentsOf: file), before, sql)
+                let lease = try fixture.lease()
+                lease.close()
+            }
+        }
+    }
+
+    func testOpenAllowsAdditionalOrdinaryTablesAndIndexes() throws {
+        let fixture = try Fixture()
+        try open(fixture, initialize: true).close()
+        try fixture.sql("CREATE TABLE fixture_auxiliary(value INTEGER)")
+        try fixture.sql("CREATE INDEX fixture_auxiliary_value ON fixture_auxiliary(value)")
+        let reopened = try open(fixture)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.head(), 0)
     }
 
     func testCommittedReceiptHeadAndHistoricalRetrySurviveReopenWithoutPendingToken() throws {
@@ -340,6 +376,264 @@ final class GatewayDatabaseTests: XCTestCase {
             nowUnixMillis: wall, now: AuthorityMoment(epoch: epoch, milliseconds: monotonic))
     }
 
+    private func delayedRevocation(revision: UInt64 = 3, operation: UInt8 = 60,
+                                   owner: UInt8 = 1, issued: UInt64 = 1000, expires: UInt64 = 2000) throws -> (Data, Data) {
+        let binding = try GatewayPhoneEpochBinding(ownerID: id(owner), macID: id(2), accountID: id(3),
+            gatewayID: id(4), lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7))
+        let value = try GatewayPhoneRevocation(binding: binding, revision: revision, operationID: id(operation),
+            issuedAtUnixMillis: issued, expiresAtUnixMillis: expires)
+        let payload = try value.encode(limits: limits)
+        let input = try GatewayRecipientSigningInput.make(wireVersion: 1, kind: .phoneRevocation,
+            canonicalPayload: payload, payloadLimits: limits, inputLimits: limits)
+        return (payload, try key.signature(for: input).rawRepresentation)
+    }
+
+    private func recover(_ db: GatewayDatabase, _ control: (Data, Data), head: UInt64,
+                         expectedHead: UInt64? = nil, active: Bool = false, phoneEpoch: UInt8 = 7,
+                         phone: UInt8 = 6, wall: UInt64 = 2500) throws -> GatewayRecipientApplication {
+        try db.recoverPhoneRevocation(canonicalPayload: control.0, signature: control.1, registration: identity(),
+            phoneID: id(phone), enrollment: GatewayPhoneEnrollment(phoneID: id(phone), epoch: id(phoneEpoch), tag: id(phone, 32), active: active),
+            expectedHead: expectedHead ?? head, nowUnixMillis: wall, now: AuthorityMoment(epoch: epoch, milliseconds: 100))
+    }
+
+    private func signedTombstone(_ kind: GatewayControlTombstone.GrantKind, revision: UInt64,
+                                 operation: UInt8, registration: GatewayRegistrationIdentity? = nil,
+                                 original: (Data, Data)? = nil) throws -> (Data, Data) {
+        let control = try GatewayControlTombstone(registration: registration ?? identity(), revision: revision,
+            originalKind: kind, operationID: id(operation),
+            originalDigest: original.map { GatewayControlTombstone.digest(payload: $0.0, signature: $0.1) } ?? id(25, 32))
+        let payload = try control.encode()
+        return (payload, try key.signature(for: GatewayControlTombstone.signingInput(payload)).rawRepresentation)
+    }
+
+    private func abandon(_ db: GatewayDatabase, _ control: (Data, Data), after head: UInt64,
+                         at milliseconds: UInt64 = 100) throws -> GatewayControlTombstoneApplication {
+        try db.abandonGrant(canonicalPayload: control.0, signature: control.1, expectedHead: head, now: headMoment(milliseconds))
+    }
+
+    func testTombstonesCompleteSignedHistoryAndNeverApplyTheAbandonedGrants() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+        let candidateRecord = try signedTombstone(.candidate, revision: 1, operation: 1)
+        let activationRecord = try signedTombstone(.activation, revision: 2, operation: 2)
+        XCTAssertTrue(try abandon(db, candidateRecord, after: 0).inserted)
+        XCTAssertTrue(try abandon(db, activationRecord, after: 1).inserted)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 5)
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_candidates_v1"), 0)
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_recipients_v2"), 0)
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_mappings_v2"), 0)
+        let new = try candidate(3, revision: 3, phone: 8)
+        _ = try admit(db, new, head: 2)
+        _ = try activate(db, activation(new, revision: 4), head: 3)
+        XCTAssertNotNil(try db.activeMapping(trust: trust(head: 4, phone: 8)))
+        let retry = try abandon(db, activationRecord, after: 1)
+        XCTAssertFalse(retry.inserted)
+        XCTAssertEqual(retry.receipt.signature, activationRecord.1)
+
+        let gateway = P256.Signing.PrivateKey(), owner = try headOwner(gateway)
+        let collector = try GatewayHistoryCollector(head: collectedHead(db, owner: owner, key: gateway), afterRevision: 0)
+        let page = try owner.acceptHistory(historyReply(db, owner: owner, key: gateway, after: 0, through: 4), now: headMoment(1))
+        let records = try XCTUnwrap(collector.accept(page)).records
+        XCTAssertEqual(records.map(\.revision), [1, 2, 3, 4])
+        XCTAssertEqual(records.map(\.kind), [GatewayControlTombstone.receiptKind, GatewayControlTombstone.receiptKind, 1, 2])
+        XCTAssertEqual(records.first?.canonicalPayload, candidateRecord.0)
+        XCTAssertEqual(records.first?.signature, candidateRecord.1)
+        try db.close()
+        let reopened = try open(f)
+        XCTAssertEqual(try reopened.controlHistory(afterRevision: 0, throughRevision: 2, maximumRecords: 2).records.last?.signature, activationRecord.1)
+        XCTAssertFalse(try abandon(reopened, activationRecord, after: 1).inserted)
+        try reopened.close()
+        let health = try open(f, health: true)
+        XCTAssertEqual(try health.updateHealthEvidence().revision, 4)
+        XCTAssertEqual(try health.controlHistory(afterRevision: 0, throughRevision: 1, maximumRecords: 1).records.first?.signature, candidateRecord.1)
+        fails(.readOnly) { try abandon(health, activationRecord, after: 1) }
+    }
+
+    func testTombstoneRequiresExactPredecessorAndCannotReplaceAnAppliedGrant() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        let ahead = try signedTombstone(.activation, revision: 2, operation: 2)
+        fails(.headMismatch) { try abandon(db, ahead, after: 1) }
+        fails(.headMismatch) { try abandon(db, ahead, after: 0) }
+        XCTAssertEqual(try db.head(), 0)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+        let original = try admit(db)
+        let applied = try signedTombstone(.candidate, revision: 1, operation: 1,
+            original: (original.receipt.canonicalPayload, original.receipt.signature))
+        fails(.operationConflict) { try abandon(db, applied, after: 0) }
+        let alias = try signedTombstone(.candidate, revision: 1, operation: 30)
+        fails(.headMismatch) { try abandon(db, alias, after: 0) }
+        XCTAssertTrue(try abandon(db, ahead, after: 1).inserted)
+        let sameOperationDifferentType = try signedTombstone(.candidate, revision: 2, operation: 2)
+        fails(.operationConflict) { try abandon(db, sameOperationDifferentType, after: 1) }
+        XCTAssertThrowsError(try admit(db, candidate(3, revision: 3, operation: 2), head: 2)) {
+            XCTAssertEqual($0 as? GatewayDatabaseError, .operationConflict)
+        }
+        XCTAssertEqual(try db.head(), 2)
+    }
+
+    func testTombstoneRejectsRevocationSubmissionWrongScopeAndInvalidSignature() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        let candidateRecord = try signedTombstone(.candidate, revision: 1, operation: 1)
+        let foreign = try signedTombstone(.candidate, revision: 1, operation: 1, registration: identity(owner: 9))
+        XCTAssertThrowsError(try abandon(db, foreign, after: 0))
+        XCTAssertThrowsError(try abandon(db, (candidateRecord.0, Data(repeating: 0, count: 64)), after: 0))
+        let wireLimits = try CBORLimits(maxBytes: 1024, maxDepth: 1, maxItems: 8)
+        guard case var .array(fields) = try DeterministicCBOR.decode(candidateRecord.0, limits: wireLimits) else { return XCTFail() }
+        for forbidden: UInt64 in [3, 4, 5, 6] {
+            fields[3] = .unsigned(forbidden)
+            let payload = try DeterministicCBOR.encode(.array(fields), limits: wireLimits)
+            let signature = try key.signature(for: GatewayControlTombstone.signingInput(payload)).rawRepresentation
+            XCTAssertThrowsError(try abandon(db, (payload, signature), after: 0))
+        }
+        XCTAssertEqual(try db.head(), 0)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+    }
+
+    func testTombstoneRollbackLeavesV4ReadableAndPreservesCapacityLimit() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 1, pending: 1)
+        let first = try signedTombstone(.candidate, revision: 1, operation: 1)
+        try f.sql("CREATE TRIGGER reject_head BEFORE UPDATE OF head ON gateway_identity_v1 BEGIN SELECT RAISE(ABORT, 'reject'); END")
+        XCTAssertThrowsError(try abandon(db, first, after: 0))
+        XCTAssertEqual(try db.head(), 0)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM sqlite_schema WHERE name='gateway_control_tombstones_v5'"), 0)
+        try f.sql("DROP TRIGGER reject_head")
+        XCTAssertTrue(try abandon(db, first, after: 0).inserted)
+        let second = try signedTombstone(.activation, revision: 2, operation: 2)
+        XCTAssertTrue(try abandon(db, second, after: 1).inserted)
+        let third = try signedTombstone(.candidate, revision: 3, operation: 3)
+        fails(.capacityExceeded) { try abandon(db, third, after: 2) }
+        XCTAssertFalse(try abandon(db, first, after: 0).inserted)
+        XCTAssertEqual(try db.headEvidence().receipt?.signature, second.1)
+    }
+
+    func testTombstoneCapacityRefusalReportsOnlyRedactedCountsOnce() throws {
+        let fixture = try Fixture()
+        var reports: [String] = []
+        let db = try open(fixture, initialize: true, maximum: 2, reportTombstoneCapacityRefusal: { reports.append($0) })
+        _ = try admit(db)
+        XCTAssertTrue(try revoke(db, revision: 2, head: 1).inserted)
+        for revision: UInt8 in 3...5 {
+            let control = try signedTombstone(.candidate, revision: UInt64(revision), operation: revision)
+            XCTAssertTrue(try abandon(db, control, after: UInt64(revision - 1)).inserted)
+        }
+        let retained = try db.headEvidence()
+        let refused = try signedTombstone(.candidate, revision: 6, operation: 6)
+        fails(.headMismatch) { try abandon(db, refused, after: 4) }
+        XCTAssertTrue(reports.isEmpty)
+
+        fails(.capacityExceeded) { try abandon(db, refused, after: 5) }
+        fails(.capacityExceeded) { try abandon(db, refused, after: 5) }
+        XCTAssertEqual(reports, ["gateway_tombstone_refused reason=control_capacity_exceeded tombstones=3 ordinary_controls=1 limit=2"])
+        XCTAssertEqual(try db.head(), 5)
+        XCTAssertEqual(try db.headEvidence().receipt?.signature, retained.receipt?.signature)
+    }
+
+    func testDelayedRecoveryKeepsOriginalReceiptAfterAnotherPhoneAdvancesHead() throws {
+        let fixture = try Fixture(), db = try open(fixture, initialize: true), first = try candidate()
+        _ = try admit(db, first)
+        _ = try activate(db, activation(first), head: 1)
+        let original = try delayedRevocation()
+        XCTAssertThrowsError(try revoke(db, wall: 2500)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .expired)
+        }
+        let inserted = try recover(db, original, head: 2)
+        XCTAssertTrue(inserted.inserted)
+        XCTAssertEqual(inserted.receipt.canonicalPayload, original.0)
+        XCTAssertEqual(inserted.receipt.signature, original.1)
+        XCTAssertNil(try db.activeMapping(trust: trust(head: 3)))
+        XCTAssertTrue(try db.isPhoneRevoked(phoneID: id(6), enrollmentEpoch: id(7)))
+        let second = try candidate(2, revision: 4, phone: 8, issued: 2500, expires: 3500)
+        _ = try admit(db, second, head: 3, wall: 2500)
+        _ = try activate(db, activation(second, revision: 5, operation: 51, issued: 2500, expires: 3500), head: 4, wall: 2500)
+        let replay = try recover(db, original, head: 5, expectedHead: 2)
+        XCTAssertFalse(replay.inserted)
+        XCTAssertEqual(replay.receipt.operationID, id(60))
+        XCTAssertEqual(replay.receipt.signature, original.1)
+        XCTAssertNotNil(try db.activeMapping(trust: trust(head: 5, phone: 8)))
+        XCTAssertEqual(try db.controlHistory(afterRevision: 0, throughRevision: 5, maximumRecords: 5).records.map(\.revision),
+            [1, 2, 3, 4, 5])
+    }
+
+    func testDelayedRecoveryRejectsChangedPayloadForAnAcceptedOperation() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        let original = try delayedRevocation(revision: 1)
+        let first = try recover(db, original, head: 0)
+        XCTAssertTrue(first.inserted)
+        let conflicting = try delayedRevocation(revision: 1, expires: 1999)
+        fails(.operationConflict) { try recover(db, conflicting, head: 0) }
+        XCTAssertEqual(try db.head(), 1)
+        XCTAssertFalse(try recover(db, original, head: 0).inserted)
+        XCTAssertEqual(try db.headEvidence().receipt?.canonicalPayload, original.0)
+        XCTAssertEqual(try db.headEvidence().receipt?.signature, original.1)
+    }
+
+    func testDelayedRecoveryRejectsChangedHeadAndUnresolvedPredecessor() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        _ = try admit(db)
+        let delayed = try delayedRevocation()
+        fails(.headMismatch) { try recover(db, delayed, head: 1) }
+        let next = try delayedRevocation(revision: 2)
+        fails(.headMismatch) { try recover(db, next, head: 1, expectedHead: 0) }
+        _ = try admit(db, candidate(3, revision: 4, phone: 8), head: 1)
+        XCTAssertThrowsError(try recover(db, delayed, head: 4)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .staleRevision)
+        }
+        XCTAssertEqual(try db.head(), 4)
+        XCTAssertNil(try db.recipientReceipt(operationID: id(60)))
+    }
+
+    func testDelayedRecoveryRejectsActiveSignedEpochAndWrongPhoneOrSignature() throws {
+        let f = try Fixture(), db = try open(f, initialize: true)
+        let signed = try delayedRevocation(revision: 1)
+        fails(.wrongScope) { try recover(db, signed, head: 0, active: true) }
+        fails(.wrongScope) { try recover(db, signed, head: 0, phone: 8) }
+        fails(.wrongScope) { try recover(db, delayedRevocation(revision: 1, owner: 9), head: 0) }
+        XCTAssertThrowsError(try recover(db, (signed.0, id(0, 64)), head: 0)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .invalidSignature)
+        }
+        XCTAssertThrowsError(try recover(db, signed, head: 0, wall: 999)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .futureIssue)
+        }
+        XCTAssertThrowsError(try recover(db, delayedRevocation(revision: 1, expires: 2001), head: 0)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .excessiveLifetime)
+        }
+        XCTAssertEqual(try db.head(), 0)
+    }
+
+    func testDelayedRecoveryPreservesOrdinaryExpiryAndUsesTheRevocationReserve() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 2)
+        let first = try candidate(); _ = try admit(db, first)
+        XCTAssertThrowsError(try admit(db, candidate(2, revision: 2, phone: 8), head: 1, wall: 2500)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .expired)
+        }
+        XCTAssertThrowsError(try activate(db, activation(first), head: 1, wall: 2500)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .expired)
+        }
+        XCTAssertThrowsError(try applySubmission(db, submission(revision: 2), head: 1, wall: 2500))
+        _ = try activate(db, activation(first), head: 1)
+        let original = try delayedRevocation()
+        XCTAssertTrue(try recover(db, original, head: 2).inserted)
+        XCTAssertFalse(try recover(db, original, head: 2).inserted)
+        XCTAssertEqual(try db.head(), 3)
+        XCTAssertNil(try db.activeMapping(trust: trust(head: 3)))
+    }
+
+    func testDelayedRecoveryRollsBackHeadMappingAndReceiptTogether() throws {
+        let f = try Fixture(), db = try open(f, initialize: true), first = try candidate()
+        _ = try admit(db, first)
+        _ = try activate(db, activation(first), head: 1)
+        let signed = try delayedRevocation()
+        try f.sql("CREATE TRIGGER refuse_delayed_head BEFORE UPDATE ON gateway_identity_v1 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        XCTAssertThrowsError(try recover(db, signed, head: 2))
+        XCTAssertEqual(try db.head(), 2)
+        XCTAssertNotNil(try db.activeMapping(trust: trust(head: 2)))
+        XCTAssertFalse(try db.isPhoneRevoked(phoneID: id(6), enrollmentEpoch: id(7)))
+        XCTAssertNil(try db.recipientReceipt(operationID: id(60)))
+        try f.sql("DROP TRIGGER refuse_delayed_head")
+        XCTAssertTrue(try recover(db, signed, head: 2).inserted)
+    }
+
     func testActivationConsumesCandidateAndMappingSurvivesRestartWithHistoricalReceipt() throws {
         let fixture = try Fixture(), db = try open(fixture, initialize: true), candidate = try candidate()
         _ = try admit(db, candidate)
@@ -478,15 +772,160 @@ final class GatewayDatabaseTests: XCTestCase {
         }
     }
 
+    func testFirstRevocationSurvivesFullOrdinaryCapacity() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 6)
+        let first = try candidate(), other = try candidate(2, revision: 3, phone: 8)
+        _ = try admit(db, first)
+        _ = try activate(db, activation(first), head: 1)
+        _ = try admit(db, other, head: 2)
+        _ = try activate(db, activation(other, revision: 4, operation: 51), head: 3)
+        let pending = try candidate(3, revision: 5)
+        _ = try admit(db, pending, head: 4)
+        _ = try applySubmission(db, submission(revision: 6), head: 5)
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_candidates_v1 WHERE token IS NOT NULL"), 1)
+        fails(.capacityExceeded) { try admit(db, candidate(4, revision: 7, phone: 9), head: 6) }
+        fails(.capacityExceeded) { try activate(db, activation(pending, revision: 7, operation: 52), head: 6) }
+        fails(.capacityExceeded) { try applySubmission(db, submission(.revocation, operation: 32, revision: 7), head: 6) }
+        XCTAssertThrowsError(try revoke(db, revision: 7, head: 6, wall: 2500)) {
+            XCTAssertEqual($0 as? GatewayCandidateVerificationError, .expired)
+        }
+        let removal = try delayedRevocation(revision: 7)
+        fails(.wrongScope) { try recover(db, removal, head: 6, active: true) }
+        let foreign = try delayedRevocation(revision: 7, owner: 9)
+        fails(.wrongScope) { try recover(db, foreign, head: 6) }
+        XCTAssertEqual(try db.head(), 6)
+
+        let result: GatewayRecipientApplication
+        do {
+            result = try revoke(db, revision: 7, head: 6)
+        } catch {
+            XCTAssertEqual(error as? GatewayDatabaseError, .capacityExceeded)
+            XCTAssertEqual(try db.head(), 6)
+            XCTAssertNotNil(try db.activeMapping(trust: trust(head: 6)))
+            XCTAssertNil(try db.recipientReceipt(operationID: id(60)))
+            XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_candidates_v1 WHERE token IS NOT NULL"), 1)
+            throw error
+        }
+        XCTAssertTrue(result.inserted)
+        XCTAssertEqual(try db.head(), 7)
+        XCTAssertEqual(try db.headEvidence().receipt?.signature, result.receipt.signature)
+        XCTAssertNil(try db.activeMapping(trust: trust(head: 7)))
+        XCTAssertNotNil(try db.activeMapping(trust: trust(head: 7, phone: 8)))
+        XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_candidates_v1 WHERE token IS NOT NULL"), 0)
+        XCTAssertFalse(try revoke(db, revision: 7, head: 7, wall: 2500).inserted)
+    }
+
+    func testTombstoneClosesFullBudgetGapBeforeProtectedRevocation() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 2)
+        let first = try candidate()
+        _ = try admit(db, first)
+        _ = try activate(db, activation(first), head: 1)
+        let tombstone = try signedTombstone(.activation, revision: 3, operation: 3)
+        let result: GatewayControlTombstoneApplication
+        do {
+            result = try abandon(db, tombstone, after: 2)
+        } catch {
+            XCTAssertEqual(error as? GatewayDatabaseError, .capacityExceeded)
+            XCTAssertEqual(try db.head(), 2)
+            XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+            XCTAssertNotNil(try db.activeMapping(trust: trust(head: 2)))
+            throw error
+        }
+        XCTAssertTrue(result.inserted)
+        XCTAssertEqual(try db.head(), 3)
+        let revocation = try revoke(db, revision: 4, head: 3)
+        XCTAssertTrue(revocation.inserted)
+        XCTAssertFalse(try abandon(db, tombstone, after: 2).inserted)
+        XCTAssertEqual(try db.head(), 4)
+        XCTAssertNil(try db.activeMapping(trust: trust(head: 4)))
+        XCTAssertEqual(try db.controlHistory(afterRevision: 0, throughRevision: 4, maximumRecords: 4).records.map(\.revision),
+            [1, 2, 3, 4])
+    }
+
+    func testLastFirstRevocationSlotSurvivesRollbackAndIsIndependentOfTombstones() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 1, pending: 1)
+        _ = try admit(db)
+        // These rows exercise counting only. The actual admissions and retries below are signed.
+        try f.sql("""
+            WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<1022)
+            INSERT INTO gateway_recipients_v2
+            SELECT CAST(printf('%016d',n) AS BLOB),x'0000000000000003',CAST(printf('%016d',n) AS BLOB),
+                   zeroblob(16),x'80',zeroblob(64),CAST(printf('%08d',n) AS BLOB) FROM rows
+            """)
+        let tombstone = try signedTombstone(.candidate, revision: 2, operation: 2)
+        XCTAssertTrue(try abandon(db, tombstone, after: 1).inserted)
+        XCTAssertTrue(try revoke(db, revision: 3, head: 2).inserted)
+
+        try f.sql("CREATE TRIGGER reject_head BEFORE UPDATE OF head ON gateway_identity_v1 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        XCTAssertThrowsError(try revoke(db, revision: 4, head: 3, operation: 61, phoneEpoch: 8))
+        XCTAssertNil(try db.recipientReceipt(operationID: id(61)))
+        XCTAssertEqual(try db.head(), 3)
+        try f.sql("DROP TRIGGER reject_head")
+        let last = try revoke(db, revision: 4, head: 3, operation: 61, phoneEpoch: 8)
+        XCTAssertTrue(last.inserted)
+        XCTAssertTrue(try db.isPhoneRevoked(phoneID: id(6), enrollmentEpoch: id(7)))
+        XCTAssertTrue(try db.isPhoneRevoked(phoneID: id(6), enrollmentEpoch: id(8)))
+
+        fails(.capacityExceeded) { try revoke(db, revision: 5, head: 4, operation: 62, phoneEpoch: 9) }
+        fails(.capacityExceeded) { try revoke(db, revision: 5, head: 4, operation: 63) }
+        let excess = try signedTombstone(.activation, revision: 5, operation: 3)
+        fails(.capacityExceeded) { try abandon(db, excess, after: 4) }
+        XCTAssertFalse(try abandon(db, tombstone, after: 1).inserted)
+        XCTAssertFalse(try revoke(db, revision: 4, head: 4, operation: 61, phoneEpoch: 8).inserted)
+        XCTAssertEqual(try db.head(), 4)
+    }
+
+    func testOrdinaryAndHealthReadersReopenFullV4AndReservedV5History() throws {
+        let f = try Fixture(), db = try open(f, initialize: true, maximum: 2)
+        let candidate = try candidate()
+        _ = try admit(db, candidate)
+        let activation = try activate(db, activation(candidate), head: 1)
+        try db.close()
+
+        let oldHealth = try open(f, maximum: 2, health: true)
+        XCTAssertEqual(try oldHealth.updateHealthEvidence().receipt?.signature, activation.receipt.signature)
+        try oldHealth.close()
+        let writer = try open(f, maximum: 2)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 4)
+        let tombstone = try signedTombstone(.activation, revision: 3, operation: 3)
+        XCTAssertTrue(try abandon(writer, tombstone, after: 2).inserted)
+        let revocation = try revoke(writer, revision: 4, head: 3)
+        try writer.close()
+
+        let before = try Data(contentsOf: URL(fileURLWithPath: f.path))
+        let health = try open(f, maximum: 2, health: true)
+        XCTAssertEqual(try health.updateHealthEvidence().receipt?.signature, revocation.receipt.signature)
+        try health.close()
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: f.path)), before)
+        let reopened = try open(f, maximum: 2)
+        XCTAssertEqual(try f.scalar("PRAGMA user_version"), 5)
+        XCTAssertEqual(try reopened.head(), 4)
+        let receipts = try reopened.controlHistory(afterRevision: 0, throughRevision: 4, maximumRecords: 4).records
+        XCTAssertEqual(receipts.map(\.revision), [1, 2, 3, 4])
+        XCTAssertEqual(receipts[2].signature, tombstone.1)
+        XCTAssertNil(try reopened.activeMapping(trust: trust(head: 4)))
+        // A full pre-reserve capacity check would refuse these same four retained rows.
+        XCTAssertEqual(try f.scalar("SELECT (SELECT count(*) FROM gateway_candidates_v1) + (SELECT count(*) FROM gateway_recipients_v2) + (SELECT count(*) FROM gateway_control_tombstones_v5)"), 4)
+        fails(.capacityExceeded) { try admit(reopened, self.candidate(5, revision: 5, phone: 8), head: 4) }
+    }
+
+    func testMaximumRevisionTombstoneFitsTheStorageEstimate() throws {
+        let value = try GatewayControlTombstone(registration: identity(), revision: UInt64.max,
+            originalKind: .activation, operationID: id(1), originalDigest: id(2, 32))
+        XCTAssertEqual(try value.encode().count, 224)
+        XCTAssertLessThanOrEqual(try value.encode().count + 64 + 16 + 8, 1024)
+    }
+
     func testCombinedCapacityDoesNotEvictReceiptsOrTombstones() throws {
         let fixture = try Fixture(), db = try open(fixture, initialize: true, maximum: 3)
         let candidate = try candidate(); _ = try admit(db, candidate); _ = try activate(db, activation(candidate), head: 1)
         _ = try revoke(db)
-        fails(.capacityExceeded) { try admit(db, self.candidate(2, revision: 4, phone: 9), head: 3) }
-        fails(.capacityExceeded) { try revoke(db, revision: 4, head: 3, operation: 61, phone: 9) }
-        XCTAssertFalse(try revoke(db, head: 3, wall: 9999).inserted)
+        _ = try applySubmission(db, submission(revision: 4), head: 3)
+        fails(.capacityExceeded) { try admit(db, self.candidate(2, revision: 5, phone: 9), head: 4) }
+        fails(.capacityExceeded) { try revoke(db, revision: 5, head: 4, operation: 61) }
+        XCTAssertFalse(try revoke(db, head: 4, wall: 9999).inserted)
         XCTAssertTrue(try db.isPhoneRevoked(phoneID: id(6), enrollmentEpoch: id(7)))
-        XCTAssertEqual(try db.head(), 3)
+        XCTAssertEqual(try db.head(), 4)
     }
 
     func testCorruptRecipientSignatureTokenAndMappingRetireOwner() throws {
@@ -800,6 +1239,7 @@ final class GatewayDatabaseTests: XCTestCase {
             case .candidate: XCTAssertEqual(kind, 1)
             case .recipient(let receipt): XCTAssertEqual(receipt.kind.rawValue, kind)
             case .submission(let receipt): XCTAssertEqual(receipt.control.kind.rawValue, kind)
+            case .tombstone: XCTAssertEqual(kind, GatewayControlTombstone.receiptKind)
             case nil: XCTAssertEqual(kind, 0)
             }
             XCTAssertNil(reply.canonicalPayload.range(of: Data(token.utf8)))
@@ -1263,7 +1703,7 @@ final class GatewayDatabaseTests: XCTestCase {
     }
 
     func testSubmissionSharesOperationIdentityAndCapacityWithOtherControls() throws {
-        let fixture = try Fixture(), db = try open(fixture, initialize: true, maximum: 3)
+        let fixture = try Fixture(), db = try open(fixture, initialize: true, maximum: 2)
         _ = try admit(db)
         fails(.operationConflict) { try applySubmission(db, submission(operation: 1, revision: 2), head: 1) }
         _ = try applySubmission(db, submission(revision: 2), head: 1)

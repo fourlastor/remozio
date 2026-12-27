@@ -1,6 +1,8 @@
 package dev.remozio.phone.transport
 
 import dev.remozio.protocol.CborValue
+import dev.remozio.protocol.PairingRecoveryFrame
+import dev.remozio.protocol.PairingSetupPreludeV2
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.cert.CertificateException
@@ -32,10 +34,15 @@ class TLSClientProgress internal constructor(
  * The host owns ordered byte delivery, deadlines, enrollment invalidation, and output backpressure.
  * Calls serialize engine work but never wait for network input. Run delegated key tasks off the UI thread.
  */
-class PinnedTLSClient(
+class PinnedTLSClient private constructor(
     localKeys: Array<KeyManager>, peerSubjectPublicKeyInfo: ByteArray,
-    private val applicationProtocol: String, private val maximumHandshakeBytes: Int,
+    private val offeredProtocols: List<String>, private val maximumHandshakeBytes: Int,
+    private val exporterProvider: PairingTLSExporter?,
 ) : AutoCloseable {
+    constructor(localKeys: Array<KeyManager>, peerSubjectPublicKeyInfo: ByteArray, applicationProtocol: String,
+        maximumHandshakeBytes: Int,
+    ) : this(localKeys, peerSubjectPublicKeyInfo, listOf(applicationProtocol), maximumHandshakeBytes, null)
+
     private var engine: SSLEngine?
     private val incoming = ByteBuffer.allocate(BUFFER_BYTES)
     private val outgoing = ByteBuffer.allocate(BUFFER_BYTES)
@@ -46,7 +53,9 @@ class PinnedTLSClient(
 
     init {
         require(localKeys.size == 1 && localKeys[0] is X509KeyManager) { "One enrollment key manager required" }
-        require(applicationProtocol.length in 1..255 && applicationProtocol.all { it.code in 0x21..0x7e })
+        require(offeredProtocols.isNotEmpty() && offeredProtocols.all { protocol ->
+            protocol.length in 1..255 && protocol.all { it.code in 0x21..0x7e }
+        })
         require(maximumHandshakeBytes in 1..1_048_576)
         val pin = p256TransportPin(peerSubjectPublicKeyInfo)
         val trust = object : X509TrustManager {
@@ -63,7 +72,24 @@ class PinnedTLSClient(
         engine = context.createSSLEngine().apply {
             useClientMode = true
             enabledProtocols = arrayOf("TLSv1.3")
-            sslParameters = sslParameters.apply { applicationProtocols = arrayOf(this@PinnedTLSClient.applicationProtocol) }
+            sslParameters = sslParameters.apply { applicationProtocols = offeredProtocols.toTypedArray() }
+            exporterProvider?.configure(this)
+        }
+    }
+
+    @Synchronized internal fun pairingExporter(): ByteArray {
+        check(currentState == TLSClientState.OPEN && authenticated)
+        val bytes = checkNotNull(exporterProvider).export(checkNotNull(engine))
+        if (bytes == null || bytes.size != 32) throw SSLException("Pairing exporter unavailable")
+        return bytes
+    }
+
+    @Synchronized internal fun pairingV2RequiresDecisionProof(): Boolean {
+        check(currentState == TLSClientState.OPEN && authenticated)
+        return when (checkNotNull(engine).applicationProtocol) {
+            PairingSetupPreludeV2.APPLICATION_PROTOCOL -> false
+            PairingSetupPreludeV2.DECISION_PROOF_APPLICATION_PROTOCOL -> true
+            else -> error("Not a pairing v2 profile")
         }
     }
 
@@ -126,7 +152,8 @@ class PinnedTLSClient(
             if (!authenticated && status == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING) authenticate(tls)
             val wrap = status == SSLEngineResult.HandshakeStatus.NEED_WRAP ||
                 (status == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING && source.hasRemaining())
-            val unwrapAgain = status == SSLEngineResult.HandshakeStatus.NEED_UNWRAP_AGAIN
+            // Some Android TLS runtimes omit this enum value even when the SDK exposes it.
+            val unwrapAgain = status.name == "NEED_UNWRAP_AGAIN"
             if (!wrap && incoming.position() == 0 && !unwrapAgain) break
             outgoing.clear(); decoded.clear()
             val result = if (wrap) tls.wrap(if (authenticated) source else ByteBuffer.allocate(0), outgoing) else {
@@ -166,7 +193,7 @@ class PinnedTLSClient(
     }
 
     private fun authenticate(tls: SSLEngine) {
-        if (tls.session.protocol != "TLSv1.3" || tls.applicationProtocol != applicationProtocol || tls.session.localCertificates.isNullOrEmpty()) {
+        if (tls.session.protocol != "TLSv1.3" || tls.applicationProtocol !in offeredProtocols || tls.session.localCertificates.isNullOrEmpty()) {
             throw SSLException("TLS profile mismatch")
         }
         authenticated = true
@@ -195,8 +222,23 @@ class PinnedTLSClient(
     }
     private fun progress() = TLSClientProgress(currentState, 0, emptyList(), emptyList())
 
-    private companion object {
-        const val BUFFER_BYTES = 65_536
-        const val MAX_CHUNK_BYTES = 32_768
+    companion object {
+        private const val BUFFER_BYTES = 65_536
+        private const val MAX_CHUNK_BYTES = 32_768
+
+        internal fun forPairingV2(keys: Array<KeyManager>, pin: ByteArray, provider: PairingV2TLSProvider,
+            offerDecisionProof: Boolean,
+        ): PinnedTLSClient {
+            val protocols = if (offerDecisionProof) {
+                listOf(PairingSetupPreludeV2.DECISION_PROOF_APPLICATION_PROTOCOL, PairingSetupPreludeV2.APPLICATION_PROTOCOL)
+            } else {
+                listOf(PairingSetupPreludeV2.APPLICATION_PROTOCOL)
+            }
+            return PinnedTLSClient(keys, pin, protocols, 1_048_576, provider)
+        }
+
+        internal fun forPairingRecovery(keys: Array<KeyManager>, pin: ByteArray,
+            provider: PairingRecoveryTLSProvider,
+        ) = PinnedTLSClient(keys, pin, listOf(PairingRecoveryFrame.APPLICATION_PROTOCOL), 1_048_576, provider)
     }
 }

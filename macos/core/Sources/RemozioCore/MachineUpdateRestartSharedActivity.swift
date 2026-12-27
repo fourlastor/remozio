@@ -6,7 +6,7 @@ final class MachineUpdateRestartSharedActivity: @unchecked Sendable {
     private let restart: UpdateRestartAdmissionLease
     private let activity: ReleaseActivityBarrier
     private let directory: ReleaseDestinationLease
-    private let expectedMachine: PreparationFileIdentity
+    private let expectedMachine: UpdateAdmissionLockIdentity
     private let macID: Data
     private let installationID: Data
     private let activationAttempt: UUID
@@ -14,7 +14,7 @@ final class MachineUpdateRestartSharedActivity: @unchecked Sendable {
 
     /// Owned fixtures use real local locks. The native handoff fixes the machine directory and original admission identity.
     init(restart: UpdateRestartAdmissionLease, activity: ReleaseActivityBarrier, directory: ReleaseDestinationLease,
-        expectedMachine: PreparationFileIdentity, macID: Data, installationID: Data, activationAttempt: UUID) throws {
+        expectedMachine: UpdateAdmissionLockIdentity, macID: Data, installationID: Data, activationAttempt: UUID) throws {
         guard macID.count == 16, installationID.count == 16 else { throw RuntimePreparationError.changedScope }
         self.restart = restart; self.activity = activity; self.directory = directory; self.expectedMachine = expectedMachine
         self.macID = macID; self.installationID = installationID; self.activationAttempt = activationAttempt
@@ -51,7 +51,7 @@ final class MachineUpdateRestartReadinessLoan: OwnedReleaseActivity, Sendable {
     func requireScope(macID: Data, installationID: Data, activationAttempt: UUID) throws {
         try access.requireScope(macID: macID, installationID: installationID, activationAttempt: activationAttempt); try validate()
     }
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         try validate(); try loan.validateMachineBoundary(directory: directory, expected: expected); try validate()
     }
     /// Give each concurrent verifier its own loan. This callback holds the loan's lock until it returns.

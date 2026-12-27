@@ -12,6 +12,7 @@ extension TransportSettingsConsumerHost: OwnedSettingsConsumerHost {}
 enum GatewaySettingsConsumerStartupMode: Equatable {
     case ordinary
     case updateHealth
+    case retainedSetup
 
     static func select(_ host: GatewaySettingsConsumerHostConfiguration) throws -> Self {
         if host.formatVersion == GatewaySettingsConsumerHostConfiguration.version {

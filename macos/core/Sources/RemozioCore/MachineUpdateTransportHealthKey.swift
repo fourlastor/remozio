@@ -25,6 +25,31 @@ final class MachineUpdateTransportHealthKey: @unchecked Sendable {
         init(_ identity: SecIdentity) { self.identity = identity }
 
         /// The caller must bind the native peer, completed configuration, and ordinary runtime before this fixed-purpose signing operation.
+        func answerRetainedSetupActivation(_ bytes: Data, expected: MachineUpdateRetainedSetupHealthEvidence.Requirement,
+            publicKeyInfo: Data, verifyCurrent: () throws -> Void) throws -> Data {
+            try lock.withLock {
+                try verifyCurrent()
+                guard expected.role == .transport,
+                      try P256.Signing.PublicKey(derRepresentation: publicKeyInfo).x963Representation == expected.publicKey else {
+                    throw RuntimePreparationError.changedScope
+                }
+                var key: SecKey?, certificate: SecCertificate?
+                guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, let key,
+                      SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, let certificate else {
+                    throw ApprovalTransportStartupError.invalidIdentity
+                }
+                try ApprovalTransportIdentity.validate(key: key, certificate: certificate, publicKeyInfo: publicKeyInfo)
+                let result = try MachineUpdateRetainedSetupHealthEvidence.answerActivation(bytes, expected: expected, sign: { input in
+                    guard let signature = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, input as CFData, nil) as Data? else {
+                        throw ApprovalTransportStartupError.identityUnavailable
+                    }
+                    return try P256.Signing.ECDSASignature(derRepresentation: signature).rawRepresentation
+                })
+                try verifyCurrent()
+                return result
+            }
+        }
+
         func answer(_ request: MachineUpdateConsumerHealthRequest, expected: Requirement, publicKeyInfo: Data,
             verifyCurrent: @escaping @Sendable () throws -> Void) throws -> Data {
             try request.claim(); try request.validate()

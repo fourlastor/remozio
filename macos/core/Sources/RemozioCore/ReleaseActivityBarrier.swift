@@ -41,16 +41,60 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
     }
 
     func acquireShared() throws -> ReleaseActivityToken { try acquire(.shared) }
+    // Only the verified Setup service uses this short read-only hold before it opens the recovery lane.
+    func acquireSetupStartupInspection() throws -> ReleaseActivityToken { try acquire(.shared, uninstall: true) }
+    // Only an uninstall-specific drain can take this exclusion with a retained uninstall record.
+    func acquireUninstallExclusive() throws -> ReleaseActivityToken { try acquire(.exclusive, uninstall: true) }
     // A future installer must retain this token through its entire validated activation transaction.
     // Obtaining it alone does not establish that every release role participates in this barrier.
     func acquireExclusive() throws -> ReleaseActivityToken { try acquire(.exclusive) }
+
+    /// First registration recovery still respects the uninstall fence.
+    func acquireFirstUpdateAdmissionProvisioning() throws -> ReleaseActivityToken {
+        try acquire(.exclusive, firstUpdateAdmission: true)
+    }
 
     func validate() throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock { try validateLocked() }
     }
 
-    private func acquire(_ requested: Mode) throws -> ReleaseActivityToken {
+    func uninstallActivityIdentity(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            try validateLocked()
+            return try checkedIdentityLocked(in: target)
+        }
+    }
+
+    /// Checks the uninstall fence for a reservation whose operation acquires its own activity.
+    func requireOrdinaryAdmission() throws {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        try lock.withLock {
+            try validateLocked()
+            try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
+        }
+    }
+
+    /// Reads the current uninstall decision under the same fence as Setup publication.
+    func isUninstalling(macID: Data) throws -> Bool {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            try validateLocked()
+            return try directory.withDirectory { parent in
+                try UninstallDrainJournal.withFence(parent: parent, owner: owner, mode: LOCK_SH, allowAbsent: true) {
+                    guard let record = try UninstallDrainJournal.read(anchor: directory.path, owner: owner) else {
+                        try UninstallDrainJournal.requireAbsent(parent: parent)
+                        return false
+                    }
+                    guard record.macID == macID else { throw UninstallDrainError.wrongInstallation }
+                    return true
+                }
+            }
+        }
+    }
+
+    private func acquire(_ requested: Mode, uninstall: Bool = false, firstUpdateAdmission: Bool = false) throws -> ReleaseActivityToken {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         return try lock.withLock {
             try validateLocked()
@@ -70,12 +114,34 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
                         throw JournalLeaseError.system(errno)
                     }
                     try Self.inspect(fd, parent: parent, owner: owner, matching: baseline)
+                    if !uninstall { try Self.requireNewWorkOpen(parent, owner: owner, firstUpdateAdmission: firstUpdateAdmission) }
                     return fd
                 } } catch { if opened >= 0 { _ = Darwin.close(opened) }; throw error }
                 active = fd; mode = requested
+            } else if !uninstall {
+                // An existing holder is not a new caller's permission to enter.
+                try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
             }
             let id = UUID(); holders.insert(id)
             return ReleaseActivityToken(barrier: self, id: id)
+        }
+    }
+
+    private static func requireNewWorkOpen(_ parent: Int32, owner: uid_t, firstUpdateAdmission: Bool = false) throws {
+        do { try UninstallDrainJournal.requireOrdinaryAdmission(parent: parent, owner: owner) }
+        catch UpdateAdmissionBarrierError.busy { throw ReleaseActivityError.busy }
+        if !firstUpdateAdmission, try UpdateAdmissionFirstRegistrationIntent.isPresent(parent: parent) {
+            throw ReleaseActivityError.busy
+        }
+    }
+
+    fileprivate func retainShared(_ id: UUID) throws -> ReleaseActivityToken {
+        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
+        return try lock.withLock {
+            guard holders.contains(id), mode == .shared else { throw JournalLeaseError.invalidated }
+            try validateLocked()
+            let next = UUID(); holders.insert(next)
+            return ReleaseActivityToken(barrier: self, id: next)
         }
     }
 
@@ -146,17 +212,24 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         try lock.withLock {
             guard holders.contains(id), mode == expectedMode else { throw JournalLeaseError.invalidated }
             try validateLocked()
-            try directory.withDirectory { heldDirectory in
-                try target.withDirectory { targetDirectory in
-                    var held = stat(), named = stat()
-                    guard fstat(heldDirectory, &held) == 0, fstat(targetDirectory, &named) == 0 else {
-                        throw JournalLeaseError.system(errno)
-                    }
-                    guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
-                        throw JournalLeaseError.identityChanged
-                    }
-                    try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active)
+            _ = try checkedIdentityLocked(in: target)
+        }
+    }
+
+    private func checkedIdentityLocked(in target: ReleaseDestinationLease) throws -> PreparationFileIdentity {
+        try directory.withDirectory { heldDirectory in
+            try target.withDirectory { targetDirectory in
+                var held = stat(), named = stat()
+                guard fstat(heldDirectory, &held) == 0, fstat(targetDirectory, &named) == 0 else {
+                    throw JournalLeaseError.system(errno)
                 }
+                guard held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
+                    throw JournalLeaseError.identityChanged
+                }
+                try Self.inspect(baseline, parent: targetDirectory, owner: owner, matching: active >= 0 ? active : nil)
+                var activity = stat()
+                guard fstat(baseline, &activity) == 0 else { throw JournalLeaseError.system(errno) }
+                return .init(device: UInt32(bitPattern: activity.st_dev), inode: activity.st_ino)
             }
         }
     }
@@ -224,6 +297,8 @@ final class ReleaseActivityToken: Sendable {
     func withIndependentSharedDescriptor<Value>(_ body: (Int32) throws -> Value) throws -> Value {
         try barrier.withIndependentSharedDescriptor(id, body)
     }
+    // Continue only work that already owns a live shared reference.
+    func retainShared() throws -> ReleaseActivityToken { try barrier.retainShared(id) }
     func validateExclusive() throws { try barrier.validateExclusive(id) }
     func validateExclusive(in directory: ReleaseDestinationLease) throws { try barrier.validateExclusive(id, in: directory) }
     func validateShared(in directory: ReleaseDestinationLease) throws { try barrier.validateShared(id, in: directory) }

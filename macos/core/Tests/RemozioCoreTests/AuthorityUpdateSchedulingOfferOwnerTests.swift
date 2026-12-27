@@ -65,21 +65,21 @@ final class AuthorityUpdateSchedulingOfferOwnerTests: XCTestCase, @unchecked Sen
         let calls = Mutex(0)
         let owner = try AuthorityUpdateSchedulingOfferOwner(intervalMilliseconds: 100) { calls.withLock { $0 += 1 }; return nil }
         await owner.close()
-        do { try await owner.start(); XCTFail() } catch { XCTAssertEqual(error as? AuthorityWakePublisherError, .closed) }
+        do { try await owner.start(); XCTFail() } catch { XCTAssertEqual(error as? AuthorityWakeError, .closed) }
         XCTAssertEqual(calls.withLock { $0 }, 0)
         let running = try AuthorityUpdateSchedulingOfferOwner(intervalMilliseconds: 100) { nil }
         try await running.start()
-        do { try await running.start(); XCTFail() } catch { XCTAssertEqual(error as? AuthorityWakePublisherError, .closed) }
+        do { try await running.start(); XCTFail() } catch { XCTAssertEqual(error as? AuthorityWakeError, .closed) }
         await running.close()
     }
     func testWakeShutdownJoinsOfferWorkBeforeClosingTheAccountJournal() async throws {
-        let f = try AuthorityWakeSettingsTests.Fixture(install: false), gate = Gate(), value = try snapshot()
+        let f = try AuthorityWakeServiceFixture(), gate = Gate(), value = try snapshot()
         let owner = try AuthorityUpdateSchedulingOfferOwner(intervalMilliseconds: 100) {
             guard f.starts.withLock({ $0 }) == 1 else { throw Failed() }
             await gate.wait(); _ = try f.state(); return value
         }
         let startup = AuthorityUpdateSchedulingStartup(provider: { _, _, frame, _ in frame }, offers: owner)
-        let service = try f.service([AuthorityWakeSettingsTests.Driver()], updateScheduling: startup)
+        let service = try f.service(updateScheduling: startup)
         let initial = await owner.status; XCTAssertEqual(initial, .idle)
         try await service.start(); try await waitFor { await gate.entered }
         let completion = CloseCompletion()
@@ -96,21 +96,22 @@ final class AuthorityUpdateSchedulingOfferOwnerTests: XCTestCase, @unchecked Sen
         XCTAssertThrowsError(try f.state())
     }
     func testOptionalOfferFailureKeepsTheForegroundServiceAvailable() async throws {
-        let f = try AuthorityWakeSettingsTests.Fixture(install: false)
+        let f = try AuthorityWakeServiceFixture()
         let owner = try AuthorityUpdateSchedulingOfferOwner(intervalMilliseconds: 100) { throw Failed() }
         let startup = AuthorityUpdateSchedulingStartup(provider: { _, _, frame, _ in frame }, offers: owner)
-        let service = try f.service([AuthorityWakeSettingsTests.Driver()], updateScheduling: startup)
+        let service = try f.service(updateScheduling: startup)
         try await service.start(); try await waitFor { await owner.status == .unavailable }
         XCTAssertEqual(f.starts.withLock { $0 }, 1); XCTAssertEqual(f.closes.withLock { $0 }, 0)
         _ = try f.state()
         try await service.close()
     }
     func testClosingTheWakeServiceBeforeStartNeverRunsOfferWork() async throws {
-        let f = try AuthorityWakeSettingsTests.Fixture(install: false), calls = Mutex(0)
+        let f = try AuthorityWakeServiceFixture(), calls = Mutex(0)
         let owner = try AuthorityUpdateSchedulingOfferOwner(intervalMilliseconds: 100) { calls.withLock { $0 += 1 }; return nil }
         let startup = AuthorityUpdateSchedulingStartup(provider: { _, _, frame, _ in frame }, offers: owner)
-        let service = try f.service([AuthorityWakeSettingsTests.Driver()], updateScheduling: startup)
+        let service = try f.service(updateScheduling: startup)
         try await service.close(); XCTAssertEqual(calls.withLock { $0 }, 0)
         let closed = await owner.status; XCTAssertEqual(closed, .closed)
     }
 }
+

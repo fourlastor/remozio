@@ -3,7 +3,12 @@ import Foundation
 
 protocol OwnedReleaseActivity: Sendable {
     func validate() throws
+    /// For loops that repeat often. A service with a bounded account check answers from it. Others run the full check.
+    func validatePolling() throws
     func close()
+}
+extension OwnedReleaseActivity {
+    func validatePolling() throws { try validate() }
 }
 extension ReleaseActivityToken: OwnedReleaseActivity {}
 
@@ -19,6 +24,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
     private let expected: PreparationFileIdentity
     private let exclusiveAllowed: Bool
     private let verifyCurrent: @Sendable () throws -> Void
+    private let verifyPolling: @Sendable () throws -> Void
     private let processID = getpid()
     private let baseline: Int32
     private var active: Int32 = -1
@@ -30,7 +36,8 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
         role == .transport ? "transport.activity.lock" : "gateway.activity.lock"
     }
     static func open(services: ServiceAccountPlan, role: ServiceAccountRole, expected: PreparationFileIdentity,
-                     verifyCurrent: @escaping @Sendable () throws -> Void) throws -> ServiceReleaseActivityBarrier {
+                     verifyCurrent: @escaping @Sendable () throws -> Void,
+                     verifyPolling: (@Sendable () throws -> Void)? = nil) throws -> ServiceReleaseActivityBarrier {
         guard let claim = services.claims.first(where: { $0.role == role }) else { throw GatewayPreparationError.changedScope }
         try DedicatedServiceAccount.requireCurrent(serviceUID: claim.number, ownerUID: services.ownerUID)
         guard getgid() == claim.number, getegid() == claim.number else { throw DedicatedServiceAccountError.unsafeAccount }
@@ -40,7 +47,7 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
         try verifyCurrent()
         let directory = try ReleaseDestinationLease.readForServiceRegistration(path: RuntimePreparationPaths(accountID: services.accountID).serviceDirectory)
         return try .init(directory: directory, role: role, owner: 0, group: claim.number, reader: claim.number,
-            expected: expected, exclusiveAllowed: false, verifyCurrent: verifyCurrent)
+            expected: expected, exclusiveAllowed: false, verifyCurrent: verifyCurrent, verifyPolling: verifyPolling)
     }
     static func openForUpdate(services: ServiceAccountPlan, role: ServiceAccountRole, expected: PreparationFileIdentity,
                               verifyCurrent: @escaping @Sendable () throws -> Void) throws -> ServiceReleaseActivityBarrier {
@@ -52,9 +59,11 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
     }
     // Ordinary fixtures use retained ancestry and the current owner. No native entry accepts caller paths or ownership.
     init(directory: ReleaseDestinationLease, role: ServiceAccountRole, owner: uid_t, group: gid_t, reader: uid_t,
-         expected: PreparationFileIdentity, exclusiveAllowed: Bool, verifyCurrent: @escaping @Sendable () throws -> Void = {}) throws {
+         expected: PreparationFileIdentity, exclusiveAllowed: Bool, verifyCurrent: @escaping @Sendable () throws -> Void = {},
+         verifyPolling: (@Sendable () throws -> Void)? = nil) throws {
         self.directory = directory; self.role = role; self.owner = owner; self.group = group; self.reader = reader
         self.expected = expected; self.exclusiveAllowed = exclusiveAllowed; self.verifyCurrent = verifyCurrent
+        self.verifyPolling = verifyPolling ?? verifyCurrent
         var opened: Int32 = -1
         do {
             try verifyCurrent()
@@ -112,9 +121,9 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
         // The caller owns any child it creates. No validation can hide that child afterward.
         return try body(copied)
     }
-    fileprivate func validate(_ id: UUID) throws {
+    fileprivate func validate(_ id: UUID, polling: Bool = false) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
-        try lock.withLock { guard holders.contains(id) else { throw JournalLeaseError.invalidated }; try validateLocked() }
+        try lock.withLock { guard holders.contains(id) else { throw JournalLeaseError.invalidated }; try validateLocked(polling: polling) }
     }
     fileprivate func validateExclusive(_ id: UUID) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
@@ -132,16 +141,17 @@ final class ServiceReleaseActivityBarrier: @unchecked Sendable {
             _ = Darwin.close(active); active = -1; exclusive = false
         }
     }
-    private func validateLocked() throws {
+    private func validateLocked(polling: Bool = false) throws {
+        let verify = polling ? verifyPolling : verifyCurrent
         guard !retired else { throw JournalLeaseError.invalidated }
         do {
             guard getpid() == processID, getuid() == reader, geteuid() == reader else { throw JournalLeaseError.unsafeMetadata }
-            try verifyCurrent()
+            try verify()
             try directory.withDirectory { parent in
                 try inspect(baseline, parent: parent)
                 if active >= 0 { try inspect(active, parent: parent) }
             }
-            try verifyCurrent()
+            try verify()
         } catch { retired = true; throw error }
     }
     private func inspect(_ fd: Int32, parent: Int32) throws {
@@ -170,6 +180,7 @@ final class ServiceReleaseActivityToken: OwnedReleaseActivity {
     private let id: UUID
     fileprivate init(barrier: ServiceReleaseActivityBarrier, id: UUID) { self.barrier = barrier; self.id = id }
     func validate() throws { try barrier.validate(id) }
+    func validatePolling() throws { try barrier.validate(id, polling: true) }
     func validateExclusive() throws { try barrier.validateExclusive(id) }
     func withSharedDescriptorForSpawn<Value>(_ body: (Int32) throws -> Value) throws -> Value {
         try barrier.withSharedDescriptorForSpawn(id, body)

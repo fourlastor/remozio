@@ -53,12 +53,12 @@ public enum FCMDeliveryResult: Equatable, Sendable {
 public struct FCMWakeSender: Sendable {
     private let project: String
     private let packageName: String
-    private let transport: FCMHTTPTransport
+    private let transport: HTTPSTransport
 
     public init(project: String, packageName: String, timeoutSeconds: TimeInterval = 30) throws {
-        try self.init(project: project, packageName: packageName, transport: FCMHTTPTransport(timeoutSeconds: timeoutSeconds))
+        try self.init(project: project, packageName: packageName, transport: HTTPSTransport(timeoutSeconds: timeoutSeconds))
     }
-    init(project: String, packageName: String, transport: FCMHTTPTransport) throws {
+    init(project: String, packageName: String, transport: HTTPSTransport) throws {
         let pathCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.:".utf8)
         let packageCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.".utf8)
         guard !project.isEmpty, project != ".", project != "..", project.utf8.count <= 128, project.utf8.allSatisfy(pathCharacters.contains),
@@ -107,8 +107,8 @@ public struct FCMWakeSender: Sendable {
         return request
     }
 
-    func classify(_ reply: FCMHTTPReply, validateOnly: Bool, now: Date) throws -> FCMDeliveryResult {
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw FCMError.responseTooLarge }
+    func classify(_ reply: HTTPSReply, validateOnly: Bool, now: Date) throws -> FCMDeliveryResult {
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw FCMError.responseTooLarge }
         if reply.status == 200 {
             guard let response = try? JSONDecoder().decode(Success.self, from: reply.body),
                   response.name.hasPrefix("projects/\(project)/messages/"),

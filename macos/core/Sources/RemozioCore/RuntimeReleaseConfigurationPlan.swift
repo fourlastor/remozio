@@ -2,7 +2,7 @@ import Foundation
 import RemozioProtocol
 
 /// Proposed configuration values. Fresh protected source checks and the machine owner remain mandatory before publication.
-struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStringConvertible {
+struct RuntimeReleaseConfigurationPlan: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     static let formatName = "runtime.release-configuration"
     private final class Storage: Sendable {
         let binding: RuntimeReleaseBinding
@@ -106,6 +106,49 @@ struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStri
             host: selected, transport: transport, gateway: gateway, clients: clients)
     }
 
+    static func retainingCompletedSetup(snapshot: MachineUpdateRetainedSetupCompletionSnapshot,
+        current: AuthorityJournal.MachineUpdatePolicyBoundary, candidate: SignedReleaseEvidence,
+        clients sourceClients: RuntimeActivationClients) throws -> (archive: RuntimeRetainedSetupCompletionArchive, sourceDigest: Data,
+            host: InstalledAuthorityCommandConfiguration, transport: TransportPairingStartupConfiguration,
+            gateway: GatewaySettingsConsumerHostConfiguration, clients: RuntimeActivationClients) {
+        try RuntimeRetainedSetupCompletionBinding.requireCompletedHostFormats(candidate)
+        let archive = try RuntimeRetainedSetupCompletionArchive(snapshot: snapshot, current: current, candidate: candidate)
+        let original = try archive.originalActivation(), binding = archive.binding
+        let sourceGateway = original.gatewaySettingsHost
+        try binding.startupBinding.requireStartupPolicy(original.host.codePolicy)
+        try validateValues(host: original.host, transport: original.transport, gateway: sourceGateway, clients: sourceClients,
+            releaseDigest: binding.startupBinding.installedReleaseDigest, policy: original.host.codePolicy)
+        let policy = current.policy.policy
+        try binding.requireCompletionPolicy(policy)
+        let command = try Self.command(original.host.command, policy: policy)
+        let host = try InstalledAuthorityCommandConfiguration(machineDirectory: original.host.machineDirectory,
+            installationID: original.host.installationID, releaseDigest: binding.startupBinding.installedReleaseDigest,
+            codePolicy: policy, command: command, label: original.host.label, plistName: original.host.plistName,
+            jobPlacement: original.host.jobPlacement, gatewaySettingsControlEnabled: original.host.gatewaySettingsControlEnabled,
+            installedReadinessEnabled: original.host.installedReadinessEnabled)
+        let gateway = try GatewaySettingsConsumerHostConfiguration.retainedSetupCompletion(role: .gateway, runtime: original.reference,
+            bundlePath: original.bundlePath, codePolicy: policy, binding: binding)
+        let transportHost = try gateway.selecting(role: .transport)
+        let transport = try Self.transport(original.transport, host: transportHost, policy: policy)
+        let clients = try Self.clients(sourceClients, policy: policy)
+        try host.validateRelease(candidate, bundlePath: gateway.bundlePath)
+        try gateway.validateRelease(candidate); try transportHost.validateRelease(candidate)
+        return (archive: archive,
+            sourceDigest: try digest(host: original.host, transport: original.transport, gateway: sourceGateway, clients: sourceClients),
+            host: host, transport: transport, gateway: gateway, clients: clients)
+    }
+    /// Checks completed archive values only. It grants no current source, publication, or startup authority.
+    static func requireRetainedCompletionValues(archive: RuntimeRetainedSetupCompletionArchive,
+        host: InstalledAuthorityCommandConfiguration, transport: TransportPairingStartupConfiguration,
+        gateway: GatewaySettingsConsumerHostConfiguration, clients: RuntimeActivationClients) throws {
+        guard gateway.retainedSetupCompletionBinding == archive.binding, gateway.policyStage == .completion,
+              transport.settingsHost?.retainedSetupCompletionBinding == archive.binding else { throw RuntimeActivationError.changedScope }
+        try archive.binding.requireHistoricalRuntime(gateway.runtime)
+        try archive.binding.requireCompletionPolicy(host.codePolicy)
+        try validateValues(host: host, transport: transport, gateway: gateway, clients: clients,
+            releaseDigest: archive.binding.startupBinding.installedReleaseDigest, policy: host.codePolicy)
+    }
+
     private static func code(_ role: AuthorityCodeRole, _ policy: AuthorityCodePolicy) throws -> AuthorityCodeEntry {
         guard let code = policy.entries.first(where: { $0.role == role && $0.active }) else { throw RuntimeActivationError.changedScope }
         return code
@@ -134,11 +177,11 @@ struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStri
               command.macID == services.macID, command.accountID == services.accountID, command.callerUID == services.ownerUID,
               let transportClaim = services.claims.first(where: { $0.role == .transport }),
               let gatewayClaim = services.claims.first(where: { $0.role == .gateway }),
-              request.authorityPublicKey == services.authorityPublicKey, wake.registration == reference.gateway,
+              request.authorityPublicKey == services.authorityPublicKey, wake.relay.ownerID == reference.gateway.ownerID,
+              wake.relay.lifecycleEpoch == reference.gateway.lifecycleEpoch, wake.relaySenderID == reference.services.relaySenderID,
               request.keyRecordPath == paths.authorityDirectory + "/Key/" + AuthorityKeyProvisioning.recordFileName,
               service.serviceName == paths.authorityService,
               service.auditVersions == Set(reference.auditDeliveryVersion.map { [$0] } ?? []),
-              wake.gatewayServiceName == paths.gatewayService,
               try presence.pairing?.transportPublicKey == reference.transportPublicKeyX963,
               command.execution?.monitorPath == gateway.bundlePath + "/Contents/Helpers/RemozioCommandMonitor",
               command.execution?.childPath == gateway.bundlePath + "/Contents/Helpers/RemozioCommandChild" else {
@@ -147,7 +190,6 @@ struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStri
         try transportHost.validate(transport: transport.transport, pairing: transport.control)
         try transportHost.validate(transport: transport.transport, pairing: clients.pairing)
         try require(service.transportPolicy, role: .transport, uid: transportClaim.number, policy: policy)
-        try require(wake.gatewayPolicy, role: .notificationGateway, uid: gatewayClaim.number, policy: policy)
         try require(presence.endpoint.appPolicy, role: .app, uid: services.ownerUID, policy: policy)
         let p = clients.presence, f = clients.frontend
         guard p.macID == services.macID, p.accountID == services.accountID, p.ownerUID == services.ownerUID,
@@ -169,7 +211,7 @@ struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStri
     }
     private static func command(_ old: AuthorityCommandStartupConfiguration, policy: AuthorityCodePolicy) throws -> AuthorityCommandStartupConfiguration {
         let p = old.presence, w = p.wake, r = w.request, s = r.service
-        let t = try code(.transport, policy), g = try code(.notificationGateway, policy), a = try code(.app, policy)
+        let t = try code(.transport, policy), a = try code(.app, policy)
         let service = try AuthorityServiceConfiguration(macID: s.macID, accountID: s.accountID,
             journalDirectory: s.journalDirectory, serviceName: s.serviceName, teamID: t.teamID,
             transportIdentifier: t.identifier, transportHashes: [t.codeDirectoryHash], transportUID: s.transportPolicy.expectedUserID,
@@ -179,10 +221,8 @@ struct RuntimeReleaseConfigurationPlan: CustomStringConvertible, CustomDebugStri
             continuityDirectory: s.continuityDirectory)
         let request = try AuthorityRequestStartupConfiguration(service: service, keyRecordPath: r.keyRecordPath,
             authorityPublicKey: r.authorityPublicKey, maintenanceIntervalMilliseconds: r.maintenanceIntervalMilliseconds)
-        let wake = try AuthorityWakeStartupConfiguration(request: request, registration: w.registration,
-            gatewayServiceName: w.gatewayServiceName, gatewayUID: w.gatewayPolicy.expectedUserID, teamID: g.teamID,
-            gatewayIdentifier: g.identifier, gatewayHashes: [g.codeDirectoryHash], leaseMilliseconds: w.leaseMilliseconds,
-            pollMilliseconds: w.pollMilliseconds, timeoutMilliseconds: w.timeoutMilliseconds, phonePush: w.phonePush)
+        let wake = try AuthorityWakeStartupConfiguration(request: request, ownerID: w.relay.ownerID,
+            lifecycleEpoch: w.relay.lifecycleEpoch, relaySenderID: w.relaySenderID, pollMilliseconds: w.pollMilliseconds)
         let presence = try AuthorityPresenceStartupConfiguration(wake: wake, ownerUID: p.presence.ownerUID,
             appServiceName: p.endpoint.serviceName, teamID: a.teamID, appIdentifier: a.identifier,
             appHashes: [a.codeDirectoryHash], policy: p.presence.policy, pairing: p.pairing)

@@ -5,36 +5,42 @@ import Foundation
 struct UpdateAdmissionRegistrationRecord: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     struct Account: Codable, Equatable, Sendable {
         let accountID: Data
-        let identity: PreparationFileIdentity
+        let identity: UpdateAdmissionLockIdentity
     }
     static let formatName = "authority.update-admission-registration"
+    static let version: UInt64 = 2
     static let maximumBytes = 32_768
     let formatVersion: UInt64
     let macID: Data
     let installationID: Data
-    let machine: PreparationFileIdentity
+    let machine: UpdateAdmissionLockIdentity
     let accounts: [Account]
     let designatedOwner: Data?
     let revision: UUID
     var description: String { "UpdateAdmissionRegistrationRecord(redacted)" }
     var debugDescription: String { description }
 
-    init(macID: Data, installationID: Data, machine: PreparationFileIdentity, accounts: [Account],
+    init(macID: Data, installationID: Data, machine: UpdateAdmissionLockIdentity, accounts: [Account],
          designatedOwner: Data?, revision: UUID = UUID()) throws {
-        formatVersion = 1; self.macID = macID; self.installationID = installationID; self.machine = machine
+        formatVersion = Self.version; self.macID = macID; self.installationID = installationID; self.machine = machine
         self.accounts = accounts.sorted { $0.accountID.lexicographicallyPrecedes($1.accountID) }
         self.designatedOwner = designatedOwner; self.revision = revision
         try validate()
     }
+    func requirePersistentLocks() throws {
+        guard formatVersion == Self.version else { throw JournalLeaseError.identityChanged }
+    }
     private func validate() throws {
-        guard formatVersion == 1, macID.count == 16, installationID.count == 16, machine.inode > 0,
-              (1...64).contains(accounts.count), accounts.allSatisfy({ $0.accountID.count == 16 && $0.identity.inode > 0 }),
+        let identities = [machine] + accounts.map(\.identity)
+        guard (formatVersion == Self.version && identities.allSatisfy(\.isValid)) ||
+              (formatVersion == 1 && identities.allSatisfy(\.isHistorical)),
+              macID.count == 16, installationID.count == 16,
+              (1...64).contains(accounts.count), accounts.allSatisfy({ $0.accountID.count == 16 }),
               Set(accounts.map(\.accountID)).count == accounts.count,
               accounts.map(\.accountID) == accounts.map(\.accountID).sorted(by: { $0.lexicographicallyPrecedes($1) }),
               designatedOwner == nil || accounts.contains(where: { $0.accountID == designatedOwner }) else {
             throw PreparationStoreError.corruptRecord
         }
-        let identities = [machine] + accounts.map(\.identity)
         for index in identities.indices {
             guard !identities.dropFirst(index + 1).contains(identities[index]) else { throw PreparationStoreError.corruptRecord }
         }
@@ -57,7 +63,7 @@ struct UpdateAdmissionRegistrationRecord: Codable, Equatable, Sendable, CustomSt
     static var requirements: [RetainedReleaseFormat] { get throws {
         try [AuthorityCodeRole.authority, .setupController].flatMap { role in
             try [RetainedReleaseFormat(role: role, name: "authority.installation-preparation", readVersions: [16], writeVersions: [16]),
-                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [1], writeVersions: [1])]
+                 RetainedReleaseFormat(role: role, name: formatName, readVersions: [1, version], writeVersions: [version])]
         }
     } }
 }

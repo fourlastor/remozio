@@ -134,7 +134,7 @@ def prepare(folder, app, team):
         raise ValueError('Supply the independently trusted Team ID')
     source = source_identity()
     reader = load_script('run-macos-release-signing-experiment')
-    original = reader.fingerprint(app)
+    original = reader.installable_fingerprint(app)
     with workspace(folder, create=True):
         value = {'schemaVersion': 1, 'phase': 'preparing', 'source': source, 'trustedTeamID': team,
             'archiveName': 'Remozio-' + str(uuid.uuid4()) + '.zip', 'installed': False,

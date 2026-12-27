@@ -79,7 +79,7 @@ final class MachineUpdateActivationTests: XCTestCase {
             }).readVersions.contains(17))
             XCTAssertEqual(try XCTUnwrap(snapshot.requirements.formats.first {
                 $0.role == role && $0.name == MachineUpdateActivationRecord.formatName
-            }).readVersions, [1])
+            }).readVersions, [1, 5])
         }
     }
     func testTheRetainedPhaseSurvivesReopenAndPinsTheExactScope() throws {

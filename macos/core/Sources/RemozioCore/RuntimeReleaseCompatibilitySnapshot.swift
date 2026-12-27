@@ -38,11 +38,13 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         let machineUpdateConfigurationEpoch: Data?
         let machineUpdateBackendEpoch: Data?
         private(set) var completionIntent: Data?
+        private(set) var completionPublication: Data?
+        let installedRelease: Data?
         init(schemaVersion: Int64, macID: Data, inventory: Data?, runtimes: [Runtime], gateways: [Gateway],
              sharedImport: SharedSetupImportCompatibilitySnapshot? = nil, auditUpgrades: [RuntimeAuditUpgradeRecord] = [],
              auditGraphs: [RuntimeAuditUpgradeGraphRecord] = [], auditCutovers: [RuntimeAuditUpgradeCutoverRecord] = [],
              updateAdmissionRegistration: Data? = nil, machineUpdateActivation: Data? = nil, machineUpdateReplacement: Data? = nil, machineUpdateConfigurationEpoch: Data? = nil, machineUpdateBackendEpoch: Data? = nil,
-             completionIntent: Data? = nil) {
+             completionIntent: Data? = nil, completionPublication: Data? = nil, installedRelease: Data? = nil) {
             self.schemaVersion = schemaVersion; self.macID = macID; self.inventory = inventory
             self.runtimes = runtimes; self.gateways = gateways; self.sharedImport = sharedImport; self.auditUpgrades = auditUpgrades; self.auditGraphs = auditGraphs; self.auditCutovers = auditCutovers
             self.updateAdmissionRegistration = updateAdmissionRegistration; self.machineUpdateActivation = machineUpdateActivation
@@ -50,12 +52,15 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
             self.machineUpdateConfigurationEpoch = machineUpdateConfigurationEpoch
             self.machineUpdateBackendEpoch = machineUpdateBackendEpoch
             self.completionIntent = completionIntent
+            self.completionPublication = completionPublication
+            self.installedRelease = installedRelease
         }
-        /// Projects the historical restart source from a verified schema 21 completion frame.
+        /// Projects the historical restart source from a verified completion frame.
         func completionSourceInputs() -> Self {
             var copy = self
             copy.schemaVersion = 20
             copy.completionIntent = nil
+            copy.completionPublication = nil
             return copy
         }
         /// Copies every field and replaces only the activation bytes, so a field added later cannot be dropped.
@@ -68,7 +73,10 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
     private var native: Bool { (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty) }
 
     static func capture(machine: PreparationIntentStore) throws -> Self {
-        let inputs = try machine.retainedRuntimeCompatibilityInputs()
+        try describe(inputs: machine.retainedRuntimeCompatibilityInputs())
+    }
+
+    static func describe(inputs: Inputs) throws -> Self {
         let native = (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty)
         var formats = try native ? GatewaySettingsNativeHostPlan.releaseRequirements.formats : []
         func include(_ role: AuthorityCodeRole, _ name: String, _ reads: Set<UInt64>, _ writes: Set<UInt64>) throws {
@@ -124,11 +132,33 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
                 try include(item.role, item.name, item.readVersions, item.writeVersions)
             }
         }
-        if inputs.schemaVersion == 21 {
+        if inputs.schemaVersion >= 21 {
             guard inputs.completionIntent != nil else { throw PreparationStoreError.corruptRecord }
             for item in try MachineUpdateCompletionIntentRecord.requirements {
                 try include(item.role, item.name, item.readVersions, item.writeVersions)
             }
+        }
+        if inputs.schemaVersion >= 22 {
+            guard inputs.completionPublication != nil else { throw PreparationStoreError.corruptRecord }
+            for item in try MachineUpdateCompletionPublicationRecord.requirements {
+                try include(item.role, item.name, item.readVersions, item.writeVersions)
+            }
+        }
+        if inputs.schemaVersion >= 23 {
+            guard let encoded = inputs.installedRelease else { throw PreparationStoreError.corruptRecord }
+            let record = try MachineUpdateInstalledReleaseRecord.decode(encoded)
+            var installed = try MachineUpdateInstalledReleaseRecord.requirements + MachineUpdateActivationRecord.finalizationRequirements
+            if record.formatVersion == 2 { installed += try MachineUpdateInstalledReleaseRecord.provenanceRequirements }
+            for item in installed { try include(item.role, item.name, item.readVersions, item.writeVersions) }
+        }
+        if inputs.schemaVersion >= 24 {
+            var stable = try MachineUpdateStableReleaseRecord.requirements
+            if inputs.schemaVersion >= 25 { stable += try MachineUpdateRetainedSetupPolicyStorage.readerRequirements }
+            if inputs.schemaVersion >= 26 { stable += try MachineUpdateRetainedSetupCompletionStorage.readerRequirements }
+            if inputs.schemaVersion >= 27 { stable += try MachineUpdateRetainedSetupPromotionStorage.readerRequirements }
+            if inputs.schemaVersion >= 28 { stable += try MachineUpdateRetainedSetupPromotionReadyStorage.readerRequirements }
+            if inputs.schemaVersion >= 29 { stable += try RuntimeMaintenanceWindowStorage.readerRequirements }
+            for item in stable { try include(item.role, item.name, item.readVersions, item.writeVersions) }
         }
         if native {
             for item in try CommandMonitorActivityContract.requirements {
@@ -213,7 +243,7 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
             }
         }
         for runtime in inputs.runtimes {
-            let plan = try runtime.activationRecord.map(RuntimeActivationPlan.decode)
+            let plan = try runtime.activationRecord.map(RuntimeActivationCompatibilityProjection.decode)
             let materialVersion = runtime.reference.formatVersion
             let transportVersion: UInt64 = runtime.reference.serviceActivity == nil ? 1 : 2
             for role in [AuthorityCodeRole.authority, .setupController] {
@@ -246,8 +276,19 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
                     try include(record.role, record.name, record.readVersions, record.writeVersions)
                 }
             }
+            if case .retained(let retained)? = plan {
+                for item in try RuntimeRetainedSetupReleaseBinding.requirements {
+                    try include(item.role, item.name, item.readVersions, item.writeVersions)
+                }
+                if retained.host.installedReadinessEnabled {
+                    let version = MachineUpdateAuthorityReadinessDeclaration.version
+                    try include(.authority, MachineUpdateAuthorityReadinessDeclaration.formatName, [version], [version])
+                }
+            }
             let control = plan?.host.gatewaySettingsControlEnabled ?? (runtime.reference.serviceActivity != nil)
-            let version: UInt64 = control ? 3 : 2
+            let version: UInt64
+            if case .retained(let retained)? = plan { version = retained.host.formatVersion }
+            else { version = control ? 3 : 2 }
             for role in [AuthorityCodeRole.authority, .setupController] {
                 try include(role, "authority.command-host-config", [version], [version])
                 if control { try include(role, GatewaySettingsControlReleaseValidation.formatName, [1], [1]) }

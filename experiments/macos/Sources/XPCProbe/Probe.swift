@@ -164,8 +164,9 @@ final class ProbeService: NSObject, ProbeProtocol {
         default: reply(nil)
         }
     }
-    func requestWakeVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
-    func wakeDeliveryHints(reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
+    func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
+    func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
+    func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void) { reply(false) }
     func requestDeliveryVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }
     func requestDiscoveryVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }
     func pendingRequestIDs(_ binding: Data, reply: @escaping @Sendable (Data?) -> Void) {
@@ -173,6 +174,8 @@ final class ProbeService: NSObject, ProbeProtocol {
         fflush(stdout)
         reply(binding)
     }
+    func pairingLookupVersion(reply: @escaping @Sendable (UInt64, UInt64) -> Void) { reply(0, 0) }
+    func pairingLookup(_ request: Data, reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
     func pairingReceiptVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }
     func pairingReceipt(_ binding: Data, setupID: Data, reply: @escaping @Sendable (Data?) -> Void) {
         print("RECEIPT_RECEIVED \(String(decoding: setupID, as: UTF8.self))")

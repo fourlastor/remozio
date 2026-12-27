@@ -53,18 +53,22 @@ enum GatewayJournalSetupJobRegistration {
             _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootout", "system/" + job.label])
         })
     }
+    /// Uninstall holds admission closed, so it also boots out a matching job whose listener is still running.
+    static func stopForUninstall(_ job: GatewayJournalSetupJobManifest, verifyCurrent: () throws -> Void) throws -> Bool {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        return try reconcileUninstallStop(verifyCurrent: verifyCurrent, inspect: { try inspect(job) }, bootout: {
+            _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootout", "system/" + job.label])
+        })
+    }
     static func isAbsent(_ job: GatewayJournalSetupJobManifest) throws -> Bool {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         return try inspect(job) == .absent
     }
-    private static func inspect(_ job: GatewayJournalSetupJobManifest) throws -> Observation {
+    static func inspect(_ job: GatewayJournalSetupJobManifest) throws -> Observation {
         let target = "system/" + job.label
         let result = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["print", target])
-        if result.exitCode == 113, result.output.isEmpty,
-           let message = String(data: result.errorOutput, encoding: .utf8), message.contains("Could not find service \"" + job.label + "\"") {
-            return .absent
-        }
-        guard result.exitCode == 0 else { throw RuntimeActivationError.unavailable }
+        if RuntimeJobStopSession.isExactAbsence(result, label: job.label) { return .absent }
+        guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
         return try GatewayJournalSetupJobObservation.decode(result.output, target: target).classify(job)
     }
     // Logical fixtures cannot establish system-domain admission, producer identity or actual process termination.
@@ -101,6 +105,26 @@ enum GatewayJournalSetupJobRegistration {
         case .matchingActive: try verifyCurrent(); return false
         case .conflicting: throw RuntimeActivationError.conflictingPlan
         case .matchingStopped: break
+        }
+        try verifyCurrent()
+        do { try bootout() } catch { }
+        try verifyCurrent()
+        switch try inspect() {
+        case .absent: try verifyCurrent(); return true
+        case .matchingActive, .matchingStopped: try verifyCurrent(); return false
+        case .conflicting: throw RuntimeActivationError.conflictingPlan
+        }
+    }
+    /// Like cleanup, but a running matching listener is booted out too. Only absence counts as stopped.
+    static func reconcileUninstallStop(verifyCurrent: () throws -> Void, inspect: () throws -> Observation,
+                                       bootout: () throws -> Void) throws -> Bool {
+        for _ in 0..<2 {
+            try verifyCurrent()
+            switch try inspect() {
+            case .absent: try verifyCurrent(); return true
+            case .conflicting: throw RuntimeActivationError.conflictingPlan
+            case .matchingActive, .matchingStopped: break
+            }
         }
         try verifyCurrent()
         do { try bootout() } catch { }

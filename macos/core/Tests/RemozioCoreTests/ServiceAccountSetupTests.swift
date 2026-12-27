@@ -17,12 +17,12 @@ final class ServiceAccountSetupTests: XCTestCase {
         try .init(machine: machine, expectedReleaseDigest: f.release, resume: { _, _ in throw Failure.interrupted },
             accountCodePolicy: f.policy, lookupAccount: { uid in
                 guard uid == f.identity.uid else { throw AdministrativeSetupError.wrongAccount }; return f.identity
-            }, prepareServices: { machine, account, verify in
+            }, prepareServices: { machine, account, verify, boundary in
                 let storage = try ServiceAccountPlanStorage(machine: machine, account: account)
                 var candidate: UInt32 = 19999
                 _ = try ServiceAccountPreparation.resume(account: account, storage: storage, directory: directory,
                     makePlan: { try ServiceAccountAllocator.plan(account: account, reserved: machine.reservedServiceAccountNumbers(),
-                        candidate: { candidate += 1; return candidate }, available: { _ in true }) }, verifyCurrent: verify)
+                        candidate: { candidate += 1; return candidate }, available: { _ in true }) }, verifyCurrent: verify, verifyBoundary: boundary)
                 return try storage.load()
             })
     }
@@ -77,7 +77,8 @@ final class ServiceAccountSetupTests: XCTestCase {
         let f = try fixture(), machine = try f.open(initialize: true); defer { try? machine.close() }
         let account = try f.resume(machine, f.begin(machine))
         XCTAssertThrowsError(try ServiceAccountPreparation.prepare(machine: machine, account: account,
-            verifyCurrent: { XCTFail("Root guard must precede all access") })) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
+            verifyCurrent: { XCTFail("Root guard must precede all access") },
+            verifyBoundary: { XCTFail("Root guard must precede all access") })) { XCTAssertEqual($0 as? JournalLeaseError, .rootRequired) }
         XCTAssertEqual(try f.sql("PRAGMA user_version"), 4)
     }
     private final class LocalDriver: SetupClientDriver, @unchecked Sendable {

@@ -11,7 +11,7 @@ struct CloudflareTunnelInspectionClient: Sendable {
     private let send: Send
     init(send: @escaping Send) { self.send = send }
     static func native(timeoutSeconds: TimeInterval = 30) throws -> Self {
-        let transport = try FCMHTTPTransport(timeoutSeconds: timeoutSeconds)
+        let transport = try HTTPSTransport(timeoutSeconds: timeoutSeconds)
         return .init(send: { try await transport.send($0) })
     }
     func inspect(_ configuration: SetupCloudflareConfiguration, expected: SharedSetupImportIntent,
@@ -21,7 +21,7 @@ struct CloudflareTunnelInspectionClient: Sendable {
         while page <= Self.maximumRequests {
             try Task.checkCancellation()
             let request = try configuration.tunnelInspectionRequest(expected: expected, plan: plan, page: page)
-            let reply: FCMHTTPReply
+            let reply: HTTPSReply
             do { reply = try await send(request) }
             catch {
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -29,7 +29,7 @@ struct CloudflareTunnelInspectionClient: Sendable {
                 throw CloudflareProvisioningError.unavailable
             }
             try Task.checkCancellation()
-            guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes,
+            guard reply.body.count <= HTTPSTransport.maximumResponseBytes,
                   reply.body.count <= Self.maximumTotalBytes - totalBytes else { throw CloudflareProvisioningError.responseTooLarge }
             totalBytes += reply.body.count
             switch reply.status {

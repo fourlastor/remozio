@@ -201,7 +201,7 @@ final class CloudflareAccessHostnameClientTests: XCTestCase, @unchecked Sendable
         let cases: [(RelayIngressProbe.Step, CloudflareProvisioningError)] = [(.lost, .unavailable),
             (RelayIngressProbe.reply(Data(), status: 403), .unauthorized), (RelayIngressProbe.reply(Data(), status: 429), .rateLimited),
             (RelayIngressProbe.reply(Data("not-json".utf8)), .invalidResponse),
-            (RelayIngressProbe.reply(Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1)), .responseTooLarge)]
+            (RelayIngressProbe.reply(Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1)), .responseTooLarge)]
         for (step, expected) in cases {
             let probe = RelayIngressProbe([step])
             do { _ = try await inspect(f, probe: probe); XCTFail() } catch { XCTAssertEqual(error as? CloudflareProvisioningError, expected) }

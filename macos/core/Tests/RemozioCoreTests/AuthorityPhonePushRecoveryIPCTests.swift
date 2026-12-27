@@ -40,7 +40,7 @@ final class AuthorityPhonePushRecoveryIPCTests: XCTestCase, @unchecked Sendable 
     private func metadata(_ binding: AuthorityPeerBinding, token: String = "synthetic-token") throws -> PhonePushRegistrationMetadata {
         let s = binding.scope
         let b = try GatewayTokenBinding(ownerID: Data(repeating: 40, count: 16), macID: s.macID, accountID: s.accountID,
-            gatewayID: Data(repeating: 41, count: 16), lifecycleEpoch: Data(repeating: 42, count: 16), phoneID: s.phoneID,
+            relaySenderID: Data(repeating: 41, count: 16), lifecycleEpoch: Data(repeating: 42, count: 16), phoneID: s.phoneID,
             enrollmentEpoch: s.enrollmentEpoch, candidateID: Data(repeating: 8, count: 16),
             tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Data(repeating: 170, count: 32), enrollmentTag: Data(repeating: 10, count: 32))
         return try .init(GatewayTokenCandidate(binding: b, revision: 7, operationID: Data(repeating: 12, count: 16), issuedAtUnixMillis: 1000, expiresAtUnixMillis: 2000))

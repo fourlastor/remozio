@@ -1,5 +1,7 @@
 package dev.sebastiano.remozio.android.requests
 
+import dev.remozio.phone.enrollment.StoredPhoneEnrollment
+import dev.remozio.phone.requests.CommandRequestSession
 import dev.remozio.protocol.CborValue
 
 /** Navigation hint only. A matching authenticated session must be found before displaying a request. */
@@ -25,6 +27,9 @@ internal class CommandNotificationTarget(
         private const val PREFIX = "remozio:request:v1:"
         fun from(request: ScopedCommandRequest) = CommandNotificationTarget(request.owner.recordID, request.owner.macID,
             request.owner.accountID, request.connection.record.enrollment.epoch, request.session.identity.requestID, request.session.issuedRequestDigest)
+        fun from(record: StoredPhoneEnrollment, session: CommandRequestSession) = record.enrollment.let {
+            CommandNotificationTarget(it.recordID, it.macID, it.accountID, it.epoch, session.identity.requestID, session.issuedRequestDigest)
+        }
         fun decode(value: String?): CommandNotificationTarget? {
             if (value == null || value.length != PREFIX.length + 32 * 5 + 64 + 5 || !value.startsWith(PREFIX)) return null
             val fields = value.removePrefix(PREFIX).split(':')

@@ -3,10 +3,11 @@ import Foundation
 import RemozioProtocol
 import SQLite3
 import Security
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
-final class AdministrativeSetupListenerTests: XCTestCase {
+final class AdministrativeSetupListenerTests: XCTestCase, @unchecked Sendable {
     private struct Interrupted: Error {}
     private let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16), epoch = Data(repeating: 3, count: 16)
     private var limits: CBORLimits { get throws { try .init(maxBytes: 16384, maxDepth: 8, maxItems: 512) } }
@@ -84,7 +85,7 @@ final class AdministrativeSetupListenerTests: XCTestCase {
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
             _ = try begin(root, machine, inventory)
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
-            let registry = try AuthorityConnectionRegistry(maximum: 1, timeoutMilliseconds: 5000); try registry.start()
+            let registry = try SetupConnectionSlots(maximumConnections: 1, timeoutMilliseconds: 5000); try registry.start()
             let id = try XCTUnwrap(registry.reserve()), closes = Count()
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { getuid() }, authorize: { _ in },
                 invalidate: { closes.increment(); registry.remove(id) }, onHandshake: { registry.handshake(id) })
@@ -100,7 +101,7 @@ final class AdministrativeSetupListenerTests: XCTestCase {
         try fixture { root in
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
-            let registry = try AuthorityConnectionRegistry(maximum: 1, timeoutMilliseconds: 100); try registry.start()
+            let registry = try SetupConnectionSlots(maximumConnections: 1, timeoutMilliseconds: 100); try registry.start()
             let id = try XCTUnwrap(registry.reserve()), closes = Count(), ended = expectation(description: "stalled setup connection closes")
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { getuid() }, authorize: { _ in }, invalidate: {
                 closes.increment(); registry.remove(id); ended.fulfill()
@@ -115,12 +116,15 @@ final class AdministrativeSetupListenerTests: XCTestCase {
         try fixture { root in
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
-            let registry = try AuthorityConnectionRegistry(maximum: 1, timeoutMilliseconds: 5000); try registry.start()
+            let registry = try SetupConnectionSlots(maximumConnections: 1, timeoutMilliseconds: 5000); try registry.start()
             let id = try XCTUnwrap(registry.reserve()), ready = Count()
+            var refusals = 0
             let endpoint = AdministrativeSetupXPCEndpoint(owner: owner, verify: { throw Interrupted() }, authorize: { _ in },
-                invalidate: { registry.remove(id) }, onHandshake: { ready.increment(); registry.handshake(id) })
+                invalidate: { registry.remove(id) }, onHandshake: { ready.increment(); registry.handshake(id) },
+                helloRefused: { XCTAssertTrue($0 is Interrupted); refusals += 1 })
             XCTAssertFalse(registry.install(Connection(endpoint: endpoint, activateHandshake: true), id: id))
-            XCTAssertEqual(ready.value, 0); XCTAssertNotNil(registry.reserve()); registry.close()
+            XCTAssertEqual(ready.value, 0); XCTAssertEqual(refusals, 1)
+            XCTAssertNotNil(registry.reserve()); registry.close()
         }
     }
     func testRegistryShutdownClosesAllEndpointsWithoutClosingTheSharedStore() throws {
@@ -128,7 +132,7 @@ final class AdministrativeSetupListenerTests: XCTestCase {
             let machine = try store(root, initialize: true), inventory = try inventory(machine)
             let expected = try begin(root, machine, inventory)
             let owner = try owner(root, machine: machine, release: inventory.releaseDigest); defer { try? owner.close() }
-            let registry = try AuthorityConnectionRegistry(maximum: 2, timeoutMilliseconds: 5000); try registry.start()
+            let registry = try SetupConnectionSlots(maximumConnections: 2, timeoutMilliseconds: 5000); try registry.start()
             let closes = Count()
             for _ in 0..<2 {
                 let id = try XCTUnwrap(registry.reserve())
@@ -152,4 +156,69 @@ final class AdministrativeSetupListenerTests: XCTestCase {
             XCTAssertNoThrow(try owner.verifyCurrent())
         }
     }
+    func testNormalLaneConstructionRequiresRootBeforeTouchingTheOwner() throws {
+        try fixture { root in
+            let machine = try store(root, initialize: true), inventory = try inventory(machine)
+            let verified = Count()
+            let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: inventory.releaseDigest, resume: { _, value in value },
+                verifyHost: { _ in verified.increment() })
+            defer { try? owner.close() }
+            let policy = try XPCPeerPolicy(teamID: "ABCDEFGHIJ", componentIdentifier: "dev.remozio.app",
+                approvedCodeDirectoryHashes: [Data(repeating: 4, count: 20)], expectedUserID: getuid())
+            let invocation = XPCInvocationGuard(connection: NSXPCConnection(), policy: policy), handshakes = Count(), closes = Count()
+            XCTAssertThrowsError(try AdministrativeSetupXPCEndpoint.openNormal(invocation: invocation, owner: owner,
+                onHandshake: { handshakes.increment() }, close: { closes.increment() })) {
+                XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+            }
+            XCTAssertEqual(verified.value, 0); XCTAssertEqual(handshakes.value, 0); XCTAssertEqual(closes.value, 0)
+        }
+    }
+
+    func testPendingStartupRoutingReportsBusyAndRefusesCustodyDrift() {
+        let changed = Mutex(false)
+        let routing = AdministrativeSetupLifecycle.Routing(validateStartup: {
+            if changed.withLock({ $0 }) { throw JournalLeaseError.invalidated }
+        })
+        XCTAssertEqual(routing.checkStatus(), .busy); XCTAssertFalse(routing.allowsNormal)
+        changed.withLock { $0 = true }; XCTAssertEqual(routing.checkStatus(), .refused)
+        XCTAssertThrowsError(try routing.normalOwner())
+    }
+    func testServingRoutingRequiresTheRealOwnerVerification() async throws {
+        try await SetupExecutorAdmissionTestFixture.make {
+            try self.fixture { root in
+                let machine = try self.store(root, initialize: true), inventory = try self.inventory(machine)
+                let verified = Count()
+                let owner = try SetupAccountOwner(machine: machine, expectedReleaseDigest: inventory.releaseDigest,
+                    resume: { _, value in value }, verifyHost: { _ in verified.increment() })
+                defer { try? owner.close() }
+                let routing = try AdministrativeSetupLifecycle.Routing.verifiedOwner(owner)
+                XCTAssertTrue(routing.allowsNormal); XCTAssertTrue(try routing.normalOwner() === owner)
+                XCTAssertEqual(routing.checkStatus(), .verified); XCTAssertGreaterThan(verified.value, 0)
+            }
+        }
+    }
+    func testRetirementCannotRebindRoutingToItsVerifiedOwner() async throws {
+        try await SetupExecutorAdmissionTestFixture.make {
+            try self.fixture { root in
+                let machine = try self.store(root, initialize: true), inventory = try self.inventory(machine)
+                let owner = try self.owner(root, machine: machine, release: inventory.releaseDigest)
+                defer { try? owner.close() }
+                let routing = try AdministrativeSetupLifecycle.Routing.verifiedOwner(owner)
+                routing.move(to: .retiring); routing.move(to: .serving)
+                XCTAssertFalse(routing.allowsNormal); XCTAssertThrowsError(try routing.normalOwner())
+                XCTAssertThrowsError(try routing.install(owner)); XCTAssertEqual(routing.checkStatus(), .busy)
+            }
+        }
+    }
+    func testVerifiedStartupListenerStillRefusesAnOrdinaryOwnerBeforeNativeConstruction() throws {
+        guard getuid() != 0, geteuid() != 0 else { throw XCTSkip("Ordinary-owner fixture") }
+        let checks = Mutex(0), routing = AdministrativeSetupLifecycle.Routing(validateStartup: {})
+        XCTAssertThrowsError(try AdministrativeSetupXPCListener(serviceName: AdministrativeSetupConfiguration.serviceName,
+            teamID: "ABCDEFGHIJ", appIdentifier: "dev.sebastiano.remozio.macos", appHashes: [Data(repeating: 4, count: 20)],
+            routing: routing, validateStartup: { checks.withLock { $0 += 1 } })) {
+                XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
+            }
+        XCTAssertEqual(checks.withLock { $0 }, 0)
+    }
+
 }

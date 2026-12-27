@@ -2,6 +2,9 @@ import Foundation
 import Security
 import RemozioProtocol
 
+/// Why a transport incarnation ended, for the service log. It holds no request, phone or key data.
+public enum DirectTransportStop: Error, Equatable { case closed, listenerFailed, authority(AuthorityXPCError) }
+
 /// Owns one transport incarnation. Authority reconnection requires a new service instance.
 public actor DirectApprovalTransportService {
     private let feed: AuthorityTrustFeed
@@ -47,6 +50,33 @@ public actor DirectApprovalTransportService {
     }
 
     public var state: DirectHostState { get async { await host.state } }
+    /// Read this only after `state` shows that the service cannot continue.
+    public var stop: DirectTransportStop {
+        get async {
+            if let failure = await feed.failure { return .authority(failure) }
+            switch await host.state {
+            case .failed: return .listenerFailed
+            case .authorityUnavailable: return .authority(.closed)
+            default: return .closed
+            }
+        }
+    }
+
+    /// Fetches trust now instead of at the next periodic refresh, and waits until the listener accepts this phone.
+    /// This grants no trust: Root alone decides which phones the snapshot lists. False means the limit passed first.
+    /// The refresh belongs to the feed, so the limit or a cancelled caller never cancels an authority call.
+    @discardableResult
+    public func waitUntilAccepting(_ scope: ChannelScope, timeoutMilliseconds: UInt64) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(min(timeoutMilliseconds, 60_000))))
+        while started, !closed {
+            if await host.accepts(scope) { return true }
+            guard ContinuousClock.now < deadline else { return false }
+            // A refresh that was already running can hold a snapshot from before the pairing, so ask again.
+            if !(await host.trusts(scope)) { await feed.scheduleRefresh() }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
 
     public func start() async throws {
         guard !started, !closed else { throw DirectHostError.stopped }
@@ -79,6 +109,19 @@ public actor DirectApprovalTransportService {
             }
             try await feed.start(host: host)
             if useDefaultDelivery {
+                let deliveryResultsSupported = try await feed.supportsRequestExchange()
+                try await host.configureRequestDeliveryResultSupport(deliveryResultsSupported)
+                let pairingLookupQuota: Int
+                do { pairingLookupQuota = try await feed.withPairingLookup { try await $0.requirePairingLookupSupport() } }
+                catch is CancellationError { throw CancellationError() }
+                catch { pairingLookupQuota = 0 }
+                if pairingLookupQuota > 0 {
+                    try await host.configurePairingRecovery(quota: pairingLookupQuota) { [weak self] channel, exporter, uptimeDeadline, deadline in
+                        guard let self else { throw DirectHostError.stopped }
+                        try await self.runPairingLookup(on: channel, exporter: exporter,
+                            uptimeDeadline: uptimeDeadline, deadline: deadline)
+                    }
+                }
                 let routingSupported: Bool
                 do { try await feed.requirePhoneRoutingSupport(); routingSupported = true }
                 catch is CancellationError { throw CancellationError() }
@@ -133,17 +176,25 @@ public actor DirectApprovalTransportService {
     }
 
     /// Exchange state for this live session. A lost response does not prove that a submitted decision lost.
-    public func exchangeRequest(for session: DirectApprovalSession, requestID: Data, decisionFrame: Data? = nil) async throws -> Data? {
+    public func exchangeRequest(for session: DirectApprovalSession, requestID: Data, decisionFrame: Data? = nil,
+                                refusalAttempt: DecisionRefusalFrame.Attempt? = nil) async throws -> Data? {
         guard started, !closed else { throw DirectHostError.stopped }
         try await host.validate(session)
         let status = try await feed.exchangeRequest(session.peer, revision: session.revision,
-            requestID: requestID, decisionFrame: decisionFrame)
+            requestID: requestID, decisionFrame: decisionFrame, refusalAttempt: refusalAttempt)
         try Task.checkCancellation()
         guard !closed else { throw DirectHostError.stopped }
         try await host.validate(session)
         try Task.checkCancellation()
         guard !closed else { throw DirectHostError.stopped }
         return status
+    }
+
+    func recordPhoneRepairNotice(for session: DirectApprovalSession, notice: PhoneRepairNoticeFrame) async throws -> Bool {
+        try await validate(session)
+        let retained = try await feed.recordPhoneRepairNotice(session.peer, revision: session.revision, notice: notice)
+        try await validate(session)
+        return retained
     }
 
     /// Sends one bounded discovery snapshot over the admitted channel. Writes are not phone receipts or approvals.
@@ -203,8 +254,13 @@ public actor DirectApprovalTransportService {
                     try await deliverPendingRequests(for: session, over: channel, timeoutMilliseconds: timeoutMilliseconds)
                     return
                 }
+                let deliveryResultSchemas = try await channel.requestDeliveryResultSchemas()
+                let supportsDecisionRefusals = try await channel.supportsDecisionRefusals()
                 try await DirectApprovalRequestExchangeLoop(service: self, session: session, channel: channel,
-                    remoteRequests: metadata.peer.requests, timeoutMilliseconds: timeoutMilliseconds,
+                    remoteRequests: metadata.peer.requests, deliveryResultSchemas: deliveryResultSchemas,
+                    supportsDecisionRefusals: supportsDecisionRefusals,
+                    supportsPhoneRepairNotices: try await channel.supportsPhoneRepairNotices(),
+                    timeoutMilliseconds: timeoutMilliseconds,
                     refreshMilliseconds: refreshMilliseconds).run()
             } catch {
                 await channel.closeAndWait()
@@ -241,6 +297,21 @@ public actor DirectApprovalTransportService {
         let response = try await feed.phonePushRecovery(session.peer, revision: session.revision, frame: frame)
         try await validate(session)
         return response
+    }
+
+    private func runPairingLookup(on channel: NetworkByteChannel, exporter: Data, uptimeDeadline: UInt64,
+                                  deadline: ContinuousClock.Instant) async throws {
+        guard started, !closed else { throw DirectHostError.stopped }
+        let feed = feed
+        let exchange = PairingRecoveryNetworkExchange(channel: channel, deadline: deadline)
+        try await exchange.run(lookup: { query, exchange in
+            try await feed.withPairingLookup { link in
+                let challenge = try await link.beginPairingLookup(query, exporter: exporter, deadline: uptimeDeadline)
+                try await feed.requirePairingLookupAuthority()
+                let proof = try await exchange.receiveProof(challenge: challenge)
+                return try await link.finishPairingLookup(proof)
+            }
+        }, verifyReply: { try await feed.requirePairingLookupAuthority() })
     }
 
     /// Returns only the existing commit proof for this admitted phone and retained setup ID.
@@ -296,7 +367,13 @@ public actor DirectApprovalTransportService {
     }
 
     static func supports(_ frame: Data, maximumBytes: Int,
-                                 local: [ChannelRequestCapability], remote: [ChannelRequestCapability]) throws -> Bool {
+                         local: [ChannelRequestCapability], remote: [ChannelRequestCapability]) throws -> Bool {
+        try supportedRequest(frame, maximumBytes: maximumBytes, local: local, remote: remote) != nil
+    }
+
+    static func supportedRequest(_ frame: Data, maximumBytes: Int, local: [ChannelRequestCapability],
+                                 remote: [ChannelRequestCapability]) throws
+        -> (message: ApprovalMessage, fields: [UInt64: CBORValue], limits: CBORLimits)? {
         guard frame.count <= maximumBytes, maximumBytes > ApprovalMessage.overheadBytes else {
             throw ApprovalChannelError.invalidInput
         }
@@ -317,7 +394,8 @@ public actor DirectApprovalTransportService {
             capabilities.contains { $0.kind == kind && $0.wireVersion == message.wireVersion &&
                 $0.schemaVersion == schema && features.isSubset(of: $0.features) }
         }
-        return accepts(local) && accepts(remote)
+        guard accepts(local), accepts(remote) else { return nil }
+        return (message, body, limits)
     }
 
     static func send(_ frame: Data, over channel: NegotiatedNetworkChannel,

@@ -19,11 +19,11 @@ final class GatewayTokenTests: XCTestCase {
         return try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: root.appendingPathComponent("vectors/gateway-token-v1.json")))
     }
     private func values(_ binding: GatewayTokenBinding) -> [Data] {
-        [binding.ownerID, binding.macID, binding.accountID, binding.gatewayID, binding.lifecycleEpoch, binding.phoneID,
+        [binding.ownerID, binding.macID, binding.accountID, binding.relaySenderID, binding.lifecycleEpoch, binding.phoneID,
          binding.enrollmentEpoch, binding.candidateID, binding.tokenDigest, binding.challenge, binding.enrollmentTag]
     }
     private func binding(_ values: [Data]) throws -> GatewayTokenBinding {
-        try GatewayTokenBinding(ownerID: values[0], macID: values[1], accountID: values[2], gatewayID: values[3],
+        try GatewayTokenBinding(ownerID: values[0], macID: values[1], accountID: values[2], relaySenderID: values[3],
             lifecycleEpoch: values[4], phoneID: values[5], enrollmentEpoch: values[6], candidateID: values[7],
             tokenDigest: values[8], challenge: values[9], enrollmentTag: values[10])
     }

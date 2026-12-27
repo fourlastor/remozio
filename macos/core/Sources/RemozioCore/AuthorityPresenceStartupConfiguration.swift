@@ -12,8 +12,8 @@ public struct AuthorityPresenceStartupConfiguration: Sendable, CustomStringConve
     public init(wake: AuthorityWakeStartupConfiguration, ownerUID: UInt32, appServiceName: String,
                 teamID: String, appIdentifier: String, appHashes: Set<Data>, policy: PresenceConfiguration,
                 pairing: AuthorityPairingSetupConfiguration? = nil) throws {
-        guard ownerUID != wake.request.service.transportPolicy.expectedUserID, ownerUID != wake.gatewayPolicy.expectedUserID,
-              appServiceName != wake.request.service.serviceName, appServiceName != wake.gatewayServiceName else { throw AuthorityPresenceError.invalidConfiguration }
+        guard ownerUID != wake.request.service.transportPolicy.expectedUserID,
+              appServiceName != wake.request.service.serviceName else { throw AuthorityPresenceError.invalidConfiguration }
         presence = try .init(macID: wake.request.service.macID, accountID: wake.request.service.accountID, ownerUID: ownerUID, policy: policy)
         endpoint = try .init(serviceName: appServiceName, appPolicy: .init(teamID: teamID, componentIdentifier: appIdentifier,
             approvedCodeDirectoryHashes: appHashes, expectedUserID: ownerUID))
@@ -64,7 +64,7 @@ public struct AuthorityPresenceClientConfiguration: Sendable, CustomStringConver
     public init(macID: Data, accountID: Data, ownerUID: UInt32, serviceName: String,
                 teamID: String, rootIdentifier: String, rootHashes: Set<Data>, timeoutMilliseconds: UInt64 = 5000) throws {
         guard macID.count == 16, accountID.count == 16, ownerUID > 0, ownerUID < UInt32.max,
-              GatewayWakeEndpointConfiguration.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds) else {
+              MacServiceNamespace.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds) else {
             throw AuthorityPresenceError.invalidConfiguration
         }
         rootPolicy = try .init(teamID: teamID, componentIdentifier: rootIdentifier, approvedCodeDirectoryHashes: rootHashes, expectedUserID: 0)

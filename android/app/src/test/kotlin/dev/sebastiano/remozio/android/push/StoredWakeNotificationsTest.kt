@@ -40,11 +40,12 @@ class StoredWakeNotificationsTest {
         val client = PushClientFixture().also { it.enable() }
         val mutex = Mutex()
         val posted = mutableListOf<Pair<CborValue.Bytes, Boolean>>()
+        val cleared = mutableListOf<CborValue.Bytes>()
         val cancelled = mutableListOf<CborValue.Bytes>()
         var time = 100uL
         var postResult = WakeNotificationResult.POSTED
         val receiver = StoredWakeNotifications(archive::open, mutex, client.owner, { ElapsedInstant(1, time) },
-            { enrollment, alert -> posted += enrollment to alert; postResult }, { cancelled += it }, Dispatchers.Unconfined, admit = admission)
+            { enrollment, alert -> posted += enrollment to alert; postResult }, { cleared += it }, { cancelled += it }, Dispatchers.Unconfined, admit = admission)
         val generation get() = assertNotNull(client.owner.generation())
     }
     private fun id(n: Int) = ByteArray(16) { n.toByte() }
@@ -96,14 +97,16 @@ class StoredWakeNotificationsTest {
         f.client.owner.setEnabled(true); assertNotEquals(old, f.generation)
         assertNull(f.receiver.receive(old, wake(r, 3))); assertEquals(1, f.posted.size)
         f.archive.unavailable = true
-        assertNull(f.receiver.receive(f.generation, wake(r, 4))); assertEquals(1, f.cancelled.size)
+        assertNull(f.receiver.receive(f.generation, wake(r, 4)))
+        // The pending request of this Mac stays visible. Only the generic hint goes away.
+        assertEquals(listOf(r.recordID), f.cleared); assertTrue(f.cancelled.isEmpty())
         f.archive.unavailable = false
         assertEquals(WakeReception.ACCEPTED, f.receiver.receive(f.generation, wake(r, 5))?.reception)
     }
     @Test fun absentArchiveIsReadOnlyAndCancellationWhileWaitingDoesNotPost() = runBlocking {
         val client = PushClientFixture().also { it.enable() }; val mutex = Mutex(); var opens = 0; var posts = 0
         val receiver = StoredWakeNotifications({ opens++; null }, mutex, client.owner, { ElapsedInstant(1, 100u) },
-            { _, _ -> posts++; WakeNotificationResult.POSTED }, {}, Dispatchers.Unconfined)
+            { _, _ -> posts++; WakeNotificationResult.POSTED }, {}, {}, Dispatchers.Unconfined)
         val r = record(1); val generation = assertNotNull(client.owner.generation())
         assertEquals(WakeReception.UNKNOWN_ENROLLMENT, receiver.receive(generation, wake(r))?.reception)
         mutex.lock()
@@ -115,7 +118,7 @@ class StoredWakeNotificationsTest {
     @Test fun coldProcessRetirementCancelsTheStableLocalRecordWithoutLoadingItsArchive() {
         val client = PushClientFixture().also { it.enable() }; val cancelled = mutableListOf<CborValue.Bytes>(); val r = record(1)
         val receiver = StoredWakeNotifications({ error("retirement must not reopen storage") }, Mutex(), client.owner,
-            { ElapsedInstant(1, 100u) }, { _, _ -> error("retirement must not post") }, { cancelled += it }, Dispatchers.Unconfined)
+            { ElapsedInstant(1, 100u) }, { _, _ -> error("retirement must not post") }, {}, { cancelled += it }, Dispatchers.Unconfined)
         receiver.invalidateRecordsLocked(setOf(r.recordID))
         assertEquals(listOf(r.recordID), cancelled)
     }
@@ -178,4 +181,10 @@ class StoredWakeNotificationsTest {
         assertNull(f.receiver.receiveAndAdmit(old, wake(active))); assertEquals(0, marks); assertTrue(f.posted.isEmpty())
     }
 
+    @Test fun aRepeatedWakeStillNamesTheRecordThatMayNeedAnAlert() = runBlocking {
+        val f = Fixture({ _, _, _ -> }); val row = record(1); f.archive.prepare(row, true)
+        assertEquals(row.recordID, assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(row))).recordID)
+        assertEquals(row.recordID, assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(row))).recordID)
+        assertNull(assertNotNull(f.receiver.receiveAndAdmit(f.generation, wake(record(2)))).recordID)
+    }
 }

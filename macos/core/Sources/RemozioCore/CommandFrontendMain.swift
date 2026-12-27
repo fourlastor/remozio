@@ -28,9 +28,11 @@ public enum CommandFrontendMain {
     public static let configurationPath = "/Library/Application Support/Remozio/frontend.cbor"
     private static let usage = "Usage: remozio run|sudo [options] -- executable [arguments...]"
 
-    /// Borrows the actual process argv. The executable supplies its fixed app preference domain.
-    public static func run(count: Int32, vector: UnsafePointer<UnsafeMutablePointer<CChar>?>,
-                           preferencesDomain: String) -> CommandFrontendExit {
+    static let controlRetryMilliseconds: UInt32 = 50
+    static let foregroundRetryMilliseconds: UInt32 = 250
+
+    /// Borrows the actual process argv.
+    public static func run(count: Int32, vector: UnsafePointer<UnsafeMutablePointer<CChar>?>) -> CommandFrontendExit {
         do {
             let ceiling = try CBORLimits(maxBytes: Int(UInt32.max) - 1024, maxDepth: 64, maxItems: Int(Int32.max))
             let arguments = try CommandFrontendInvocation.copyArguments(count: count, vector: vector, limits: ceiling)
@@ -42,16 +44,9 @@ public enum CommandFrontendMain {
                 defaultDisconnectBehavior: .terminate, limits: ceiling)
             let selected = try CommandFrontendConfigurationSelection.load(ownerUID: getuid())
             let configuration = selected.configuration
-            guard let defaults = UserDefaults(suiteName: preferencesDomain) else {
-                throw CommandFrontendCallerSettingsError.invalidPreferences
-            }
-            let settings = try CommandFrontendCallerSettings(
-                preferences: defaults.persistentDomain(forName: preferencesDomain) ?? [:],
-                defaultIOMode: configuration.defaultIOMode, defaultDisconnectBehavior: configuration.defaultDisconnectBehavior,
-                defaultReadiness: configuration.readiness)
-            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: settings.ioMode,
-                defaultDisconnectBehavior: settings.disconnectBehavior, limits: configuration.submissionLimits)
-            return try execute(invocation, configuration: configuration, configurationPath: selected.path, settings: settings)
+            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: configuration.defaultIOMode,
+                defaultDisconnectBehavior: configuration.defaultDisconnectBehavior, limits: configuration.submissionLimits)
+            return try execute(invocation, configuration: configuration, configurationPath: selected.path)
         } catch CommandFrontendLocalError.signal(let number) { return .signal(number) }
         catch let error as CommandFrontendInvocationError {
             if error == .oversized { log("The command exceeds the configured submission size."); return .status(EX_DATAERR) }
@@ -59,8 +54,6 @@ public enum CommandFrontendMain {
             log(usage); return .status(EX_USAGE)
         } catch CommandFrontendLocalError.noCallingTerminal {
             log("PTY mode requires a calling terminal. Headless PTY output routing is not configured."); return .status(EX_CONFIG)
-        } catch is CommandFrontendCallerSettingsError {
-            log("Invalid command settings. Check Remozio Settings."); return .status(EX_CONFIG)
         } catch let error as CommandCallerReadinessError {
             return readinessExit(error, report: log)
         } catch is CommandFrontendConfigurationError {
@@ -72,7 +65,7 @@ public enum CommandFrontendMain {
     }
 
     private static func execute(_ invocation: CommandFrontendInvocation, configuration: CommandFrontendConfiguration,
-                                configurationPath: String, settings: CommandFrontendCallerSettings) throws -> CommandFrontendExit {
+                                configurationPath: String) throws -> CommandFrontendExit {
         var cleanupFailed = false
         let report: (Int32) -> Void = { _ in
             cleanupFailed = true; log("Command caller cleanup failed. Terminal settings may require recovery.")
@@ -103,24 +96,26 @@ public enum CommandFrontendMain {
             controlTerminalDescriptor: invocation.submissionControlTerminal(terminalDescriptor),
             authorityPort: endpoint.lookup, authorityPolicy: configuration.authorityPolicy,
             macID: configuration.macID, accountID: configuration.accountID, submissionLimits: configuration.submissionLimits,
-            configuration: settings.readiness, checkCancellation: {
+            configuration: configuration.readiness, checkCancellation: {
                 let signals = try runtime.takeSignals()
                 if let number = terminatingSignal(signals) { throw CommandFrontendLocalError.signal(number) }
                 if signals.contains(.suspend) {
                     try terminal?.restore()
-                    try runtime.suspend(waitMilliseconds: settings.foregroundRetryMilliseconds)
+                    try runtime.suspend(waitMilliseconds: foregroundRetryMilliseconds)
                 }
             }, onStatus: { log(readinessStatusMessage($0)) },
             refreshAuthorityPolicy: { try configuration.reloadAuthorityPolicy(path: configurationPath) }, currentJobQueries: true)
         switch response {
-        case .result(let result): return admissionExit(result)
+        case .result(let result): return admissionExit(result.outcome, report: log)
         case .admitted(let session):
             defer { session.close() }
             let relay = try terminal.map { try CommandFrontendRelay(session: session, terminal: $0) }
                 ?? CommandFrontendRelay(pipeSession: session)
             defer { do { try relay.close() } catch { report(EIO) } }
             try runtime.attach(session: session, terminal: terminal)
-            let outcome = try runLoop(relay: relay, runtime: runtime, settings: settings)
+            log(approvalWaitMessage)
+            let outcome = try runLoop(relay: relay, runtime: runtime,
+                controlTimeoutMilliseconds: configuration.readiness.controlTimeoutMilliseconds)
             // Restore while returning signal routes are still installed, before publishing the native result.
             try relay.close(); try runtime.close()
             return cleanupFailed ? .status(EX_OSERR) : outcome
@@ -128,30 +123,29 @@ public enum CommandFrontendMain {
     }
 
     static func runLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                        settings: CommandFrontendCallerSettings) throws -> CommandFrontendExit {
-        do { return try driveLoop(relay: relay, runtime: runtime, settings: settings) }
+                        controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
+        do { return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds) }
         catch {
             let original = error
-            do { try restoreAfterFailure(relay: relay, runtime: runtime, settings: settings) }
+            do { try restoreAfterFailure(relay: relay, runtime: runtime) }
             catch { log("Command caller cleanup failed. Terminal settings may require recovery.") }
             throw original
         }
     }
 
-    private static func restoreAfterFailure(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                                           settings: CommandFrontendCallerSettings) throws {
+    private static func restoreAfterFailure(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime) throws {
         while true {
             do { try relay.close(); return }
             catch CommandFrontendTerminalError.native(let number) where number == EINTR || number == EAGAIN {
                 // Preserve the original error and saved settings. Cleanup does not resume command controls.
                 _ = try runtime.takeSignals()
-                try runtime.wait(milliseconds: Int64(settings.foregroundRetryMilliseconds))
+                try runtime.wait(milliseconds: Int64(foregroundRetryMilliseconds))
             }
         }
     }
 
     private static func driveLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                                  settings: CommandFrontendCallerSettings) throws -> CommandFrontendExit {
+                                  controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
         var pending: CommandFrontendSignals = []
         let clock = try AuthorityClock()
         var candidateRevision: UInt64?, mirroredRevision: UInt64 = 0
@@ -185,12 +179,12 @@ public enum CommandFrontendMain {
                     do { try relay.prepareForSuspension() }
                     catch CommandFrontendTerminalError.native(let number) where number == EINTR || number == EAGAIN {
                         // Retry restoration before stopping, without closing the admitted channel or activating over raw settings.
-                        try runtime.wait(milliseconds: Int64(settings.foregroundRetryMilliseconds))
+                        try runtime.wait(milliseconds: Int64(foregroundRetryMilliseconds))
                         continue
                     }
                     if try !relay.acceptsControls || relay.forwardSignal(UInt32(SIGTSTP)) {
                         pending.remove(.suspend)
-                        try runtime.suspend(waitMilliseconds: settings.foregroundRetryMilliseconds)
+                        try runtime.suspend(waitMilliseconds: foregroundRetryMilliseconds)
                         relay.resume()
                     }
                 }
@@ -203,14 +197,14 @@ public enum CommandFrontendMain {
                     do {
                         if try relay.prepareForConfirmedSuspension() {
                             let queued = try runtime.suspendConfirmed(ticket: value.ticket, deadlineMilliseconds: value.deadline,
-                                waitMilliseconds: settings.foregroundRetryMilliseconds)
+                                waitMilliseconds: foregroundRetryMilliseconds)
                             if queued { mirroredRevision = value.revision; candidateRevision = nil }
                             relay.resume()
                         }
                         confirmation = nil
-                        retryAfter = try clock.now().milliseconds + UInt64(settings.foregroundRetryMilliseconds)
+                        retryAfter = try clock.now().milliseconds + UInt64(foregroundRetryMilliseconds)
                     } catch CommandFrontendTerminalError.native(let number) where number == EINTR || number == EAGAIN {
-                        try runtime.wait(milliseconds: Int64(settings.foregroundRetryMilliseconds))
+                        try runtime.wait(milliseconds: Int64(foregroundRetryMilliseconds))
                         continue
                     }
                 }
@@ -218,11 +212,11 @@ public enum CommandFrontendMain {
             if candidateRevision != nil, confirmation == nil, query == nil, relay.supportsCurrentJobQueries,
                relay.acceptsControls, try clock.now().milliseconds >= retryAfter {
                 let ticket = try runtime.jobTicket(), started = try clock.now().milliseconds
-                if try relay.requestCurrentJob(timeoutMilliseconds: settings.readiness.controlTimeoutMilliseconds) {
-                    query = (ticket, started + UInt64(settings.readiness.controlTimeoutMilliseconds))
-                } else { retryAfter = started + UInt64(settings.controlRetryMilliseconds) }
+                if try relay.requestCurrentJob(timeoutMilliseconds: controlTimeoutMilliseconds) {
+                    query = (ticket, started + UInt64(controlTimeoutMilliseconds))
+                } else { retryAfter = started + UInt64(controlRetryMilliseconds) }
             }
-            switch try relay.advance(timeoutMilliseconds: settings.readiness.controlTimeoutMilliseconds, nonblocking: true) {
+            switch try relay.advance(timeoutMilliseconds: controlTimeoutMilliseconds, nonblocking: true) {
             case .terminal(let result): return terminalExit(result)
             case .progress, .interrupted: continue
             case .jobState(let value):
@@ -239,12 +233,12 @@ public enum CommandFrontendMain {
                 switch value.state {
                 case .running: candidateRevision = nil; confirmation = nil
                 case .unknown:
-                    retryAfter = try clock.now().milliseconds + UInt64(settings.foregroundRetryMilliseconds)
+                    retryAfter = try clock.now().milliseconds + UInt64(foregroundRetryMilliseconds)
                 case .stopped(_, let revision):
                     if let issued, revision > mirroredRevision, try clock.now().milliseconds < issued.deadline {
                         candidateRevision = revision
                         confirmation = (revision, issued.ticket, issued.deadline)
-                    } else { retryAfter = try clock.now().milliseconds + UInt64(settings.foregroundRetryMilliseconds) }
+                    } else { retryAfter = try clock.now().milliseconds + UInt64(foregroundRetryMilliseconds) }
                 }
                 continue
             case .waiting, .foregroundRequired, .suspended: break
@@ -252,9 +246,9 @@ public enum CommandFrontendMain {
             let interests = relay.waitInterests
             let retry = interests.controlRetry || !pending.intersection([.interrupt, .terminate, .hangup, .quit, .brokenPipe, .continued, .suspend]).isEmpty
             let milliseconds: Int64
-            if retry && interests.foregroundRetry { milliseconds = Int64(min(settings.controlRetryMilliseconds, settings.foregroundRetryMilliseconds)) }
-            else if retry { milliseconds = Int64(settings.controlRetryMilliseconds) }
-            else if interests.foregroundRetry || candidateRevision != nil { milliseconds = Int64(settings.foregroundRetryMilliseconds) }
+            if retry && interests.foregroundRetry { milliseconds = Int64(min(controlRetryMilliseconds, foregroundRetryMilliseconds)) }
+            else if retry { milliseconds = Int64(controlRetryMilliseconds) }
+            else if interests.foregroundRetry || candidateRevision != nil { milliseconds = Int64(foregroundRetryMilliseconds) }
             else { milliseconds = -1 }
             try runtime.wait(interests: interests, milliseconds: milliseconds)
         }
@@ -276,14 +270,17 @@ public enum CommandFrontendMain {
         case .unknown: return .status(EX_SOFTWARE)
         }
     }
-    private static func admissionExit(_ result: VerifiedCommandAdmissionResult) -> CommandFrontendExit {
-        switch result.outcome {
-        case .uncertain: log("Admission is uncertain. The command was not retried."); return .status(EX_PROTOCOL)
+    static func admissionExit(_ outcome: CommandAdmissionOutcome, report: (String) -> Void) -> CommandFrontendExit {
+        switch outcome {
+        case .uncertain: report("Admission is uncertain. The command was not retried."); return .status(EX_PROTOCOL)
         case .notAdmitted(let reason, _):
             switch reason {
             case .policyRejected: return .status(EX_NOPERM)
             case .invalidRequest: return .status(EX_DATAERR)
             case .unsupported: return .status(EX_PROTOCOL)
+            case .capacityExceeded:
+                report("Approval capacity reached. See Remozio diagnostics.")
+                return .status(EX_TEMPFAIL)
             default: return .status(EX_TEMPFAIL)
             }
         case .admitted: return .status(EX_SOFTWARE)
@@ -299,6 +296,10 @@ public enum CommandFrontendMain {
             return busy.label + ". Waiting before a fresh submission."
         }
     }
+
+    /// The CLI cannot read the protected value. Every installation uses this default.
+    static let approvalWaitMessage = "Waiting for approval on your phone, for up to "
+        + "\(AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds / 60_000) minutes."
 
     static func readinessExit(_ error: CommandCallerReadinessError,
                               report: (String) -> Void) -> CommandFrontendExit {
@@ -327,12 +328,22 @@ public enum CommandFrontendMain {
         }
     }
 
-    private static func log(_ value: String) {
+    private static func log(_ value: String) { write(value, to: STDERR_FILENO) }
+
+    /// A message must not change what happens to the command. The runtime routes signals, so a write to a closed
+    /// pipe would cancel the command, and a write from a background job could repeat without an end.
+    static func write(_ value: String, to descriptor: Int32) {
+        var state = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+        if poll(&state, 1, 0) > 0, Int32(state.revents) & (POLLHUP | POLLERR) != 0 { return }
+        var blocked = sigset_t(), previous = sigset_t()
+        sigemptyset(&blocked); sigaddset(&blocked, SIGTTOU)
+        guard pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0 else { return }
+        defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
         let bytes = Data((value + "\n").utf8)
         bytes.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
-                let count = Darwin.write(STDERR_FILENO, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                let count = Darwin.write(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
                 if count > 0 { offset += count }
                 else if count < 0, errno == EINTR { continue }
                 else { break }

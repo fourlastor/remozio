@@ -38,14 +38,46 @@ static bool same(const struct termios *a, const struct termios *b) {
         (a->c_lflag & ~PENDIN) == (b->c_lflag & ~PENDIN) && a->c_ispeed == b->c_ispeed &&
         a->c_ospeed == b->c_ospeed && !memcmp(a->c_cc, b->c_cc, sizeof(a->c_cc));
 }
-static int worker(int slave, int command, int report, int control) {
-    if (setpgid(0, 0)) return 10;
+enum worker_setup_step { set_process_group, install_input_handler, install_output_handler, unblock_tty_signals, receive_start };
+enum { inject_setpgid_failure = 4, setpgid_failure_status = 10 };
+struct worker_setup_failure {
+    enum worker_setup_step step;
+    int status, error_number;
+};
+static const char *setup_step_name(enum worker_setup_step step) {
+    switch (step) {
+        case set_process_group: return "setpgid";
+        case install_input_handler: return "sigaction(SIGTTIN)";
+        case install_output_handler: return "sigaction(SIGTTOU)";
+        case unblock_tty_signals: return "sigprocmask";
+        case receive_start: return "receiveStart";
+    }
+    return "unknown";
+}
+static int report_setup_failure(int fd, enum worker_setup_step step, int status, int error_number) {
+    struct worker_setup_failure failure = {.step = step, .status = status, .error_number = error_number};
+    ssize_t sent;
+    do { sent = write(fd, &failure, sizeof(failure)); } while (sent < 0 && errno == EINTR);
+    return status;
+}
+static int worker(int slave, int command, int report, int setup_fd, int control) {
+    if (control != inject_setpgid_failure && setpgid(0, 0)) {
+        return report_setup_failure(setup_fd, set_process_group, setpgid_failure_status, errno);
+    }
     struct sigaction action = {0}; action.sa_handler = route; sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTTIN, &action, NULL) || sigaction(SIGTTOU, &action, NULL)) return 11;
+    if (sigaction(SIGTTIN, &action, NULL)) return report_setup_failure(setup_fd, install_input_handler, 11, errno);
+    if (sigaction(SIGTTOU, &action, NULL)) return report_setup_failure(setup_fd, install_output_handler, 11, errno);
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGTTIN); sigaddset(&mask, SIGTTOU);
-    if (sigprocmask(SIG_UNBLOCK, &mask, NULL)) return 12;
+    if (sigprocmask(SIG_UNBLOCK, &mask, NULL)) return report_setup_failure(setup_fd, unblock_tty_signals, 12, errno);
     char byte;
-    if (transfer(command, &byte, false)) return 13;
+    ssize_t received;
+    do { received = read(command, &byte, 1); } while (received < 0 && errno == EINTR);
+    if (received != 1) return report_setup_failure(setup_fd, receive_start, 13, received < 0 ? errno : 0);
+    /* Wait for foreground setup only when injecting the process group error. */
+    if (control == inject_setpgid_failure) {
+        return report_setup_failure(setup_fd, set_process_group, setpgid_failure_status, EPERM);
+    }
+    close(setup_fd);
     if (control == 1) { close(report); usleep(20000); return 87; }
     if (control == 2) {
         close(report); usleep(20000);
@@ -117,16 +149,16 @@ static int receive_report(int fd, char expected, struct worker_diagnostics *d) {
     d->report_byte = result == 1 ? (unsigned char)byte : -1;
     return result != 1 || byte != expected;
 }
-static int supervise(int slave, int diagnostics_fd, int control, struct worker_diagnostics *d) {
+static int supervise(int slave, int diagnostics_fd, int setup_fd, int control, struct worker_diagnostics *d) {
     const long cleanup_deadline = now() + 5000;
     if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0) || signal(SIGTTOU, SIG_IGN) == SIG_ERR) return 30;
     int command[2], report[2]; if (pipe(command) || pipe(report)) return 31;
     pid_t child = fork(); if (child < 0) return 32;
     if (!child) {
         close(diagnostics_fd); close(command[1]); close(report[0]);
-        _exit(worker(slave, command[0], report[1], control));
+        _exit(worker(slave, command[0], report[1], setup_fd, control));
     }
-    close(command[0]); close(report[1]);
+    close(setup_fd); close(command[0]); close(report[1]);
     int error = 0, status = 0; char byte = 'S'; bool owned = true;
     d->phase = 1;
     if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || transfer(command[1], &byte, true)) error = 33;
@@ -165,20 +197,23 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--worker-exit-before-ready")) control = 1;
     else if (argc == 2 && !strcmp(argv[1], "--worker-signal-before-ready")) control = 2;
     else if (argc == 2 && !strcmp(argv[1], "--worker-invalid-ready")) control = 3;
+    else if (argc == 2 && !strcmp(argv[1], "--worker-setpgid-failure")) control = inject_setpgid_failure;
     else if (argc != 1) return 2;
     if (getuid() == 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR) return 2;
     int master, slave; if (openpty(&master, &slave, NULL, NULL, NULL)) return 3;
     if (write(master, "untouched\n", 10) != 10) return 4;
-    int diagnostics[2]; if (pipe(diagnostics)) return 9;
+    /* The worker reports setup failures without writing to the readiness pipe. */
+    int diagnostics[2], setup_failure[2];
+    if (pipe(diagnostics) || pipe(setup_failure) || fcntl(setup_failure[0], F_SETFL, O_NONBLOCK)) return 9;
     pid_t child = fork(); if (child < 0) return 5;
     if (!child) {
-        close(master); close(diagnostics[0]);
+        close(master); close(diagnostics[0]); close(setup_failure[0]);
         struct worker_diagnostics detail = {.report_byte = -1, .exit_code = -1};
-        int outcome = supervise(slave, diagnostics[1], control, &detail);
+        int outcome = supervise(slave, diagnostics[1], setup_failure[1], control, &detail);
         ssize_t sent; do { sent = write(diagnostics[1], &detail, sizeof(detail)); } while (sent < 0 && errno == EINTR);
         close(diagnostics[1]); _exit(outcome);
     }
-    close(diagnostics[1]);
+    close(diagnostics[1]); close(setup_failure[1]);
     fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
     long end = now() + 6000; pid_t result = 0; int status = 0, error = 0;
     while (now() < end) {
@@ -198,13 +233,23 @@ int main(int argc, char **argv) {
     fcntl(diagnostics[0], F_SETFL, fcntl(diagnostics[0], F_GETFL) | O_NONBLOCK);
     ssize_t received; do { received = read(diagnostics[0], &detail, sizeof(detail)); } while (received < 0 && errno == EINTR);
     bool diagnostic_present = received == (ssize_t)sizeof(detail); close(diagnostics[0]);
+    struct worker_setup_failure failure;
+    do { received = read(setup_failure[0], &failure, sizeof(failure)); } while (received < 0 && errno == EINTR);
+    close(setup_failure[0]);
     if (master >= 0) close(master); if (slave >= 0) close(slave);
     printf("{\"failure\":%d,\"backgroundReadInterrupted\":%s,\"restorationRetainedThenCompleted\":%s,\"queuedInputPreserved\":%s,\"sessionOwnerReaped\":%s,"
         "\"workerDiagnosticPresent\":%s,\"supervisorPhase\":%d,\"reportReadResult\":%d,\"reportReadErrno\":%d,\"reportByte\":%d,"
-        "\"workerStatusKnown\":%s,\"workerExitCode\":%d,\"workerSignal\":%d,\"workerReaped\":%s,\"statusObservedBeforeCleanup\":%s,\"cleanupKillAttempted\":%s,\"workerWaitErrno\":%d}\n",
+        "\"workerStatusKnown\":%s,\"workerExitCode\":%d,\"workerSignal\":%d,\"workerReaped\":%s,\"statusObservedBeforeCleanup\":%s,\"cleanupKillAttempted\":%s,\"workerWaitErrno\":%d,\"workerSetupFailure\":",
         error, error ? "false" : "true", error ? "false" : "true", error ? "false" : "true", result == child ? "true" : "false",
         diagnostic_present ? "true" : "false", detail.phase, detail.report_result, detail.report_errno, detail.report_byte,
         detail.status_known ? "true" : "false", detail.exit_code, detail.signal_number, detail.reaped ? "true" : "false",
         detail.observed_before_cleanup ? "true" : "false", detail.cleanup_kill_attempted ? "true" : "false", detail.wait_errno);
+    if (received == (ssize_t)sizeof(failure)) {
+        printf("{\"status\":%d,\"step\":\"%s\",\"errno\":%d}",
+            failure.status, setup_step_name(failure.step), failure.error_number);
+    } else {
+        fputs("null", stdout);
+    }
+    puts("}");
     return error;
 }

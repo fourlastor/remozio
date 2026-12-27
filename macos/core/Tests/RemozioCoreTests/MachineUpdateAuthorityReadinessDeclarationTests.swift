@@ -55,7 +55,7 @@ final class MachineUpdateAuthorityReadinessDeclarationTests: XCTestCase {
         let first = try MachineUpdateAuthorityReadinessDeclaration.serviceName(accountID: one)
         XCTAssertEqual(first, try RuntimePreparationPaths(accountID: one).authorityService + ".readiness")
         XCTAssertNotEqual(first, try MachineUpdateAuthorityReadinessDeclaration.serviceName(accountID: two))
-        XCTAssertTrue(GatewayWakeEndpointConfiguration.validServiceName(first))
+        XCTAssertTrue(MacServiceNamespace.validServiceName(first))
     }
     func testReadinessServiceRefusesMalformedAccountIDs() throws {
         for length in [0, 15, 17] {

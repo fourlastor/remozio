@@ -10,7 +10,7 @@ struct CloudflareCreatedTunnelClient: Sendable {
         try Task.checkCancellation()
         let selected = try created.createdTunnel(expected: expected, plan: plan)
         let request = try configuration.createdTunnelRequest(expected: expected, plan: plan, created: created)
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -18,7 +18,7 @@ struct CloudflareCreatedTunnelClient: Sendable {
             throw CloudflareProvisioningError.unavailable
         }
         try Task.checkCancellation()
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
         switch reply.status {
         case 200: break
         case 401, 403: throw CloudflareProvisioningError.unauthorized

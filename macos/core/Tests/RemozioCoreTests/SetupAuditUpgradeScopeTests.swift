@@ -56,6 +56,21 @@ final class SetupAuditUpgradeScopeTests: XCTestCase {
         try scope.validateLifetime(); try h.requireWriterAvailable()
         XCTAssertThrowsError(try owner.acquireReleaseActivity()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
     }
+
+    func testUninstallFenceRefusesTheAuditReservation() throws {
+        let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
+        let directory = try ProtectedSetupDirectory(anchor: h.activity.root.path, relativePath: "Machine",
+            owner: getuid(), createIfMissing: false)
+        _ = try AdministrativeSetupPublication.publish(Data([0]), file: .uninstallDrain(.admissionClosed),
+            directory: directory, owner: getuid(), verify: {})
+        let grant = try h.grant()
+        defer { grant.close() }
+        XCTAssertThrowsError(try owner.acquireAuditUpgradeScope(authorization: grant)) {
+            XCTAssertEqual($0 as? ReleaseActivityError, .busy)
+        }
+        try grant.validate()
+        try h.requireWriterAvailable()
+    }
     func testLifetimeChecksCanRunInsideAMachineTransactionWithoutReentry() throws {
         let h = try Harness(), owner = try h.owner(); defer { try? owner.close() }
         let scope = try owner.acquireAuditUpgradeScope(authorization: h.grant()); defer { try? scope.close() }

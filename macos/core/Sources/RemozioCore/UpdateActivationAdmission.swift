@@ -6,7 +6,7 @@ final class UpdateActivationAdmission: Sendable {
     private let activity: ReleaseActivityBarrier
     private let admission: UpdateAdmissionBarrier
 
-    static func open(machineDirectory: String, expected: PreparationFileIdentity) throws -> UpdateActivationAdmission {
+    static func open(machineDirectory: String, expected: UpdateAdmissionLockIdentity) throws -> UpdateActivationAdmission {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let activity = try ReleaseActivityBarrier.open(machineDirectory: machineDirectory)
         let admission = try UpdateAdmissionBarrier.open(machineDirectory: machineDirectory, expected: expected)
@@ -21,7 +21,7 @@ final class UpdateActivationAdmission: Sendable {
     }
 
     // Same-owner fixtures open both barriers under one pinned machine directory. They cannot grant native Root authority.
-    init(anchor: String, relativeDirectory: String, owner: uid_t, expected: PreparationFileIdentity) throws {
+    init(anchor: String, relativeDirectory: String, owner: uid_t, expected: UpdateAdmissionLockIdentity) throws {
         activity = try .init(directory: ReleaseDestinationLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner), owner: owner)
         admission = try .init(directory: ReleaseDestinationLease(anchor: anchor, relativeDirectory: relativeDirectory, owner: owner),
             owner: owner, expected: expected)
@@ -29,7 +29,7 @@ final class UpdateActivationAdmission: Sendable {
     }
 
     /// Proves this coordinator holds the registered machine admission file before it acquires or transfers a drain.
-    func requireMachineAdmission(_ expected: PreparationFileIdentity) throws {
+    func requireMachineAdmission(_ expected: UpdateAdmissionLockIdentity) throws {
         try admission.validate()
         guard admission.expectedIdentity == expected else { throw RuntimePreparationError.changedScope }
     }
@@ -54,6 +54,11 @@ final class UpdateActivationAdmission: Sendable {
         try activity.validate()
         return try UpdateAdmissionDrain(activity: activity, admission: admission.beginDrain())
     }
+
+    func beginUninstallDrain() throws -> UpdateAdmissionDrain {
+        try activity.validate()
+        return try UpdateAdmissionDrain(activity: activity, admission: admission.beginUninstallDrain(), uninstall: true)
+    }
 }
 
 /// Owns admission while existing work finishes. Transfer to a quiescence lease does not start irreversible activation.
@@ -65,8 +70,10 @@ final class UpdateAdmissionDrain: @unchecked Sendable {
     private var closed = false
     private var operationActive = false
 
-    fileprivate init(activity: ReleaseActivityBarrier, admission: UpdateDrainToken) {
-        self.activity = activity; self.admission = admission
+    private let uninstall: Bool
+
+    fileprivate init(activity: ReleaseActivityBarrier, admission: UpdateDrainToken, uninstall: Bool = false) {
+        self.activity = activity; self.admission = admission; self.uninstall = uninstall
     }
 
     /// Returns nil while any participating activity remains. No timeout or cancellation is applied to that work.
@@ -77,7 +84,7 @@ final class UpdateAdmissionDrain: @unchecked Sendable {
             guard !operationActive else { throw UpdateAdmissionBarrierError.busy }
             try admission.validate()
             let exclusive: ReleaseActivityToken
-            do { exclusive = try activity.acquireExclusive() }
+            do { exclusive = try uninstall ? activity.acquireUninstallExclusive() : activity.acquireExclusive() }
             catch ReleaseActivityError.busy { return nil }
             do {
                 try admission.validate(); try exclusive.validateExclusive()
@@ -88,7 +95,7 @@ final class UpdateAdmissionDrain: @unchecked Sendable {
         }
     }
 
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             guard !closed || operationActive, let admission else { throw JournalLeaseError.invalidated }
@@ -138,7 +145,7 @@ final class UpdateQuiescenceLease: @unchecked Sendable {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock { _ = try validateLocked() }
     }
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             guard !closed || operationActive, let admission else { throw JournalLeaseError.invalidated }
@@ -224,7 +231,7 @@ final class UpdateRestartSharedActivityLease: OwnedReleaseActivity, @unchecked S
         }
     }
     fileprivate func belongs(to owner: UpdateRestartAdmissionLease) -> Bool { self.owner === owner }
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         try lock.withLock {
             try validate(); try token.validateShared(in: directory)
             try owner.validateMachineBoundary(directory: directory, expected: expected); try validate()
@@ -262,7 +269,7 @@ final class UpdateRestartAdmissionLease: @unchecked Sendable {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock { try validateLocked() }
     }
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             guard !closed || operationActive || sharedActivityLoans > 0 else { throw JournalLeaseError.invalidated }
@@ -272,7 +279,7 @@ final class UpdateRestartAdmissionLease: @unchecked Sendable {
 
     /// Reuses the existing drain. No admission gap or second drain owner is introduced during this activity loan.
     func withExclusiveActivity<Value>(activity: ReleaseActivityBarrier, directory: ReleaseDestinationLease,
-        expected: PreparationFileIdentity, _ body: (ReleaseActivityToken) throws -> Value) throws -> Value {
+        expected: UpdateAdmissionLockIdentity, _ body: (ReleaseActivityToken) throws -> Value) throws -> Value {
         try withClosedAdmission {
             try admission.validateMachineBoundary(directory: directory, expected: expected)
             let token = try activity.acquireExclusive(); defer { token.close() }
@@ -287,7 +294,7 @@ final class UpdateRestartAdmissionLease: @unchecked Sendable {
 
     /// A shared loan retains the original drain through asynchronous readiness and actual joined cleanup.
     func acquireSharedActivity(activity: ReleaseActivityBarrier, directory: ReleaseDestinationLease,
-        expected: PreparationFileIdentity) throws -> UpdateRestartSharedActivityLease {
+        expected: UpdateAdmissionLockIdentity) throws -> UpdateRestartSharedActivityLease {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             try validateLocked()

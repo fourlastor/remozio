@@ -56,6 +56,57 @@ final class RuntimeJobStopSessionTests: XCTestCase {
         witness.exited = true
         XCTAssertEqual(try session.poll(), .registrationRemoved)
     }
+
+    func testUninstallWaitsForRegistrationAndOriginalProcessAfterOneStopRequest() throws {
+        let witness = Witness(100)
+        var registered = true, stops = 0, captures = 0, pauses = 0
+        var time = ContinuousClock.now
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(100) : .absent },
+            capture: { _ in captures += 1; return witness }, bootout: { stops += 1 })
+
+        try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, now: { time }, pause: {
+                pauses += 1
+                time = time + .milliseconds(100)
+                registered = false
+                if pauses == 2 { witness.exited = true }
+            })
+
+        try session.requireRemoved()
+        XCTAssertEqual(pauses, 2)
+        XCTAssertEqual(captures, 1)
+        XCTAssertEqual(stops, 1)
+    }
+
+    func testUninstallStopStaysBusyWhenRegistrationDoesNotSettleBeforeDeadline() {
+        var time = ContinuousClock.now
+        var requests = 0, observations = 0
+        XCTAssertThrowsError(try UninstallNativeJobEffects.waitForStop(request: {
+            requests += 1
+            return false
+        }, observe: {
+            observations += 1
+            return false
+        }, now: { time }, pause: { time = time + .seconds(1) })) {
+            XCTAssertEqual($0 as? JournalLeaseError, .busy)
+        }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(observations, 4)
+    }
+
+    func testUninstallStopRejectsConflictingRegistrationDuringSettlement() {
+        var observation = RuntimeJobStopSession.Observation.matching(nil)
+        var stops = 0
+        let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { observation },
+            capture: { _ in throw Failure.expected }, bootout: { stops += 1 })
+
+        XCTAssertThrowsError(try UninstallNativeJobEffects.waitForStop(request: { try session.poll() == .registrationRemoved },
+            observe: { try session.observeRemoval() == .registrationRemoved }, pause: { observation = .conflicting })) {
+            XCTAssertEqual($0 as? RuntimeActivationError, .conflictingPlan)
+        }
+        XCTAssertEqual(stops, 1)
+    }
+
     func testLostBootoutReplyReconcilesWithoutASecondRemoval() throws {
         var registered = true, stops = 0
         let session = RuntimeJobStopSession(verifyCurrent: {}, inspect: { registered ? .matching(nil) : .absent },

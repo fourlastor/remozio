@@ -10,3 +10,11 @@ interface PairingByteStream : AutoCloseable {
     suspend fun receive(): ByteArray?
     suspend fun awaitClosed()
 }
+
+
+/** Supplies the v2 exporter from the same authenticated stream that carries the challenge and proof. */
+interface PairingV2ByteStream : PairingByteStream {
+    /** Set only when the pinned TLS connection negotiated the decision-proof setup profile. */
+    val requiresDecisionProof: Boolean get() = false
+    fun pairingExporter(): ByteArray
+}

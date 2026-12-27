@@ -8,7 +8,21 @@ import RemozioProtocol
 
 // Synthetic loopback fixtures only. Never package this executable with the app.
 enum ProbeError: Error { case invalidInput, identityImport(OSStatus) }
-struct Setup: Decodable { let peerPublicKey: String; let negotiate: Bool?; let commandMessages: Bool?; let secondPeerPublicKey: String?; let maximumConnections: Int?; let pairing: Bool?; let holdPairingStage: Bool?; let receiptRecovery: Bool?; let pushRegistration: Bool?; let pushRecovery: Bool?; let recoverySupported: Bool?; let maximumPayloadBytes: Int?; let routing: Bool?; let routingSupported: Bool?; let audit: Bool?; let auditSupported: Bool?; let decisionPublicKey: String?; let biometricPublicKey: String? }
+struct Setup: Decodable { let peerPublicKey: String; let negotiate: Bool?; let commandMessages: Bool?; let commandCapture: String?; let repairNotices: Bool?; let secondPeerPublicKey: String?; let maximumConnections: Int?; let pairing: Bool?; let rePair: Bool?; let pairingV2: Bool?; let decisionProof: Bool?; let legacyCommit: Bool?; let dropRePairReceipt: Bool?; let holdPairingStage: Bool?; let receiptRecovery: Bool?; let pushRegistration: Bool?; let pushRecovery: Bool?; let recoverySupported: Bool?; let maximumPayloadBytes: Int?; let routing: Bool?; let routingSupported: Bool?; let audit: Bool?; let auditSupported: Bool?; let decisionPublicKey: String?; let biometricPublicKey: String? }
+
+private actor SyntheticPairingReceipt {
+    private var committed: (setupID: Data, signature: Data)?
+
+    func commit(setupID: Data, signature: Data) throws {
+        guard committed == nil else { throw ProbeError.invalidInput }
+        committed = (setupID, signature)
+    }
+
+    func recover(setupID: Data) -> Data? {
+        guard let committed, committed.setupID == setupID else { return nil }
+        return committed.signature
+    }
+}
 
 func emit(_ fields: [String: Int]) {
     guard let data = try? JSONSerialization.data(withJSONObject: fields) else { exit(1) }
@@ -132,6 +146,11 @@ let identity = value as! SecIdentity
     }
     return result
 }
+if setup.pairingV2 == true || setup.decisionProof == true {
+    try runDecisionPairingFixture(identity: identity, peer: peer,
+        directory: URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().path,
+        rePair: setup.rePair == true, requiresDecisionProof: setup.decisionProof == true, legacyCommit: setup.legacyCommit == true)
+}
 if setup.pairing == true {
     // This fixture signs a synthetic receipt. It has no Root journal, enrollment, hardware key or administrator consent.
     var certificate: SecCertificate?
@@ -143,7 +162,34 @@ if setup.pairing == true {
     let invitation = try PairingInvitation(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
         label: "Synthetic pairing fixture", authorityPublicKey: authority.publicKey.x963Representation,
         transportPublicKey: transport, minimumEnvelopeVersion: 1)
-    let invitationText = try invitation.exportText()
+    let rePair = try setup.rePair == true ? RePairInvitation(invitation: invitation,
+        predecessor: PairingReplacement(phoneID: Data(repeating: 3, count: 16), epoch: Data(repeating: 10, count: 16))) : nil
+    let invitationText = try rePair?.exportText() ?? invitation.exportText()
+    let recovery = SyntheticPairingReceipt()
+    let receiptListener: DirectApprovalListener?
+    if setup.dropRePairReceipt == true {
+        guard let rePair else { throw ProbeError.invalidInput }
+        let scope = try ChannelScope(macID: invitation.macID, accountID: invitation.accountID,
+            phoneID: rePair.predecessor.phoneID, enrollmentEpoch: Data(repeating: 4, count: 16))
+        let enrolled = try DirectApprovalPeer(scope: scope, transportPublicKey: peer,
+            requests: [], auditVersions: [], maximumPayloadBytes: PairingReceiptFrame.maximumBytes)
+        receiptListener = try DirectApprovalListener(identity: identity, peers: [enrolled], binding: .loopback,
+            maximumConnections: 2, timeoutMilliseconds: 4000, event: { event in
+                switch event {
+                case .ready(let port): emit(["receiptPort": Int(port)])
+                case .failed: exit(1)
+                case .stopped: break
+                }
+            }, handler: { _, channel in
+                guard channel.purpose == .pairingReceipt,
+                      let payload = try await channel.receive(maximumBytes: PairingReceiptFrame.maximumBytes),
+                      case .query(let setupID) = try PairingReceiptFrame.decode(payload) else { throw ProbeError.invalidInput }
+                let signature = await recovery.recover(setupID: setupID)
+                try await channel.send(PairingReceiptFrame.response(setupID: setupID, signature: signature).encode())
+            })
+    } else {
+        receiptListener = nil
+    }
     let pairing = try PairingSetupListener(identity: identity, invitation: invitation, binding: .loopback,
         maximumConnections: setup.maximumConnections ?? 2, handshakeTimeoutMilliseconds: 4000,
         setupTimeoutMilliseconds: 10000, event: { event in
@@ -156,6 +202,7 @@ if setup.pairing == true {
             }
         }, handler: { channel in
             let proposal = try await channel.proposal()
+            guard rePair?.matches(proposal) ?? (proposal.replacement == nil) else { throw ProbeError.invalidInput }
             if setup.holdPairingStage == true {
                 while !(await channel.isClosed) { try await Task.sleep(for: .milliseconds(10)) }
                 return
@@ -167,31 +214,50 @@ if setup.pairing == true {
                 minimumEnvelopeVersion: 1, selectedEnvelopeVersion: 1, macAuthorityKey: invitation.authorityPublicKey,
                 macTransportKey: invitation.transportPublicKey, transportKey: proposal.transportKey,
                 decisionKey: proposal.decisionKey, biometricKey: proposal.biometricKey, enrollmentTag: pairingRandom(32),
-                replacement: nil, expectedTrustRevision: pairingRandom(16), issuedAtUnixMillis: wall, expiresAtUnixMillis: wall + 10000)
+                replacement: proposal.replacement, expectedTrustRevision: pairingRandom(16), issuedAtUnixMillis: wall, expiresAtUnixMillis: wall + 10000,
+                phoneName: proposal.phoneName)
             try await channel.stage(transcript)
             _ = try await channel.receiveProof()
             let receipt = try authority.signature(for: transcript.signingInput(purpose: .macCommit)).rawRepresentation
+            if setup.dropRePairReceipt == true {
+                try await recovery.commit(setupID: transcript.setupID, signature: receipt)
+                return
+            }
             try await channel.sendReceipt(receipt)
         })
+    try receiptListener?.start()
     try pairing.start()
-    DispatchQueue.global().async { _ = getchar(); Task { await pairing.closeAndWait(); exit(0) } }
+    DispatchQueue.global().async {
+        _ = getchar()
+        Task {
+            await pairing.closeAndWait()
+            await receiptListener?.closeAndWait()
+            exit(0)
+        }
+    }
     dispatchMain()
 }
-if setup.routing == true || setup.audit == true {
+if setup.routing == true || setup.audit == true || setup.commandCapture != nil {
+    let commandCapture = try setup.commandCapture.map { encoded in
+        guard let capture = Data(base64Encoded: encoded), !capture.isEmpty else { throw ProbeError.invalidInput }
+        return capture
+    }
     guard let decisionText = setup.decisionPublicKey, let decision = Data(base64Encoded: decisionText),
           let biometricText = setup.biometricPublicKey, let biometric = Data(base64Encoded: biometricText) else { throw ProbeError.invalidInput }
     let fixture = try RoutingFixture(directory: URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().path,
         phoneTransport: peer, decision: decision, biometric: biometric,
         supported: setup.routing == true && setup.routingSupported != false,
         auditSupported: setup.audit == true && setup.auditSupported != false,
-        maximumPayloadBytes: setup.audit == true ? (setup.maximumPayloadBytes ?? 65_536) : 16_384)
+        maximumPayloadBytes: setup.audit == true ? (setup.maximumPayloadBytes ?? 65_536) : 16_384,
+        commandCapture: commandCapture, repairNotices: setup.repairNotices == true)
     let feed = AuthorityTrustFeed(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16), factory: { onClose in
         AuthorityXPCChannel(driver: try fixture.driver(), onClose: onClose)
     })
     let host = try DirectApprovalTransportHost(macID: Data(repeating: 1, count: 16), accountID: Data(repeating: 2, count: 16),
         identity: identity, binding: .loopback, maximumConnections: 4, timeoutMilliseconds: 4000,
         validatePeer: { try await feed.validatePeer($0, revision: $1) }, handler: { _, _ in throw ProbeError.invalidInput })
-    let service = DirectApprovalTransportService(feed: feed, host: host, useDefaultDelivery: true)
+    let service = DirectApprovalTransportService(feed: feed, host: host, useDefaultDelivery: true,
+        requestRefreshMilliseconds: commandCapture == nil ? 5000 : 60_000)
     Task {
         do {
             try await service.start()
@@ -273,7 +339,7 @@ if setup.negotiate == true {
                     throw ProbeError.invalidInput
                 }
                 let binding = try GatewayTokenBinding(ownerID: Data(repeating: 6, count: 16), macID: scope.macID, accountID: scope.accountID,
-                    gatewayID: Data(repeating: 7, count: 16), lifecycleEpoch: Data(repeating: 8, count: 16), phoneID: scope.phoneID,
+                    relaySenderID: Data(repeating: 7, count: 16), lifecycleEpoch: Data(repeating: 8, count: 16), phoneID: scope.phoneID,
                     enrollmentEpoch: scope.enrollmentEpoch, candidateID: Data(repeating: 9, count: 16),
                     tokenDigest: Data(SHA256.hash(data: Data(offer.token.utf8))), challenge: Data(repeating: 10, count: 32),
                     enrollmentTag: Data(repeating: 11, count: 32))

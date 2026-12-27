@@ -1,7 +1,46 @@
 import Darwin
 import Foundation
+import OSLog
 import RemozioMach
 import RemozioProtocol
+
+enum AuthorityMaintenanceStartup {
+    enum PrepareCause: String, Error, Sendable {
+        case runtimeValidation = "runtime-validation"
+        case releaseInspection = "release-inspection"
+        case releaseValidation = "release-validation"
+        case channelScope = "channel-scope"
+        case peerPolicy = "peer-policy"
+        case listenerSetup = "listener-setup"
+        case unknown
+    }
+    enum Failure: Equatable, Sendable {
+        case prepare(PrepareCause)
+        case install
+    }
+    static func prepareStep<Value>(_ cause: PrepareCause, _ body: () throws -> Value) throws -> Value {
+        do { return try body() } catch { throw cause }
+    }
+    static func prepare(_ body: () throws -> (@Sendable () async throws -> Void)?,
+        report: @escaping @Sendable (Failure) -> Void = { failure in
+            let logger = Logger(subsystem: "dev.sebastiano.remozio", category: "maintenance")
+            switch failure {
+            case let .prepare(cause):
+                logger.error("Maintenance unavailable: prepare cause=\(cause.rawValue, privacy: .public)")
+            case .install:
+                logger.error("Maintenance unavailable: install")
+            }
+        }) -> (@Sendable () async -> Void)? {
+        do {
+            guard let install = try body() else { return nil }
+            return { do { try await install() } catch { report(.install) } }
+        } catch { report(.prepare(error as? PrepareCause ?? .unknown)); return nil }
+    }
+    static func start(service: @Sendable () async throws -> Void, maintenance: (@Sendable () async -> Void)?,
+        after: @Sendable () async throws -> Void) async throws {
+        try await service(); await maintenance?(); try await after()
+    }
+}
 
 /// Resource transfer only. The registration owner must validate the installation before calling this helper.
 enum InstalledCommandMachineHandoff {
@@ -22,6 +61,7 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
     let configuration: InstalledAuthorityCommandConfiguration
     let releaseActivity: ReleaseActivityBarrier
     let admissionStartup: AuthorityUpdateAdmissionStartup?
+    let maintenanceCommands = AuthorityMaintenanceCommandExclusion()
     private var startupActivity: ReleaseActivityToken?
     private let lock = NSLock()
     private let path: String
@@ -30,10 +70,11 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
     private let requirement: String
     private let placement: ReleaseDestinationLease
     private let machine: PreparationIntentStore
+    private let retainedStartup: RetainedSetupAuthorityStartup?
     private var closed = false
     private var taken = false
 
-    static func open(path: String) throws -> InstalledAuthorityCommandRegistration {
+    static func open(path: String, retainedStartup: RetainedSetupAuthorityStartup? = nil) throws -> InstalledAuthorityCommandRegistration {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let config = try InstalledAuthorityCommandConfiguration.load(path: path)
         let entry = config.codePolicy.entries.first(where: { $0.role == .authority })!
@@ -49,38 +90,56 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         do {
             _ = try placement.inspectInstalledApplication(name: bundle.lastPathComponent)
             let app = config.codePolicy.entries.first(where: { $0.role == .app })!
-            try config.validateRelease(SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier), bundlePath: bundle.path)
+            let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
+            try config.validateRelease(release, bundlePath: bundle.path)
             let machine = try PreparationIntentStore.open(directoryPath: config.machineDirectory, macID: config.command.macID)
             store = machine
             let activity = try ReleaseActivityBarrier.open(machineDirectory: config.machineDirectory)
             let startup = try activity.acquireShared()
             let admission = try AuthorityUpdateAdmissionStartup.capture(machine: machine, macID: config.command.macID,
-                installationID: config.installationID, accountID: config.command.accountID, activity: activity, readCurrent: {
+                installationID: config.installationID, accountID: config.command.accountID, activity: activity, candidate: release, readCurrent: {
                     let current = try PreparationIntentStore.open(directoryPath: config.machineDirectory, macID: config.command.macID)
                     do {
-                        let state = try current.updateAdmissionState()
+                        let state = try current.updateAdmissionState(candidate: release)
                         try current.close()
                         return state
                     } catch { try? current.close(); throw error }
+                }, readMaintenance: { current in
+                    guard let prepared = try current.accountPreparation(ownerUID: config.command.callerUID),
+                          prepared.accountID == config.command.accountID else { throw RuntimePreparationError.changedScope }
+                    var directory = prepared.directoryID.uuid
+                    let account = try RuntimeMaintenanceWindowRecord.Account(accountID: prepared.accountID, ownerUID: prepared.ownerUID,
+                        directoryID: withUnsafeBytes(of: &directory) { Data($0) })
+                    return current.runtimeMaintenanceStartupProjection(account: account, candidate: release)
                 }, openBarrier: { scope, identity in
                     try UpdateAdmissionBarrier.open(machineDirectory: config.machineDirectory, expected: identity, scope: scope)
                 })
             let owner = InstalledAuthorityCommandRegistration(configuration: config, activity: activity, startup: startup,
                 admission: admission, path: path, selfPath: selfPath,
-                bundle: bundle, requirement: requirement, placement: placement, machine: machine)
+                bundle: bundle, requirement: requirement, placement: placement, machine: machine, retainedStartup: retainedStartup)
             try owner.validate()
             return owner
         } catch { try? store?.close(); placement.close(); throw error }
     }
+    static func openOwnedForClose(configuration: InstalledAuthorityCommandConfiguration, activity: ReleaseActivityBarrier,
+        placement: ReleaseDestinationLease, machine: PreparationIntentStore, admission: AuthorityUpdateAdmissionStartup? = nil) throws -> InstalledAuthorityCommandRegistration {
+        guard getuid() > 0, getuid() == geteuid() else { throw JournalLeaseError.unsafeMetadata }
+        return try .init(configuration: configuration, activity: activity, startup: activity.acquireShared(), admission: admission,
+            path: "/owned-close-only", selfPath: "/owned-close-only", bundle: URL(fileURLWithPath: "/owned-close-only"),
+            requirement: "", placement: placement, machine: machine)
+    }
     private init(configuration: InstalledAuthorityCommandConfiguration, activity: ReleaseActivityBarrier, startup: ReleaseActivityToken,
                  admission: AuthorityUpdateAdmissionStartup?, path: String, selfPath: String,
-                 bundle: URL, requirement: String, placement: ReleaseDestinationLease, machine: PreparationIntentStore) {
+                 bundle: URL, requirement: String, placement: ReleaseDestinationLease, machine: PreparationIntentStore,
+                 retainedStartup: RetainedSetupAuthorityStartup? = nil) {
         self.configuration = configuration; releaseActivity = activity; startupActivity = startup
         admissionStartup = admission
         self.path = path; self.selfPath = selfPath; self.bundle = bundle
         self.requirement = requirement; self.placement = placement; self.machine = machine
+        self.retainedStartup = retainedStartup
     }
-    private func validate() throws {
+    @discardableResult
+    private func validate() throws -> SignedReleaseEvidence {
         guard !closed, getuid() == 0, geteuid() == 0 else { throw InstalledAuthorityCommandError.unavailable }
         guard try InstalledAuthorityCommandConfiguration.load(path: path).canonicalBytes == configuration.canonicalBytes else {
             throw InstalledAuthorityCommandError.changedConfiguration
@@ -110,10 +169,12 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try manifest.validate(ProtectedServiceConfiguration.readPublic(path: bundle.appendingPathComponent(
                 "Contents/Library/LaunchDaemons/" + configuration.plistName).path), inventory: inventory, release: release)
         case .systemAccount:
-            let manifest = try InstalledAccountJobManifest(accountID: configuration.command.accountID, role: .authority,
-                executionUID: 0, userName: "root", bundlePath: bundle.path,
-                gatewaySettingsControlEnabled: configuration.gatewaySettingsControlEnabled,
-                installedReadinessEnabled: configuration.installedReadinessEnabled)
+            let manifest: InstalledAccountJobManifest
+            if let retainedStartup {
+                manifest = try retainedStartup.registeredJob(from: machine, candidate: release)
+            } else {
+                manifest = try Self.systemAccountJob(configuration: configuration, bundlePath: bundle.path)
+            }
             guard manifest.declaration == declaration, manifest.configurationPath == path else {
                 throw InstalledAuthorityCommandError.changedConfiguration
             }
@@ -122,7 +183,56 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         try placement.validate()
         try startupActivity?.validate()
         try admissionStartup?.validate()
+        return release
     }
+
+    /// A retained caller must supply the state read under current Root custody.
+    static func systemAccountJob(configuration: InstalledAuthorityCommandConfiguration, bundlePath: String,
+        retained: RuntimeRetainedSetupActivationState? = nil) throws -> InstalledAccountJobManifest {
+        if let retained {
+            guard retained.jobsRegistered, let plan = retained.plan,
+                  plan.host.canonicalBytes == configuration.canonicalBytes,
+                  plan.bundlePath == bundlePath else { throw InstalledAuthorityCommandError.changedConfiguration }
+            return plan.authorityJob
+        }
+        return try InstalledAccountJobManifest(accountID: configuration.command.accountID, role: .authority,
+            executionUID: 0, userName: "root", bundlePath: bundlePath,
+            gatewaySettingsControlEnabled: configuration.gatewaySettingsControlEnabled,
+            installedReadinessEnabled: configuration.installedReadinessEnabled)
+    }
+
+    /// Only the protected installed startup can move the journal to the final replay catalog.
+    func preparePermanentReplay(_ journal: AuthorityJournal) throws {
+        let deferral: AuthorityPermanentReplayStartup.Deferral? = try lock.withLock {
+            guard !taken, let startupActivity else { return .startupActivityUnavailable }
+            guard let admissionStartup, admissionStartup.boundary.accountID == configuration.command.accountID else {
+                return .accountNotRegistered
+            }
+            let release = try validate()
+            guard AuthorityPermanentReplayStartup.hasReaderFloor(release: release, policy: configuration.codePolicy) else {
+                return .readerFloor
+            }
+            return try admissionStartup.withReplayInstallationDrain(machine: machine, placement: placement) {
+                try startupActivity.validate()
+                try AuthoritySelfValidation.validate(journal: journal)
+                guard let policy = try journal.read({ try $0.codePolicy()?.policy }) else {
+                    throw InstalledAuthorityCommandError.changedConfiguration
+                }
+                if let retainedStartup {
+                    try retainedStartup.requireReplayStartupPolicy(policy)
+                } else {
+                    guard policy == configuration.codePolicy else { throw InstalledAuthorityCommandError.changedConfiguration }
+                }
+                _ = try journal.installPermanentReplay()
+                try startupActivity.validate()
+            }
+        }
+        if let deferral {
+            Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "permanent-replay")
+                .notice("Format 20 migration deferred because \(deferral.rawValue, privacy: .public)")
+        }
+    }
+
     /// The startup writer is closed after check-in. Runtime checks retain the original protected inputs and signed identity.
     func validateRuntime() throws {
         try lock.withLock {
@@ -133,27 +243,9 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             try DynamicCodeValidation.validateSelf(requirement: requirement)
             guard try DynamicCodeValidation.selfPath() == selfPath else { throw InstalledAuthorityCommandError.wrongExecutable }
             try placement.validate()
+            try retainedStartup?.validate()
             try admissionStartup?.validate()
         }
-    }
-    /// Read optional scope under the original machine lease, before check-in closes it.
-    func captureGatewaySettingsStartup() throws -> AuthorityGatewaySettingsStartupRecovery.Snapshot {
-        try lock.withLock {
-            guard !taken else { throw InstalledAuthorityCommandError.unavailable }
-            try validate()
-            return AuthorityGatewaySettingsStartupRecovery.capture(machine: machine, authority: configuration)
-        }
-    }
-    /// Only an initially unreadable snapshot needs another short machine lease. No lease survives an asynchronous call.
-    func reloadGatewaySettingsStartup() throws -> AuthorityGatewaySettingsStartupRecovery.Snapshot {
-        try validateRuntime()
-        let current = try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.command.macID)
-        do {
-            try validateRuntime()
-            let snapshot = AuthorityGatewaySettingsStartupRecovery.capture(machine: current, authority: configuration)
-            try current.close(); try validateRuntime()
-            return snapshot
-        } catch { try? current.close(); throw error }
     }
     func takeReceiveRight() throws -> mach_port_t {
         try lock.withLock {
@@ -168,37 +260,48 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
             }
             taken = true
             startupActivity?.close(); startupActivity = nil
+            retainedStartup?.didTakeCommandReceiveRight()
             return port
         }
     }
-    /// Build the optional control service only from retained codec 3 metadata and current signed scope.
-    func makeGatewaySettingsListener(service: AuthorityWakeService) throws -> GatewaySettingsControlXPCListener? {
-        guard configuration.gatewaySettingsControlEnabled else { return nil }
-        let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        try validateRuntime(); try activity.validate()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        guard let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }),
+    func prepareMaintenance(service: AuthorityWakeService) throws -> (@Sendable () async throws -> Void)? {
+        guard configuration.jobPlacement == .systemAccount, let listener = service.maintenancePresence(),
+              let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }),
               let setup = configuration.codePolicy.entries.first(where: { $0.role == .setupController && $0.active }),
-              let binding = service.gatewaySettingsBinding,
-              binding.accountID == configuration.command.accountID else { throw GatewayPreparationError.changedScope }
-        let verify: @Sendable () throws -> Void = { [weak self] in
-            guard let self else { throw InstalledAuthorityCommandError.unavailable }
-            try self.validateRuntime()
+              let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active }) else { return nil }
+        try AuthorityMaintenanceStartup.prepareStep(.runtimeValidation) { try validateRuntime() }
+        let release = try AuthorityMaintenanceStartup.prepareStep(.releaseInspection) {
+            try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
         }
-        let access = try AuthorityGatewaySettingsAccess(service: service, binding: binding, verifyCurrent: verify)
-        let barrier = releaseActivity
-        let listener = try GatewaySettingsControlXPCListener(accountID: configuration.command.accountID,
-            authorityCode: authority, setupCode: setup, release: release, access: access,
-            acquireActivity: { try barrier.acquireShared() })
-        try validateRuntime(); try activity.validate()
-        return listener
+        let name = AuthorityMaintenanceChannelScope.formatName, version = AuthorityMaintenanceChannelScope.protocolVersion
+        guard [authority, setup].allSatisfy({ entry in
+            guard let formats = release.manifest.components.first(where: { $0.role == entry.role })?.formats else { return false }
+            return formats.contains(where: { $0.name == name && $0.readers.contains(version) && $0.writers.contains(version) })
+                && [AuthorityMaintenanceUnboundRequest.Kind.release, .gate].allSatisfy { kind in
+                    formats.contains(where: { $0.name == kind.rawValue && $0.readers.contains(1) && $0.writers.contains(1) })
+                }
+        }) else { return nil }
+        try AuthorityMaintenanceStartup.prepareStep(.releaseValidation) {
+            try configuration.validateRelease(release, bundlePath: bundle.path)
+        }
+        try AuthorityMaintenanceStartup.prepareStep(.channelScope) {
+            try AuthorityMaintenanceChannelScope.validate(release, authority: authority, setup: setup)
+        }
+        let policy = try AuthorityMaintenanceStartup.prepareStep(.peerPolicy) {
+            try XPCPeerPolicy(teamID: setup.teamID, componentIdentifier: setup.identifier,
+                approvedCodeDirectoryHashes: [setup.codeDirectoryHash], expectedUserID: 0)
+        }
+        try AuthorityMaintenanceStartup.prepareStep(.listenerSetup) { try listener.prepareMaintenance(policy: policy) }
+        return { [self] in
+            let access = try await AuthorityMaintenanceChannelAccess.openNative(service: service, registration: self)
+            let owner = try AuthorityMaintenanceConnections(accountID: configuration.command.accountID,
+                authorityCode: authority, setupCode: setup, release: release, access: access)
+            do { try listener.installMaintenance(owner) }
+            catch { await owner.closeAndWait(); throw error }
+        }
     }
-
     /// The installed restart owner supplies its retained completion selection and starts this only after ordinary Authority startup.
     func startInstalledReadinessListener(service: AuthorityWakeService, requirement: MachineUpdateRestartHealthPlan.Requirement,
-        gateway: MachineUpdateAuthorityReadinessGateway?, phonePushCommitDigest: Data?,
         verifySelection: @escaping @Sendable () throws -> Void) throws -> MachineUpdateConsumerHealthXPCListener {
         try verifySelection(); try validateRuntime()
         let app = configuration.codePolicy.entries.first { $0.role == .app && $0.active }!
@@ -208,29 +311,221 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
                 guard let self else { throw InstalledAuthorityCommandError.unavailable }
                 try self.validateRuntime(); try verifySelection()
             }, acquireActivity: { [releaseActivity] in try releaseActivity.acquireShared() })
-        if let gateway { try gateway.requireSelection(for: scope.requirement) }
         let listener = try MachineUpdateConsumerHealthXPCListener(authority: scope) { request in
-            try await service.answerInstalledReadiness(request, expected: requirement, gateway: gateway,
-                phonePushCommitDigest: phonePushCommitDigest, verifyCurrent: scope.validate)
+            try await service.answerInstalledReadiness(request, expected: requirement, verifyCurrent: scope.validate)
         }
         do { try listener.start(); return listener }
         catch { listener.close(); throw error }
     }
 
     /// Reads current protected state with a short writer. The caller cannot carry the writer across an await.
-    private func withGatewayRecoveryMachine<T>(_ operation: (PreparationIntentStore, SignedReleaseEvidence) throws -> T) throws -> T {
+    private func withProtectedMachine<T>(_ operation: (PreparationIntentStore, SignedReleaseEvidence) throws -> T) throws -> T {
+        try withProtectedMachineAccess { try $0.withMachine(operation) }
+    }
+    private func withProtectedMachineAccess<T>(_ body: (AuthorityProtectedMachineAccess) throws -> T) throws -> T {
+        let activity = try releaseActivity.acquireShared(); defer { activity.close() }
+        return try body(.init(validate: { try self.validateRuntime(); try activity.validate() }, inspect: {
+            let app = self.configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
+            let release = try SignedReleaseInspection.inspect(self.bundle, teamID: app.teamID, appIdentifier: app.identifier)
+            try self.configuration.validateRelease(release, bundlePath: self.bundle.path)
+            return release
+        }, open: {
+            try PreparationIntentStore.open(directoryPath: self.configuration.machineDirectory, macID: self.configuration.command.macID)
+        }))
+    }
+    func makeCloseMarker(binding: AuthorityMaintenanceBinding, gate: UpdateAdmissionLockIdentity,
+        account: RuntimeMaintenanceWindowRecord.Account) throws -> AuthorityMaintenanceCloseMarker {
+        try validateRuntime()
+        guard binding.accountID == account.accountID,
+              let authority = configuration.codePolicy.entries.first(where: { $0.role == .authority && $0.active }) else { throw RuntimePreparationError.changedScope }
+        return try .init(binding: binding, macID: configuration.command.macID, installationID: configuration.installationID,
+            releaseDigest: configuration.releaseDigest, codeHash: authority.codeDirectoryHash,
+            directoryID: account.directoryID, ownerUID: account.ownerUID, gate: gate)
+    }
+    fileprivate func prepareCloseMarker(service: AuthorityWakeService) async throws -> (@Sendable () throws -> Void)? {
+        let stop = try await maintenanceCommands.beginStop()
+        try stop.validate()
+        guard let admission = service.armedMaintenanceCloseAdmission() else { return nil }
+        let (current, _) = try await service.nativeMaintenanceScope()
+        guard current === admission else { return nil }
+        let configuration = configuration, path = path, requirement = requirement, selfPath = selfPath
+        return try Self.prepareCloseMarker(stop: stop, admission: admission, activity: releaseActivity,
+            owner: 0, openDirectory: { marker in
+                let path = try RuntimePreparationPaths(accountID: marker.binding.accountID).serviceDirectory
+                return try ProtectedSetupDirectory(anchor: "/", relativePath: String(path.dropFirst()), owner: 0,
+                    visibility: .sharedMetadata, createIfMissing: false)
+            }, verifyCurrent: {
+                guard getuid() == 0, geteuid() == 0, try ProtectedServiceConfiguration.read(path: path) == configuration.canonicalBytes,
+                      try DynamicCodeValidation.selfPath() == selfPath else { throw RuntimePreparationError.changedScope }
+                try DynamicCodeValidation.validateSelf(requirement: requirement)
+            })
+    }
+    /// Ordinary-owner fixtures use the same preparer. Root cannot enter through this path.
+    static func prepareOwnedCloseMarker(owner: uid_t, commands: AuthorityMaintenanceCommandExclusion,
+        admission: AuthorityMaintenancePairingAdmission, activity: ReleaseActivityBarrier,
+        directory: ProtectedSetupDirectory) async throws -> (@Sendable () throws -> Void)? {
+        guard owner > 0, getuid() == owner, geteuid() == owner else { throw JournalLeaseError.unsafeMetadata }
+        try directory.validate()
+        let location = URL(fileURLWithPath: directory.path)
+        let anchor = location.deletingLastPathComponent().path, name = location.lastPathComponent
+        let stop = try await commands.beginStop(); try stop.validate()
+        return try prepareCloseMarker(stop: stop, admission: admission, activity: activity, owner: owner,
+            openDirectory: { _ in
+                try ProtectedSetupDirectory(anchor: anchor, relativePath: name, owner: owner,
+                    visibility: .sharedMetadata, createIfMissing: false)
+            }, verifyCurrent: {
+                guard getuid() == owner, geteuid() == owner else { throw JournalLeaseError.invalidated }
+            })
+    }
+    private static func prepareCloseMarker(stop: AuthorityMaintenanceCommandExclusion.Stop,
+        admission: AuthorityMaintenancePairingAdmission, activity: ReleaseActivityBarrier, owner: uid_t,
+        openDirectory: @escaping @Sendable (AuthorityMaintenanceCloseMarker) throws -> ProtectedSetupDirectory,
+        verifyCurrent: @escaping @Sendable () throws -> Void) throws -> (@Sendable () throws -> Void)? {
+        try stop.validate(); try verifyCurrent()
+        guard let marker = try admission.claimCloseMarker() else { return nil }
+        let activity = try activity.acquireShared()
+        return {
+            defer { activity.close() }
+            func verify() throws {
+                try stop.validate(); try verifyCurrent(); try activity.validate(); try admission.requireCloseMarker(marker)
+            }
+            try verify()
+            let directory = try openDirectory(marker)
+            defer { directory.close() }
+            let previous = try ProtectedServiceConfiguration.readOptionalPrivate(anchor: directory.path,
+                relativePath: AuthorityMaintenanceCloseMarker.fileName, owner: owner)
+            if let previous {
+                let old = try AuthorityMaintenanceCloseMarker.decode(previous)
+                guard old.binding.accountID == marker.binding.accountID, old.macID == marker.macID,
+                      old.installationID == marker.installationID, old.directoryID == marker.directoryID else { throw RuntimePreparationError.changedScope }
+            }
+            try verify()
+            guard try stop.claimClosePublication() else { return }
+            try AdministrativeSetupPublication.replaceMaintenanceCloseMarker(marker.encoded, expected: previous,
+                directory: directory, owner: owner, verify: verify)
+            try AuthorityMaintenanceCloseMarker.readback(marker, directory: directory, owner: owner); try verify()
+        }
+    }
+    /// Both installed and ordinary-owner runners join the command owner before closing their actual resources.
+    static func maintenanceRuntimeInstance(commands: AuthorityMaintenanceCommandExclusion,
+        start: @escaping @Sendable () async throws -> Void,
+        close: @escaping @Sendable () async throws -> Void,
+        retired: @escaping @Sendable () async -> Bool,
+        prepareCloseMarker: @escaping @Sendable () async throws -> (@Sendable () throws -> Void)?) -> AuthorityRuntimeInstance {
+        var instance = AuthorityRuntimeInstance(start: start, close: {
+            var failure: (any Error)?
+            var stop: AuthorityMaintenanceCommandExclusion.Stop?
+            do { stop = try await commands.beginStop(); try stop?.validate() } catch { failure = error }
+            defer { withExtendedLifetime(stop) {} }
+            do { try await close() } catch { if failure == nil { failure = error } }
+            if let failure { throw failure }
+        }, retired: retired)
+        instance.prepareCloseMarker = prepareCloseMarker
+        return instance
+    }
+    /// A fresh expectation for one healthy maintenance readiness check. No machine store or hold lock is held.
+    func healthyMaintenanceReadiness() throws -> AuthorityHealthyMaintenanceReadiness {
         let activity = try releaseActivity.acquireShared(); defer { activity.close() }
         try validateRuntime(); try activity.validate()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        let current = try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.command.macID)
-        do {
-            try validateRuntime(); try activity.validate()
-            let result = try operation(current, release)
-            try current.close(); try validateRuntime(); try activity.validate()
-            return result
-        } catch { try? current.close(); throw error }
+        return try AuthorityHealthyMaintenanceReadiness(accountID: configuration.command.accountID)
+    }
+    func captureMaintenanceAccount() throws -> RuntimeMaintenanceWindowRecord.Account {
+        try withProtectedMachine { current, _ in
+            guard configuration.jobPlacement == .systemAccount,
+                  let account = try current.accountPreparation(ownerUID: configuration.command.callerUID),
+                  account.accountID == configuration.command.accountID, account.storagePrepared,
+                  account.installationID == configuration.installationID else { throw RuntimePreparationError.changedScope }
+            var directory = account.directoryID.uuid
+            return try .init(accountID: account.accountID, ownerUID: account.ownerUID, directoryID: withUnsafeBytes(of: &directory) { Data($0) })
+        }
+    }
+    /// One short protected command read. No machine store escapes or survives an await.
+    func validateMaintenanceCommand(_ request: AuthorityMaintenanceChannelRequest, account: RuntimeMaintenanceWindowRecord.Account,
+        incarnation: Data, admission: AuthorityMaintenancePairingAdmission) throws {
+        guard account.accountID == configuration.command.accountID, account.ownerUID == configuration.command.callerUID else {
+            throw RuntimePreparationError.changedScope
+        }
+        let armed = try request.action == .reopen ? request.binding.map { binding in
+            _ = try admission.reopenTarget(matching: binding); return binding
+        } : nil
+        try withProtectedMachine { current, release in
+            let row = try current.runtimeMaintenanceCommandRecord(request, account: account, incarnation: incarnation,
+                armedBinding: armed, candidate: release)
+            if request.action == .open {
+                guard let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
+                try hold.retain(row)
+            }
+        }
+    }
+    func captureHealthyMaintenanceOpen(_ request: AuthorityMaintenanceChannelRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data) throws -> RuntimeMaintenanceWindowRecord? {
+        guard request.action == .open, account.accountID == configuration.command.accountID,
+              account.ownerUID == configuration.command.callerUID else { throw RuntimePreparationError.changedScope }
+        return try withProtectedMachine { current, release in
+            let row = try current.runtimeMaintenanceHealthyRecord(request, account: account, incarnation: incarnation, candidate: release)
+            if let row {
+                guard let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
+                try hold.requireHealthyStartup(row)
+            }
+            return row
+        }
+    }
+    func reopenHealthyMaintenance(_ request: AuthorityMaintenanceChannelRequest, restoring: RuntimeMaintenanceWindowRecord,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data, releaseBinding: () throws -> Void) throws {
+        guard request.action == .reopen, let binding = request.binding,
+              account.accountID == configuration.command.accountID, account.ownerUID == configuration.command.callerUID,
+              let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
+        try withProtectedMachine { current, release in
+            guard let row = try current.runtimeMaintenanceHealthyRecord(request, account: account, incarnation: incarnation,
+                restoring: restoring, candidate: release) else { throw RuntimePreparationError.changedScope }
+            try hold.reopenHealthy(row, restoring: restoring, binding: binding, incarnation: incarnation) {
+                try releaseBinding()
+                guard try current.runtimeMaintenanceHealthyRecord(request, account: account, incarnation: incarnation,
+                    restoring: restoring, candidate: release) == row else { throw RuntimePreparationError.changedScope }
+            }
+        }
+    }
+    /// Each call owns and closes a fresh protected read. The operation supplies its actual admission epoch.
+    func captureUnboundMaintenanceRecord(_ request: AuthorityMaintenanceUnboundRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data) throws -> RuntimeMaintenanceWindowRecord {
+        guard account.accountID == configuration.command.accountID,
+              account.ownerUID == configuration.command.callerUID else { throw RuntimePreparationError.changedScope }
+        return try withProtectedMachine { current, release in
+            try current.runtimeMaintenanceUnboundCommandRecord(request, account: account,
+                incarnation: incarnation, candidate: release)
+        }
+    }
+    /// Called only by the accepted endpoint after its original binding check and before releasing that binding.
+    func reopenMaintenanceAdmission(_ request: AuthorityMaintenanceChannelRequest, account: RuntimeMaintenanceWindowRecord.Account,
+        incarnation: Data, admission: AuthorityMaintenancePairingAdmission, releaseBinding: () throws -> Void) throws {
+        guard request.action == .reopen, let binding = request.binding,
+              let hold = admissionStartup?.maintenanceHold else { throw RuntimePreparationError.changedScope }
+        _ = try admission.reopenTarget(matching: binding)
+        let armed = binding
+        try withProtectedMachine { current, release in
+            let row = try current.runtimeMaintenanceCommandRecord(request, account: account, incarnation: incarnation,
+                armedBinding: armed, candidate: release)
+            try hold.reopen(row, binding: armed, incarnation: incarnation) {
+                try releaseBinding()
+                guard try current.runtimeMaintenanceCommandRecord(request, account: account, incarnation: incarnation,
+                    armedBinding: armed, candidate: release) == row else { throw RuntimePreparationError.changedScope }
+            }
+        }
+    }
+    /// Close each capture handle before the real admission probe. A second protected read binds the observation.
+    func observeMaintenanceGate(_ request: AuthorityMaintenanceGateRequest, account: RuntimeMaintenanceWindowRecord.Account,
+        incarnation: Data) throws -> AuthorityMaintenanceGateResponse {
+        guard incarnation.count == 16, account.accountID == configuration.command.accountID,
+              account.ownerUID == configuration.command.callerUID,
+              let startup = admissionStartup, let hold = startup.maintenanceHold else { throw RuntimePreparationError.changedScope }
+        func read() throws -> RuntimeMaintenanceWindowRecord {
+            try withProtectedMachine { current, release in
+                try AuthorityMaintenanceGateRequest.requireFormats(release)
+                return try current.runtimeMaintenanceGateRecord(request, account: account, candidate: release)
+            }
+        }
+        return try AuthorityMaintenanceGateObservation.capture(request: request, incarnation: incarnation,
+            hold: hold, boundary: startup.boundary, read: read)
     }
     /// Capture eligibility before check-in closes the startup machine writer.
     func captureUpdateSchedulingStartup() -> AuthorityUpdateSchedulingStartupSnapshot {
@@ -268,28 +563,32 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         validateAccount: @Sendable (JournalTransaction) throws -> Void,
         _ body: (LiveUpdateSchedulingCandidate) throws -> Value) throws -> Value {
         try withoutActuallyEscaping(validateAccount) { validator in
-            try withGatewayRecoveryMachine { store, release in
-                try selection.requireCurrent(plan: store.runtimeActivation(accountID: configuration.command.accountID).plan,
-                    configuration: configuration, release: release, bundlePath: bundle.path)
-                guard let selected = try store.updateCandidate(), selected.selected else { throw UpdateSchedulingJournalError.notOffered }
-                let destination = try ReleaseDestinationLease.acquire(path: selected.preparation.parent)
-                defer { destination.close() }
-                let readPolicy: () throws -> AuthorityCodePolicy = {
-                    try journal.read { transaction in
-                        try AuthoritySelfValidation.validate(transaction: transaction)
-                        try validator(transaction)
-                        let trust = try transaction.approvalTrustSnapshot()
-                        guard trust.macID == self.configuration.command.macID,
-                              trust.accountID == self.configuration.command.accountID,
-                              let policy = try transaction.codePolicy()?.policy else { throw AuthorityTransportAccessError.unconfigured }
-                        return policy
+            try withProtectedMachineAccess { access in
+                try access.withSelectedCandidate(requirePlan: { store in
+                    try selection.requirePlan(store.runtimeActivation(accountID: configuration.command.accountID).plan)
+                }) { store, release in
+                    try selection.requireCurrent(plan: store.runtimeActivation(accountID: configuration.command.accountID).plan,
+                        configuration: configuration, release: release, bundlePath: bundle.path)
+                    guard let selected = try store.updateCandidate(), selected.selected else { throw UpdateSchedulingJournalError.notOffered }
+                    let destination = try ReleaseDestinationLease.acquire(path: selected.preparation.parent)
+                    defer { destination.close() }
+                    let readPolicy: () throws -> AuthorityCodePolicy = {
+                        try journal.read { transaction in
+                            try AuthoritySelfValidation.validate(transaction: transaction)
+                            try validator(transaction)
+                            let trust = try transaction.approvalTrustSnapshot()
+                            guard trust.macID == self.configuration.command.macID,
+                                  trust.accountID == self.configuration.command.accountID,
+                                  let policy = try transaction.codePolicy()?.policy else { throw AuthorityTransportAccessError.unconfigured }
+                            return policy
+                        }
                     }
+                    let prepared = try UpdateSchedulingPreparedRelease.capture(attemptID: selected.preparation.id,
+                        macID: configuration.command.macID, accountID: configuration.command.accountID, destination: destination,
+                        store: store, readPolicy: readPolicy)
+                    return try prepared.withCurrentCandidateLease(macID: configuration.command.macID, accountID: configuration.command.accountID,
+                        expected: selected, destination: destination, store: store, readPolicy: readPolicy, body)
                 }
-                let prepared = try UpdateSchedulingPreparedRelease.capture(attemptID: selected.preparation.id,
-                    macID: configuration.command.macID, accountID: configuration.command.accountID, destination: destination,
-                    store: store, readPolicy: readPolicy)
-                return try prepared.withCurrentCandidateLease(macID: configuration.command.macID, accountID: configuration.command.accountID,
-                    expected: selected, destination: destination, store: store, readPolicy: readPolicy, body)
             }
         }
     }
@@ -334,88 +633,13 @@ final class InstalledAuthorityCommandRegistration: @unchecked Sendable {
         }
     }
 
-    func gatewayRecoveryStatus() throws -> AuthorityGatewayRecoverySnapshot.Status {
-        try withGatewayRecoveryMachine { machine, _ in
-            try AuthorityGatewayRecoverySnapshot.status(machine: machine, authority: configuration)
-        }
-    }
-    private func verifyGatewayRecovery(_ snapshot: AuthorityGatewayRecoverySnapshot) throws {
-        try withGatewayRecoveryMachine { machine, release in
-            try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                try scope.verifyNative(release, verifyCurrent: validateRuntime)
-            }
-        }
-    }
-    /// The shared release token covers the complete authenticated exchange. Every metadata read closes its own writer.
-    private func withGatewayRecoveryChannel<T: Sendable>(_ snapshot: AuthorityGatewayRecoverySnapshot,
-        role: GatewaySettingsConsumerRole, generation: UUID?,
-        operation: @Sendable (GatewaySettingsConsumerChannel) async throws -> T) async throws -> T {
-        let activity = try releaseActivity.acquireShared(); defer { activity.close() }
-        let verify: @Sendable () throws -> Void = { [self] in
-            try activity.validate(); try verifyGatewayRecovery(snapshot); try activity.validate()
-        }
-        try verify(); try Task.checkCancellation()
-        let app = configuration.codePolicy.entries.first(where: { $0.role == .app && $0.active })!
-        let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
-        try configuration.validateRelease(release, bundlePath: bundle.path)
-        let channel = try GatewaySettingsConsumerChannel.recovery(role: role,
-            services: snapshot.plan.pair.authority.material.runtime.services, codePolicy: configuration.codePolicy,
-            release: release, expectedGeneration: generation, verifyCurrent: verify)
-        do {
-            let result = try await operation(channel)
-            await channel.close(); try verify(); try Task.checkCancellation()
-            return result
-        } catch { await channel.close(); throw error }
-    }
-    func makeGatewayRecoveryAccess(service: AuthorityWakeService) throws -> AuthorityGatewayRecoveryAccess {
-        guard configuration.gatewaySettingsControlEnabled,
-              service.gatewaySettingsBinding?.accountID == configuration.command.accountID else {
-            throw GatewayPreparationError.changedScope
-        }
-        return try .init(service: service, operations: .init(verifyCurrent: { [self] in try validateRuntime() },
-            capture: { [self] id in
-                try withGatewayRecoveryMachine { machine, release in
-                    let snapshot = try AuthorityGatewayRecoverySnapshot.load(machine: machine, authority: configuration, attemptID: id)
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        try scope.verifyNative(release, verifyCurrent: validateRuntime)
-                    }
-                    return snapshot
-                }
-            }, verify: { [self] snapshot in try verifyGatewayRecovery(snapshot) },
-            publish: { [self] snapshot, ticket in
-                try withGatewayRecoveryMachine { machine, release in
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        _ = try GatewayRuntimeSettingsRecoveryPublication.prepare(scope, release: release,
-                            verifyCurrent: validateRuntime, requireRootPaused: ticket.requireValid)
-                    }
-                }
-            }, control: { [self] snapshot, role, action, generation in
-                try await withGatewayRecoveryChannel(snapshot, role: role, generation: generation) { channel in
-                    try await channel.execute(snapshot.plan.fence, action: action)
-                }
-            }, observe: { [self] snapshot, role in
-                try await withGatewayRecoveryChannel(snapshot, role: role, generation: nil) { channel in
-                    try await channel.observeBinding()
-                }
-            }, remove: { [self] snapshot, ticket, proof in
-                try withGatewayRecoveryMachine { machine, release in
-                    try snapshot.withPublicationScope(machine: machine, authority: configuration) { scope in
-                        _ = try GatewayRuntimeSettingsRecoveryPublication.removeAccepted(scope, release: release,
-                            verifyCurrent: validateRuntime, requireFreshAcceptance: {
-                                try ticket.requireValid(); try proof.requireValid(for: snapshot.plan)
-                            })
-                    }
-                }
-            }))
-    }
-
     func close() throws {
         try lock.withLock {
             guard !closed else { return }
-            try machine.close(); admissionStartup?.recovery.close(); placement.close(); startupActivity?.close(); startupActivity = nil; closed = true
+            try machine.close(); admissionStartup?.maintenanceHold?.close(); admissionStartup?.recovery.close(); placement.close(); startupActivity?.close(); startupActivity = nil; closed = true
         }
     }
-    deinit { try? machine.close(); admissionStartup?.recovery.close(); placement.close() }
+    deinit { try? machine.close(); admissionStartup?.maintenanceHold?.close(); admissionStartup?.recovery.close(); placement.close() }
 }
 
 extension AuthorityRuntimeRunner {
@@ -423,14 +647,20 @@ extension AuthorityRuntimeRunner {
     public init(installedCommandConfigurationPath: String, initialRetryMilliseconds: Int = 1000,
                 maximumRetryMilliseconds: Int = 30_000, monitorMilliseconds: Int = 250,
                 report: @escaping @Sendable (Status) -> Void) throws {
+        try self.init(installedCommandConfigurationPath: installedCommandConfigurationPath,
+            initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
+            monitorMilliseconds: monitorMilliseconds, retainedStartup: nil, report: report)
+    }
+
+    init(installedCommandConfigurationPath: String, initialRetryMilliseconds: Int = 1000,
+        maximumRetryMilliseconds: Int = 30_000, monitorMilliseconds: Int = 250,
+        retainedStartup: RetainedSetupAuthorityStartup?, report: @escaping @Sendable (Status) -> Void) throws {
         try self.init(initialRetryMilliseconds: initialRetryMilliseconds, maximumRetryMilliseconds: maximumRetryMilliseconds,
             monitorMilliseconds: monitorMilliseconds, open: {
-                let registration = try InstalledAuthorityCommandRegistration.open(path: installedCommandConfigurationPath)
+                let registration = try InstalledAuthorityCommandRegistration.open(path: installedCommandConfigurationPath,
+                    retainedStartup: retainedStartup)
                 do {
-                    let optionalStartup: AuthorityGatewaySettingsStartupRecovery.Snapshot
-                    if registration.configuration.command.presence.wake.phonePush == nil {
-                        optionalStartup = try registration.captureGatewaySettingsStartup()
-                    } else { optionalStartup = .absent }
+                    let startupView = try retainedStartup?.makeStartupView()
                     let schedulingFactory: AuthorityUpdateSchedulingStartupFactory?
                     switch registration.captureUpdateSchedulingStartup() {
                     case .selected(let selection):
@@ -444,60 +674,25 @@ extension AuthorityRuntimeRunner {
                         takingRegisteredReceiveRight: { try registration.takeReceiveRight() },
                         releaseActivity: registration.releaseActivity,
                         updateAdmission: registration.admissionStartup?.boundary, updateSchedulingFactory: schedulingFactory,
+                        preparePermanentReplay: { try registration.preparePermanentReplay($0) },
                         reconcileExpired: Self.reconcileCoordinatorExpiration)
-                    let recovery = AuthorityGatewaySettingsStartupRecovery(snapshot: optionalStartup, service: service,
-                        reload: { try registration.reloadGatewaySettingsStartup() })
-                    let consumerRecovery = AuthorityGatewayRecoverySupervisor(operations: .init(
-                        status: { try registration.gatewayRecoveryStatus() },
-                        makeCoordinator: { try registration.makeGatewayRecoveryAccess(service: service).makeCoordinator() }))
-                    let monitor: AuthorityGatewayExtensionMonitor?
-                    if registration.configuration.command.presence.wake.phonePush == nil {
-                        monitor = try AuthorityGatewayExtensionMonitor {
-                            do {
-                                try Task.checkCancellation()
-                                let activity = try registration.releaseActivity.acquireShared()
-                                defer { activity.close() }
-                                let verify: @Sendable () throws -> Void = {
-                                    try registration.validateRuntime(); try activity.validate()
-                                }
-                                guard try await recovery.prepare(verifyCurrent: verify) else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                guard try await consumerRecovery.refresh() else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                guard let loaded = try GatewayRuntimeLoader.load(authority: registration.configuration, verifyCurrent: verify) else {
-                                    await service.suspendPhonePush(); return nil
-                                }
-                                try Task.checkCancellation()
-                                _ = try await service.installPhonePush(loaded.configuration.material.phonePush,
-                                    commitDigest: loaded.commit.observationDigest, verifyCurrent: verify)
-                                try verify(); try Task.checkCancellation()
-                                return try loaded.commit.observationDigest
-                            } catch {
-                                await service.suspendPhonePush(); throw error
-                            }
-                        }
-                    } else { monitor = nil }
-                    let settings = try AuthorityGatewaySettingsListenerSupervisor {
-                        guard registration.configuration.gatewaySettingsControlEnabled else { return nil }
-                        return AuthorityGatewaySettingsRuntime {
-                            try registration.makeGatewaySettingsListener(service: service)
-                        }
-                    }
-                    return AuthorityRuntimeInstance(start: {
-                        let activity = try registration.releaseActivity.acquireShared()
-                        do {
-                            _ = try await recovery.prepare(verifyCurrent: {
-                                try registration.validateRuntime(); try activity.validate()
-                            })
-                            try activity.validate(); activity.close()
-                        } catch { activity.close(); throw error }
-                        try await service.start(); try await settings.start(); try await monitor?.start()
+                    let maintenance = AuthorityMaintenanceStartup.prepare { try registration.prepareMaintenance(service: service) }
+                    return InstalledAuthorityCommandRegistration.maintenanceRuntimeInstance(commands: registration.maintenanceCommands, start: {
+                        try await AuthorityMaintenanceStartup.start(service: { try await service.start() }, maintenance: maintenance,
+                            after: { try startupView?.start() })
                     }, close: {
-                        await monitor?.close(); await consumerRecovery.close(); await settings.close()
-                        try await service.close(); try registration.close()
-                    }, retired: { await service.isRetired })
+                        var failure: (any Error)?
+                        do { try await startupView?.closeAndWait() } catch { failure = error }
+                        do { try await service.close() } catch { if failure == nil { failure = error } }
+                        do { try registration.close() } catch { if failure == nil { failure = error } }
+                        if let failure { throw failure }
+                    }, retired: {
+                        if let retainedStartup {
+                            do { try retainedStartup.validate() } catch { return true }
+                        }
+                        return await service.isRetired
+                    },
+                    prepareCloseMarker: { try await registration.prepareCloseMarker(service: service) })
                 } catch { try? registration.close(); throw error }
             }, report: report)
     }

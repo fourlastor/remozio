@@ -31,7 +31,7 @@ The router samples the supplied clock under the same lock as receipt processing.
 
 ## Android adapter
 
-`AndroidPushWakeReceiver` samples elapsed realtime and posts through `AndroidWakeNotifications` before returning fetch demand. Notifications contain generic text only. An immutable explicit intent opens the app without request details or actions. One notification per enrollment replaces earlier hints. Silent updates do not alert again inside the configured interval.
+`AndroidPushWakeReceiver` samples elapsed realtime and posts through `AndroidWakeNotifications` before returning fetch demand. A wake gives generic text only. An immutable explicit intent opens the app without request details or actions. One notification per enrollment replaces earlier hints. Silent updates do not alert again inside the configured interval.
 
 The adapter reports missing permission, disabled notifications, disabled channels, and platform failures. `POSTED` means Android accepted the call; it does not prove visibility or reading. Notification timeout is not request expiry. Removing an enrollment cancels its generic notification.
 
@@ -57,6 +57,8 @@ stateDiagram-v2
 Concurrency, timeout, and retry interval are explicit bounded settings. Failed fetches retain demand but release their slot during backoff. Other Macs can proceed even with a single slot. Repeated wakes do not bypass backoff. A cancelled worker keeps its slot until cleanup completes; removal invalidates its reservation immediately.
 
 The fetch adapter must authenticate the selected enrollment, fetch its complete pending set, and verify results before delivering them to request owners. Recheck the reservation around every await. A successful callback reports fetch completion only; it never implies user consent, a decision, or terminal request state.
+
+A snapshot can also ask for the status of one request that the process no longer holds. The caller supplies the stored request ID and digest as a `CommandStatusQuery`. The answer needs a valid signature from the enrolled Mac, the same digest and the same enrollment. It creates no request session and grants no action authority. A complete snapshot without an answer means that the Mac no longer knows the request.
 
 The scheduler uses a separate monotonic elapsed clock. Negative or regressing readings close this process owner. Parent cancellation or explicit close closes the router and cancels workers. `closeAndJoin` waits for cooperative cleanup before the host releases transport or key resources. A blocking, non-cooperative adapter can delay shutdown; it must supply cancellable network calls and bounded cleanup.
 

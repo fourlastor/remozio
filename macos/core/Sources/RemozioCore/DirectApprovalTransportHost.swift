@@ -1,4 +1,5 @@
 import Foundation
+import RemozioProtocol
 import Security
 import Synchronization
 
@@ -29,13 +30,23 @@ public actor DirectApprovalTransportHost {
     private let macID: Data
     private let accountID: Data
     private let factory: Factory
+    private let maximumRecoveryConnections: Int
     private let validatePeer: @Sendable (DirectApprovalPeer, UUID) async throws -> Void
     private var handler: @Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void
     private var handlerSealed = false
     private final class FeatureSupport: Sendable { let value = Mutex(false) }
+    private struct RecoveryConfiguration: Sendable {
+        let handler: DirectApprovalListener.RecoveryHandler
+        let budget: AuthorityXPCWorkBudget
+    }
+    private final class RecoverySupport: Sendable {
+        let configuration = Mutex<RecoveryConfiguration?>(nil)
+    }
+    private let pairingRecovery = RecoverySupport()
     private let phoneRoutingSupport = FeatureSupport()
     private let phoneAuditSupport = FeatureSupport()
     private let phoneUpdateSchedulingSupport = FeatureSupport()
+    private let requestDeliveryResultSupport = FeatureSupport()
     private var authority: AuthorityTrustLease?
     private var trust: DirectApprovalTrust?
     private var listener: (generation: UUID, value: any OwnedDirectListener)?
@@ -53,14 +64,21 @@ public actor DirectApprovalTransportHost {
         guard macID.count == 16, accountID.count == 16 else { throw DirectListenerError.invalidConfiguration }
         self.macID = macID; self.accountID = accountID
         self.validatePeer = validatePeer; self.handler = handler
+        maximumRecoveryConnections = max(0, maximumConnections - 1)
         let connectionBudget = try AuthorityXPCWorkBudget(maximum: maximumConnections)
         let routingSupport = phoneRoutingSupport, auditSupport = phoneAuditSupport
         let updateSupport = phoneUpdateSchedulingSupport
+        let deliveryResultSupport = requestDeliveryResultSupport
+        let pairingRecovery = pairingRecovery
         factory = { _, peers, event, handler in
-            try DirectApprovalListener(identity: identity, peers: peers, binding: binding,
+            let recovery = pairingRecovery.configuration.withLock { $0 }
+            return try DirectApprovalListener(identity: identity, peers: peers, binding: binding,
                 maximumConnections: maximumConnections, timeoutMilliseconds: timeoutMilliseconds,
                 enablePhoneRouting: routingSupport.value.withLock { $0 }, enablePhoneAudit: auditSupport.value.withLock { $0 },
-                enablePhoneUpdateScheduling: updateSupport.value.withLock { $0 }, event: event, handler: handler, sharedWorkBudget: connectionBudget)
+                enablePhoneUpdateScheduling: updateSupport.value.withLock { $0 },
+                enableRequestDeliveryResults: deliveryResultSupport.value.withLock { $0 },
+                event: event, handler: handler, sharedWorkBudget: connectionBudget,
+                recoveryMacID: recovery == nil ? nil : macID, sharedRecoveryBudget: recovery?.budget, recovery: recovery?.handler)
         }
     }
 
@@ -69,11 +87,20 @@ public actor DirectApprovalTransportHost {
          handler: @escaping @Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void = { _, _ in }) {
         self.macID = macID; self.accountID = accountID
         self.factory = factory; self.validatePeer = validatePeer; self.handler = handler
+        maximumRecoveryConnections = AuthorityTransportConnectionCapacity.maximumListenerRecovery
     }
 
     func configureHandler(_ value: @escaping @Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void) throws {
         guard !handlerSealed, !closed else { throw DirectHostError.stopped }
         handler = value
+    }
+
+    func configurePairingRecovery(quota: Int, _ handler: @escaping DirectApprovalListener.RecoveryHandler) throws {
+        guard !handlerSealed, !closed else { throw DirectHostError.stopped }
+        let maximum = min(quota, maximumRecoveryConnections, AuthorityTransportConnectionCapacity.maximumListenerRecovery)
+        guard maximum > 0 else { return }
+        let budget = try AuthorityXPCWorkBudget(maximum: maximum)
+        pairingRecovery.configuration.withLock { $0 = RecoveryConfiguration(handler: handler, budget: budget) }
     }
 
     /// Configure before listener admission. Support stays fixed for this authority incarnation.
@@ -93,11 +120,23 @@ public actor DirectApprovalTransportHost {
         phoneUpdateSchedulingSupport.value.withLock { $0 = enabled }
     }
 
+    func configureRequestDeliveryResultSupport(_ enabled: Bool) throws {
+        guard !handlerSealed, !closed else { throw DirectHostError.stopped }
+        requestDeliveryResultSupport.value.withLock { $0 = enabled }
+    }
+
     public func start() throws {
         handlerSealed = true
         guard !closed else { throw DirectHostError.stopped }
         enabled = true
         if listener == nil { try open() }
+    }
+    /// True when the current trust snapshot lists this phone. Its listener may still be starting.
+    func trusts(_ scope: ChannelScope) -> Bool { trust?.peers.contains { $0.scope == scope } == true }
+    /// True when the listener that carries this phone's key accepts connections.
+    func accepts(_ scope: ChannelScope) -> Bool {
+        guard case .ready = state else { return false }
+        return trusts(scope)
     }
     public func stop() { enabled = false; invalidate(); state = .stopped }
     public func close() { stop(); authority?.invalidate(); trust = nil; closed = true }
@@ -167,7 +206,7 @@ public actor DirectApprovalTransportHost {
     }
     private func open() throws {
         guard authority?.isActive != false, let trust else { state = .authorityUnavailable; throw DirectHostError.authorityUnavailable }
-        guard !trust.peers.isEmpty else { state = .noEligiblePhones; return }
+        guard !trust.peers.isEmpty || pairingRecovery.configuration.withLock({ $0 != nil }) else { state = .noEligiblePhones; return }
         do {
             let generation = UUID(), handler = handler
             let value = try factory(generation, trust.peers, { [weak self] event in

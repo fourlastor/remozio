@@ -21,14 +21,14 @@ struct CloudflareTunnelConfigurationClient: Sendable {
     private let send: Send
     init(send: @escaping Send) { self.send = send }
     static func native(timeoutSeconds: TimeInterval = 30) throws -> Self {
-        let transport = try FCMHTTPTransport(timeoutSeconds: timeoutSeconds)
+        let transport = try HTTPSTransport(timeoutSeconds: timeoutSeconds)
         return .init(send: { try await transport.send($0) })
     }
     func inspect(_ configuration: SetupCloudflareConfiguration, expected: SharedSetupImportIntent,
                  plan: SharedSetupImportRelayPlan, tunnel: CloudflareTunnelObservation) async throws -> CloudflareTunnelConfigurationObservation {
         try Task.checkCancellation()
         let request = try configuration.tunnelConfigurationRequest(expected: expected, plan: plan, tunnel: tunnel)
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -36,7 +36,7 @@ struct CloudflareTunnelConfigurationClient: Sendable {
             throw CloudflareProvisioningError.unavailable
         }
         try Task.checkCancellation()
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
         switch reply.status {
         case 200: break
         case 401, 403: throw CloudflareProvisioningError.unauthorized
@@ -63,7 +63,7 @@ struct CloudflareTunnelConfigurationClient: Sendable {
         try Task.checkCancellation()
         let tunnel = try created.createdTunnel(expected: expected, plan: plan)
         let request = try configuration.tunnelIngressUpdateRequest(expected: expected, plan: plan, created: created)
-        let reply: FCMHTTPReply?
+        let reply: HTTPSReply?
         do { reply = try await send(request) }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }

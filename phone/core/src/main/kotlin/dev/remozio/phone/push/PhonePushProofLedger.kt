@@ -57,7 +57,7 @@ class PhonePushProofLedger(private val storage: PhonePushProofStorage, private v
         require(metadata.enrollmentTag.contentEquals(e.enrollmentTag.copyBytes()))
         require(metadata.tokenDigest.contentEquals(hash(offer.token.toByteArray(Charsets.UTF_8))))
         val namespaceBytes = listOf(e.recordID.copyBytes(), e.enrollmentTag.copyBytes(), metadata.ownerID, metadata.macID,
-            metadata.accountID, metadata.gatewayID, metadata.lifecycleEpoch, metadata.phoneID, metadata.enrollmentEpoch)
+            metadata.accountID, metadata.relaySenderID, metadata.lifecycleEpoch, metadata.phoneID, metadata.enrollmentEpoch)
         val namespace = CborValue.Bytes(hash(DeterministicCbor.encode(
             CborValue.ArrayValue(namespaceBytes.map { CborValue.Bytes(it) }), CborLimits(1024, 2, 16))))
         val fingerprint = CborValue.Bytes(hash(PhonePushRegistrationFrame.Prepared(ByteArray(16), metadata).encode()))

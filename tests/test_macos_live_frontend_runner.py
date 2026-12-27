@@ -1,4 +1,7 @@
+from contextlib import redirect_stderr
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import select
@@ -7,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run-macos-live-frontend.py"
@@ -66,6 +69,78 @@ class TimeoutCleanupTests(unittest.TestCase):
                 child.stderr.close()
 
 
+class StaleTraceTests(unittest.TestCase):
+    evidence = {
+        "nativeSupervisorStatus": 13 << 8,
+        "oneOriginalAdmission": True,
+        "separateAuthorityAndFrontend": True,
+        "actualMonitorAndTargetReaped": True,
+        "durableVerifiedOutcome": True,
+        "frontend": {
+            "frontendCleanupCompleted": True,
+            "freshStoppedQueries": 0,
+            "freshRunningQueries": 1,
+            "queryCount": 1,
+            "staleFollowUpQueries": 0,
+            "originalContinuations": 1,
+        },
+    }
+
+    def invoke(self, output, *, actions, returncode=0, mode="stale", force_unknown_order=False):
+        process = Mock(returncode=returncode)
+        process.poll.return_value = returncode
+        process.communicate.return_value = output, b"STALE_TRACE frontend started\nother fixture log\n"
+        helpers = {name: Path("/unused") for name in ["supervisor", "monitor", "child", "target"]}
+        stderr = io.StringIO()
+        failure = None
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), redirect_stderr(stderr), \
+                patch.object(RUNNER.subprocess, "Popen", return_value=process) as popen:
+            try:
+                RUNNER.invoke(Path("/unused"), helpers, mode, force_unknown_order=force_unknown_order)
+            except (ValueError, RuntimeError) as error:
+                failure = error
+        self.assertEqual(process.communicate.call_args.kwargs["timeout"], 180)
+        return popen.call_args.kwargs["env"], stderr.getvalue(), failure
+
+    def test_ci_success_keeps_trace_quiet(self):
+        env, trace, failure = self.invoke(json.dumps(self.evidence).encode(), actions="true")
+        self.assertEqual(env["REMOZIO_CI_STALE_TRACE"], "1")
+        self.assertEqual(trace, "")
+        self.assertIsNone(failure)
+
+    def test_ci_evidence_failure_reports_only_phase_trace(self):
+        env, trace, failure = self.invoke(b"{}", actions="true")
+        self.assertEqual(env["REMOZIO_CI_STALE_TRACE"], "1")
+        self.assertEqual(trace, "STALE_TRACE frontend started\n")
+        self.assertIsInstance(failure, RuntimeError)
+
+    def test_ci_process_failure_includes_trace_in_existing_error(self):
+        _, trace, failure = self.invoke(b"", actions="true", returncode=1)
+        self.assertEqual(trace, "")
+        self.assertIn("STALE_TRACE frontend started", str(failure))
+
+    def test_nested_uses_the_passive_outer_limit_without_stale_trace(self):
+        env, trace, failure = self.invoke(b"{}", actions="true", mode="nested")
+        self.assertNotIn("REMOZIO_CI_STALE_TRACE", env)
+        self.assertEqual(trace, "")
+        self.assertIsInstance(failure, RuntimeError)
+
+    def test_forced_order_requires_a_fresh_follow_up(self):
+        env, _, failure = self.invoke(json.dumps(self.evidence).encode(), actions="false", force_unknown_order=True)
+        self.assertEqual(env["REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER"], "1")
+        self.assertIsInstance(failure, RuntimeError)
+        evidence = {**self.evidence, "frontend": {**self.evidence["frontend"], "queryCount": 2, "staleFollowUpQueries": 1}}
+        _, trace, failure = self.invoke(json.dumps(evidence).encode(), actions="false", force_unknown_order=True)
+        self.assertEqual(trace, "")
+        self.assertIsNone(failure)
+
+    def test_local_run_keeps_trace_disabled(self):
+        env, trace, failure = self.invoke(b"{}", actions="false")
+        self.assertNotIn("REMOZIO_CI_STALE_TRACE", env)
+        self.assertEqual(trace, "")
+        self.assertIsInstance(failure, RuntimeError)
+
+
 class SourceEvidenceTests(unittest.TestCase):
     shared_inputs = [
         "host/shared-core/Sources/RemozioHostCore/DecisionVerifier.swift",
@@ -94,10 +169,10 @@ class SourceEvidenceTests(unittest.TestCase):
                     if phase == "compilation":
                         (root / name).write_text("after")
                     return Path("/unused"), {}
-                def measure_fixture(*_args):
+                def measure_fixture(*_args, **_kwargs):
                     if phase == "measurement":
                         (root / name).write_text("after")
-                    return {}
+                    return {"frontend": {"queryCount": 1, "staleFollowUpQueries": 0}}
                 with patch.object(RUNNER, "build", side_effect=compile_fixture), \
                         patch.object(RUNNER, "invoke", side_effect=measure_fixture) as invoke, \
                         patch.object(RUNNER, "measure_forced_cleanup", return_value={}):

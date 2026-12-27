@@ -28,7 +28,7 @@ struct CloudflarePrivateRouteClient: Sendable {
         for kind in Kind.allCases {
             try Task.checkCancellation()
             let request = try configuration.privateRouteInspectionRequest(expected: expected, plan: plan, created: created, kind: kind)
-            let reply: FCMHTTPReply
+            let reply: HTTPSReply
             do { reply = try await send(request) }
             catch {
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -36,7 +36,7 @@ struct CloudflarePrivateRouteClient: Sendable {
                 throw CloudflareProvisioningError.unavailable
             }
             try Task.checkCancellation()
-            guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
+            guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
             switch reply.status {
             case 200: break
             case 401, 403: throw CloudflareProvisioningError.unauthorized

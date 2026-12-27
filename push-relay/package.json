@@ -1,0 +1,24 @@
+{
+	"name": "remozio-push-relay",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=22.18.0"
+	},
+	"scripts": {
+		"dev": "cf dev",
+		"build": "cf build",
+		"deploy": "cf deploy",
+		"types": "cf workers types",
+		"typecheck": "cf workers types && tsc",
+		"test": "vitest run"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "2.0.0-rc.9",
+		"@cloudflare/vitest-plugin": "^1.10.3",
+		"cf": "^1.0.0-beta.28",
+		"typescript": "^7.0.2",
+		"vite": "^8.3.0",
+		"vitest": "^5.0.4"
+	}
+}

@@ -18,25 +18,29 @@ final class CommandSubmissionReplayJournal {
     }
 
     func install() throws {
-        let version = try schemaVersion()
-        guard (13...17).contains(version) else { throw CommandSubmissionReplayError.unavailable }
+        let version = try AuthorityJournalSchema.featureTierInTransaction(on: db)
+        guard (13...18).contains(version) else { throw CommandSubmissionReplayError.unavailable }
         guard sqlite3_txn_state(db, "main") == SQLITE_TXN_WRITE else { throw JournalDatabaseError.readOnly }
         guard try CodePolicyJournal(connection: db).read() != nil else { throw CommandSubmissionReplayError.unavailable }
         if version < 15 {
             try HistoryRecoveryJournal(connection: db).prepareSchema()
             try adapt { try tables.createSchema() }
-            try exec("PRAGMA main.user_version=15;")
+            try AuthorityJournalSchema.setFeatureTier(15, on: db)
         }
         try adapt { try tables.validateSchema() }
     }
 
     func reserve(_ value: CommandSubmissionReservation) throws -> CommandSubmissionReservation {
         try requireInstalled()
-        return try adapt { try tables.reserve(value) }
+        return try adapt { try tables.reserve(value, permanentReplay: AuthorityJournalSchema.permanentReplayInstalled(on: db)) }
     }
     func contains(_ submission: CapturedSubmission) throws -> Bool {
         try requireInstalled()
-        return try adapt { try tables.contains(submission) }
+        return try adapt { try tables.contains(submission, permanentReplay: AuthorityJournalSchema.permanentReplayInstalled(on: db)) }
+    }
+    func containsPermanentSubmission(id: Data) throws -> Bool {
+        try requireInstalled()
+        return try adapt { try tables.containsPermanentSubmission(id: id) }
     }
     func read(submissionID: Data) throws -> CommandSubmissionReservation? {
         try requireInstalled()
@@ -44,32 +48,9 @@ final class CommandSubmissionReplayJournal {
     }
 
     private func requireInstalled() throws {
-        let version = try schemaVersion()
-        guard (12...17).contains(version) else { throw JournalDatabaseError.incompatibleStore }
+        let version = try AuthorityJournalSchema.featureTierInTransaction(on: db)
+        guard (12...18).contains(version) else { throw JournalDatabaseError.incompatibleStore }
         guard version >= 15 else { throw CommandSubmissionReplayError.unavailable }
-    }
-    private func schemaVersion() throws -> Int64 {
-        guard sqlite3_get_autocommit(db) == 0 else { throw JournalDatabaseError.expiredTransaction }
-        return try schemaStatement { row in
-            guard try step(row) == SQLITE_ROW else { throw JournalDatabaseError.incompatibleStore }
-            return sqlite3_column_int64(row, 0)
-        }
-    }
-    private func exec(_ sql: String) throws {
-        let result = sqlite3_exec(db, sql, nil, nil, nil)
-        guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
-    }
-    private func schemaStatement<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        var row: OpaquePointer?
-        let result = sqlite3_prepare_v2(db, "PRAGMA main.user_version", -1, &row, nil)
-        guard result == SQLITE_OK, let row else { throw JournalDatabaseError.storage(result) }
-        defer { sqlite3_finalize(row) }
-        return try body(row)
-    }
-    private func step(_ row: OpaquePointer) throws -> Int32 {
-        let result = sqlite3_step(row)
-        guard result == SQLITE_ROW || result == SQLITE_DONE else { throw JournalDatabaseError.storage(result) }
-        return result
     }
     private func adapt<T>(_ operation: () throws -> T) throws -> T {
         do { return try operation() }

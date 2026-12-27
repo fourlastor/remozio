@@ -27,10 +27,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Static display models only. No pairing, keys, host connection or routing operation. */
 open class RoutingPreviewActivity : ComponentActivity() {
@@ -97,8 +97,7 @@ open class RoutingPreviewActivity : ComponentActivity() {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(label), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-                RoutingStatusContent(model, working = scene == Scene.BUSY, refreshing = false, incomplete = false,
-                    onSetAway = {}, onRefresh = {})
+                RoutingStatusContent(MacRoutingControls(model, working = scene == Scene.BUSY), stringResource(label))
             }
         }
     }

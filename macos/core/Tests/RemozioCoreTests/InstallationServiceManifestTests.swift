@@ -127,7 +127,7 @@ final class InstallationServiceManifestTests: XCTestCase {
                 relativePath: "Contents/Helpers/Service", codeDirectoryHash: Data(repeating: 3, count: 20), build: "1", teamID: nil, formats: [])
             let service = try InstallationService(role: role, kind: .daemon, domainUID: nil, executionUID: 600,
                 label: "dev.remozio.service", plistName: "dev.remozio.service.plist", accountID: account)
-            for mode in ["--configuration", "--wake-configuration", "--remote-configuration"] {
+            for mode in ["--configuration", "--remote-configuration"] {
                 let build = { try InstallationServiceManifest(declaration: service, component: component,
                     configurationPath: path, userName: "_remozio_service", arguments: [component.relativePath, mode, path],
                     machServices: [], runAtLoad: true, keepAlive: true) }

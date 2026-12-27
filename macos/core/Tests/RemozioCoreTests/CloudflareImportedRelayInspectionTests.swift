@@ -15,7 +15,7 @@ final class CloudflareImportedRelayInspectionTests: XCTestCase, @unchecked Senda
         let replies: [Data]
         let cancelAt: Int?
         init(_ replies: [Data], cancelAt: Int? = nil) { self.replies = replies; self.cancelAt = cancelAt }
-        func send(_ request: URLRequest) throws -> FCMHTTPReply {
+        func send(_ request: URLRequest) throws -> HTTPSReply {
             requests.append(request)
             guard requests.count <= replies.count else { throw URLError(.cannotConnectToHost) }
             if requests.count == cancelAt { withUnsafeCurrentTask { $0?.cancel() } }

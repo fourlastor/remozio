@@ -95,7 +95,7 @@ public enum GatewayCandidateVerifier {
         guard trust.active else { throw GatewayCandidateVerificationError.unavailableGateway }
         let binding = candidate.binding
         guard binding.ownerID == trust.ownerID, binding.macID == trust.macID, binding.accountID == trust.accountID,
-              binding.gatewayID == trust.gatewayID, binding.lifecycleEpoch == trust.lifecycleEpoch else {
+              binding.relaySenderID == trust.gatewayID, binding.lifecycleEpoch == trust.lifecycleEpoch else {
             throw GatewayCandidateVerificationError.wrongGateway
         }
         let enrollment = trust.enrollment

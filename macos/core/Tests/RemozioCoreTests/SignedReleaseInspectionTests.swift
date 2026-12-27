@@ -4,8 +4,10 @@ import XCTest
 @testable import RemozioCore
 
 final class SignedReleaseInspectionTests: XCTestCase {
-    private func inspect(_ url: URL, identifier: String) throws -> SignedReleaseEvidence {
-        try SignedReleaseInspection.inspect(url, expectedAppIdentifier: identifier, expectedTeamID: nil) { identifier, _ in
+    private func inspect(_ url: URL, identifier: String,
+                         hostVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) throws -> SignedReleaseEvidence {
+        try SignedReleaseInspection.inspect(url, expectedAppIdentifier: identifier, expectedTeamID: nil,
+                                            hostVersion: hostVersion) { identifier, _ in
             "identifier \"\(identifier)\""
         }
     }
@@ -15,13 +17,20 @@ final class SignedReleaseInspectionTests: XCTestCase {
         return root
     }
     func testBuiltDebugAndReleaseDeclarationsMatchSignedComponentsAndCompiledContracts() throws {
-        for configuration in ["Debug", "Release"] {
+        // scripts/check.sh sets "Debug" when CI builds only the Debug app for a pull request; the declarations do not
+        // depend on the configuration. Every other run checks both apps.
+        let onlyDebug = ProcessInfo.processInfo.environment["REMOZIO_MAC_APP_CONFIGURATIONS"] == "Debug"
+        for configuration in onlyDebug ? ["Debug"] : ["Debug", "Release"] {
             let app = repository.appendingPathComponent(".build/macos-app/DerivedData/Build/Products/\(configuration)/Remozio.app")
             guard FileManager.default.fileExists(atPath: app.path) else {
                 throw XCTSkip("Build the app first; scripts/check.sh checks both real bundles before these tests.")
             }
             let identifier = "dev.sebastiano.remozio.macos" + (configuration == "Debug" ? ".debug" : "")
             let evidence = try inspect(app, identifier: identifier)
+            try MachineUpdateStableReleaseRecord.requireFormats(evidence)
+            try AuthorityMaintenanceUnboundRequest.requireFormats(evidence)
+            try MacSetupRecoveryChannel.requireFormats(lane: .recovery, release: evidence)
+            XCTAssertTrue(SetupRetainedStatusV3Wire.supports(evidence))
             XCTAssertEqual(evidence.manifest.components.count, 8)
             XCTAssertEqual(evidence.codeDirectoryHashes.count, 8)
             XCTAssertFalse(evidence.manifest.absentRoles.contains(.setupController))
@@ -29,11 +38,23 @@ final class SignedReleaseInspectionTests: XCTestCase {
             XCTAssertEqual(setup.relativePath, AdministrativeSetupConfiguration.executablePath)
             XCTAssertEqual(setup.codeDirectoryHash, evidence.codeDirectoryHashes[.setupController])
             XCTAssertEqual(setup.formats.first { $0.name == "setup.service-config" }?.readers, [1])
+            let uninstall = try XCTUnwrap(setup.formats.first { $0.name == UninstallDrainRecord.formatName })
+            XCTAssertEqual(uninstall.readers, [UninstallDrainRecord.persistentVersion])
+            XCTAssertEqual(uninstall.writers, [UninstallDrainRecord.persistentVersion])
+            XCTAssertTrue(uninstall.migrations.isEmpty)
+            let activationFormats = [SetupRetainedActivationContract.Progress.formatName,
+                SetupRetainedActivationContract.Request.formatName, SetupRetainedActivationContract.Result.formatName]
             for role: AuthorityCodeRole in [.app, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let local = try XCTUnwrap(component.formats.first { $0.name == "setup.local-ipc" })
                 XCTAssertEqual(local.readers, AdministrativeSetupInterface.supportedVersions)
                 XCTAssertEqual(local.writers, AdministrativeSetupInterface.supportedVersions)
+                for name in activationFormats {
+                    let format = try XCTUnwrap(component.formats.first { $0.name == name })
+                    XCTAssertEqual(format.readers, [1])
+                    XCTAssertEqual(format.writers, [1])
+                    XCTAssertTrue(format.migrations.isEmpty)
+                }
                 let progress = try XCTUnwrap(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
                 XCTAssertEqual(progress.readers, SetupAuditUpgradeProgress.supportedVersions)
                 XCTAssertEqual(progress.writers, SetupAuditUpgradeProgress.supportedVersions)
@@ -41,21 +62,86 @@ final class SignedReleaseInspectionTests: XCTestCase {
             }
             for component in evidence.manifest.components where ![AuthorityCodeRole.app, .setupController].contains(component.role) {
                 XCTAssertNil(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
+                for name in activationFormats {
+                    XCTAssertNil(component.formats.first { $0.name == name })
+                }
             }
             let authority = try XCTUnwrap(evidence.manifest.components.first { $0.role == .authority })
             func formats(_ name: String) throws -> ReleaseFormat { try XCTUnwrap(authority.formats.first { $0.name == name }) }
+            for role: AuthorityCodeRole in [.authority, .transport, .notificationGateway, .setupController] {
+                let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
+                for name in ["runtime.retained-setup-release", "runtime.retained-setup-completion",
+                             "runtime.retained-setup-completion-archive", "runtime.retained-setup-completion-configuration",
+                             "runtime.retained-setup-completion-publication"] {
+                    let declaration = component.formats.first { $0.name == name }
+                    let shared = name == "runtime.retained-setup-release" || name == "runtime.retained-setup-completion"
+                    if shared || role == .authority || role == .setupController {
+                        let format = try XCTUnwrap(declaration)
+                        XCTAssertEqual(format.readers, [1])
+                        XCTAssertEqual(format.writers, role == .setupController && name != "runtime.retained-setup-release" ? [1] : [])
+                        XCTAssertTrue(format.migrations.isEmpty)
+                    } else {
+                        XCTAssertNil(declaration)
+                    }
+                }
+            }
             for role: AuthorityCodeRole in [.authority, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let preparation = try XCTUnwrap(component.formats.first { $0.name == "authority.installation-preparation" })
                 let versions = Set(PreparationIntentStore.supportedSchemaVersions.map(UInt64.init))
                 XCTAssertEqual(preparation.readers, versions)
-                XCTAssertEqual(preparation.writers, versions)
+                XCTAssertEqual(preparation.writers, role == .setupController ? Set(1...25).union([29]) : Set(1...25))
+                XCTAssertEqual(preparation.migrations[24], 25)
+                let policy = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPolicyIntentRecord.formatName })
+                XCTAssertEqual(policy.readers, [MachineUpdateRetainedSetupPolicyIntentRecord.currentFormatVersion])
+                XCTAssertEqual(policy.writers, [MachineUpdateRetainedSetupPolicyIntentRecord.currentFormatVersion])
+                XCTAssertTrue(policy.migrations.isEmpty)
+                XCTAssertNil(preparation.migrations[25])
+                let completion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupCompletionIntentRecord.formatName })
+                XCTAssertEqual(completion.readers, MachineUpdateRetainedSetupCompletionIntentRecord.supportedReaderVersions)
+                XCTAssertEqual(completion.writers, role == .setupController
+                    ? [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion] : [])
+                XCTAssertTrue(completion.migrations.isEmpty)
+                XCTAssertNil(preparation.migrations[26])
+                let promotion = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPromotionIntentRecord.formatName })
+                XCTAssertEqual(promotion.readers, [MachineUpdateRetainedSetupPromotionIntentRecord.currentFormatVersion])
+                XCTAssertEqual(promotion.writers, role == .setupController ? [MachineUpdateRetainedSetupPromotionIntentRecord.currentFormatVersion] : [])
+                XCTAssertTrue(promotion.migrations.isEmpty)
+                XCTAssertNil(preparation.migrations[27])
+                let ready = try XCTUnwrap(component.formats.first { $0.name == MachineUpdateRetainedSetupPromotionReadyRecord.formatName })
+                XCTAssertEqual(ready.readers, [1])
+                XCTAssertTrue(ready.writers.isEmpty)
+                XCTAssertTrue(ready.migrations.isEmpty)
+                let maintenance = try XCTUnwrap(component.formats.first { $0.name == RuntimeMaintenanceWindowRecord.formatName })
+                XCTAssertEqual(maintenance.readers, [1, 2, 3, 4, 5])
+                XCTAssertFalse(maintenance.writers.contains(2), "Binding writer 2 requires the future C02 production entry")
+                XCTAssertEqual(maintenance.writers, role == .setupController ? [1, 3, 4] : [])
+                XCTAssertTrue(maintenance.migrations.isEmpty)
+                XCTAssertEqual(preparation.migrations[28], role == .setupController ? 29 : nil)
+                XCTAssertNil(preparation.migrations[29])
                 let settings = try XCTUnwrap(component.formats.first { $0.name == "authority.gateway-settings-control" })
                 XCTAssertEqual(settings.readers, GatewaySettingsControlInterface.supportedVersions)
                 XCTAssertEqual(settings.writers, GatewaySettingsControlInterface.supportedVersions)
+                let channel = try XCTUnwrap(component.formats.first { $0.name == AuthorityMaintenanceChannelScope.formatName })
+                XCTAssertEqual(channel.readers, [AuthorityMaintenanceChannelScope.protocolVersion]); XCTAssertEqual(channel.writers, [AuthorityMaintenanceChannelScope.protocolVersion]); XCTAssertTrue(channel.migrations.isEmpty)
+                let gate = try XCTUnwrap(component.formats.first { $0.name == AuthorityMaintenanceGateRequest.formatName })
+                XCTAssertEqual(gate.readers, [2]); XCTAssertEqual(gate.writers, [2]); XCTAssertTrue(gate.migrations.isEmpty)
+                let close = try XCTUnwrap(component.formats.first { $0.name == AuthorityMaintenanceCloseMarker.formatName })
+                XCTAssertEqual(close.readers, [1, 2]); XCTAssertEqual(close.writers, role == .authority ? [2] : []); XCTAssertTrue(close.migrations.isEmpty)
                 let host = try XCTUnwrap(component.formats.first { $0.name == "authority.command-host-config" })
                 XCTAssertEqual(host.readers, InstalledAuthorityCommandConfiguration.supportedVersions)
                 XCTAssertEqual(host.writers, InstalledAuthorityCommandConfiguration.supportedVersions)
+            }
+            try RuntimeMaintenanceWindowStorage.requireReaderFormats(evidence)
+            try RuntimeMaintenanceWindowStorage.requireWriteFormats(evidence, sourceSchema: 28)
+            try RuntimeMaintenanceWindowStorage.requireWriteFormats(evidence, sourceSchema: 29)
+            try RuntimeMaintenanceWindowStorage.requireReaderFormats(evidence, recordVersions: [1, 2])
+            XCTAssertThrowsError(try RuntimeMaintenanceWindowStorage.requireWriteFormats(evidence, sourceSchema: 29, recordVersion: 2))
+            for component in evidence.manifest.components where ![AuthorityCodeRole.authority, .setupController].contains(component.role) {
+                XCTAssertNil(component.formats.first { $0.name == RuntimeMaintenanceWindowRecord.formatName })
+                XCTAssertNil(component.formats.first { $0.name == AuthorityMaintenanceChannelScope.formatName })
+                XCTAssertNil(component.formats.first { $0.name == AuthorityMaintenanceCloseMarker.formatName })
+                XCTAssertNil(component.formats.first { $0.name == AuthorityMaintenanceGateRequest.formatName })
             }
             for role: AuthorityCodeRole in [.authority, .transport, .notificationGateway, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
@@ -105,8 +191,9 @@ final class SignedReleaseInspectionTests: XCTestCase {
             for role: AuthorityCodeRole in [.authority, .transport, .notificationGateway, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 let contracts: [(String, Set<UInt64>, Set<UInt64>)] = [
-                    (GatewaySettingsConsumerHostConfiguration.formatName, GatewaySettingsConsumerHostConfiguration.supportedVersions,
-                     role == .setupController ? GatewaySettingsConsumerHostConfiguration.supportedVersions : []),
+                    (GatewaySettingsConsumerHostConfiguration.formatName, GatewaySettingsConsumerHostConfiguration.archiveReadVersions,
+                     role == .setupController ? GatewaySettingsConsumerHostConfiguration.supportedVersions
+                        .union([GatewaySettingsConsumerHostConfiguration.retainedSetupCompletionVersion]) : []),
                     (TransportPairingStartupConfiguration.formatName, TransportPairingStartupConfiguration.supportedVersions,
                      role == .transport || role == .setupController ? TransportPairingStartupConfiguration.supportedVersions : []),
                     (GatewayServiceConfiguration.formatName, GatewayServiceConfiguration.supportedVersions,
@@ -156,6 +243,85 @@ final class SignedReleaseInspectionTests: XCTestCase {
             XCTAssertThrowsError(try SignedReleaseInspection.inspect(app, teamID: "ABCDEFGHIJ", appIdentifier: identifier))
         }
     }
+    func testMinimumMacOSComparesNumericComponents() throws {
+        let floor = OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+        for version in ["26.0", "26.0.0"] {
+            try SignedReleaseInspection.requireSupportedMacOS(["LSMinimumSystemVersion": version], hostVersion: floor)
+        }
+        let host = OperatingSystemVersion(majorVersion: 26, minorVersion: 10, patchVersion: 0)
+        try SignedReleaseInspection.requireSupportedMacOS(["LSMinimumSystemVersion": "26.9.99"], hostVersion: host)
+        XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS(["LSMinimumSystemVersion": "26.10.1"], hostVersion: host)) {
+            XCTAssertEqual($0 as? ReleaseManifestError, .requiresNewerMacOS(minimum: "26.10.1"))
+        }
+    }
+
+    func testMinimumMacOSRejectsMalformedOrBelowBaselineMetadata() {
+        let host = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        let invalidValues: [Any] = [26, "", "26", "26.", "26..0", "26.0.0.0", " 26.0", "26.0 ", "26.0beta",
+                                    "+26.0", "26.-1", "026.0", "26.00", "26.0.01", "２６.０", "\(Int.max)0.0", "25.99.99"]
+        for value in invalidValues {
+            XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS(["LSMinimumSystemVersion": value],
+                                                                                     hostVersion: host), "\(value)") {
+                XCTAssertEqual($0 as? ReleaseManifestError, .identityMismatch)
+            }
+        }
+        XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS([:], hostVersion: host)) {
+            XCTAssertEqual($0 as? ReleaseManifestError, .identityMismatch)
+        }
+    }
+
+    func testMinimumMacOSUsesTheHigherArm64Requirement() throws {
+        let host = OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0)
+        var plist: [String: Any] = ["LSMinimumSystemVersion": "26.4", "LSMinimumSystemVersionByArchitecture": ["arm64": "26.3", "x86_64": "99.0"]]
+        try SignedReleaseInspection.requireSupportedMacOS(plist, hostVersion: host)
+        plist["LSMinimumSystemVersion"] = "26.5"
+        XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS(plist, hostVersion: host)) {
+            XCTAssertEqual($0 as? ReleaseManifestError, .requiresNewerMacOS(minimum: "26.5"))
+        }
+        plist["LSMinimumSystemVersion"] = "26.0"
+        plist["LSMinimumSystemVersionByArchitecture"] = ["arm64": "26.4.1"]
+        XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS(plist, hostVersion: host)) {
+            XCTAssertEqual($0 as? ReleaseManifestError, .requiresNewerMacOS(minimum: "26.4.1"))
+        }
+        plist["LSMinimumSystemVersionByArchitecture"] = ["x86_64": "99.0"]
+        try SignedReleaseInspection.requireSupportedMacOS(plist, hostVersion: host)
+        let invalidOverrides: [Any] = ["26.0", ["arm64": 26], ["arm64": "26.01"], ["arm64": "25.9"]]
+        for invalid in invalidOverrides {
+            plist["LSMinimumSystemVersionByArchitecture"] = invalid
+            XCTAssertThrowsError(try SignedReleaseInspection.requireSupportedMacOS(plist, hostVersion: host)) {
+                XCTAssertEqual($0 as? ReleaseManifestError, .identityMismatch)
+            }
+        }
+    }
+
+    func testSignedMinimumMacOSChecksTheHostAndPreservesSignatureValidation() throws {
+        let original = repository.appendingPathComponent(".build/macos-app/DerivedData/Build/Products/Debug/Remozio.app")
+        guard FileManager.default.fileExists(atPath: original.path) else { throw XCTSkip("Build the app before minimum version checks.") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let copy = root.appendingPathComponent("Remozio.app")
+        try FileManager.default.copyItem(at: original, to: copy)
+        let plistURL = copy.appendingPathComponent("Contents/Info.plist")
+        var plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), format: nil) as? [String: Any])
+        plist["LSMinimumSystemVersion"] = "26.10"
+        plist["LSMinimumSystemVersionByArchitecture"] = ["arm64": "26.10.1", "x86_64": "99.0"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: plistURL)
+        let identifier = "dev.sebastiano.remozio.macos.debug"
+        let compatibleHost = OperatingSystemVersion(majorVersion: 26, minorVersion: 10, patchVersion: 1)
+        XCTAssertThrowsError(try inspect(copy, identifier: identifier, hostVersion: compatibleHost))
+
+        let sign = Process(); sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", "--options", "runtime", "--identifier", identifier, copy.path]
+        sign.standardOutput = FileHandle.nullDevice; sign.standardError = FileHandle.nullDevice
+        try sign.run(); sign.waitUntilExit(); XCTAssertEqual(sign.terminationStatus, 0)
+        let olderHost = OperatingSystemVersion(majorVersion: 26, minorVersion: 10, patchVersion: 0)
+        XCTAssertThrowsError(try inspect(copy, identifier: identifier, hostVersion: olderHost)) {
+            XCTAssertEqual($0 as? ReleaseManifestError, .requiresNewerMacOS(minimum: "26.10.1"))
+        }
+        XCTAssertEqual(try inspect(copy, identifier: identifier, hostVersion: compatibleHost).manifest.components.count, 8)
+    }
+
     func testSignedMetadataAndHelperTamperingAreRejected() throws {
         let original = repository.appendingPathComponent(".build/macos-app/DerivedData/Build/Products/Debug/Remozio.app")
         guard FileManager.default.fileExists(atPath: original.path) else { throw XCTSkip("Build the app before artifact tamper checks.") }

@@ -92,6 +92,13 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         func cancel() { continuation?.resume(throwing: CancellationError()); continuation = nil }
     }
     private final class Counter: Sendable { let value = Mutex(0) }
+    /// Records the clock sample each provider call was decided on. A test binds a slot around `deliverProbe`, and the
+    /// flight task it starts inherits the binding.
+    private final class PacingSlot: Sendable {
+        @TaskLocal static var current: PacingSlot?
+        let lastSample = Mutex<UInt64?>(nil)
+        let decisions = Mutex<[UInt64]>([])
+    }
     private final class Fixture {
         let root: URL
         let key = P256.Signing.PrivateKey()
@@ -113,10 +120,10 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         func identity() throws -> GatewayRegistrationIdentity {
             try .init(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5), rootPublicKey: key.publicKey.x963Representation)
         }
-        func enrollment(active: Bool = true, phone: UInt8 = 6) throws -> GatewayPhoneEnrollment {
-            try .init(phoneID: id(phone), epoch: id(7), tag: id(phone, 32), active: active)
+        func enrollment(active: Bool = true, phone: UInt8 = 6, epoch: UInt8 = 7) throws -> GatewayPhoneEnrollment {
+            try .init(phoneID: id(phone), epoch: id(epoch), tag: id(phone, 32), active: active)
         }
-        func coordinator(_ provider: Provider, attempts: Int = 3, lifetime: UInt64 = 10_000, tokenSource: FCMTokenSource? = nil, sender: FCMWakeSender? = nil, retryBase: UInt64 = 1, retryCap: UInt64 = 1, coordinatorIdentity: GatewayRegistrationIdentity? = nil, wakePolicy: GatewayWakePolicy? = nil, maximumFlights: Int = 2, schedulerTimer: SchedulerTimer? = nil, validateAuthority: @escaping @Sendable () throws -> Void = {}, beforeSend: @escaping @Sendable () throws -> Void = {}) throws -> GatewayDeliveryCoordinator {
+        func coordinator(_ provider: Provider, maximumOperations: Int = 20, attempts: Int = 3, lifetime: UInt64 = 10_000, tokenSource: FCMTokenSource? = nil, sender: FCMWakeSender? = nil, retryBase: UInt64 = 1, retryCap: UInt64 = 1, coordinatorIdentity: GatewayRegistrationIdentity? = nil, wakePolicy: GatewayWakePolicy? = nil, maximumFlights: Int = 2, schedulerTimer: SchedulerTimer? = nil, validateAuthority: @escaping @Sendable () throws -> Void = {}, beforeSend: @escaping @Sendable () throws -> Void = {}) throws -> GatewayDeliveryCoordinator {
             let clock = clock, refreshes = refreshes
             let source = try tokenSource ?? FCMTokenSource(now: { .now }, refresh: {
                 refreshes.value.withLock { $0 += 1 }
@@ -124,8 +131,8 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             })
             let limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
             let db = try GatewayDatabase(lease: ProtectedGatewayLease(anchor: root.path, relativeDirectory: "store", serviceUID: geteuid(), ancestorUID: geteuid()),
-                identity: identity(), payloadLimits: limits, signingLimits: limits, maximumOperations: 20,
-                maximumPendingPerEnrollment: 5, maximumLifetimeMillis: lifetime, clockEpoch: clock.epoch, busyMilliseconds: 100,
+                identity: identity(), payloadLimits: limits, signingLimits: limits, maximumOperations: maximumOperations,
+                maximumPendingPerEnrollment: min(5, maximumOperations), maximumLifetimeMillis: lifetime, clockEpoch: clock.epoch, busyMilliseconds: 100,
                 initialize: true, probePolicy: GatewayProbePolicy(maximumAttempts: attempts, minimumRetryDelayMillis: 50, maximumTTLSeconds: 60))
             let wakeSend: (@Sendable (FCMWake, FCMAccessToken) async throws -> FCMDeliveryResult)?
             if wakePolicy != nil {
@@ -135,9 +142,18 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
                 }
             } else { wakeSend = nil }
             return try GatewayDeliveryCoordinator(database: db, identity: coordinatorIdentity ?? identity(), tokens: source,
-                policy: GatewayDeliveryPolicy(maximumFlights: maximumFlights, minimumSendIntervalMillis: 10, retryBaseDelayMillis: retryBase, maximumRetryBackoffMillis: retryCap), sample: { clock.sample() },
+                policy: GatewayDeliveryPolicy(maximumFlights: maximumFlights, minimumSendIntervalMillis: 10, retryBaseDelayMillis: retryBase, maximumRetryBackoffMillis: retryCap), sample: {
+                    let sample = clock.sample()
+                    PacingSlot.current?.lastSample.withLock { $0 = sample.moment.milliseconds }
+                    return sample
+                },
                 sleep: { clock.advance($0) }, send: { probe, token in
                     try beforeSend()
+                    // The coordinator decides on its last sample before `send` and then releases its actor, so another
+                    // flight's fake sleep can advance the shared clock before the provider samples it below.
+                    if let slot = PacingSlot.current, let decided = slot.lastSample.withLock({ $0 }) {
+                        slot.decisions.withLock { $0.append(decided) }
+                    }
                     if let sender { return try await sender.send(probe, accessToken: token) }
                     return try await provider.send(at: clock.sample().moment.milliseconds)
                 }, wakePolicy: wakePolicy, sendWake: wakeSend, validateAuthority: validateAuthority, schedulerSleep: { milliseconds in
@@ -156,20 +172,22 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             _ = try await coordinator.applyRecipient(canonicalPayload: payload, signature: key.signature(for: input).rawRepresentation,
                 wireVersion: 1, kind: .phoneRevocation, phoneID: id(phone))
         }
-        func admit(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, expires: UInt64 = 11_000, phone: UInt8 = 6, token: String = "synthetic") async throws {
+        func admit(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, expires: UInt64 = 11_000, phone: UInt8 = 6,
+                   token: String = "synthetic", phoneEpoch: UInt8 = 7) async throws {
             let limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
-            let candidate = try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
-                lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(7), candidateID: id(n), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))),
+            let candidate = try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
+                lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(phoneEpoch), candidateID: id(n), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))),
                 challenge: id(n, 32), enrollmentTag: id(phone, 32)), revision: UInt64(n), operationID: id(n), issuedAtUnixMillis: 1000, expiresAtUnixMillis: expires)
             let payload = try candidate.encode(limits: limits)
             let input = try GatewayTokenCandidateSigningInput.make(wireVersion: 1, canonicalPayload: payload, payloadLimits: limits, inputLimits: limits)
             _ = try await coordinator.admitCandidate(canonicalPayload: payload, signature: key.signature(for: input).rawRepresentation,
                 wireVersion: 1, registrationToken: token, phoneID: id(phone))
         }
-        func activate(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, phone: UInt8 = 6, token: String = "synthetic") async throws {
+        func activate(_ coordinator: GatewayDeliveryCoordinator, n: UInt8 = 1, phone: UInt8 = 6,
+                      token: String = "synthetic", phoneEpoch: UInt8 = 7) async throws {
             let limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
-            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
-                lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(7), candidateID: id(n),
+            let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
+                lifecycleEpoch: id(5), phoneID: id(phone), enrollmentEpoch: id(phoneEpoch), candidateID: id(n),
                 tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: id(n, 32), enrollmentTag: id(phone, 32))
             let value = try GatewayMappingActivation(binding: binding, revision: UInt64(n) + 1, operationID: id(n + 100),
                 issuedAtUnixMillis: 1000, expiresAtUnixMillis: 11_000)
@@ -406,8 +424,9 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         try await coordinator.replaceTrustedEnrollments([fixture.enrollment()], active: true)
         for n: UInt8 in 1...3 { try await fixture.admit(coordinator, n: n) }
         await provider.hold()
-        let first = Task { try await coordinator.deliverProbe(operationID: id(1), phoneID: id(6)) }
-        let second = Task { try await coordinator.deliverProbe(operationID: id(2), phoneID: id(6)) }
+        let slots = [PacingSlot(), PacingSlot(), PacingSlot()]
+        let first = Task { try await deliver(coordinator, operation: 1, recording: slots[0]) }
+        let second = Task { try await deliver(coordinator, operation: 2, recording: slots[1]) }
         defer { first.cancel(); second.cancel() }
         try await until { await provider.times.count == 2 }
         do { _ = try await coordinator.deliverProbe(operationID: id(1), phoneID: id(6)); XCTFail("Duplicate flight") }
@@ -418,12 +437,21 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         try await until { await coordinator.activeProbeCount == 1 }
         await provider.release()
         _ = try await second.value
-        let third = try await coordinator.deliverProbe(operationID: id(3), phoneID: id(6))
+        let third = try await deliver(coordinator, operation: 3, recording: slots[2])
         XCTAssertEqual(third?.status, .accepted)
         let times = await provider.times
         XCTAssertEqual(times.count, 3)
-        for pair in zip(times, times.dropFirst()) { XCTAssertGreaterThanOrEqual(pair.1 - pair.0, 10) }
+        // Pace on the coordinator's decisions, in time order: concurrent flights reach the provider in either order.
+        let decisions = slots.flatMap { $0.decisions.withLock { $0 } }.sorted()
+        XCTAssertEqual(decisions.count, 3)
+        for pair in zip(decisions, decisions.dropFirst()) { XCTAssertGreaterThanOrEqual(pair.1 - pair.0, 10) }
         try await coordinator.shutdown()
+    }
+
+    private func deliver(_ coordinator: GatewayDeliveryCoordinator, operation: UInt8, recording slot: PacingSlot) async throws -> GatewayProbeProgress? {
+        try await PacingSlot.$current.withValue(slot) {
+            try await coordinator.deliverProbe(operationID: id(operation), phoneID: id(6))
+        }
     }
 
     func testChangedTrustCancelsOAuthBeforeProviderAndIdenticalTrustPreservesFlight() async throws {
@@ -568,7 +596,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         CoordinatorHTTPFixture.requests.withLock { $0 = [] }
         let fixture = try Fixture(), provider = Provider([])
         let sender = try FCMWakeSender(project: "coordinator-fixture", packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
+            transport: HTTPSTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
         let coordinator = try fixture.coordinator(provider, sender: sender)
         try await coordinator.replaceTrustedEnrollments([fixture.enrollment()], active: true)
         try await fixture.admit(coordinator)
@@ -621,7 +649,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200, enrollments: [fixture.enrollment()],
             active: true, phoneRouting: true)
         try await coordinator.synchronizeHost(snapshot, lease: lease)
-        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4),
+        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4),
             lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
             tokenDigest: id(9, 32), challenge: id(10, 32), enrollmentTag: id(6, 32))
         let key = P256.Signing.PrivateKey()
@@ -843,19 +871,6 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
             challenge: GatewayWakeChallenge(bytes: challenge, issuedAt: 100, deadline: 11_100))
     }
 
-    private final class WakeEndpointDriver: GatewayWakeDriver, @unchecked Sendable {
-        let endpoint: GatewayWakeXPCEndpoint
-        init(_ endpoint: GatewayWakeXPCEndpoint) { self.endpoint = endpoint }
-        func start(closed: @escaping @Sendable () -> Void) {}
-        func invoke(_ call: GatewayWakeCall, reply: @escaping @Sendable (GatewayWakeResponse) -> Void) {
-            switch call {
-            case .hello: endpoint.hello { reply(.version($0)) }
-            case .challenge: endpoint.challenge { reply(.challenge($0)) }
-            case .wake(let payload, let signature): endpoint.wake(payload, signature: signature) { reply(.accepted($0)) }
-            }
-        }
-        func close() { endpoint.close() }
-    }
     private final class RootEndpointDriver: GatewayRootDriver, @unchecked Sendable {
         let endpoint: GatewayXPCEndpoint
         init(_ endpoint: GatewayXPCEndpoint) { self.endpoint = endpoint }
@@ -869,115 +884,285 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         }
         func close() { endpoint.close() }
     }
-    private final class HintEndpointDriver: AuthorityWakeHintDriver, @unchecked Sendable {
-        let endpoint: AuthorityXPCEndpoint
-        init(_ endpoint: AuthorityXPCEndpoint) { self.endpoint = endpoint }
-        func start(closed: @escaping @Sendable () -> Void) {}
-        func invoke(_ call: AuthorityWakeHintCall, reply: @escaping @Sendable (AuthorityWakeHintResponse) -> Void) {
-            switch call {
-            case .hello: endpoint.hello { reply(.version($0)) }
-            case .version: endpoint.requestWakeVersion { reply(.version($0)) }
-            case .hints: endpoint.wakeDeliveryHints { reply(.hints($0)) }
-            }
-        }
-        func close() { endpoint.close() }
+
+    private func signedDelayedRevocation(_ fixture: Fixture, revision: UInt64,
+                                         expiresAtUnixMillis: UInt64 = 2000) throws -> GatewayAuthorityEnvelope {
+        let limits = try CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128)
+        let binding = try GatewayPhoneEpochBinding(ownerID: id(1), macID: id(2), accountID: id(3),
+            gatewayID: id(4), lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7))
+        let control = try GatewayPhoneRevocation(binding: binding, revision: revision, operationID: id(90),
+            issuedAtUnixMillis: 1000, expiresAtUnixMillis: expiresAtUnixMillis)
+        let payload = try control.encode(limits: limits)
+        let input = try GatewayRecipientSigningInput.make(wireVersion: 1, kind: .phoneRevocation,
+            canonicalPayload: payload, payloadLimits: limits, inputLimits: limits)
+        return GatewayAuthorityEnvelope(kind: 3, operationID: control.operationID, revision: revision,
+            canonicalPayload: payload, signature: try fixture.key.signature(for: input).rawRepresentation, registrationToken: nil)
     }
 
-    func testRetainedRootPublicationThroughHintRuntimeStartsActualGatewayAndWithdrawsForgottenRequest() async throws {
-        let fixture = try Fixture(), provider = Provider([]), clock = fixture.clock, key = P256.Signing.PrivateKey()
+    func testGatewayRootChannelRecoversExpiredPhoneRevocationAndKeepsNextRegistrationInOrder() async throws {
+        let f = try Fixture(), provider = Provider([]), clock = f.clock, key = P256.Signing.PrivateKey()
         let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
-        let validateLease = Mutex(false)
-        let coordinator = try fixture.coordinator(provider, wakePolicy: wakePolicy(), validateAuthority: {
-            if validateLease.withLock({ $0 }) { try lease.validate() }
-        })
-        try await prepareWakes(fixture, coordinator)
-        try await submissionControl(fixture, coordinator, key: key, revision: 3, credential: 20)
-        let (journal, request) = try fixture.requestJournal()
-        defer { try? journal.close() }
-        let receiptKey = P256.Signing.PrivateKey(), limits = try CBORLimits(maxBytes: 4096, maxDepth: 12, maxItems: 256)
+        let coordinator = try f.coordinator(provider, wakePolicy: wakePolicy(), validateAuthority: { try lease.validate() })
+        let limits = try CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128)
         let receipts = try GatewayReceiptSigner(bytes: DeterministicCBOR.encode(.map([0: .unsigned(1),
-            1: .text("remozio-gateway-receipt-key"), 2: .bytes(receiptKey.x963Representation)]), limits: limits),
-            expectedPublicKey: receiptKey.publicKey.x963Representation)
+            1: .text("remozio-gateway-receipt-key"), 2: .bytes(key.x963Representation)]), limits: limits),
+            expectedPublicKey: key.publicKey.x963Representation)
         let dispatcher = GatewayRootDispatcher(coordinator: coordinator, lease: lease, receipts: receipts, retryInterval: 10)
-        let rootEndpoint = try GatewayXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(), invalidate: { lease.retire() },
+        let endpoint = try GatewayXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(), invalidate: { lease.retire() },
             synchronize: { try await dispatcher.synchronize($0) }, execute: { try await dispatcher.execute($0) })
-        let route = PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false)
-        let publisher = try AuthorityWakePublisher(journal: journal, channel: GatewayRootChannel(driver: RootEndpointDriver(rootEndpoint)),
-            registration: fixture.identity(), leaseMilliseconds: 1000, clock: { clock.sample().moment }, routing: { route })
-        validateLease.withLock { $0 = true }
-        try await publisher.start(); try await publisher.reconcile()
-        let feed = publisher.hintFeed
-        let trust = DirectApprovalTrust(macID: id(2), accountID: id(3), revision: UUID(), peers: [])
-        let hintEndpoint = try AuthorityXPCEndpoint(macID: id(2), accountID: id(3), budget: AuthorityXPCWorkBudget(), verify: {},
-            invalidate: {}, snapshot: { trust }, validate: { _ in false }, wakeHints: { try feed.current() })
-        let wakeEndpoint = try GatewayWakeXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(),
-            sample: { clock.sample().moment.milliseconds }, challengeLifetimeMillis: 100, invalidate: {},
-            execute: { _ = try await coordinator.submitWake($0, signature: $1, challenge: $2) })
-        let signerConfiguration = try GatewayWakeSignerConfiguration(binding: feed.binding, credentialID: id(20), transportUID: 401,
-            ownerUID: 501, gatewayUID: 402, serviceName: "dev.remozio.gateway.wake", teamID: "TEAMID1234",
-            gatewayIdentifier: "dev.sebastiano.remozio.macos.gateway", gatewayHashes: [id(4, 20)], custody: .protectedFile,
-            keyRecordPath: "/Library/Remozio/transport/wake.cbor", publicKey: key.publicKey.x963Representation)
-        let record = try GatewayWakeKeyRecord(binding: feed.binding, credentialID: id(20), fileKey: key)
-        let signer = try GatewayWakeSigner.load(configuration: signerConfiguration, realUID: 401, effectiveUID: 401,
-            read: { _, _ in try record.encode() })
-        let runtime = try TransportWakeRuntime(hints: AuthorityWakeHintChannel(driver: HintEndpointDriver(hintEndpoint), binding: feed.binding),
-            gateway: GatewayWakeChannel(driver: WakeEndpointDriver(wakeEndpoint)), signer: signer)
-        let hints = try await publisher.readyDeliveryIDs(), deliveryID = try XCTUnwrap(hints.first)
-        let beforeWake = await provider.wakes
-        XCTAssertTrue(beforeWake.isEmpty)
-        await provider.hold()
-        try await runtime.start(); try await runtime.poll()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while await provider.wakes.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
-        let wakes = await provider.wakes
-        XCTAssertEqual(wakes.count, 1)
-        let progress = try await coordinator.wakeProgress(deliveryID: deliveryID)
-        XCTAssertEqual(progress?.deliveryID, deliveryID)
-        XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID).deadlineMilliseconds }, 10_100)
-        try journal.withRequests { owner in
-            _ = try owner.retirePending(requestID: request.requestID, reason: .cancelled, now: clock.sample().moment, receiptTimeMs: nil)
-            try owner.forgetTerminal(requestID: request.requestID)
-        }
-        try await publisher.reconcile(); try await runtime.poll()
-        XCTAssertTrue(try feed.current().deliveryIDs.isEmpty)
-        let withdrawn = try await coordinator.wakeProgress(deliveryID: deliveryID)
-        XCTAssertEqual(withdrawn?.status, .withdrawn)
-        await runtime.close(); await publisher.close()
-        XCTAssertThrowsError(try lease.validate())
+        let channel = GatewayRootChannel(driver: RootEndpointDriver(endpoint))
+        let registration = try f.identity(), rootEpoch = UUID()
+        try await channel.start()
+        try await channel.synchronize(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch, sequence: 1,
+            observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 1100, enrollments: [f.enrollment(), f.enrollment(phone: 8)],
+            active: true, phoneRouting: true))
+        try await f.admit(coordinator)
+        try await f.activate(coordinator)
+        let original = try signedDelayedRevocation(f, revision: 3)
+        clock.advance(1001)
+        let time = clock.sample().moment
+        try await channel.synchronize(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch, sequence: 2,
+            observedAtMilliseconds: time.milliseconds, leaseDeadlineMilliseconds: time.milliseconds + 1000,
+            enrollments: [f.enrollment(active: false), f.enrollment(phone: 8)], active: true, phoneRouting: true))
+        let supported = try await channel.supportsPhoneRevocationRecovery(registration: registration)
+        XCTAssertTrue(supported)
+        let first = try await channel.recoverPhoneRevocation(original, registration: registration, expectedHead: 2)
+        XCTAssertTrue(first.inserted)
+        XCTAssertEqual(first.receipt.canonicalPayload, original.canonicalPayload)
+        XCTAssertEqual(first.receipt.signature, original.signature)
+        try await f.admit(coordinator, n: 4, phone: 8)
+        try await f.activate(coordinator, n: 4, phone: 8)
+        let retry = try await channel.recoverPhoneRevocation(original, registration: registration, expectedHead: 2)
+        XCTAssertFalse(retry.inserted)
+        XCTAssertEqual(retry.receipt.signature, original.signature)
+        let owner = try GatewayHeadQueryOwner(registration: registration, gatewayPublicKey: key.publicKey.x963Representation,
+            clockEpoch: clock.epoch)
+        let signedHead = try await channel.head(query: owner.makeQuery(now: time))
+        XCTAssertEqual(try owner.accept(signedHead, now: time).evidence.revision, 5)
+        let signedPage = try await channel.history(query: owner.makeHistoryQuery(afterRevision: 2, throughRevision: 3, now: time))
+        let page = try owner.acceptHistory(signedPage, now: time).page
+        XCTAssertEqual(page.records.count, 1)
+        XCTAssertEqual(page.records.first?.canonicalPayload, original.canonicalPayload)
+        XCTAssertEqual(page.records.first?.signature, original.signature)
+        await channel.close()
         try await coordinator.shutdown()
     }
 
-    func testRestrictedNativeChannelRechecksChallengeAtCoordinatorAdmission() async throws {
-        let f = try Fixture(), provider = Provider([]), key = P256.Signing.PrivateKey(), delayed = Counter()
-        let c = try f.coordinator(provider, wakePolicy: wakePolicy())
-        try await prepareWakes(f, c)
-        try await submissionControl(f, c, key: key, revision: 3, credential: 20)
-        let delivery = try f.delivery()
-        try await c.registerWake(delivery)
-        let clock = f.clock
-        let endpoint = try GatewayWakeXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(maximum: 1),
-            sample: { clock.sample().moment.milliseconds }, challengeLifetimeMillis: 100, invalidate: {},
-            execute: { submission, signature, challenge in
-                let first = delayed.value.withLock { value in value += 1; return value == 1 }
-                if first { clock.advance(100) }
-                _ = try await c.submitWake(submission, signature: signature, challenge: challenge)
-            })
-        let channel = GatewayWakeChannel(driver: WakeEndpointDriver(endpoint))
+    func testRootChannelAbandonsOneGrantAndReturnsItsSignedHead() async throws {
+        let f = try Fixture(), clock = f.clock, gatewayKey = P256.Signing.PrivateKey()
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(Provider([]), wakePolicy: wakePolicy(), validateAuthority: { try lease.validate() })
+        let limits = try CBORLimits(maxBytes: 4096, maxDepth: 8, maxItems: 128)
+        let receipts = try GatewayReceiptSigner(bytes: DeterministicCBOR.encode(.map([0: .unsigned(1),
+            1: .text("remozio-gateway-receipt-key"), 2: .bytes(gatewayKey.x963Representation)]), limits: limits),
+            expectedPublicKey: gatewayKey.publicKey.x963Representation)
+        let dispatcher = GatewayRootDispatcher(coordinator: coordinator, lease: lease, receipts: receipts, retryInterval: 10)
+        let endpoint = try GatewayXPCEndpoint(verify: {}, budget: AuthorityXPCWorkBudget(), invalidate: { lease.retire() },
+            synchronize: { try await dispatcher.synchronize($0) }, execute: { try await dispatcher.execute($0) })
+        let channel = GatewayRootChannel(driver: RootEndpointDriver(endpoint))
+        let registration = try f.identity(), rootEpoch = UUID()
+        let tombstone = try GatewayControlTombstone(registration: registration, revision: 1, originalKind: .candidate,
+            operationID: id(1), originalDigest: id(7, 32))
+        let payload = try tombstone.encode()
+        let signature = try f.key.signature(for: GatewayControlTombstone.signingInput(payload)).rawRepresentation
         try await channel.start()
-        let binding = try GatewaySubmissionBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5))
         do {
-            try await channel.wake(binding: binding, credentialID: id(20), deliveryID: delivery.id,
-                sign: { try key.signature(for: $0).rawRepresentation })
-            XCTFail("Expired challenge survived actor admission")
-        } catch { XCTAssertEqual(error as? GatewayWakeChannelError, .rejected) }
-        let untouched = try await wakeState(c, delivery)
-        XCTAssertEqual(untouched.status, .queued); XCTAssertEqual(untouched.attempts, 0)
-        try await channel.wake(binding: binding, credentialID: id(20), deliveryID: delivery.id,
-            sign: { try key.signature(for: $0).rawRepresentation })
-        let result = try await c.deliverWakeBatch(phoneID: id(6), enrollmentEpoch: id(7))
-        XCTAssertEqual(result.first?.status, .accepted); XCTAssertEqual(result.first?.attempts, 1)
-        await channel.close(); try await c.shutdown()
+            _ = try await coordinator.abandonGrant(canonicalPayload: payload, signature: signature, expectedHead: 0, lease: lease)
+            XCTFail("Accepted without synchronization")
+        } catch { XCTAssertEqual(error as? GatewayServiceError, .unavailable) }
+        try await channel.synchronize(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch, sequence: 1,
+            observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200, enrollments: [f.enrollment()], active: true, phoneRouting: true))
+        do {
+            _ = try await channel.abandonGrant(tombstone, signature: signature)
+            XCTFail("Accepted before capability negotiation")
+        } catch { XCTAssertEqual(error as? GatewayRootChannelError, .unsupportedVersion) }
+        let supported = try await channel.supportsGrantTombstones(registration: registration)
+        XCTAssertTrue(supported)
+        let application = try await channel.abandonGrant(tombstone, signature: signature)
+        XCTAssertTrue(application.inserted)
+        XCTAssertEqual(application.receipt.signature, signature)
+
+        let next = try GatewayControlTombstone(registration: registration, revision: 2, originalKind: .activation,
+            operationID: id(2), originalDigest: id(8, 32))
+        let nextSignature = try f.key.signature(for: GatewayControlTombstone.signingInput(next.encode())).rawRepresentation
+        clock.advance(100)
+        do {
+            _ = try await channel.abandonGrant(next, signature: nextSignature)
+            XCTFail("Advanced the head after lease expiry")
+        } catch { XCTAssertEqual(error as? GatewayRootChannelError, .rejected) }
+        let now = clock.sample().moment
+        let query = try GatewayHeadQueryOwner(registration: registration, gatewayPublicKey: gatewayKey.publicKey.x963Representation,
+            clockEpoch: clock.epoch)
+        let reply = try await channel.head(query: query.makeQuery(now: now))
+        let head = try query.accept(reply, now: now)
+        guard case .tombstone(let retained) = head.evidence.receipt else { return XCTFail("Missing verified tombstone") }
+        XCTAssertEqual(retained.tombstone, tombstone)
+        XCTAssertEqual(retained.signature, signature)
+        await channel.close()
+        try await coordinator.shutdown()
     }
+
+    func testRecoveryCapabilityRequiresAnActiveHostEvenUnderAFreshLease() async throws {
+        let f = try Fixture(), clock = f.clock
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(Provider([]), validateAuthority: { try lease.validate() })
+        let registration = try f.identity(), rootEpoch = UUID()
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 1, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [], active: false, phoneRouting: false), lease: lease)
+        do {
+            _ = try await coordinator.phoneRevocationRecoveryRegistration(lease: lease)
+            XCTFail("Advertised recovery for an inactive registration")
+        } catch { XCTAssertEqual(error as? GatewayDatabaseError, .wrongScope) }
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 2, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [], active: true, phoneRouting: false), lease: lease)
+        let current = try await coordinator.phoneRevocationRecoveryRegistration(lease: lease)
+        XCTAssertEqual(current, registration)
+        try await coordinator.shutdown()
+    }
+
+    func testRecoveryRejectsUnsynchronizedOrExpiredLeaseAndActiveSignedEpoch() async throws {
+        let f = try Fixture(), provider = Provider([]), clock = f.clock
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(provider, validateAuthority: { try lease.validate() })
+        let original = try signedDelayedRevocation(f, revision: 1)
+        do {
+            _ = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+                signature: original.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+            XCTFail("Recovery before sync")
+        } catch { XCTAssertEqual(error as? GatewayServiceError, .unavailable) }
+        let registration = try f.identity(), rootEpoch = UUID()
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 1, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [f.enrollment()], active: true, phoneRouting: true), lease: lease)
+        do {
+            _ = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+                signature: original.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+            XCTFail("Recovery while the signed epoch is active")
+        } catch { XCTAssertEqual(error as? GatewayDatabaseError, .wrongScope) }
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 2, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [], active: true, phoneRouting: true), lease: lease)
+        clock.advance(100)
+        do {
+            _ = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+                signature: original.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+            XCTFail("Recovery after lease expiry")
+        } catch { XCTAssertEqual(error as? GatewayServiceError, .unavailable) }
+        let key = P256.Signing.PrivateKey(), time = clock.sample().moment
+        let owner = try GatewayHeadQueryOwner(registration: registration, gatewayPublicKey: key.publicKey.x963Representation,
+            clockEpoch: clock.epoch)
+        let head = try await coordinator.recoveryHeadReply(canonicalQuery: owner.makeQuery(now: time)) {
+            try key.signature(for: $0).rawRepresentation
+        }
+        XCTAssertEqual(try owner.accept(head, now: time).evidence.revision, 0)
+        try await coordinator.shutdown()
+    }
+
+    func testDelayedRecoveryOfOmittedPhoneRequiresFreshCompleteSnapshot() async throws {
+        let f = try Fixture(), clock = f.clock
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(Provider([]), validateAuthority: { try lease.validate() })
+        let registration = try f.identity(), rootEpoch = UUID()
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 1, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [f.enrollment()], active: true, phoneRouting: true), lease: lease)
+        try await f.admit(coordinator)
+        try await f.activate(coordinator)
+        let original = try signedDelayedRevocation(f, revision: 3)
+        clock.advance(1001)
+        let time = clock.sample().moment
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 2, observedAtMilliseconds: time.milliseconds, leaseDeadlineMilliseconds: time.milliseconds + 100,
+            enrollments: [], active: true, phoneRouting: true), lease: lease)
+        let receipt = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+            signature: original.signature, phoneID: id(6), expectedHead: 2, lease: lease)
+        XCTAssertTrue(receipt.inserted)
+        XCTAssertEqual(receipt.receipt.enrollmentEpoch, id(7))
+        XCTAssertEqual(receipt.receipt.signature, original.signature)
+        try await coordinator.shutdown()
+    }
+
+    func testDelayedRecoveryReturnsOriginalReceiptAfterOperationConflict() async throws {
+        let f = try Fixture(), clock = f.clock
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(Provider([]), validateAuthority: { try lease.validate() })
+        let registration = try f.identity(), rootEpoch = UUID()
+        clock.advance(1001)
+        let time = clock.sample().moment
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 1, observedAtMilliseconds: time.milliseconds, leaseDeadlineMilliseconds: time.milliseconds + 100,
+            enrollments: [], active: true, phoneRouting: false), lease: lease)
+
+        let original = try signedDelayedRevocation(f, revision: 1)
+        let first = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+            signature: original.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+        XCTAssertTrue(first.inserted)
+        let conflicting = try signedDelayedRevocation(f, revision: 1, expiresAtUnixMillis: 1999)
+        do {
+            _ = try await coordinator.recoverPhoneRevocation(canonicalPayload: conflicting.canonicalPayload,
+                signature: conflicting.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+            XCTFail("Accepted a different signed payload for the same operation")
+        } catch {
+            XCTAssertEqual(error as? GatewayDatabaseError, .operationConflict)
+        }
+        let retry = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+            signature: original.signature, phoneID: id(6), expectedHead: 0, lease: lease)
+        XCTAssertFalse(retry.inserted)
+        XCTAssertEqual(retry.receipt.canonicalPayload, original.canonicalPayload)
+        XCTAssertEqual(retry.receipt.signature, original.signature)
+        let key = P256.Signing.PrivateKey()
+        let owner = try GatewayHeadQueryOwner(registration: registration, gatewayPublicKey: key.publicKey.x963Representation,
+            clockEpoch: clock.epoch)
+        let reply = try await coordinator.recoveryHeadReply(canonicalQuery: owner.makeQuery(now: time)) {
+            try key.signature(for: $0).rawRepresentation
+        }
+        let head = try owner.accept(reply, now: time).evidence
+        XCTAssertEqual(head.revision, 1)
+        XCTAssertEqual(head.receipt?.operationID, original.operationID)
+        try await coordinator.shutdown()
+    }
+
+    func testDelayedRecoveryAfterRepairAllowsNewEpochMappingOnSamePhone() async throws {
+        let f = try Fixture(), clock = f.clock
+        let lease = try GatewayAuthorityLease(epoch: clock.epoch, maximumLifetime: 1000, sample: { clock.sample().moment })
+        let coordinator = try f.coordinator(Provider([]), validateAuthority: { try lease.validate() })
+        let registration = try f.identity(), rootEpoch = UUID()
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 1, observedAtMilliseconds: 100, leaseDeadlineMilliseconds: 200,
+            enrollments: [f.enrollment()], active: true, phoneRouting: true), lease: lease)
+        try await f.admit(coordinator)
+        try await f.activate(coordinator)
+        let original = try signedDelayedRevocation(f, revision: 3)
+        clock.advance(1001)
+        let time = clock.sample().moment
+        try await coordinator.synchronizeHost(GatewayHostSnapshot(registration: registration, rootEpoch: rootEpoch,
+            sequence: 2, observedAtMilliseconds: time.milliseconds, leaseDeadlineMilliseconds: time.milliseconds + 100,
+            enrollments: [f.enrollment(epoch: 8)], active: true, phoneRouting: true), lease: lease)
+        let receipt = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+            signature: original.signature, phoneID: id(6), expectedHead: 2, lease: lease)
+        XCTAssertTrue(receipt.inserted)
+        XCTAssertEqual(receipt.receipt.enrollmentEpoch, id(7))
+        try await f.admit(coordinator, n: 4, phoneEpoch: 8)
+        try await f.activate(coordinator, n: 4, phoneEpoch: 8)
+        let retry = try await coordinator.recoverPhoneRevocation(canonicalPayload: original.canonicalPayload,
+            signature: original.signature, phoneID: id(6), expectedHead: 2, lease: lease)
+        XCTAssertFalse(retry.inserted)
+        let pinned = P256.Signing.PrivateKey()
+        let owner = try GatewayHeadQueryOwner(registration: registration, gatewayPublicKey: pinned.publicKey.x963Representation,
+            clockEpoch: clock.epoch)
+        let reply = try await coordinator.recoveryHeadReply(canonicalQuery: owner.makeQuery(now: time)) {
+            try pinned.signature(for: $0).rawRepresentation
+        }
+        let head = try owner.accept(reply, now: time).evidence
+        XCTAssertEqual(head.revision, 5)
+        guard case .recipient(let activation) = head.receipt else { return XCTFail("Expected a new activation receipt") }
+        XCTAssertEqual(activation.kind, .activation)
+        XCTAssertEqual(activation.enrollmentEpoch, id(8))
+        try await coordinator.shutdown()
+    }
+
 
     func testRestrictedWakeRechecksAllAuthorityChangesDuringOAuth() async throws {
         for mode in 0...4 {
@@ -1452,7 +1637,7 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
         CoordinatorHTTPFixture.requests.withLock { $0 = [] }
         let f = try Fixture(), provider = Provider([])
         let sender = try FCMWakeSender(project: "coordinator-fixture", packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
+            transport: HTTPSTransport(timeoutSeconds: 2, protocolClasses: [CoordinatorHTTPFixture.self]))
         let c = try f.coordinator(provider, sender: sender, wakePolicy: wakePolicy())
         try await prepareWakes(f, c)
         try await c.enqueueWake(f.delivery())
@@ -1718,7 +1903,8 @@ final class GatewayDeliveryCoordinatorTests: XCTestCase, @unchecked Sendable {
     }
 
     func testApprovalWakeRevocationLeavesOtherPhoneDeliveryRunning() async throws {
-        let f = try Fixture(), provider = Provider([]), c = try f.coordinator(provider, wakePolicy: wakePolicy())
+        let f = try Fixture(), provider = Provider([])
+        let c = try f.coordinator(provider, maximumOperations: 4, wakePolicy: wakePolicy())
         try await c.replaceTrustedEnrollments([f.enrollment(), f.enrollment(phone: 8)], active: true)
         try await f.admit(c); try await f.activate(c)
         try await f.admit(c, n: 3, phone: 8); try await f.activate(c, n: 3, phone: 8)

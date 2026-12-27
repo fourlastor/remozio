@@ -79,14 +79,10 @@ final class RuntimeAuditUpgradeConfigurationTests: XCTestCase {
         let f = try RuntimeActivationFixture(nativeConsumerHosts: true, phoneRouting: true,
             phoneAudit: true, auditDelivery: true, materialAuditDelivery: false)
         let command = f.plan.host.command, presence = command.presence, wake = presence.wake, request = wake.request
-        let push = try AuthorityPhonePushStartupConfiguration(projectID: "remozio-fixture", senderID: "123456789",
-            packageName: "dev.remozio.phone", gatewayReceiptPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
-            maximumControls: 77, candidateLifetimeMilliseconds: 98765)
         let service = try changing(request.service.canonicalBytes, [9: .unsigned(524288), 10: .unsigned(2),
             12: .unsigned(13), 13: .unsigned(4321), 14: .unsigned(19)])
         let nextRequest = try changing(request.canonicalBytes, [1: .bytes(service), 4: .unsigned(777)])
-        let nextWake = try changing(wake.canonicalBytes, [0: .unsigned(2), 1: .bytes(nextRequest),
-            8: .unsigned(20000), 9: .unsigned(333), 10: .unsigned(1234), 11: .bytes(push.canonicalBytes)])
+        let nextWake = try changing(wake.canonicalBytes, [1: .bytes(nextRequest), 5: .unsigned(333)])
         let nextPresence = try changing(presence.canonicalBytes, [1: .bytes(nextWake), 7: .unsigned(123000),
             8: .unsigned(9000), 9: .unsigned(41000)])
         let execution = try changing(XCTUnwrap(command.execution).canonicalBytes, [3: .unsigned(7000), 4: .unsigned(0o027),
@@ -105,7 +101,7 @@ final class RuntimeAuditUpgradeConfigurationTests: XCTestCase {
             accountID: registration.accountID, gatewayID: registration.gatewayID, lifecycleEpoch: registration.lifecycleEpoch)
         let signer = try GatewayWakeSignerConfiguration(binding: binding, credentialID: Data(repeating: 42, count: 16),
             transportUID: f.plan.transport.transport.serviceUID, ownerUID: f.services.ownerUID,
-            gatewayUID: wake.gatewayPolicy.expectedUserID, serviceName: RuntimePreparationPaths(accountID: f.services.accountID).gatewayWakeService,
+            gatewayUID: XCTUnwrap(f.services.claims.first { $0.role == .gateway }).number, serviceName: RuntimePreparationPaths(accountID: f.services.accountID).gatewayWakeService,
             teamID: gateway.teamID, gatewayIdentifier: gateway.identifier, gatewayHashes: [gateway.codeDirectoryHash],
             custody: .protectedFile, keyRecordPath: "/tmp/remozio-owned-fixture/wake-key.cbor",
             publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, timeoutMilliseconds: 4321)
@@ -124,7 +120,7 @@ final class RuntimeAuditUpgradeConfigurationTests: XCTestCase {
         expectedService[11] = .array([.unsigned(1)])
         XCTAssertEqual(try fields(after.presence.wake.request.service.canonicalBytes), expectedService)
         XCTAssertEqual(after.execution?.canonicalBytes, execution)
-        XCTAssertEqual(after.presence.wake.phonePush?.canonicalBytes, push.canonicalBytes)
+        XCTAssertEqual(after.presence.wake.pollMilliseconds, 333)
         XCTAssertEqual(target.transport.transport.canonicalBytes, direct)
         XCTAssertEqual(target.transport.wake?.canonicalBytes, transportWake)
         XCTAssertEqual(target.transport.relayPort, 45678)

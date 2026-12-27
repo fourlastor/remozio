@@ -55,7 +55,7 @@ enum UpdateAdmissionRegistrationProvisioning {
         }
         func verifyFiles(_ value: UpdateAdmissionRegistrationRecord) throws {
             try verify()
-            let references: [(UpdateAdmissionScope, PreparationFileIdentity)] = [(.machine, value.machine)]
+            let references: [(UpdateAdmissionScope, UpdateAdmissionLockIdentity)] = [(.machine, value.machine)]
                 + value.accounts.map { (.account($0.accountID), $0.identity) }
             for (scope, identity) in references {
                 let opened = try openDirectory()
@@ -74,7 +74,7 @@ enum UpdateAdmissionRegistrationProvisioning {
             prepare: { previous, validateMachine in
                 try validateMachine(); try verify()
                 if let previous { try verifyFiles(previous) }
-                var pinned: [UpdateAdmissionScope: PreparationFileIdentity] = [:]
+                var pinned: [UpdateAdmissionScope: UpdateAdmissionLockIdentity] = [:]
                 if let previous { pinned[.machine] = previous.machine }
                 if let account = previous?.accounts.first(where: { $0.accountID == accountID }) { pinned[.account(accountID)] = account.identity }
                 let files = try UpdateAdmissionFileProvisioning.prepare(directory: directory, owner: owner,

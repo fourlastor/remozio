@@ -1,0 +1,29 @@
+<!-- The sample shows the real screens with invented data. It cannot use the network, a real key or the app's services. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <application
+        android:name=".sample.SampleApplication"
+        android:label="@string/sample_app_name"
+        tools:replace="android:name,android:label">
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.androidx-startup" tools:node="merge">
+            <meta-data android:name="androidx.work.WorkManagerInitializer" tools:node="remove" />
+        </provider>
+        <receiver android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver" tools:node="remove" />
+        <service android:name=".push.RemozioMessagingService" tools:node="remove" />
+        <service android:name=".push.RequestsTileService" tools:node="remove" />
+        <receiver android:name=".updates.UpdateStatusReceiver" tools:node="remove" />
+        <activity android:name=".updates.UpdateConfirmationActivity" tools:node="remove" />
+        <activity android:name=".requests.ApprovalActivity" tools:node="remove" />
+        <activity android:name=".MainActivity" tools:node="remove" />
+        <activity android:name=".sample.SampleActivity" android:exported="true" android:label="@string/sample_app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

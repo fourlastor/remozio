@@ -45,7 +45,7 @@ final class CloudflareAccessApplicationClientTests: XCTestCase, @unchecked Senda
     func testLostOversizedAndMalformedCreationRepliesRemainUnknown() async throws {
         let f = try AccessApplicationFixture(), sent = try f.begin().transition(to: .dispatched)
         for step in [RelayIngressProbe.Step.lost, .cancelled, RelayIngressProbe.reply(Data("not-json".utf8)),
-            RelayIngressProbe.reply(Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))] {
+            RelayIngressProbe.reply(Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))] {
             let probe = RelayIngressProbe([step])
             guard case .unknown = try await create(f, record: sent, probe: probe) else { return XCTFail() }
             let requests = await probe.all(); XCTAssertEqual(requests.count, 1)

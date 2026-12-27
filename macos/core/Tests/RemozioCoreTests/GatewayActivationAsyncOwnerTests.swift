@@ -58,7 +58,8 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
         let backend: Backend
         let owner: SetupAccountOwner
         let settings = try! GatewayRuntimeActivationSettings(wakePollMilliseconds: 2000, wakeTimeoutMilliseconds: 6000)
-        init(hasBackend: Bool = true) throws {
+        init(hasBackend: Bool = true,
+             inspectService: @escaping (InstalledAccountJobManifest) throws -> SetupServiceStatus.State = SetupServiceStatus.inspect) throws {
             let f = try GatewayJournalSetupExchangeTests.Fixture(); fixture = f
             try f.retainCompletion(.decode(f.initialize())); try f.runtime.machine.close()
             let a = try ReleaseActivityFixture(); activity = a
@@ -67,7 +68,7 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
                 resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
                 releaseActivity: a.open(), gatewayJournalOperation: backend.journalOperation,
-                gatewayActivationOperation: hasBackend ? backend.operation : nil)
+                gatewayActivationOperation: hasBackend ? backend.operation : nil, inspectService: inspectService)
         }
         deinit { try? owner.close() }
         func read() throws -> SetupGatewayActivationProgress { try XCTUnwrap(owner.gatewayActivationProgress(callerUID: getuid())) }
@@ -132,16 +133,22 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
         let h = try Harness(), expected = try h.read(), gate = Gate(), started = expectation(description: "activation entered")
         h.hold(gate, started); let installer = try h.activity.open()
         let placement = try ReleaseDestinationLease(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid())
-        let shutdown = AdministrativeSetupShutdown(owner: h.owner, placement: placement)
+        func acquireProcess() throws -> SetupProcessLease {
+            try .openOwned(directory: ReleaseDestinationLease(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
+        }
+        let processLease = try acquireProcess()
+        let shutdown = AdministrativeSetupShutdown(owner: h.owner, placement: placement, processLease: processLease)
         let task = Task { try await h.owner.resumeGatewayActivation(callerUID: getuid(), expected: expected, settings: h.settings) }
         await fulfillment(of: [started], timeout: 5)
         XCTAssertThrowsError(try h.owner.close()) { XCTAssertEqual($0 as? AdministrativeSetupError, .unavailable) }
         let closed = Mutex(false)
         let closing = Task { try await shutdown.close(); closed.withLock { $0 = true } }; closing.cancel(); await Task.yield()
         XCTAssertFalse(closed.withLock { $0 }); XCTAssertNoThrow(try placement.validate())
+        XCTAssertThrowsError(try acquireProcess()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
         XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
         await gate.release(); _ = try? await task.value; try await closing.value
         XCTAssertTrue(closed.withLock { $0 }); XCTAssertThrowsError(try placement.validate())
+        let replacement = try acquireProcess(); replacement.close()
         let update = try installer.acquireExclusive(); update.close()
     }
     func testRetainedSettingsCannotChangeBeforeTheBackendRunsAgain() async throws {

@@ -71,6 +71,28 @@ class PlanTests(unittest.TestCase):
         second = entry(9, mac("mac", IDENTITY_A, "2"), "01:00:00")
         self.assertEqual([item["id"] for item in PRUNE.plan([second, first], keep=set())], [7])
 
+    def test_replace_deletes_the_whole_family_except_kept_keys(self):
+        old = entry(1, mac("mac", IDENTITY_A, "1"), "01:00:00")
+        newest = entry(2, mac("mac", IDENTITY_A, "2"), "02:00:00")
+        saving = entry(3, mac("mac", IDENTITY_B, "3"), "03:00:00")
+        other = entry(4, mac("experiments", IDENTITY_A, "4"), "00:30:00")
+        gradle_entry = entry(5, gradle("kotlin", "Linux", "5"), "00:10:00")
+        pull = entry(6, mac("mac", IDENTITY_A, "6"), "00:20:00", ref="refs/pull/600/merge")
+        doomed = PRUNE.plan([old, newest, saving, other, gradle_entry, pull], keep={saving["key"]},
+                            replace="mac-build-v1-mac-")
+        self.assertEqual([item["id"] for item in doomed], [1, 2])
+
+    def test_require_kept_prunes_only_families_whose_kept_key_is_on_main(self):
+        old = entry(1, mac("mac", IDENTITY_A, "1"), "01:00:00")
+        saved = entry(2, mac("mac", IDENTITY_B, "2"), "02:00:00")
+        failed_old = entry(3, mac("interop", IDENTITY_A, "3"), "01:00:00")
+        failed_newer = entry(4, mac("interop", IDENTITY_A, "4"), "02:00:00")
+        failed_key = mac("interop", IDENTITY_B, "5")
+        pull = entry(5, failed_key, "03:00:00", ref="refs/pull/600/merge")
+        doomed = PRUNE.plan([old, saved, failed_old, failed_newer, pull], keep={saved["key"], failed_key},
+                            require_kept=True)
+        self.assertEqual([item["id"] for item in doomed], [1])
+
 
 class RunTests(unittest.TestCase):
     def setUp(self):

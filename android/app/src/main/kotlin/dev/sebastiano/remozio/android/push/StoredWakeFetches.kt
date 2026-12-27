@@ -14,7 +14,7 @@ import kotlinx.coroutines.sync.withLock
 
 internal enum class WakeFetchResult { COMPLETE, RETRY, OBSOLETE }
 
-/** Shares the foreground connection owner. No background decision transport exists. */
+/** Shares the foreground connection owner. It never sends a decision. */
 internal class StoredWakeFetches(
     private val open: () -> EncryptedEnrollmentStore?,
     private val enrollmentAccess: Mutex,
@@ -23,6 +23,8 @@ internal class StoredWakeFetches(
     private val acquire: suspend (CborValue.Bytes) -> CommandConnection,
     private val timeoutMillis: () -> Long,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Runs under enrollmentAccess, so a wake that is being admitted cannot lose its hint. */
+    private val onComplete: (CommandConnection) -> Unit = {},
 ) {
     private class Entry(val record: StoredPhoneEnrollment) {
         val mutex = Mutex()
@@ -84,7 +86,9 @@ internal class StoredWakeFetches(
         return enrollmentAccess.withLock {
             val active = activeLocked()
             if (!current(entry, active) || provider.generation() != generation) return@withLock WakeFetchResult.OBSOLETE
-            if (demand.complete(ticket)) WakeFetchResult.COMPLETE else WakeFetchResult.RETRY
+            if (!demand.complete(ticket)) return@withLock WakeFetchResult.RETRY
+            try { onComplete(connection) } catch (_: Exception) { }
+            WakeFetchResult.COMPLETE
         }
     }
     private fun current(entry: Entry, active: List<StoredPhoneEnrollment>) = !entry.retired &&

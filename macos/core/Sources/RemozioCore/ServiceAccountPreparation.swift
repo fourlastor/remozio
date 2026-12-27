@@ -16,19 +16,20 @@ enum ServiceAccountPreparation {
         case planRetained, groupCreated(ServiceAccountRole), userCreated(ServiceAccountRole), validated(ServiceAccountRole), completed
     }
     static func prepare(machine: PreparationIntentStore, account: AccountPreparationIntent,
-                        verifyCurrent: () throws -> Void) throws -> ServiceAccountPlanStorage.State {
+                        verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void) throws -> ServiceAccountPlanStorage.State {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         try verifyCurrent()
         let storage = try ServiceAccountPlanStorage.open(machine: machine, account: account)
         let directory = try NativeServiceAccountDirectory(accountID: account.accountID, ownerUID: account.ownerUID)
         _ = try resume(account: account, storage: storage, directory: directory,
             makePlan: { try ServiceAccountAllocator.plan(account: account, reserved: machine.reservedServiceAccountNumbers(),
-                available: directory.available) }, verifyCurrent: verifyCurrent)
+                available: directory.available) }, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         return try storage.load()
     }
+    /// `verifyBoundary` runs directly before each write. `verifyCurrent` may use the lighter host check, so no write may follow it.
     static func resume(account: AccountPreparationIntent, storage: ServiceAccountPlanStorage,
                        directory: any ServiceAccountDirectoryAccess,
-                       makePlan: () throws -> ServiceAccountPlan, verifyCurrent: () throws -> Void,
+                       makePlan: () throws -> ServiceAccountPlan, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void,
                        didStage: (Stage) throws -> Void = { _ in }) throws -> ServiceAccountPlan {
         try verifyCurrent()
         let initial = try storage.load()
@@ -49,10 +50,10 @@ enum ServiceAccountPreparation {
         }
         try plan.validate(account: account)
         // Verify a retained plan as well. A committed reservation may precede a lost acknowledgement.
-        try storage.retain(plan, verify: verifyCurrent)
+        try storage.retain(plan, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary)
         try didStage(.planRetained)
-        func verifyScope() throws {
-            try verifyCurrent(); try plan.validate(account: account)
+        func verifyScope(_ verifyHost: () throws -> Void) throws {
+            try verifyHost(); try plan.validate(account: account)
             let current = try storage.load()
             guard current.plan == plan else { throw ServiceAccountProvisioningError.changedScope }
             completed = completed || current.complete
@@ -63,8 +64,8 @@ enum ServiceAccountPreparation {
                 byNumber: directory.lookup(kind: kind, index: .number(claim.number)),
                 byID: directory.lookup(kind: kind, index: .id(kind == .user ? claim.userID : claim.groupID)))
         }
-        func preflight() throws {
-            try verifyScope()
+        func preflight(_ verifyHost: () throws -> Void) throws {
+            try verifyScope(verifyHost)
             for claim in plan.claims {
                 let group = try state(claim, .group), user = try state(claim, .user)
                 guard group != .absent || user == .absent else { throw ServiceAccountProvisioningError.conflictingRecord }
@@ -76,35 +77,35 @@ enum ServiceAccountPreparation {
             }
         }
         // Check all roles before the first write, and again before each following write.
-        try preflight()
+        try preflight(verifyCurrent)
         if !completed {
             for claim in plan.claims {
                 if try state(claim, .group) == .absent {
-                    try preflight(); try directory.createGroup(claim)
-                    try didStage(.groupCreated(claim.role)); try verifyScope()
+                    try preflight(verifyBoundary); try directory.createGroup(claim)
+                    try didStage(.groupCreated(claim.role)); try verifyScope(verifyCurrent)
                 }
                 guard try state(claim, .group) == .retained else { throw ServiceAccountProvisioningError.missingRecord }
                 try directory.validateGroup(claim)
                 if try state(claim, .user) == .absent {
-                    try preflight(); try directory.createUser(claim)
-                    try didStage(.userCreated(claim.role)); try verifyScope()
+                    try preflight(verifyBoundary); try directory.createUser(claim)
+                    try didStage(.userCreated(claim.role)); try verifyScope(verifyCurrent)
                 }
                 guard try state(claim, .user) == .retained else { throw ServiceAccountProvisioningError.missingRecord }
                 try directory.validateUser(claim, ownerUID: plan.ownerUID)
                 try didStage(.validated(claim.role))
             }
         }
-        func verifyComplete() throws {
-            try preflight()
+        func verifyComplete(_ verifyHost: () throws -> Void) throws {
+            try preflight(verifyHost)
             for claim in plan.claims {
                 guard try state(claim, .group) == .retained, try state(claim, .user) == .retained else {
                     throw ServiceAccountProvisioningError.missingRecord
                 }
             }
         }
-        try storage.complete(plan, verify: verifyComplete)
+        try storage.complete(plan, verifyCurrent: { try verifyComplete(verifyCurrent) }, verifyBoundary: { try verifyComplete(verifyBoundary) })
         try didStage(.completed)
-        try verifyComplete()
+        try verifyComplete(verifyCurrent)
         return plan
     }
 }

@@ -58,7 +58,7 @@ final class AuthorityTrustFeedTests: XCTestCase, @unchecked Sendable {
         let exchangeSent = XCTestExpectation(description: "held exchange")
         var exchangeCount: Int { lock.withLock { exchanges } }
         func exchangeVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
-            reply(.exchangeVersion(lock.withLock { version }))
+            reply(.exchangeVersion(lock.withLock { version == 1 ? AuthorityRequestExchange.version : version }))
         }
         func exchange(_ binding: Data, query: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
             lock.withLock { exchanges += 1; exchangeReply = reply }
@@ -803,6 +803,46 @@ final class AuthorityTrustFeedTests: XCTestCase, @unchecked Sendable {
         let state = await service.state; XCTAssertEqual(state, .stopped)
         do { try await service.start(); XCTFail("Closed service restarted") } catch { }
     }
+    /// The feed's periodic refresh is 60 seconds here, so only an immediate refresh can pass.
+    func testNewPhoneIsAcceptedWithoutThePeriodicRefresh() async throws {
+        let driver = try Driver(trust(empty: true)), listeners = Listeners(), host = host(listeners)
+        let service = DirectApprovalTransportService(feed: feed(driver), host: host)
+        try await service.start()
+        XCTAssertTrue(listeners.values.isEmpty)
+        let enrolled = try trust(), scope = enrolled.peers[0].scope
+        try driver.replace(enrolled)
+        let accepted = Mutex(false)
+        let waiting = Task {
+            let value = await service.waitUntilAccepting(scope, timeoutMilliseconds: 10_000)
+            accepted.withLock { $0 = true }
+            return value
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while listeners.generation == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let generation = try XCTUnwrap(listeners.generation)
+        // The key alone is not enough: the new listener must accept connections too.
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(accepted.withLock { $0 })
+        await host.changed(.ready(port: 999), generation: generation)
+        let result = await waiting.value; XCTAssertTrue(result)
+        XCTAssertEqual(listeners.values.count, 1)
+        await service.close()
+    }
+    func testAcceptanceWaitEndsAtItsLimitAndKeepsTheAuthorityConnection() async throws {
+        let current = try trust(), driver = try Driver(current), listeners = Listeners(), host = host(listeners), feed = feed(driver)
+        let service = DirectApprovalTransportService(feed: feed, host: host)
+        try await service.start()
+        let unknown = try ChannelScope(macID: mac, accountID: account,
+            phoneID: Data(repeating: 7, count: 16), enrollmentEpoch: Data(repeating: 8, count: 16))
+        let result = await service.waitUntilAccepting(unknown, timeoutMilliseconds: 150)
+        XCTAssertFalse(result)
+        try await feed.validatePeer(current.peers[0], revision: current.revision)
+        XCTAssertEqual(driver.closeCount, 0); XCTAssertEqual(listeners.values.count, 1)
+        XCTAssertFalse(try XCTUnwrap(listeners.values.first).isClosed)
+        await service.close()
+        let closed = await service.waitUntilAccepting(unknown, timeoutMilliseconds: 60_000)
+        XCTAssertFalse(closed)
+    }
     func testServiceCloseBeforeStartNeverOpensListener() async throws {
         let listeners = Listeners(), host = host(listeners), feed = feed(try Driver(trust()))
         let service = DirectApprovalTransportService(feed: feed, host: host)
@@ -875,6 +915,62 @@ final class AuthorityTrustFeedTests: XCTestCase, @unchecked Sendable {
         try await first.value; try await next.value
         XCTAssertEqual(driver.validationCount, 2)
         await feed.close(); await host.close()
+    }
+    /// A phone can disconnect at any time. The other phones and the service must not notice.
+    func testCancelledActiveCallKeepsTheSharedConnection() async throws {
+        let trust = try trust(), peer = trust.peers[0], revision = trust.revision, requestID = Data(repeating: 8, count: 16)
+        let calls: [(String, (Driver) -> Void, (Driver) -> XCTestExpectation, @Sendable (AuthorityTrustFeed) async throws -> Void, (Driver) throws -> Void)] = [
+            ("validation", { $0.holdValidation() }, { $0.validationSent },
+             { try await $0.validatePeer(peer, revision: revision) }, { $0.finishValidation() }),
+            ("discovery", { _ in }, { $0.discoverySent },
+             { _ = try await $0.pendingRequestIDs(peer, revision: revision) }, { try $0.finishDiscovery() }),
+            ("frame", { _ in }, { $0.frameSent },
+             { _ = try await $0.requestFrame(peer, revision: revision, requestID: requestID) }, { $0.finishFrame() }),
+            ("exchange", { _ in }, { $0.exchangeSent },
+             { _ = try await $0.exchangeRequest(peer, revision: revision, requestID: requestID) }, { $0.finishExchange() }),
+            ("refresh", { $0.holdSnapshot() }, { $0.snapshotSent }, { try await $0.refresh() }, { $0.finishSnapshot() }),
+        ]
+        for (name, hold, sent, call, finish) in calls {
+            let driver = try Driver(trust), feed = feed(driver), listeners = Listeners(), host = host(listeners)
+            try await feed.start(host: host); try await host.start()
+            hold(driver)
+            let active = Task { try await call(feed) }
+            await fulfillment(of: [sent(driver)], timeout: 2)
+            let waiting = Task { try await feed.validatePeer(peer, revision: revision) }
+            try await waitForQueue(feed, count: 1)
+            active.cancel()
+            XCTAssertEqual(driver.closeCount, 0, name)
+            try finish(driver)
+            _ = await active.result
+            try await waiting.value
+            XCTAssertEqual(driver.closeCount, 0, name)
+            XCTAssertFalse(try XCTUnwrap(listeners.values.last).isClosed, name)
+            await feed.close(); await host.close()
+        }
+    }
+    func testCancelledCallStillRetiresAConnectionThatDoesNotAnswer() async throws {
+        let trust = try trust(), driver = try Driver(trust), listeners = Listeners(), host = host(listeners)
+        let feed = AuthorityTrustFeed(macID: mac, accountID: account,
+            factory: { AuthorityXPCChannel(driver: driver, timeoutMilliseconds: 200, onClose: $0) })
+        try await feed.start(host: host); try await host.start(); driver.holdValidation()
+        let active = Task { try await feed.validatePeer(trust.peers[0], revision: trust.revision) }
+        await fulfillment(of: [driver.validationSent], timeout: 2)
+        active.cancel()
+        do { try await active.value; XCTFail("A silent authority was accepted") } catch AuthorityXPCError.timedOut { }
+        XCTAssertTrue(try XCTUnwrap(listeners.values.last).isClosed)
+        let failure = await feed.failure; XCTAssertEqual(failure, .timedOut)
+        await feed.closeAndWait(); await host.close()
+    }
+    func testServiceNamesTheAuthorityFailureThatStoppedIt() async throws {
+        let trust = try trust(), driver = try Driver(trust), host = host(Listeners())
+        let feed = AuthorityTrustFeed(macID: mac, accountID: account,
+            factory: { AuthorityXPCChannel(driver: driver, timeoutMilliseconds: 200, onClose: $0) })
+        let service = DirectApprovalTransportService(feed: feed, host: host)
+        try await service.start(); driver.holdSnapshot()
+        do { try await feed.refresh(); XCTFail("A silent authority was accepted") } catch AuthorityXPCError.timedOut { }
+        let state = await service.state, stop = await service.stop
+        XCTAssertEqual(state, .authorityUnavailable); XCTAssertEqual(stop, .authority(.timedOut))
+        await service.closeAndWait()
     }
     func testCapacityRejectsExtraWorkAndDenialKeepsConnection() async throws {
         let trust = try trust(), driver = try Driver(trust), feed = feed(driver, maximumWaiting: 0), host = host(Listeners())

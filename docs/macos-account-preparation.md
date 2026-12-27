@@ -109,6 +109,7 @@ This database belongs to one Mac. It does not introduce a shared registry or a s
 
 An explicit reservation upgrades the machine database to schema 5.
 The saved plan binds the account, release, installation, authority pin and directory UUIDs.
+The plan also holds a random 16-byte relay sender ID. Setup creates it once with the plan. Root puts it in every phone token binding for the push relay.
 A restart keeps the plan, including partial group or user creation.
 The helper reconciles exact records after an unknown write result. It never adopts an unclaimed record or deletes a conflicting record.
 Completed setup does not recreate missing accounts or groups.

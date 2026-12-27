@@ -9,14 +9,14 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
     private func verifiedProbeCandidate() throws -> VerifiedGatewayCandidate {
         let key = P256.Signing.PrivateKey(), limits = try CBORLimits(maxBytes: 2048, maxDepth: 8, maxItems: 128)
         func id(_ n: UInt8, _ count: Int = 16) -> Data { Data(repeating: n, count: count) }
-        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), gatewayID: id(4), lifecycleEpoch: id(5),
+        let binding = try GatewayTokenBinding(ownerID: id(1), macID: id(2), accountID: id(3), relaySenderID: id(4), lifecycleEpoch: id(5),
             phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8), tokenDigest: Data(SHA256.hash(data: Data("synthetic-registration".utf8))),
             challenge: id(9, 32), enrollmentTag: id(10, 32))
         let candidate = try GatewayTokenCandidate(binding: binding, revision: 1, operationID: id(11), issuedAtUnixMillis: 1_000_000, expiresAtUnixMillis: 1_060_000)
         let payload = try candidate.encode(limits: limits)
         let input = try GatewayTokenCandidateSigningInput.make(wireVersion: 1, canonicalPayload: payload, payloadLimits: limits, inputLimits: limits)
         let trust = try GatewayCandidateTrust(ownerID: binding.ownerID, macID: binding.macID, accountID: binding.accountID,
-            gatewayID: binding.gatewayID, lifecycleEpoch: binding.lifecycleEpoch, rootPublicKey: key.publicKey.x963Representation,
+            gatewayID: binding.relaySenderID, lifecycleEpoch: binding.lifecycleEpoch, rootPublicKey: key.publicKey.x963Representation,
             active: true, revision: UUID(), appliedControlRevision: 0,
             enrollment: GatewayPhoneEnrollment(phoneID: binding.phoneID, epoch: binding.enrollmentEpoch, tag: binding.enrollmentTag, active: true))
         return try GatewayCandidateVerifier.verify(canonicalCandidate: payload, signature: key.signature(for: input).rawRepresentation,
@@ -80,7 +80,7 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
 
     private func sender(_ project: String = "fixture-success") throws -> FCMWakeSender {
         try FCMWakeSender(project: project, packageName: "dev.sebastiano.remozio.android",
-            transport: FCMHTTPTransport(timeoutSeconds: 5, protocolClasses: [FCMFixtureProtocol.self]))
+            transport: HTTPSTransport(timeoutSeconds: 5, protocolClasses: [FCMFixtureProtocol.self]))
     }
     private func wake(ttl: UInt32 = 300, priority: FCMPriority = .high) throws -> FCMWake {
         try FCMWake(registrationToken: "synthetic-registration", identifier: Data(repeating: 7, count: 32), enrollmentTag: Data(repeating: 9, count: 32), ttlSeconds: ttl, priority: priority)
@@ -90,11 +90,11 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
     }
     private func reply(_ status: Int, code: String? = nil, type: String = "type.googleapis.com/google.firebase.fcm.v1.FcmError",
-                       retryAfter: String? = nil, outerCode: Int? = nil) throws -> FCMHTTPReply {
+                       retryAfter: String? = nil, outerCode: Int? = nil) throws -> HTTPSReply {
         let detail: [[String: String]] = code.map { [["@type": type, "errorCode": $0]] } ?? []
         let data = try JSONSerialization.data(withJSONObject: ["error": ["code": outerCode ?? status, "details": detail,
             "message": "synthetic secret must not escape"]])
-        return FCMHTTPReply(status: status, retryAfter: retryAfter, body: data)
+        return HTTPSReply(status: status, retryAfter: retryAfter, body: data)
     }
 
     func testBuildsOnlyOpaqueWakeAndExplicitAndroidDeliveryOptions() throws {
@@ -158,7 +158,7 @@ final class FCMWakeSenderTests: XCTestCase, @unchecked Sendable {
         let request = try XCTUnwrap(FCMFixtureProtocol.requests.last("fixture-success"))
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-oauth-token")
         for text in ["{}", "not JSON", #"{"name":"projects/other/messages/123"}"#, #"{"name":"projects/fixture-success/messages/"}"#] {
-            XCTAssertThrowsError(try sender().classify(FCMHTTPReply(status: 200, retryAfter: nil, body: Data(text.utf8)), validateOnly: false, now: Date()))
+            XCTAssertThrowsError(try sender().classify(HTTPSReply(status: 200, retryAfter: nil, body: Data(text.utf8)), validateOnly: false, now: Date()))
         }
     }
 

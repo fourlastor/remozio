@@ -7,16 +7,6 @@ public typealias AuthorityPhonePushRecoveryProvider = @Sendable (
     @Sendable (JournalTransaction) throws -> Void
 ) throws -> PhonePushRecoveryFrame
 
-extension AuthorityPhonePushRegistration {
-    public func recoveryProvider(clock: @escaping @Sendable () throws -> AuthorityMoment,
-                                 wall: @escaping @Sendable () throws -> UInt64) -> AuthorityPhonePushRecoveryProvider {
-        { owner, binding, frame, validate in
-            try owner.phonePushRecovery(frame, binding: binding, provider: self,
-                now: clock(), wall: wall(), validateTransport: validate)
-        }
-    }
-}
-
 /// Shape checks supplement the authenticated transport admission. They grant no provider or approval authority.
 enum AuthorityPhonePushRecoveryExchange {
     static func request(_ request: PhonePushRecoveryFrame, binding: AuthorityPeerBinding) throws {

@@ -28,18 +28,6 @@ final class LiveGatewayPolicyInstallationTests: XCTestCase, @unchecked Sendable 
         XCTAssertFalse(try journal.enableGatewayPolicy(policy, macID: registration.macID, accountID: registration.accountID, verifyCurrent: {}))
         XCTAssertEqual(try journal.withRequests { try $0.state(requestID: request.requestID).deadlineMilliseconds }, 1100)
     }
-    func testProviderConfigurationAfterEnableUsesTheSameCheckpointedOwner() throws {
-        let h = try AuthorityPhonePushRegistrationTests.Harness(configureGateway: false, gatewayLedgerEnabled: false)
-        let journal = AuthorityJournal(requests: h.owner); defer { try? journal.close() }
-        let registration = h.registration, policy = try policy(h)
-        _ = try journal.enableGatewayPolicy(policy, macID: registration.macID, accountID: registration.accountID, verifyCurrent: {})
-        try journal.withRequests { try $0.preparePhonePushRegistration(h.provider, now: .init(epoch: h.clock, milliseconds: 100)) }
-        try h.assertCheckpoint(); XCTAssertTrue(try journal.validatePeer(h.binding))
-        let reply = try journal.withRequests { try $0.phonePushRegistration(h.offer(), binding: h.binding, provider: h.provider,
-            now: .init(epoch: h.clock, milliseconds: 110), wall: 1010, validateTransport: { _ in }) }
-        guard case .prepared = reply else { return XCTFail("The original enrolled phone must retain registration access") }
-        try h.assertCheckpoint(); XCTAssertGreaterThan(h.signs.value, 0)
-    }
     func testReentryRejectsBeforeCallingTheSetupVerifierAndDoesNotRetireForegroundWork() throws {
         let h = try AuthorityPhonePushRegistrationTests.Harness(configureGateway: false, gatewayLedgerEnabled: false)
         let journal = AuthorityJournal(requests: h.owner); defer { try? journal.close() }

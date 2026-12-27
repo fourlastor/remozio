@@ -690,7 +690,7 @@ final class MachineUpdateHealthJournalTests: XCTestCase {
             if aheadOfJournal {
                 let id: (UInt8) -> Data = { Data(repeating: $0, count: 16) }
                 let candidate = try GatewayTokenCandidate(binding: .init(ownerID: registration.ownerID,
-                    macID: registration.macID, accountID: registration.accountID, gatewayID: registration.gatewayID,
+                    macID: registration.macID, accountID: registration.accountID, relaySenderID: registration.gatewayID,
                     lifecycleEpoch: registration.lifecycleEpoch, phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
                     tokenDigest: Data(repeating: 9, count: 32), challenge: Data(repeating: 10, count: 32),
                     enrollmentTag: Data(repeating: 11, count: 32)), revision: 1, operationID: id(12),

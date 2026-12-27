@@ -179,6 +179,9 @@ It also requires lifecycle storage reservations, deadline scheduling, and physic
 It selects queued or presented requests whose deadlines have elapsed. It commits their expiry events in one journal transaction.
 Only a successful commit changes live state and releases captures.
 
+A sweep with no elapsed request and no due pairing recovery stage commits nothing.
+It still checks the clock, the storage leases, the continuity checkpoint and the journal head. A mismatch retires the request owner.
+
 A failure on any audit insert leaves the entire selected set unchanged. Authorized and executing requests keep their original state.
 
 The host must run the sweep under `AuthorityJournal.withRequests`.

@@ -5,6 +5,7 @@ import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
 import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.transport.*
@@ -48,11 +49,12 @@ private suspend fun openPushCarrier(context: Context, parent: CoroutineScope, re
     var identity: AndroidTransportIdentity? = null
     var channel: NegotiatedTLSChannel? = null
     try {
-        identity = AndroidTransportIdentities.load(e.transportKey.alias, e.transportKey.publicKey.copyBytes())
+        identity = AndroidTransportIdentities.load(context, e.transportKey)
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), e.transportPublicKey.copyBytes(),
             ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
             emptyList(), emptySet(), PhonePushRecoveryFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = purpose)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = purpose,
+            onRouteFailure = ::logRouteFailure)
         val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
         channel = connector.connect(parent, androidDirectRoutes(context, e.macID.copyBytes()), relay,
             directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)

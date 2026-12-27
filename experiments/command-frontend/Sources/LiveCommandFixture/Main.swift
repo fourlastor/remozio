@@ -14,6 +14,12 @@ private enum Failure: Error { case assertion(String) }
 private func require(_ condition: Bool, _ message: String) throws {
     if !condition { throw Failure.assertion(message) }
 }
+private func traceStale(_ mode: String, _ phase: @autoclosure () -> String) {
+    guard mode == "stale", getenv("REMOZIO_CI_STALE_TRACE") != nil else { return }
+    let uptime = DispatchTime.now().uptimeNanoseconds / 1_000_000
+    FileHandle.standardError.write(Data("STALE_TRACE uptimeMilliseconds=\(uptime) \(phase())\n".utf8))
+}
+
 private let mac = Data(repeating: 1, count: 16)
 private let account = Data(repeating: 2, count: 16)
 private func targetArguments(mode: String, target: String, marker: String) -> [String] {
@@ -49,6 +55,10 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
     private(set) var queryCount = 0
     private(set) var continuations = 0
     private(set) var runningQueries = 0
+    private(set) var staleFollowUpQueries = 0
+    private let forceUnknownOrder: Bool
+    private var deliveredContinuation = false
+    private var heldUnknownReply: CommandExecutionStreamEvent?
     private var historicalStop: CommandExecutionStreamEvent?
     private var buffered: [CommandExecutionStreamEvent] = []
     private(set) var nestedPhase = 0
@@ -58,6 +68,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
          nestedTarget: String, marker: String) {
         self.session = session; self.report = report; self.mode = mode; self.keyboard = keyboard
         self.nestedTarget = nestedTarget; self.marker = marker
+        forceUnknownOrder = mode == "stale" && getenv("REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER") != nil
     }
     private func typeBytes(_ bytes: Data) throws {
         try require(bytes.withUnsafeBytes { Darwin.write(keyboard, $0.baseAddress, $0.count) } == bytes.count,
@@ -71,9 +82,17 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
     var supportsCurrentJobQueries: Bool { session.supportsCurrentJobQueries }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool {
         let sent = try session.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds)
-        if sent { queryCount += 1 }; return sent
+        if sent {
+            queryCount += 1
+            if forceUnknownOrder && queryCount == 1 { session.invalidateCurrentJobQuery() }
+            traceStale(mode, "frontend current-job sent count=\(queryCount)")
+        }
+        return sent
     }
-    func invalidateCurrentJobQuery() { session.invalidateCurrentJobQuery() }
+    func invalidateCurrentJobQuery() {
+        traceStale(mode, "frontend current-job invalidated")
+        session.invalidateCurrentJobQuery()
+    }
     func pollStreamEvent(timeoutMilliseconds: UInt32, nonblocking: Bool) throws -> CommandExecutionStreamEvent? {
         let previousPhase = nestedPhase
         defer {
@@ -81,21 +100,39 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
                 FileHandle.standardError.write(Data("Owned nested fixture reached phase \(nestedPhase).\n".utf8))
             }
         }
-        if historicalStop == nil && !buffered.isEmpty { return buffered.removeFirst() }
+        if deliveredContinuation, let held = heldUnknownReply {
+            heldUnknownReply = nil
+            return try deliver(held)
+        }
+        if historicalStop == nil && !buffered.isEmpty { return try deliver(buffered.removeFirst()) }
         let event = try session.pollStreamEvent(timeoutMilliseconds: timeoutMilliseconds, nonblocking: nonblocking)
+        if mode == "stale" {
+            switch event {
+            case .opened?: traceStale(mode, "frontend opened")
+            case .outputEnded?: traceStale(mode, "frontend output ended")
+            case .terminal?: traceStale(mode, "frontend verified terminal")
+            case .jobState(let observation)?:
+                if case .continued = observation.state { traceStale(mode, "frontend continued observation") }
+            case .currentJob(let observation)?:
+                switch observation.state {
+                case .unknown: traceStale(mode, "frontend current-job unknown")
+                case .stopped: traceStale(mode, "frontend current-job stopped")
+                case .running: traceStale(mode, "frontend current-job running")
+                }
+            default: break
+            }
+        }
         if case .jobState(let observation)? = event, case .stopped = observation.state { originalStopEvents += 1 }
         if mode == "stale", case .jobState(let observation)? = event, case .stopped = observation.state,
            historicalStop == nil && continuations == 0 {
             historicalStop = event
+            traceStale(mode, "frontend historical stop received")
             try require(session.forwardSignal(UInt32(SIGCONT)), "overtaking actual continuation")
             continuations += 1
+            traceStale(mode, "frontend SIGCONT sent")
             return nil
         }
         if case .currentJob(let observation)? = event, case .stopped = observation.state { stoppedQueries += 1 }
-        if mode == "stale", case .currentJob(let observation)? = event, case .running = observation.state {
-            runningQueries += 1
-            try require(session.forwardInput(Data("FINISH\n".utf8)) == 7, "finish actual stale target")
-        }
         if mode == "nested", case .currentJob(let observation)? = event {
             if nestedPhase == 2, case .unknown = observation.state {
                 nestedUnknownQueries += 1; nestedPhase = 3
@@ -110,6 +147,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
             if output.count > 4096 { output.removeFirst(output.count - 4096) }
             if !reportedResume && output.range(of: Data("TARGET_RESUMED".utf8)) != nil {
                 reportedResume = true
+                traceStale(mode, "frontend target resume output observed")
             }
             if mode == "nested" {
                 if nestedPhase == 0 && output.range(of: Data("READY_MARKER".utf8)) != nil {
@@ -132,12 +170,49 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
             try require(buffered.count <= 128, "bounded delayed frames")
             if reportedResume {
                 self.historicalStop = nil
+                traceStale(mode, "frontend historical stop released")
                 return historicalStop
             }
             return nil
         }
+        return try deliver(event)
+    }
+
+    private func deliver(_ event: CommandExecutionStreamEvent?) throws -> CommandExecutionStreamEvent? {
+        guard mode == "stale" else { return event }
+        if forceUnknownOrder {
+            if queryCount > 0, case .jobState(let value)? = event, value.state == .continued {
+                deliveredContinuation = true
+                traceStale(mode, "fixture regression delivers continued")
+            }
+            if case .currentJob(let value)? = event, case .unknown = value.state {
+                if !deliveredContinuation {
+                    try require(heldUnknownReply == nil, "only one held stale query reply")
+                    heldUnknownReply = event
+                    return nil
+                }
+                traceStale(mode, "fixture regression delivers unknown")
+            }
+        }
+        if case .currentJob(let value)? = event {
+            switch value.state {
+            case .unknown:
+                // The fixture owns FINISH. A continued job needs no further stop confirmation in the product loop.
+                try require(staleFollowUpQueries < 3, "stale running confirmation exhausted")
+                try require(requestCurrentJob(timeoutMilliseconds: 5000), "queue stale running confirmation")
+                staleFollowUpQueries += 1
+            case .running:
+                try require(runningQueries == 0, "one stale running confirmation")
+                runningQueries += 1
+                try require(session.forwardInput(Data("FINISH\n".utf8)) == 7, "finish actual stale target")
+                traceStale(mode, "frontend FINISH sent")
+            case .stopped:
+                throw Failure.assertion("overtaken stop reported a stopped target")
+            }
+        }
         return event
     }
+
     func forwardInput(_ bytes: Data) throws -> Int { try session.forwardInput(bytes) }
     func finishInput() throws -> Bool { try session.finishInput() }
     func acknowledgeOutput() throws -> Bool { try session.acknowledgeOutput() }
@@ -182,6 +257,7 @@ private struct Probe {
     }
 
     private static func frontend(mode: String, target: String, marker: String, nestedTarget: String) throws -> CommandFrontendExit {
+        traceStale(mode, "frontend started")
         var failedCleanup = false
         let runtime = CommandFrontendRuntime(reportCleanupFailure: { _ in failedCleanup = true })
         defer { try? runtime.close() }
@@ -213,15 +289,17 @@ private struct Probe {
             userID: geteuid(), auditSessionID: nil, macID: mac, accountID: account, submissionLimits: limits,
             configuration: configuration, currentJobQueries: true)
         guard case .admitted(let session) = response else { throw Failure.assertion("admission") }
+        traceStale(mode, "frontend admission verified")
         defer { session.close() }
         let observed = ObservedChannel(session, report: report, mode: mode, keyboard: master, nestedTarget: nestedTarget, marker: marker)
         let relay = try CommandFrontendRelay(channel: observed, terminal: terminal)
         defer { try? relay.close() }
         try runtime.attach(session: session, terminal: terminal)
-        let settings = try CommandFrontendCallerSettings(preferences: [:], defaultIOMode: .pty,
-            defaultDisconnectBehavior: .terminate, defaultReadiness: configuration)
-        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime, settings: settings)
+        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
+            controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)
+        traceStale(mode, "frontend loop returned")
         try relay.close(); try runtime.close()
+        traceStale(mode, "frontend cleanup returned")
         let checked: Bool
         if mode == "nested" {
             checked = observed.nestedPhase == 7 && observed.nestedUnknownQueries == 1 && observed.runningQueries == 1 &&
@@ -233,7 +311,7 @@ private struct Probe {
         try require(!failedCleanup && checked,
             "fresh stop confirmation or original continuation missing")
         let evidence: [String: Any] = ["freshStoppedQueries": observed.stoppedQueries, "queryCount": observed.queryCount,
-            "freshRunningQueries": observed.runningQueries,
+            "freshRunningQueries": observed.runningQueries, "staleFollowUpQueries": observed.staleFollowUpQueries,
             "nestedPhase": observed.nestedPhase, "nestedUnknownQueries": observed.nestedUnknownQueries,
             "originalStopEvents": observed.originalStopEvents,
             "originalContinuations": observed.continuations, "targetResumeOutputObserved": observed.reportedResume,
@@ -295,7 +373,7 @@ private struct Probe {
         defer { _ = mach_port_deallocate(mach_task_self_, port) }
         let host = try CommandReceiveHost(takingReceiveRight: port, macID: mac, accountID: account, userID: geteuid(),
             auditSessionID: nil, maximumSessions: 4, maximumPayloadBytes: 16384, receiveWaitMilliseconds: 10,
-            capabilities: .mappedTerminalCurrentJobExecution, context: { _ in
+            capabilities: .mappedTerminalCurrentJobExecution, context: { _, _ in
                 guard let token = try journal.read({ try $0.codePolicy()?.roleRevisions[.commandFrontend] }) else {
                     throw Failure.assertion("frontend revision")
                 }
@@ -309,10 +387,12 @@ private struct Probe {
         defer { arguments.forEach { free($0) } }
         var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { $0 } + [nil]
         try require(remozio_fixture_spawn_supervisor(supervisor, &argv, port, marker, &supervisorPID, &output) == 0, "spawn owned supervisor")
+        traceStale(mode, "authority supervisor spawned")
         defer { _ = Darwin.close(output) }
         var reaped = false, status: Int32 = 0, report = Data(), admitted = 0, requestID: Data?
         var failure: Error?
-        let deadline = try clock.now().milliseconds + 50000
+        // The runner owns the outer limit for the passive modes.
+        let deadline: UInt64? = mode == "job" ? try clock.now().milliseconds + 50000 : nil
         while !reaped || journal.activeCommandCount != 0 {
             do {
                 if failure == nil {
@@ -331,6 +411,7 @@ private struct Probe {
                         let request = try journal.admitCommand(command, draft: draft, expression: expression, userID: geteuid(),
                             auditSessionID: nil, now: { try clock.now() }, receiptTimeMs: nil)
                         admitted += 1; requestID = request.requestID
+                        traceStale(mode, "authority admission \(admitted)")
                         let body = try DecisionPayload(macID: mac, accountID: account, requestID: request.requestID,
                             requestDigest: request.requestDigest(bodyLimits: limits, signingLimits: limits), challenge: request.challenge,
                             phoneID: Data(repeating: 5, count: 16), keyID: Data(repeating: 6, count: 16),
@@ -340,6 +421,7 @@ private struct Probe {
                         _ = try journal.withRequests { try $0.consume(canonicalDecision: body, signature: signature,
                             authenticatedPhoneID: Data(repeating: 5, count: 16), authenticatedEnrollmentEpoch: Data(repeating: 9, count: 16),
                             now: clock.now(), receiptTimeMs: nil) }
+                        traceStale(mode, "authority decision consumed")
                         try journal.beginCommandExecution(requestID: request.requestID, monitorPath: monitor, childPath: child,
                             preparationMilliseconds: 5000, fileCreationMask: 0o022, validateElevation: { capture in
                                 try require(capture.target.uid == geteuid() && capture.target.gid == getgid() &&
@@ -353,11 +435,15 @@ private struct Probe {
                                 return CommandExecutionRuntime(child: entry, childRevision: token, monitor: entry, monitorRevision: token,
                                     frontendRevision: token, callerExpression: expression, userID: capture.requester.effectiveUID, sessionID: nil)
                             }, launcher: { _ in { } })
+                        traceStale(mode, "authority execution launched")
                     }
                 }
                 if !reaped {
                     let found = waitpid(supervisorPID, &status, WNOHANG)
-                    if found == supervisorPID { reaped = true }
+                    if found == supervisorPID {
+                        reaped = true
+                        traceStale(mode, "authority supervisor reaped status=\(status)")
+                    }
                     else if found < 0 && errno != EINTR {
                         if errno == ECHILD { reaped = true }
                         throw Failure.assertion("supervisor wait")
@@ -368,7 +454,7 @@ private struct Probe {
                 if count > 0 { report.append(contentsOf: bytes.prefix(count)) }
                 else if count < 0 && errno != EAGAIN && errno != EINTR { throw Failure.assertion("supervisor report") }
                 try require(report.count <= 8192, "bounded report")
-                if try clock.now().milliseconds >= deadline { throw Failure.assertion("live fixture deadline") }
+                if let deadline, try clock.now().milliseconds >= deadline { throw Failure.assertion("live fixture deadline") }
             } catch {
                 if failure == nil { failure = error; if !reaped { _ = kill(supervisorPID, SIGTERM) } }
             }

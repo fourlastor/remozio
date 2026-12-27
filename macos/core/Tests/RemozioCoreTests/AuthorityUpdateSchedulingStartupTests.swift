@@ -24,6 +24,8 @@ final class AuthorityUpdateSchedulingStartupTests: XCTestCase {
         XCTAssertEqual(try selection(f), selected)
         try f.machine.retainRuntimeActivation(f.plan)
         XCTAssertEqual(try selection(f, plan: f.machine.runtimeActivation(accountID: f.account.accountID).plan), selected)
+        XCTAssertNoThrow(try selected.requirePlan(f.machine.runtimeActivation(accountID: f.account.accountID).plan))
+        XCTAssertThrowsError(try selected.requirePlan(nil))
     }
     func testForeignBundleOrHostCannotEnableOrReuseTheStartupSelection() throws {
         let f = try RuntimeActivationFixture(nativeConsumerHosts: true, phoneUpdateScheduling: true)
@@ -49,6 +51,7 @@ final class AuthorityUpdateSchedulingStartupTests: XCTestCase {
         guard case .map(var fields) = try DeterministicCBOR.decode(f.plan.encoded, limits: RuntimeActivationPlan.limits) else { return XCTFail() }
         fields.removeValue(forKey: 8); fields.removeValue(forKey: 7); fields.removeValue(forKey: 6); fields[0] = .unsigned(2)
         let legacy = try RuntimeActivationPlan.decode(DeterministicCBOR.encode(.map(fields), limits: RuntimeActivationPlan.limits))
+        XCTAssertThrowsError(try selected.requirePlan(legacy))
         XCTAssertThrowsError(try selected.requireCurrent(plan: legacy, configuration: f.plan.host,
             release: XCTUnwrap(f.nativeRelease), bundlePath: f.plan.bundlePath))
     }

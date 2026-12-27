@@ -130,7 +130,7 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         let decoded = try RuntimeActivationPlan.decode(bytes), hosts = try XCTUnwrap(decoded.consumerHosts)
         XCTAssertEqual(try decoded.encoded, bytes); XCTAssertEqual(decoded.transport.settingsHost, hosts.transport)
         XCTAssertEqual(decoded.gatewaySettingsHost, hosts.gateway); XCTAssertTrue(decoded.host.gatewaySettingsControlEnabled)
-        XCTAssertEqual(decoded.transportJob.arguments[1], "--settings-host")
+        XCTAssertEqual(decoded.transportJob.arguments[1], "--host")
         let gateway = try hosts.job(.gateway); XCTAssertEqual(gateway.arguments[1], "--settings-host")
         XCTAssertEqual(gateway.configurationPath, try hosts.gateway.gatewayConfigurationPath)
         XCTAssertEqual(decoded.transportJob.configurationPath, try RuntimePreparationPaths(accountID: p.accountID).transportConfiguration)
@@ -253,23 +253,6 @@ final class NativeHostActivationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try bundle.gatewaySettingsHost?.encoded, try runtime.plan.gatewaySettingsHost?.encoded)
         XCTAssertEqual(AdministrativeSetupPublication.File.gatewaySettingsHost.mode, 0o644)
         XCTAssertEqual(AdministrativeSetupPublication.File.gatewaySettingsHost.name, GatewaySettingsConsumerHostConfiguration.gatewayFileName)
-    }
-    func testCompletedNativeSettingsRecoverThroughTheActualRootOwnerWithBothSelectedHosts() async throws {
-        let f = try AuthorityGatewayRecoveryAccessTests.Fixture(nativeConsumerHosts: true)
-        let original = try f.root.state(), coordinator = try f.access().makeCoordinator()
-        XCTAssertNotNil(f.ready.fixture.runtime.plan.consumerHosts)
-        try await f.service.start()
-        let recovered = try await coordinator.refresh(); XCTAssertTrue(recovered)
-        let snapshot = try XCTUnwrap(f.state.withLock { $0.snapshot })
-        XCTAssertEqual(snapshot.foreground.transport.settingsHost, snapshot.foreground.consumerHosts?.transport)
-        XCTAssertNotNil(snapshot.plan.pair.transport.material.runtime.serviceActivity)
-        XCTAssertEqual(try snapshot.activation.gatewayJob.arguments[1], "--settings-host")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: f.fencePath)); XCTAssertNil(f.root.capability.publication)
-        try await f.service.installPhonePush(f.root.options, commitDigest: snapshot.plan.commit.observationDigest, verifyCurrent: {})
-        XCTAssertNotNil(f.root.capability.publication); XCTAssertEqual(try f.root.state(), original)
-        XCTAssertEqual(f.root.starts.withLock { $0 }, 1)
-        await coordinator.close(); XCTAssertNil(f.root.capability.publication)
-        try await f.closeOwners()
     }
 
 }

@@ -25,7 +25,7 @@ class GatewayRecipientTest {
             if (kind(f) == GatewayRecipientKind.ACTIVATION) {
                 val value = GatewayMappingActivation.decode(bytes, limits); val b = value.binding
                 revision = value.revision; issued = value.issuedAtUnixMillis; expires = value.expiresAtUnixMillis; operation = value.operationID
-                fields = listOf(b.ownerID, b.macID, b.accountID, b.gatewayID, b.lifecycleEpoch, b.phoneID, b.enrollmentEpoch,
+                fields = listOf(b.ownerID, b.macID, b.accountID, b.relaySenderID, b.lifecycleEpoch, b.phoneID, b.enrollmentEpoch,
                     b.candidateID, b.tokenDigest, b.challenge, b.enrollmentTag)
             } else {
                 val value = GatewayPhoneRevocation.decode(bytes, limits); val b = value.binding

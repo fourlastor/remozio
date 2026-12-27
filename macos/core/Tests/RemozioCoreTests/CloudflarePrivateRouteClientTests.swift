@@ -87,7 +87,7 @@ final class CloudflarePrivateRouteClientTests: XCTestCase, @unchecked Sendable {
         let requests = await probe.all(); XCTAssertEqual(requests.count, 2)
     }
     func testOversizedReplyIsBoundedWithoutRetry() async throws {
-        let i = try RelayIngressProviderFixture(), probe = RelayIngressProbe([RelayIngressProbe.reply(Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))])
+        let i = try RelayIngressProviderFixture(), probe = RelayIngressProbe([RelayIngressProbe.reply(Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))])
         do { _ = try await inspect(i, probe: probe); XCTFail() } catch { XCTAssertEqual(error as? CloudflareProvisioningError, .responseTooLarge) }
         let requests = await probe.all(); XCTAssertEqual(requests.count, 1)
     }

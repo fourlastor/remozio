@@ -13,9 +13,9 @@ final class CloudflareTunnelConfigurationClientTests: XCTestCase, @unchecked Sen
     }
     private actor Probe {
         var requests: [URLRequest] = []
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         init(_ bytes: Data, status: Int = 200) { reply = .init(status: status, retryAfter: nil, body: bytes) }
-        func send(_ request: URLRequest) -> FCMHTTPReply { requests.append(request); return reply }
+        func send(_ request: URLRequest) -> HTTPSReply { requests.append(request); return reply }
         func all() -> [URLRequest] { requests }
     }
     private func input() throws -> Input {
@@ -152,7 +152,7 @@ final class CloudflareTunnelConfigurationClientTests: XCTestCase, @unchecked Sen
     }
     func testOversizedRepliesCannotReachTheDecoder() async throws {
         let selected = try input()
-        try await failure(.responseTooLarge, selected: selected, bytes: Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))
+        try await failure(.responseTooLarge, selected: selected, bytes: Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))
     }
     func testStatusesDoNotRetryOrExposeProviderBodies() async throws {
         let selected = try input()

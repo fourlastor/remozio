@@ -6,6 +6,7 @@ import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
 import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.transport.ApprovalCarrierRoute
@@ -40,11 +41,12 @@ internal suspend fun androidMacUpdateProgressWire(
         currentCoroutineContext().ensureActive()
         require(current.phase == EnrollmentPhase.ACTIVE && record.sameConnectionAs(current))
         val enrollment = record.enrollment
-        identity = AndroidTransportIdentities.load(enrollment.transportKey.alias, enrollment.transportKey.publicKey.copyBytes())
+        identity = AndroidTransportIdentities.load(context, enrollment.transportKey)
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), enrollment.transportPublicKey.copyBytes(),
             ChannelScope(enrollment.macID.copyBytes(), enrollment.accountID.copyBytes(), enrollment.phoneID.copyBytes(),
                 enrollment.epoch.copyBytes()), emptyList(), emptySet(), PhoneUpdateProgressFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_PROGRESS)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_PROGRESS,
+            onRouteFailure = ::logRouteFailure)
         val relay = enrollment.relayCredential?.let { credential ->
             ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) }
         }

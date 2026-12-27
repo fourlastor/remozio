@@ -244,4 +244,37 @@ final class PendingRequestDeliveryTests: XCTestCase {
         XCTAssertThrowsError(try PendingRequestDelivery(request: request(phase: .authorized)))
         for capacity in [0, 1025] { XCTAssertThrowsError(try PendingRequestDelivery(request: request(), maximumRecipients: capacity)) }
     }
+
+    /// With two phones, the end of a request must reach the phone that did not answer, and only that phone.
+    func testOnlyPhonesThatDidNotDecideAreRecalled() throws {
+        let cases: [(phase: RequestPhase, decidedBy: Data?, recalled: Set<Data>)] = [
+            (.authorized, id(5), [id(6)]), (.declined, id(6), [id(5)]),
+            (.cancelled, nil, [id(5), id(6)]), (.expired, nil, []),
+        ]
+        for value in cases {
+            let request = try request(), routing = try route(.away)
+            let publication = RetainedWakePublication(maximumDeliveries: 8)
+            XCTAssertEqual(try publication.reconcile(request, trust: trust([phone(5), phone(6)]), routing: routing, now: now()), 0)
+            publication.retire(ended(request, phase: value.phase, decidedBy: value.decidedBy), now: now(120))
+
+            let after = try publication.snapshot(routing: routing, capacityLimitedRecipients: 0)
+            XCTAssertTrue(after.registrations.isEmpty)
+            XCTAssertEqual(Set(after.withdrawals.map(\.recipient.phoneID)), [id(5), id(6)], "\(value.phase)")
+            let recalled = after.withdrawals.filter { after.recalledDeliveryIDs.contains($0.id) }
+            XCTAssertEqual(Set(recalled.map(\.recipient.phoneID)), value.recalled, "\(value.phase)")
+            XCTAssertEqual(after.recalledDeliveryIDs.count, value.recalled.count, "\(value.phase)")
+
+            for delivery in after.withdrawals { XCTAssertTrue(publication.acknowledgeWithdrawal(delivery)) }
+            let cleared = try publication.snapshot(routing: routing, capacityLimitedRecipients: 0)
+            XCTAssertTrue(cleared.withdrawals.isEmpty); XCTAssertTrue(cleared.recalledDeliveryIDs.isEmpty)
+        }
+    }
+
+    private func ended(_ request: RetainedApprovalRequest, phase: RequestPhase, decidedBy phone: Data?) -> ApprovalRequestState {
+        let payload = request.payload
+        return .init(requestKind: payload.contract.requestKind, macID: payload.macID, accountID: payload.accountID, requestDigest: id(7, 32),
+            challenge: payload.challenge, reason: .none, terminalAt: phase.isTerminal ? now(120) : nil, decisionPhoneID: phone,
+            requestID: payload.requestID, phase: phase, revision: 2, firstObservedAt: request.admittedAt,
+            deadlineMilliseconds: request.deadlineMilliseconds)
+    }
 }

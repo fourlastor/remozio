@@ -95,12 +95,12 @@ Sparkle remains later product work; an initial package is not an updater.
 Use the [initial package](../macos-initial-package.md) and [account setup](../macos-account-preparation.md) procedures.
 
 1. Run the local package with the user present. Validate protected placement and the Applications shortcut.
-2. Open Remozio. Use its setup service control and complete the required macOS consent.
-3. Choose **Set up command approvals…**. Select the intended target UIDs and accept the separate Remozio policy. `0` means root.
+2. Open Remozio. Choose **Set up…** and complete the required macOS consent.
+3. The setup sheet opens. You can also open it with **Set up command approvals…** in the Setup menu. Select the intended target UIDs and accept the separate Remozio policy. `0` means root.
 4. Choose **Prepare account…**. Verify hardware key creation and restoration without a software fallback.
 5. Choose **Prepare service accounts…**. Verify the dedicated users, groups and protected file access.
 6. Accept the private-file TLS disclosure, then choose **Prepare runtime files…**.
-7. Choose **Start services…**. Check the authenticated authority connection in the main window separately from saved registration progress.
+7. Choose **Start services…**. Check that the main window says “No phone paired yet.” It reads this from the running service, not from saved registration progress.
 
 Validate actual service credentials and signed IPC admission before relying on these services.
 [Issue #286](https://github.com/rock3r/remozio/issues/286) tracks the installed boundary checks.

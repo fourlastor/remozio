@@ -17,7 +17,7 @@ final class UpdateOrdinaryAdmissionLease: @unchecked Sendable {
                 try owner.validateBorrowed()
             }
         }
-        func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+        func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
             guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
             try lock.withLock {
                 guard active, let owner else { throw JournalLeaseError.invalidated }
@@ -31,10 +31,10 @@ final class UpdateOrdinaryAdmissionLease: @unchecked Sendable {
     private let activity: ReleaseActivityToken
     private let admission: UpdateAdmissionToken
     private let directory: ReleaseDestinationLease
-    private let expected: PreparationFileIdentity
+    private let expected: UpdateAdmissionLockIdentity
     private var closed = false, operationActive = false
 
-    static func open(machineDirectory: String, expected: PreparationFileIdentity) throws -> UpdateOrdinaryAdmissionLease {
+    static func open(machineDirectory: String, expected: UpdateAdmissionLockIdentity) throws -> UpdateOrdinaryAdmissionLease {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let directory = try ReleaseDestinationLease.acquire(path: machineDirectory)
         do {
@@ -45,7 +45,7 @@ final class UpdateOrdinaryAdmissionLease: @unchecked Sendable {
     }
     /// Owned fixtures use the same file metadata checks. Construction does not grant native Root authority.
     init(activity: ReleaseActivityBarrier, admission: UpdateAdmissionBarrier,
-        directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+        directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard admission.scope == .machine else { throw MachineUpdateActivationError.wrongBoundary }
         let shared = try activity.acquireShared()
         do {
@@ -65,7 +65,7 @@ final class UpdateOrdinaryAdmissionLease: @unchecked Sendable {
         }
     }
     /// Checks this held machine admission against an exact directory without creating a writer loan.
-    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    func validateMachineBoundary(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             guard !closed else { throw JournalLeaseError.invalidated }
@@ -96,7 +96,7 @@ final class UpdateOrdinaryAdmissionLease: @unchecked Sendable {
             try validateLocked()
         }
     }
-    private func validateBorrowed(directory: ReleaseDestinationLease, expected: PreparationFileIdentity) throws {
+    private func validateBorrowed(directory: ReleaseDestinationLease, expected: UpdateAdmissionLockIdentity) throws {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
         try lock.withLock {
             guard operationActive else { throw JournalLeaseError.invalidated }

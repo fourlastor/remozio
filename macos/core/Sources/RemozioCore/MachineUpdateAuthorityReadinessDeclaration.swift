@@ -7,7 +7,7 @@ enum MachineUpdateAuthorityReadinessDeclaration {
     static let version: UInt64 = 1
     static func serviceName(accountID: Data) throws -> String {
         let name = try RuntimePreparationPaths(accountID: accountID).authorityService + ".readiness"
-        guard GatewayWakeEndpointConfiguration.validServiceName(name) else { throw InstalledAuthorityCommandError.invalidConfiguration }
+        guard MacServiceNamespace.validServiceName(name) else { throw InstalledAuthorityCommandError.invalidConfiguration }
         return name
     }
     static func validate(_ release: SignedReleaseEvidence, policy: AuthorityCodePolicy) throws {

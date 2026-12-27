@@ -248,12 +248,12 @@ final class MachineUpdatePolicyPreflightTests: XCTestCase {
             XCTAssertThrowsError(try f.capture(inspect: { candidate })); XCTAssertEqual(try f.f.machine.store.machineUpdateActivation(), f.record)
         }
     }
-    func testRetainedMarkerMakesCompatibilityRequireVersionTwo() throws {
+    func testRetainedMarkerRequiresPersistentIdentityCodec() throws {
         let f = try PolicyPreflightFixture(), proof = try f.capture(); _ = try f.start(proof)
         let snapshot = try RuntimeReleaseCompatibilitySnapshot.capture(machine: f.f.machine.store)
         for role in [AuthorityCodeRole.authority, .setupController] {
             let format = try XCTUnwrap(snapshot.requirements.formats.first { $0.role == role && $0.name == MachineUpdateActivationRecord.formatName })
-            XCTAssertTrue(format.readVersions.contains(2)); XCTAssertTrue(format.writeVersions.contains(2))
+            XCTAssertTrue(format.readVersions.contains(6)); XCTAssertTrue(format.writeVersions.contains(6))
         }
     }
     func testNativeFactoryRefusesOrdinaryUIDBeforeReadingAConfiguration() throws {

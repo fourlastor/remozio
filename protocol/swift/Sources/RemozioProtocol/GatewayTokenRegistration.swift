@@ -8,7 +8,7 @@ public struct GatewayTokenBinding: Equatable, Sendable, CustomStringConvertible,
     public var ownerID: Data { values[0] }
     public var macID: Data { values[1] }
     public var accountID: Data { values[2] }
-    public var gatewayID: Data { values[3] }
+    public var relaySenderID: Data { values[3] }
     public var lifecycleEpoch: Data { values[4] }
     public var phoneID: Data { values[5] }
     public var enrollmentEpoch: Data { values[6] }
@@ -17,9 +17,9 @@ public struct GatewayTokenBinding: Equatable, Sendable, CustomStringConvertible,
     public var challenge: Data { values[9] }
     public var enrollmentTag: Data { values[10] }
 
-    public init(ownerID: Data, macID: Data, accountID: Data, gatewayID: Data, lifecycleEpoch: Data,
+    public init(ownerID: Data, macID: Data, accountID: Data, relaySenderID: Data, lifecycleEpoch: Data,
                 phoneID: Data, enrollmentEpoch: Data, candidateID: Data, tokenDigest: Data, challenge: Data, enrollmentTag: Data) throws {
-        let values = [ownerID, macID, accountID, gatewayID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID,
+        let values = [ownerID, macID, accountID, relaySenderID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID,
                       tokenDigest, challenge, enrollmentTag]
         guard values.enumerated().allSatisfy({ $0.element.count == ($0.offset < 8 ? 16 : 32) }) else {
             throw GatewayTokenError.invalidBytes
@@ -35,7 +35,7 @@ public struct GatewayTokenBinding: Equatable, Sendable, CustomStringConvertible,
             guard case let .bytes(value) = fields[key] else { throw GatewayTokenError.invalidBytes }
             return value
         }
-        return try GatewayTokenBinding(ownerID: bytes(0), macID: bytes(1), accountID: bytes(2), gatewayID: bytes(3),
+        return try GatewayTokenBinding(ownerID: bytes(0), macID: bytes(1), accountID: bytes(2), relaySenderID: bytes(3),
             lifecycleEpoch: bytes(4), phoneID: bytes(5), enrollmentEpoch: bytes(6), candidateID: bytes(7),
             tokenDigest: bytes(8), challenge: bytes(9), enrollmentTag: bytes(10))
     }

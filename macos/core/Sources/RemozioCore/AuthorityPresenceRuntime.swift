@@ -68,8 +68,12 @@ public final class AuthorityPresenceRuntime: Sendable {
     }
     /// Called inside the journal's request serialization. This does not reenter the journal or hold a network connection.
     public func routing(owner: ApprovalRequestCoordinator, now: AuthorityMoment) throws -> PresenceRouting {
+        try routing(owner: owner, mode: owner.localRoutingState().mode, now: now)
+    }
+    /// The caller read `mode` from this owner's journal in the same serialized operation. It must not keep a mode for later.
+    func routing(owner: ApprovalRequestCoordinator, mode: RoutingMode, now: AuthorityMoment) throws -> PresenceRouting {
         try requireScope(owner)
-        return try evaluate(mode: owner.localRoutingState().mode, now: now)
+        return try evaluate(mode: mode, now: now)
     }
     /// The journal serializes the complete frame operation. Its durable mode cannot change during signing.
     /// This callback refreshes observations and time without reentering the request owner.

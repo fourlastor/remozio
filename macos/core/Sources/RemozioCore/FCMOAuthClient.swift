@@ -17,14 +17,14 @@ public struct FCMTokenLease: Sendable, CustomStringConvertible, CustomDebugStrin
 /// Makes one token request. Credential provisioning, caching, rotation and retry scheduling belong to its owner.
 public struct FCMOAuthClient: Sendable {
     private let account: FCMServiceAccount
-    private let transport: FCMHTTPTransport
+    private let transport: HTTPSTransport
     private let assertionLifetimeSeconds: UInt32
 
     public init(account: FCMServiceAccount, timeoutSeconds: TimeInterval = 30, assertionLifetimeSeconds: UInt32 = 300) throws {
-        try self.init(account: account, transport: FCMHTTPTransport(timeoutSeconds: timeoutSeconds),
+        try self.init(account: account, transport: HTTPSTransport(timeoutSeconds: timeoutSeconds),
                       assertionLifetimeSeconds: assertionLifetimeSeconds)
     }
-    init(account: FCMServiceAccount, transport: FCMHTTPTransport, assertionLifetimeSeconds: UInt32 = 300) throws {
+    init(account: FCMServiceAccount, transport: HTTPSTransport, assertionLifetimeSeconds: UInt32 = 300) throws {
         guard (1...3600).contains(assertionLifetimeSeconds) else { throw FCMError.invalidConfiguration }
         self.account = account; self.transport = transport; self.assertionLifetimeSeconds = assertionLifetimeSeconds
     }
@@ -47,8 +47,8 @@ public struct FCMOAuthClient: Sendable {
         return request
     }
 
-    static func lease(_ reply: FCMHTTPReply, started: ContinuousClock.Instant, now: ContinuousClock.Instant) throws -> FCMTokenLease {
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw FCMError.responseTooLarge }
+    static func lease(_ reply: HTTPSReply, started: ContinuousClock.Instant, now: ContinuousClock.Instant) throws -> FCMTokenLease {
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw FCMError.responseTooLarge }
         guard reply.status == 200 else { throw FCMError.oauthRejected(httpStatus: reply.status) }
         guard let response = try? JSONDecoder().decode(Response.self, from: reply.body), response.token_type == "Bearer",
               (1...3600).contains(response.expires_in),

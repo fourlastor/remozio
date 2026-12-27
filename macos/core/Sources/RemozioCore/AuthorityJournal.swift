@@ -1,23 +1,64 @@
 import CryptoKit
 import Darwin
 import Foundation
+import OSLog
 import Security
 import SQLite3
 import RemozioProtocol
+import Synchronization
+
+private final class AuthorityJournalLock {
+    private let underlying = NSRecursiveLock()
+    private(set) var depth = 0
+
+    func lock() {
+        underlying.lock()
+        depth += 1
+    }
+
+    func `try`() -> Bool {
+        guard underlying.try() else { return false }
+        depth += 1
+        return true
+    }
+
+    func unlock() {
+        depth -= 1
+        underlying.unlock()
+    }
+
+    func withLock<Value>(_ body: () throws -> Value) rethrows -> Value {
+        lock()
+        defer { unlock() }
+        return try body()
+    }
+}
 
 /// Owns the authority's sole journal connection. Only Sendable results can leave a serialized transaction.
 public final class AuthorityJournal: @unchecked Sendable {
-    private let lock = NSRecursiveLock()
+    private let lock = AuthorityJournalLock()
     private let database: JournalDatabase
     private var storage: AuthorityStorage?
     private var requests: ApprovalRequestCoordinator?
     private var requestOperationActive = false
+    private var auditRetentionSuspended = false
+    private static let auditRetentionLogger = Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "audit-retention")
+    private var observePairingContention: (@Sendable () -> Void)?
     private var requestStartupAttempted = false
     private(set) var updateHealthOnly = false
     private var updateCompletionOnly = false
+    private var retainedSetupPolicyOnly = false
     private var updatePolicyOperationActive = false
     private let commandExchanges = AuthorityCommandExchangeOwnership()
     private var commandExecutions: [Data: CommandExecution] = [:]
+    private var commandFilesystem = CommandFilesystemProbePool()
+    private var commandsAwaitingPreparation = Set<Data>()
+    private typealias ExecutionFilesystemProbe = CommandFilesystemProbe<CommandFilesystemCapture.MetadataProof>
+    private struct DeferredCommandPreparation {
+        let deadline: ContinuousClock.Instant
+        let finish: (ExecutionFilesystemProbe, CommandFilesystemCapture.MetadataProof) throws -> Void
+    }
+    private var deferredCommandPreparations: [Data: DeferredCommandPreparation] = [:]
     private var releaseActivity: ReleaseActivityBarrier?
     private var commandActivity: [Data: ReleaseActivityToken] = [:]
     private var commandCleanupTimer: DispatchSourceTimer?
@@ -25,8 +66,20 @@ public final class AuthorityJournal: @unchecked Sendable {
     private var commandRuntimeChecks: [Data: () throws -> Void] = [:]
     private var commandStreamChecks: [Data: () throws -> Void] = [:]
 
+    /// Phones that opened an approval connection since this process started. Display data only.
+    private let phoneConnections = Mutex(Set<DeliveryRecipient>())
+    var connectedPhones: Set<DeliveryRecipient> { phoneConnections.withLock { $0 } }
+    func recordConnection(of phone: DeliveryRecipient) { phoneConnections.withLock { _ = $0.insert(phone) } }
+
     /// Transfer exclusive ownership. The caller must not keep another user of this connection.
-    public init(database: sending JournalDatabase) { self.database = database }
+    public convenience init(database: sending JournalDatabase) {
+        self.init(database: database, commandFilesystem: .init())
+    }
+
+    init(database: sending JournalDatabase, commandFilesystem: CommandFilesystemProbePool) {
+        self.database = database
+        self.commandFilesystem = commandFilesystem
+    }
 
     /// Validates running code before recovering paired stores. Request admission remains closed.
     /// Both stores must already have been opened with the same configured Mac and account scope.
@@ -98,8 +151,15 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    /// Opens a separate startup-policy mode without recovery or request startup.
+    convenience init(retainedSetupPolicyStorage storage: sending AuthorityStorage,
+        validateSelf: (JournalTransaction) throws -> Void) throws {
+        try self.init(updateCompletionStorage: storage, validateSelf: validateSelf)
+        retainedSetupPolicyOnly = true
+    }
+
     /// Owns the configured stores for trust-only service work. Action recovery remains a separate gate.
-    init(storage: sending AuthorityStorage) throws {
+    init(storage: sending AuthorityStorage, commandFilesystem: CommandFilesystemProbePool = .init()) throws {
         do {
             switch try JournalCheckpointRecovery.reconcile(journal: storage.journal, continuity: storage.continuity) {
             case .unchanged, .finalized, .discarded: break
@@ -108,9 +168,31 @@ public final class AuthorityJournal: @unchecked Sendable {
             }
             database = storage.journal
             self.storage = storage
+            self.commandFilesystem = commandFilesystem
         } catch {
             try? storage.close()
             throw error
+        }
+    }
+
+    /// Only a legacy journal needs the installed migration authorization. Request startup verifies existing storage.
+    func prepareLegacyReplayInstallation(_ install: (@Sendable (AuthorityJournal) throws -> Void)?) throws {
+        guard let install, try read({ try !$0.hasPermanentReplayStorage() }) else { return }
+        try install(self)
+    }
+
+    /// The installer validates the reader floor before calling this startup-only migration.
+    func installPermanentReplay() throws -> CheckpointedJournal.PermanentReplayMigration {
+        try lock.withLock {
+            try requireNoRequestOperation()
+            guard !requestStartupAttempted, requests == nil, !updateHealthOnly, !updateCompletionOnly,
+                  !retainedSetupPolicyOnly, let storage else { throw JournalDatabaseError.unavailable }
+            do {
+                return try CheckpointedJournal(journal: database, continuity: storage.continuity).installPermanentReplay()
+            } catch {
+                try? close()
+                throw error
+            }
         }
     }
 
@@ -131,6 +213,11 @@ public final class AuthorityJournal: @unchecked Sendable {
                 let auditLimits = try CBORLimits(maxBytes: 16_777_216, maxDepth: 32, maxItems: 262_144)
                 let retainedBytes = 67_108_864
                 guard maximumPayloadBytes <= retainedBytes else { throw ApprovalCoordinatorError.invalidConfiguration }
+                let startupCommits = CheckpointedJournal(journal: database, continuity: storage.continuity)
+                if try startupCommits.read({ try $0.hasRetiredRecoveryStages(incarnation: clockEpoch) }) {
+                    let epoch = try storage.continuity.read().committed.journalEpoch
+                    try startupCommits.write(epoch: epoch) { try $0.closeRetiredRecoveryStages(incarnation: clockEpoch) }
+                }
                 let checkpoint = try storage.continuity.read().committed
                 var fresh = Data(count: 16)
                 guard fresh.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess else {
@@ -185,6 +272,18 @@ public final class AuthorityJournal: @unchecked Sendable {
     public init(requests: sending ApprovalRequestCoordinator) {
         database = requests.database
         self.requests = requests
+    }
+
+    /// Fixture seam for supplying a controlled pool to the prepared request owner.
+    convenience init(requests: sending ApprovalRequestCoordinator, commandFilesystem: CommandFilesystemProbePool) {
+        self.init(requests: requests)
+        self.commandFilesystem = commandFilesystem
+    }
+
+    /// Fixture seam for observing a pairing operation that cannot acquire the owner lock.
+    convenience init(requests: sending ApprovalRequestCoordinator, observePairingContention: @escaping @Sendable () -> Void) {
+        self.init(requests: requests)
+        self.observePairingContention = observePairingContention
     }
 
     /// Attach before listeners start. Existing requests cannot be retroactively covered by this barrier.
@@ -242,6 +341,35 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    func revokePairedPhone(_ selection: PairedPhoneSelection, eventID: Data,
+                           recheckAdministrator: () throws -> Void, validateSetupCode: (JournalTransaction) throws -> Void) throws -> PhoneRevocationStatus {
+        try withPairingRequestOwner { requests in
+            try requests.revokePairedPhone(selection, eventID: eventID, verifyHost: validateSetupCode,
+                recheckAdministrator: recheckAdministrator)
+        }
+    }
+
+    func stageRePair(phoneID: Data, proposalDigest: Data, now: () throws -> AuthorityMoment,
+                     authorize: () throws -> Void,
+                     prepare: (JournalTransaction, AuthorityMoment, PairingRecoveryStage?) throws -> PairingEnrollmentAttempt)
+        throws -> PairingEnrollmentAttempt {
+        try withPairingRequestOwner { requests in
+            try requests.stageRePair(phoneID: phoneID, proposalDigest: proposalDigest, now: now,
+                                    authorize: authorize, prepare: prepare)
+        }
+    }
+
+    func expireRePair(_ attempt: PairingEnrollmentAttempt, now: () throws -> AuthorityMoment) throws -> Bool {
+        try withPairingRequestOwner { try $0.expireRePair(attempt, now: now) }
+    }
+
+    func discardExpiredRePair(setupID: Data, digest: Data, verifyHost: (JournalTransaction) throws -> Void,
+                              authorize: () throws -> Void) throws {
+        try withPairingRequestOwner { requests in
+            try requests.discardExpiredRePair(setupID: setupID, digest: digest, verifyHost: verifyHost, authorize: authorize)
+        }
+    }
+
     /// Receipt recovery requires a current authenticated phone binding. It cannot grant or restore enrollment.
     public func pairingReceipt(setupID: Data, binding: AuthorityPeerBinding, signer: EnclaveAuthorityRequestSigner) throws -> Data? {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -267,13 +395,21 @@ public final class AuthorityJournal: @unchecked Sendable {
     }
     /// Pairing stays on the exported invocation stack. Native authorization callbacks do not cross executors.
     private func withPairingRequestOwner<Value>(_ body: (ApprovalRequestCoordinator) throws -> Value) throws -> Value {
-        try lock.withLock {
-            try requireNoRequestOperation()
-            guard let requests else { throw ApprovalCoordinatorError.unavailable }
-            try requests.requirePairingCheckpoint()
-            requestOperationActive = true; defer { requestOperationActive = false }
-            return try withStorageFailureCleanup { try body(requests) }
+        if let observePairingContention {
+            if !lock.try() {
+                observePairingContention()
+                lock.lock()
+            }
+        } else {
+            lock.lock()
         }
+        defer { lock.unlock() }
+        try requireNoRequestOperation()
+        guard let requests else { throw ApprovalCoordinatorError.unavailable }
+        try requests.requirePairingCheckpoint()
+        requestOperationActive = true
+        defer { requestOperationActive = false }
+        return try withStorageFailureCleanup { try body(requests) }
     }
 
     /// Enable the optional ledger under the existing foreground owner. No store, key or request owner is replaced.
@@ -312,7 +448,74 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
-    /// Transfers a command into the serialized request owner, without a Sendable capture wrapper.
+    /// Observes the actual owners under the journal lock without cancelling work or polling native cleanup.
+    /// The worker and receiver have separate ownership. This value cannot establish whole-runtime settlement.
+    func maintenanceJournalWork() throws -> AuthorityMaintenanceJournalWork {
+        try lock.withLock {
+            try requireNoRequestOperation()
+            guard !updateHealthOnly, !updateCompletionOnly, !retainedSetupPolicyOnly, let requests else {
+                throw ApprovalCoordinatorError.unavailable
+            }
+            try database.read { _ in () } // Health check: reject closed storage and transaction-callback entry.
+            return try .init(requests: requests.maintenanceRequestWork(), exchanges: commandExchanges.maintenanceWork,
+                nativeExecutions: commandExecutions.count, executionActivityOwners: commandActivity.count)
+        }
+    }
+
+    /// Try one audit batch without queueing behind request work.
+    func pruneAuditHistoryIfIdle(policy: AuditRetention.Policy,
+                                executionIsIdle: () -> Bool = { true }) throws -> AuditRetention.Result? {
+        try withIdleMaintenance(enabled: { !auditRetentionSuspended }, executionIsIdle: executionIsIdle) { requests, _ in
+            do {
+                let result = try requests.pruneAuditHistoryIfNeeded(policy: policy)
+                if let result, result.protectedExcess > 0 {
+                    Self.auditRetentionLogger.notice("Audit retention kept \(result.protectedExcess, privacy: .public) rows above the target")
+                }
+                return result
+            } catch let failure as AuditRetention.PlanningFailure where !requests.retired {
+                auditRetentionSuspended = true
+                Self.auditRetentionLogger.error("Audit retention suspended until restart: \(failure.rawValue, privacy: .public)")
+                return nil
+            } catch {
+                if requests.retired || !isStorageContention(error) { throw error }
+                return nil
+            }
+        }
+    }
+
+    /// Only an explicitly scheduled maintenance turn can retire details.
+    func retireDetailsIfIdle(policy: DetailRetirement.Policy,
+                             executionIsIdle: () -> Bool) throws -> DetailRetirement.IdleBatch? {
+        try withIdleMaintenance(enabled: { true }, executionIsIdle: executionIsIdle) { requests, acquired in
+            do {
+                guard let result = try requests.retireDetailsIfNeeded(policy: policy) else { return nil }
+                return DetailRetirement.IdleBatch(result: result, lockHold: acquired.duration(to: .now))
+            } catch {
+                if requests.retired || !isStorageContention(error) { throw error }
+                return nil
+            }
+        }
+    }
+
+    /// Keeps the idle observation and the entire checkpointed maintenance operation under the same lock.
+    private func withIdleMaintenance<Value>(enabled: () -> Bool, executionIsIdle: () -> Bool,
+        _ body: (ApprovalRequestCoordinator, ContinuousClock.Instant) throws -> Value?) throws -> Value? {
+        guard lock.try() else { return nil }
+        let acquired = ContinuousClock.now
+        defer { lock.unlock() }
+        guard lock.depth == 1, enabled(), !requestOperationActive, !updatePolicyOperationActive,
+              !updateHealthOnly, !updateCompletionOnly, !retainedSetupPolicyOnly, let requests else { return nil }
+        let work = try requests.maintenanceRequestWork(), exchanges = commandExchanges.maintenanceWork
+        // The worker reads its counters here. It releases its mutex before invoking any journal callback.
+        guard work.liveRequests == 0, work.commandCaptures == 0, work.activityOwners == 0,
+              !exchanges.stopped, exchanges.active == 0, commandExecutions.isEmpty, commandActivity.isEmpty,
+              commandsAwaitingPreparation.isEmpty, deferredCommandPreparations.isEmpty, executionIsIdle() else { return nil }
+        requestOperationActive = true
+        defer { requestOperationActive = false }
+        return try body(requests, acquired)
+    }
+
+    /// Transfers an already assembled command into the serialized request owner.
     /// A failed first transfer closes its objects. Rejected reentry leaves previously owned objects intact.
     /// The host completes negotiation and current elevation-policy validation before this call.
     /// The request owner commits the submission replay reservation with request creation.
@@ -320,19 +523,37 @@ public final class AuthorityJournal: @unchecked Sendable {
     public func admitCommand(_ command: sending RetainedCommandCapture, draft: ApprovalRequestDraft, currentPolicy: XPCPeerPolicy,
                              now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
                              checkCancellation: () throws -> Void = {}) throws -> IssuedRequestPayload {
+        try admitProbedCommand(command, draft: draft, expression: currentPolicy.requirement, userID: currentPolicy.expectedUserID,
+            auditSessionID: currentPolicy.expectedAuditSessionID, now: now, receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation)
+    }
+
+    /// Shares the public transfer path with fixtures that provide a local caller requirement.
+    func admitProbedCommand(_ command: RetainedCommandCapture, draft: ApprovalRequestDraft, expression: String,
+                            userID: uid_t, auditSessionID: au_asid_t?, now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
+                            checkCancellation: () throws -> Void = {}) throws -> IssuedRequestPayload {
         lock.lock()
         defer { lock.unlock() }
         let requests: ApprovalRequestCoordinator
-        do { requests = try commandAdmissionOwner() }
+        do {
+            guard lock.depth == 1 else { throw JournalDatabaseError.transactionActive }
+            requests = try commandAdmissionOwner()
+        }
         catch { command.closeIfUnclaimed(); throw error }
         requestOperationActive = true
         defer { requestOperationActive = false }
         do {
-            return try requests.admitCommand(command, draft: draft, currentPolicy: currentPolicy,
-                now: now, receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation)
+            return try requests.admitCommand(command, draft: draft, expression: expression, userID: userID,
+                auditSessionID: auditSessionID, now: now, receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation,
+                filesystemProof: {
+                    try command.recheck(expression: expression, userID: userID, auditSessionID: auditSessionID,
+                        checkCancellation: checkCancellation, filesystemChecked: true)
+                    let proof = try proveAdmissionFilesystem(command, userID: userID, checkCancellation: checkCancellation)
+                    guard self.requests === requests, !updatePolicyOperationActive else { throw ApprovalCoordinatorError.unavailable }
+                    return proof
+                })
         } catch {
             if database.retired { retireRequests() }
-            throw error
+            throw (error as? CommandAdmissionCallbackFailure)?.underlying ?? error
         }
     }
 
@@ -360,7 +581,7 @@ public final class AuthorityJournal: @unchecked Sendable {
         return requests
     }
 
-    /// Handles the original authenticated packet under the journal lock, before any filesystem capture.
+    /// Authenticates the original packet before starting a separate filesystem probe.
     /// Both callbacks are trusted host code. Resolve current elevation policy and lifecycle state without external actions or reentry.
     /// The draft callback receives immutable capture values. Incoming claims cannot select an elevation policy.
     public func admitCommandAttempt(_ attempt: sending RetainedCommandAdmissionAttempt,
@@ -368,7 +589,17 @@ public final class AuthorityJournal: @unchecked Sendable {
                                     draft: (CommandCapture) throws -> ApprovalRequestDraft,
                                     now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
                                     checkCancellation: @escaping @Sendable () throws -> Void = {}) throws -> IssuedRequestPayload {
-        try handleCommandAttempt(attempt, resolve: resolve, draft: draft, now: now, receiptTimeMs: receiptTimeMs,
+        try admitCommandAttempt(attempt, resolve: resolve, draft: draft, validateCapture: { _ in },
+            now: now, receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation)
+    }
+
+    func admitCommandAttempt(_ attempt: sending RetainedCommandAdmissionAttempt,
+                             resolve: (CommandSubmission) throws -> CommandAdmissionResolution,
+                             draft: (CommandCapture) throws -> ApprovalRequestDraft,
+                             validateCapture: (CommandCapture) throws -> Void,
+                             now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
+                             checkCancellation: @escaping @Sendable () throws -> Void) throws -> IssuedRequestPayload {
+        try handleCommandAttempt(attempt, resolve: resolve, draft: draft, validateCapture: validateCapture, now: now, receiptTimeMs: receiptTimeMs,
             checkCancellation: checkCancellation, validateSelf: { tx in
                 guard geteuid() == 0 else { throw JournalLeaseError.rootRequired }
                 try AuthoritySelfValidation.validate(transaction: tx)
@@ -385,35 +616,44 @@ public final class AuthorityJournal: @unchecked Sendable {
     func admitCommandAttempt(_ attempt: RetainedCommandAdmissionAttempt, expression: String,
                              resolve: (CommandSubmission) throws -> CommandAdmissionResolution,
                              draft: (CommandCapture) throws -> ApprovalRequestDraft,
+                             validateCapture: (CommandCapture) throws -> Void = { _ in },
                              now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
                              checkCancellation: @escaping @Sendable () throws -> Void = {}) throws -> IssuedRequestPayload {
-        try handleCommandAttempt(attempt, resolve: resolve, draft: draft, now: now, receiptTimeMs: receiptTimeMs,
+        try handleCommandAttempt(attempt, resolve: resolve, draft: draft, validateCapture: validateCapture, now: now, receiptTimeMs: receiptTimeMs,
             checkCancellation: checkCancellation, validateSelf: { _ in }) { _, _, _ in expression }
     }
 
     private func handleCommandAttempt(_ attempt: RetainedCommandAdmissionAttempt,
                                       resolve: (CommandSubmission) throws -> CommandAdmissionResolution,
                                       draft: (CommandCapture) throws -> ApprovalRequestDraft,
+                                      validateCapture: (CommandCapture) throws -> Void,
                                       now: () throws -> AuthorityMoment, receiptTimeMs: UInt64?,
                                       checkCancellation: @escaping @Sendable () throws -> Void,
                                       validateSelf: @Sendable (JournalTransaction) throws -> Void,
                                       expression: (AuthorityCodePolicySnapshot, uid_t, au_asid_t?) throws -> String) throws -> IssuedRequestPayload {
         lock.lock(); defer { lock.unlock() }
-        do { try requireNoRequestOperation() }
+        do {
+            try requireNoRequestOperation()
+            guard lock.depth == 1 else { throw JournalDatabaseError.transactionActive }
+        }
         catch { attempt.closeIfUnclaimed(); throw error }
         try attempt.claimForOwner()
         let profile = attempt.profile, submission = attempt.submission.binding
         let userID = attempt.userID, auditSessionID = attempt.auditSessionID
         let peerExpression: String
-        do {
-            let policy = try validatedRead { tx in
+        let initialPolicy: AuthorityCodePolicySnapshot
+        func currentPolicy() throws -> AuthorityCodePolicySnapshot {
+            try validatedRead { tx in
                 try validateSelf(tx)
                 let trust = try tx.approvalTrustSnapshot()
                 guard trust.macID == profile.macID, trust.accountID == profile.accountID else { throw JournalDatabaseError.wrongScope }
                 guard let policy = try tx.codePolicy() else { throw CommandSessionRegistryError.invalidCodePolicy }
                 return policy
             }
-            peerExpression = try expression(policy, userID, auditSessionID)
+        }
+        do {
+            initialPolicy = try currentPolicy()
+            peerExpression = try expression(initialPolicy, userID, auditSessionID)
             try attempt.recheck(expression: peerExpression)
         } catch {
             try? attempt.send(.uncertain(.storageFailure)); attempt.close(); throw error
@@ -446,13 +686,32 @@ public final class AuthorityJournal: @unchecked Sendable {
             try? attempt.send(commandRefusal(profile: profile, submission: submission, reason: reason))
             attempt.close(); throw CommandAdmissionControllerError.refused(reason)
         }
+        let executablePath = attempt.submission.executablePath
+        let directoryPath = attempt.submission.directoryPath
+        let filesystemCaller = attempt.filesystemCaller
+        func requireCurrentOwner() throws {
+            guard requests === admissionOwner, !updatePolicyOperationActive,
+                  try currentPolicy() == initialPolicy else { throw CommandExecutionError.policyChanged }
+            try admission?.validate()
+            try checkCancellation()
+        }
         let command: RetainedCommandCapture
         do {
+            let probe = try commandFilesystem.start(.admission(userID)) { deadline, checkProbe in
+                try CommandFilesystemCapture(executablePath: executablePath, directoryPath: directoryPath, deadline: deadline,
+                    caller: filesystemCaller, checkProbe: checkProbe)
+            }
+            let filesystem = try awaitCommandFilesystem(probe, checkCancellation: {
+                do { try checkCancellation() }
+                catch { throw CommandAdmissionCallbackFailure(underlying: error) }
+            })
+            try requireCurrentOwner()
+            try attempt.recheck(expression: peerExpression)
             command = try attempt.assemble(context: context, expression: peerExpression, userID: userID,
                 auditSessionID: auditSessionID, checkCancellation: {
                     do { try checkCancellation() }
                     catch { throw CommandAdmissionCallbackFailure(underlying: error) }
-                })
+                }, capturedFilesystem: filesystem)
         } catch {
             let callback = error as? CommandAdmissionCallbackFailure
             let rejection = callback == nil ? Self.commandCaptureRefusal(error) : nil
@@ -462,31 +721,69 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
         attempt.close()
         let requestDraft: ApprovalRequestDraft
-        do { requestDraft = try draft(command.capture) }
+        let provedFilesystem: CommandFilesystemCapture.MetadataProof
+        var filesystemRefusal: CommandAdmissionRejectionReason?
+        func verifyFilesystem() throws -> CommandFilesystemCapture.MetadataProof {
+            do {
+                return try proveAdmissionFilesystem(command, userID: userID, checkCancellation: checkCancellation)
+            } catch {
+                filesystemRefusal = Self.commandCaptureRefusal(error)
+                throw (error as? CommandAdmissionCallbackFailure)?.underlying ?? error
+            }
+        }
+        do {
+            requestDraft = try draft(command.capture)
+            provedFilesystem = try verifyFilesystem()
+            try requireCurrentOwner()
+            try validateCapture(command.capture)
+        }
         catch {
             let payload = CommandAdmissionResultPayload(profile: profile, submission: submission,
-                submissionDigest: command.submissionDigest, outcome: .uncertain(.admissionRejected))
+                submissionDigest: command.submissionDigest,
+                outcome: commandRefusal(profile: profile, submission: submission, reason: filesystemRefusal))
             try? command.sendAdmissionReply(payload.canonicalBytes); command.close(); throw error
         }
         guard let requests else { command.close(); throw ApprovalCoordinatorError.unavailable }
         do {
             return try requests.admitCommand(command, draft: requestDraft, expression: peerExpression,
                 userID: userID, auditSessionID: auditSessionID, now: now,
-                receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation)
+                receiptTimeMs: receiptTimeMs, checkCancellation: checkCancellation, filesystemProof: { provedFilesystem })
         } catch {
             if database.retired { retireRequests() }
             throw error
         }
     }
 
+    private func proveAdmissionFilesystem(_ command: RetainedCommandCapture, userID: uid_t,
+                                         checkCancellation: () throws -> Void) throws -> CommandFilesystemCapture.MetadataProof {
+        let check = try command.makeFilesystemRecheck()
+        let probe = try commandFilesystem.start(.admission(userID)) { deadline, checkProbe in
+            try check.run(deadline: deadline, checkProbe: checkProbe)
+        }
+        return try awaitCommandFilesystem(probe, checkCancellation: {
+            do { try checkCancellation() }
+            catch { throw CommandAdmissionCallbackFailure(underlying: error) }
+        })
+    }
+
     /// Apply only to actual capture failures. Callback failures never enter this classifier.
     static func commandCaptureRefusal(_ error: Error) -> CommandAdmissionRejectionReason? {
         switch error {
         case CommandFilesystemCaptureError.invalidPath, CommandFilesystemCaptureError.invalidExecutable,
-             CommandFilesystemCaptureError.invalidDirectory: return .invalidRequest
-        case CommandFilesystemCaptureError.system(let code) where [ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG].contains(code):
+             CommandFilesystemCaptureError.invalidDirectory, CommandFilesystemCaptureError.changed: return .invalidRequest
+        case CommandFilesystemCaptureError.timedOut, CommandFilesystemProbeError.atCapacity,
+             CommandFilesystemProbeError.expired: return .capacityExceeded
+        case CommandFilesystemCaptureError.system(let code) where [ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG, EACCES, EPERM].contains(code):
             return .invalidRequest
         default: return nil
+        }
+    }
+
+    func commandDescriptorRefusal(profile: CommandHandshakeProfile, submission: CapturedSubmission,
+                                  reason: CommandAdmissionRejectionReason) -> CommandAdmissionOutcome {
+        lock.withLock {
+            guard !requestOperationActive, !updatePolicyOperationActive else { return .uncertain(.admissionRejected) }
+            return commandRefusal(profile: profile, submission: submission, reason: reason)
         }
     }
 
@@ -535,6 +832,25 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    /// Verify and retain an advisory under the same owner lock as enrollment changes.
+    func retainPhoneRepairNotice(_ notice: PhoneRepairNoticeFrame, binding: AuthorityPeerBinding,
+                                 validateTransport: @Sendable (JournalTransaction) throws -> Void) throws -> Bool {
+        try lock.withLock {
+            try requireNoRequestOperation()
+            guard !updateHealthOnly, !updateCompletionOnly, notice.scope == binding.scope else { return false }
+            let decisionKey = try validatedRead { tx -> Data? in
+                try validateTransport(tx)
+                try tx.requireDirectApprovalBinding(binding)
+                return try tx.approvalEnrollments().first(where: {
+                    $0.approval.active && $0.approval.phoneID == binding.scope.phoneID && $0.epoch == binding.scope.enrollmentEpoch
+                })?.repairNoticeDecisionKey
+            }
+            guard let decisionKey, try notice.verify(decisionPublicKey: decisionKey) else { return false }
+            try withStorageFailureCleanup { try database.retainPhoneRepairNotice(notice, decisionKey: decisionKey) }
+            return true
+        }
+    }
+
     /// Reads paired update health state before request startup. The native owner must separately verify code and closed admission.
     func readForUpdateHealth<Value: Sendable>(_ body: @Sendable (JournalTransaction) throws -> Value) throws -> Value {
         try lock.withLock {
@@ -564,7 +880,7 @@ public final class AuthorityJournal: @unchecked Sendable {
         verifyNative: (MachineUpdatePolicyCommitStage) throws -> Void) throws -> MachineUpdatePolicyCommitReceipt {
         try lock.withLock {
             try requireNoRequestOperation()
-            guard updateCompletionOnly, let storage, requests == nil, !requestStartupAttempted,
+            guard updateCompletionOnly, !retainedSetupPolicyOnly, let storage, requests == nil, !requestStartupAttempted,
                   commandExecutions.isEmpty, !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
             let record = try permit.consume(in: scope)
             try record.requireSnapshot(scope.read().restart, candidate: candidate)
@@ -603,6 +919,201 @@ public final class AuthorityJournal: @unchecked Sendable {
         }
     }
 
+    /// Internal startup hook. No production caller uses it before the complete P03c sequence.
+    func commitRetainedSetupStartupPolicy(source: MachineUpdateRetainedSetupActivationSource,
+        use: PreparationIntentStore.RetainedSetupPolicyWriteReceipt.Use, candidate: SignedReleaseEvidence,
+        verifyExternal: (MachineUpdatePolicyCommitStage) throws -> Void) throws -> MachineUpdatePolicyCommitReceipt {
+        try lock.withLock {
+            try requireNoRequestOperation()
+            guard updateCompletionOnly, retainedSetupPolicyOnly, let storage, requests == nil, !requestStartupAttempted,
+                  commandExecutions.isEmpty, !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
+            try use.validate(); try use.intent.requireSource(source)
+            guard use.intent.phase == .writing, let initial = source.runtime.setup.account?.initialization,
+                  initial.complete, let initialCheckpoint = initial.checkpoint else { throw AuthorityInitializationError.invalidBoundary }
+            try storage.journal.requireInitializationPath(initial.journalPath)
+            try storage.continuity.requireInitializationScope(path: initial.continuityPath, mac: initial.macID, account: initial.accountID)
+            guard try storage.journal.initialAuthorityCheckpoint(initial: initial.initialAuthority,
+                databasePath: initial.journalPath) == initialCheckpoint else { throw AuthorityInitializationError.invalidBoundary }
+            let original = try validatedMachineUpdatePolicyBoundary(storage)
+            guard original == source.accountPolicy, original.checkpoint == initialCheckpoint else { throw PreparationStoreError.staleRevision }
+            let target = try MachineUpdatePolicyPlan(source: original.policy, candidate: candidate).startupPolicy
+            guard try target.bytes == use.intent.startupPolicy else { throw PreparationStoreError.staleRevision }
+            try use.verifyCurrentMarker(candidate: candidate); try use.claimJournalWrite()
+            updatePolicyOperationActive = true; defer { updatePolicyOperationActive = false }
+            func verify(_ stage: MachineUpdatePolicyCommitStage) throws {
+                try use.validate(); try use.verifyCurrentMarker(candidate: candidate)
+                try verifyExternal(stage)
+                try use.verifyCurrentMarker(candidate: candidate); try use.validate()
+            }
+            let expected = try ContinuityState(committed: original.checkpoint, pending: nil, recoveryRequired: false)
+            try verify(.beforeCommit)
+            guard try storage.continuity.read() == expected else { throw JournalDatabaseError.unavailable }
+            if original.policy.policy != target {
+                let writer = CheckpointedJournal(journal: storage.journal, continuity: storage.continuity)
+                _ = try writer.write(epoch: original.checkpoint.journalEpoch, recoverRejectedBody: true) { transaction in
+                    guard try transaction.codePolicy() == original.policy,
+                          try storage.continuity.read() == expected else { throw AuthorityCodePolicyError.staleRevision }
+                    try verify(.inTransaction)
+                    let value = try transaction.installCodePolicy(target, expectedRevision: original.policy.revision)
+                    try verify(.afterMutation); return value
+                }
+            }
+            let current = try validatedMachineUpdatePolicyBoundary(storage)
+            try verify(.afterCommit)
+            guard try validatedMachineUpdatePolicyBoundary(storage) == current else { throw AuthorityCodePolicyError.staleRevision }
+            let receipt = MachineUpdatePolicyCommitReceipt(source: original, policy: current.policy, checkpoint: current.checkpoint)
+            _ = try use.intent.recording(receipt); return receipt
+        }
+    }
+
+    /// The verified writer lends one attempt to this journal and thread.
+    final class RetainedCompletionFloorPermit {
+        private enum State { case available, attempting, consumed }
+
+        private weak var journal: AuthorityJournal?
+        private let process = getpid(), thread = pthread_self()
+        private let allowsWrite: Bool
+        private var state = State.available
+        fileprivate let expected: MachineUpdateRetainedSetupCompletionSnapshot
+        fileprivate let writing: MachineUpdateRetainedSetupCompletionIntentRecord
+        fileprivate let candidate: SignedReleaseEvidence
+        private let readMarker: () throws -> MachineUpdateRetainedSetupCompletionSnapshot
+
+        fileprivate init(journal: AuthorityJournal, expected: MachineUpdateRetainedSetupCompletionSnapshot,
+            writing: MachineUpdateRetainedSetupCompletionIntentRecord, candidate: SignedReleaseEvidence,
+            allowsWrite: Bool, readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot) {
+            self.journal = journal; self.expected = expected; self.writing = writing
+            self.candidate = candidate; self.allowsWrite = allowsWrite; self.readMarker = readMarker
+        }
+
+        fileprivate func verify(in owner: AuthorityJournal) throws {
+            guard journal === owner, getpid() == process, pthread_equal(pthread_self(), thread) != 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            try readMarker().requireSame(as: expected)
+        }
+
+        fileprivate func beginAttempt() throws {
+            guard allowsWrite, state == .available else { throw JournalLeaseError.invalidated }
+            state = .attempting
+        }
+
+        fileprivate func acceptReadback() { state = .consumed }
+        fileprivate func expire() { journal = nil }
+    }
+
+    #if DEBUG
+    typealias OwnedRetainedCompletionFloorPermit = RetainedCompletionFloorPermit
+
+    func withOwnedRetainedCompletionFloorPermit<Value>(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence, allowsWrite: Bool,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        _ body: (OwnedRetainedCompletionFloorPermit) throws -> Value) throws -> Value {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try withRetainedCompletionFloorPermit(expected: expected, sessionIdentity: sessionIdentity,
+            candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker, body)
+    }
+
+    func applyRetainedSetupCompletionFloorOwned(_ permit: OwnedRetainedCompletionFloorPermit,
+        verifyFixture: (MachineUpdatePolicyCommitStage) throws -> Void = { _ in }) throws -> MachineUpdatePolicyCommitReceipt {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try applyRetainedSetupCompletionFloor(permit, verifyCurrent: verifyFixture)
+    }
+    #endif
+
+    func applyRetainedSetupCompletionFloorNative(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        verifyInvocation: () throws -> Void) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion)
+        try verifyInvocation()
+        _ = try withRetainedCompletionFloorPermit(expected: expected, sessionIdentity: sessionIdentity,
+            candidate: candidate, allowsWrite: true, readMarker: readMarker) { permit in
+            try applyRetainedSetupCompletionFloor(permit) { _ in try verifyInvocation() }
+        }
+        try verifyInvocation()
+    }
+
+    private func withRetainedCompletionFloorPermit<Value>(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        sessionIdentity: RetainedSetupProcessIdentity, candidate: SignedReleaseEvidence, allowsWrite: Bool,
+        readMarker: @escaping () throws -> MachineUpdateRetainedSetupCompletionSnapshot,
+        _ body: (RetainedCompletionFloorPermit) throws -> Value) throws -> Value {
+        guard let writing = expected.intent, writing.phase == .writing,
+              writing.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion,
+              writing.writingIncarnation == sessionIdentity else { throw PreparationStoreError.invalidTransition }
+        try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion, recordVersions: [writing.formatVersion])
+        try writing.requireSnapshot(expected.activation, candidate: candidate)
+        let permit = RetainedCompletionFloorPermit(journal: self, expected: expected, writing: writing,
+            candidate: candidate, allowsWrite: allowsWrite, readMarker: readMarker)
+        defer { permit.expire() }
+        try permit.verify(in: self)
+        return try body(permit)
+    }
+
+    /// Advances only the exact startup pair. The persisted pair also supplies the receipt after a lost response.
+    private func applyRetainedSetupCompletionFloor(_ permit: RetainedCompletionFloorPermit,
+        verifyCurrent: (MachineUpdatePolicyCommitStage) throws -> Void) throws -> MachineUpdatePolicyCommitReceipt {
+        try lock.withLock {
+            try requireNoRequestOperation()
+            guard updateCompletionOnly, !retainedSetupPolicyOnly, let storage, requests == nil, !requestStartupAttempted,
+                  commandExecutions.isEmpty, !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
+            let writing = permit.writing
+            guard let initial = permit.expected.activation.runtime.setup.account?.initialization, initial.complete,
+                  let policy = writing.startupIntent.committedPolicy,
+                  let checkpoint = writing.startupIntent.committedCheckpoint else { throw AuthorityInitializationError.invalidBoundary }
+            try storage.journal.requireInitializationPath(initial.journalPath)
+            try storage.continuity.requireInitializationScope(path: initial.continuityPath,
+                mac: initial.macID, account: initial.accountID)
+            let source = try MachineUpdatePolicyBoundary(macID: initial.macID, accountID: initial.accountID,
+                policy: policy.snapshot(), checkpoint: ContinuityCheckpoint.decode(checkpoint))
+            try writing.requireSource(source)
+            let target = try writing.completionPlan(candidate: permit.candidate).completionPolicy
+
+            updatePolicyOperationActive = true
+            defer { updatePolicyOperationActive = false }
+            func verify(_ stage: MachineUpdatePolicyCommitStage) throws {
+                try permit.verify(in: self)
+                try verifyCurrent(stage)
+                try permit.verify(in: self)
+            }
+
+            try permit.verify(in: self)
+            let before = try validatedMachineUpdatePolicyBoundary(storage)
+            if case .sourceUnchanged = try writing.reconciling(before) {
+                guard before == source else { throw PreparationStoreError.staleRevision }
+                try permit.beginAttempt()
+                let expected = try ContinuityState(committed: source.checkpoint, pending: nil, recoveryRequired: false)
+                try verify(.beforeCommit)
+                guard try storage.continuity.read() == expected else { throw JournalDatabaseError.unavailable }
+                let writer = CheckpointedJournal(journal: storage.journal, continuity: storage.continuity)
+                _ = try writer.write(epoch: source.checkpoint.journalEpoch, recoverRejectedBody: true) { transaction in
+                    guard try transaction.codePolicy() == source.policy,
+                          try storage.continuity.read() == expected else { throw AuthorityCodePolicyError.staleRevision }
+                    try verify(.inTransaction)
+                    let updated = try transaction.installCodePolicy(target, expectedRevision: source.policy.revision)
+                    try verify(.afterMutation)
+                    return updated
+                }
+            }
+
+            let current = try validatedMachineUpdatePolicyBoundary(storage)
+            try verify(.afterCommit)
+            guard try validatedMachineUpdatePolicyBoundary(storage) == current,
+                  case .recorded(let proposal) = try writing.reconciling(current) else {
+                throw PreparationStoreError.staleRevision
+            }
+            try proposal.requireRecorded(current)
+            let receipt = MachineUpdatePolicyCommitReceipt(source: source, policy: current.policy, checkpoint: current.checkpoint)
+            _ = try writing.recording(receipt)
+            try permit.verify(in: self)
+            permit.acceptReadback()
+            return receipt
+        }
+    }
+
     /// Retained facts from the running Authority. This value grants no write or publication authority.
     struct MachineUpdatePolicyBoundary: Equatable, Sendable {
         let macID: Data
@@ -633,6 +1144,39 @@ public final class AuthorityJournal: @unchecked Sendable {
                   requests == nil, !requestStartupAttempted, commandExecutions.isEmpty,
                   !commandExchanges.hasActive else { throw JournalDatabaseError.readOnly }
             return try validatedMachineUpdatePolicyBoundary(storage)
+        }
+    }
+
+    /// Reads the retained policy from the original journal and continuity paths.
+    func captureRetainedSetupPolicyBoundary(expected: AuthorityInitializationIntent) throws -> MachineUpdatePolicyBoundary {
+        try lock.withLock {
+            guard let storage, expected.complete else { throw AuthorityInitializationError.invalidBoundary }
+            try storage.journal.requireInitializationPath(expected.journalPath)
+            try storage.continuity.requireInitializationScope(path: expected.continuityPath,
+                mac: expected.macID, account: expected.accountID)
+            let current = try captureMachineUpdatePolicyBoundaryForRecoveryRead()
+            guard current.macID == expected.macID, current.accountID == expected.accountID else {
+                throw AuthorityInitializationError.invalidBoundary
+            }
+            return current
+        }
+    }
+
+    /// Verifies the original initialization and untouched journal pair before retained Setup can select a policy.
+    func captureUnactivatedSetupPolicySource(expected: AuthorityInitializationIntent) throws -> MachineUpdatePolicyBoundary {
+        try lock.withLock {
+            let before = try captureMachineUpdatePolicyBoundaryForRecoveryRead()
+            guard let storage, expected.complete, let checkpoint = expected.checkpoint,
+                  before.macID == expected.macID, before.accountID == expected.accountID,
+                  before.checkpoint == checkpoint else { throw AuthorityInitializationError.invalidBoundary }
+            try storage.continuity.requireInitializationScope(path: expected.continuityPath,
+                mac: expected.macID, account: expected.accountID)
+            guard try storage.journal.initialAuthorityCheckpoint(initial: expected.initialAuthority,
+                databasePath: expected.journalPath) == checkpoint,
+                  try captureMachineUpdatePolicyBoundaryForRecoveryRead() == before else {
+                throw AuthorityInitializationError.invalidBoundary
+            }
+            return before
         }
     }
 
@@ -822,6 +1366,7 @@ extension AuthorityJournal {
 
     /// Protected host integration. The elevation callback must enforce the selected administrator policy without reentry.
     /// Pipe and PTY execution stay inactive until the host installs the protected command endpoint.
+    /// If the filesystem workers are occupied, this call can accept ownership and prepare on a later poll.
     public func beginCommandExecution(requestID: Data, monitorPath: String, childPath: String, preparationMilliseconds: UInt32,
                                       fileCreationMask: UInt32, maximumActiveCommands: Int = 32, pollIntervalMilliseconds: Int = 20,
                                       validateElevation: @escaping @Sendable (CommandCapture) throws -> Void,
@@ -872,6 +1417,7 @@ extension AuthorityJournal {
                                launcher: (CommandExecutionRuntime) throws -> () throws -> Void) throws {
         try lock.withLock {
             try requireNoRequestOperation()
+            guard lock.depth == 1 else { throw JournalDatabaseError.transactionActive }
             guard (100...60_000).contains(preparationMilliseconds), fileCreationMask <= 0o777,
                   (1...1024).contains(maximumActiveCommands), (10...1000).contains(pollIntervalMilliseconds) else {
                 throw CommandExecutionError.invalidConfiguration
@@ -883,7 +1429,7 @@ extension AuthorityJournal {
             requestOperationActive = true
             defer { requestOperationActive = false }
             let approval = try requests.authorizedCommandApproval(requestID: requestID, now: clock())
-            let activity = try releaseActivity?.acquireShared()
+            let activity = try requests.retainCommandActivity(requestID: requestID)
             var transferredActivity = false
             defer { if !transferredActivity { activity?.close() } }
             let resources = try requests.takeAuthorizedCommandExecution(requestID: requestID, now: clock())
@@ -907,8 +1453,21 @@ extension AuthorityJournal {
             commandExecutions[requestID] = execution
             commandActivity[requestID] = activity; transferredActivity = true
             startCommandCleanup(intervalMilliseconds: pollIntervalMilliseconds)
-            do { try execution.prepare(monitorPath: monitorPath, childPath: childPath, preparationMilliseconds: preparationMilliseconds, fileCreationMask: fileCreationMask, releaseActivity: activity) }
-            catch { execution.cancelBeforeRelease(); throw error }
+            let prepare: (ExecutionFilesystemProbe, CommandFilesystemCapture.MetadataProof) throws -> Void = { probe, proof in
+                guard self.commandExecutions[requestID] === execution, self.requests === requests, execution.canPrepare else {
+                    throw CommandExecutionError.unavailable
+                }
+                try activity?.validate()
+                let current = try self.validatedRead { tx in
+                    try Self.requireDispatchRevision(tx, requestID: requestID, approval: approval, revision: 0)
+                    return try runtime(tx, approval, capture)
+                }
+                guard current == context else { throw CommandExecutionError.policyChanged }
+                guard ContinuousClock.now < probe.deadline else { throw CommandFilesystemProbeError.expired }
+                try execution.prepare(monitorPath: monitorPath, childPath: childPath,
+                    preparationMilliseconds: preparationMilliseconds, fileCreationMask: fileCreationMask,
+                    releaseActivity: activity, filesystemProof: proof)
+            }
             // The closure stays under this journal's lock and can only verify the same original controller.
             commandStreamChecks[requestID] = {
                 try self.validatedRead { tx in
@@ -921,9 +1480,32 @@ extension AuthorityJournal {
             }
             commandRuntimeChecks[requestID] = {
                 try self.commandActivity[requestID]?.validate()
-                let current = try self.validatedRead { try runtime($0, approval, capture) }
+                let revision = execution.dispatchRevision
+                let current = try self.validatedRead { tx in
+                    try Self.requireDispatchRevision(tx, requestID: requestID, approval: approval, revision: revision)
+                    return try runtime(tx, approval, capture)
+                }
                 guard current == context else { throw CommandExecutionError.policyChanged }
-                try execution.validateLauncher(); try execution.validateElevation(resources.capture)
+            }
+            let probe: ExecutionFilesystemProbe
+            do {
+                probe = try startExecutionFilesystemProbe(execution)
+            } catch CommandFilesystemProbeError.atCapacity {
+                deferredCommandPreparations[requestID] = DeferredCommandPreparation(
+                    deadline: ContinuousClock.now + .milliseconds(Int(preparationMilliseconds)), finish: prepare)
+                return
+            } catch {
+                execution.cancelBeforeRelease()
+                throw error
+            }
+            commandsAwaitingPreparation.insert(requestID)
+            defer { commandsAwaitingPreparation.remove(requestID) }
+            do {
+                let proof = try awaitCommandFilesystem(probe)
+                try prepare(probe, proof)
+            } catch {
+                execution.cancelBeforeRelease()
+                throw error
             }
         }
     }
@@ -935,6 +1517,25 @@ extension AuthorityJournal {
             requestOperationActive = true
             defer { requestOperationActive = false }
             for (id, execution) in commandExecutions {
+                guard !commandsAwaitingPreparation.contains(id) else { continue }
+                if let pending = deferredCommandPreparations[id] {
+                    do {
+                        guard execution.canPrepare, requests != nil, ContinuousClock.now < pending.deadline,
+                              let validate = commandRuntimeChecks[id] else { throw CommandExecutionError.unavailable }
+                        try validate()
+                        guard let probe = execution.filesystemProbe else {
+                            do { execution.filesystemProbe = try startExecutionFilesystemProbe(execution) }
+                            catch CommandFilesystemProbeError.atCapacity { }
+                            continue
+                        }
+                        guard let proof = try probe.consumeIfReady() else { continue }
+                        execution.filesystemProbe = nil
+                        try pending.finish(probe, proof)
+                    } catch {
+                        execution.cancelBeforeRelease()
+                    }
+                    deferredCommandPreparations.removeValue(forKey: id)
+                }
                 switch execution.poll(checkStreamPolicy: {
                     guard let check = self.commandStreamChecks[id] else { throw CommandExecutionError.unavailable }
                     try check()
@@ -943,20 +1544,84 @@ extension AuthorityJournal {
                 case .prepared:
                     do {
                         guard let requests, let validate = commandRuntimeChecks[id] else { throw CommandExecutionError.unavailable }
-                        try validate(); try execution.recheck()
+                        guard let probe = execution.filesystemProbe else {
+                            try validate()
+                            do { execution.filesystemProbe = try startExecutionFilesystemProbe(execution) }
+                            catch CommandFilesystemProbeError.atCapacity { }
+                            continue
+                        }
+                        guard let proof = try probe.consumeIfReady() else { continue }
+                        execution.filesystemProbe = nil
+                        try validate()
+                        try execution.recheck(filesystemChecked: true)
+                        guard ContinuousClock.now < probe.deadline else { throw CommandFilesystemProbeError.expired }
+                        if !execution.needsFinalFilesystemProbe {
+                            try execution.validateLauncher()
+                            try execution.validateElevation(execution.resources.capture)
+                            execution.needsFinalFilesystemProbe = true
+                            continue
+                        }
+                        // No observer can see .executing between the commit and the native release attempt.
+                        let now = try execution.clock(), receiptTime = execution.receiptTime()
+                        try execution.resources.verifyFilesystemMetadata(proof)
+                        let observedLaunch = try execution.resources.executableLaunch(from: proof)
+                        guard let launch = execution.executableLaunch else { throw CommandExecutionError.unavailable }
+                        try CommandExecution.requireCurrentExecutable(launch, observed: observedLaunch)
                         _ = try requests.recordOutcome(requestID: id, expectedRevision: 0, event: .beginDispatch,
-                            now: execution.clock(), receiptTimeMs: execution.receiptTime())
+                            now: now, receiptTimeMs: receiptTime)
                         execution.dispatchRevision = 1
-                        try execution.validateLauncher(); try execution.validateElevation(execution.resources.capture)
-                        try execution.recheck()
+                        try execution.validateLauncher()
+                        try execution.validateElevation(execution.resources.capture)
+                        try execution.recheck(filesystemChecked: true)
                         try commandActivity[id]?.validate()
                         try execution.release()
-                    } catch { execution.cancelBeforeRelease() }
+                    } catch {
+                        execution.cancelBeforeRelease()
+                    }
                 case .terminal(let nativeOutcome):
                     finishCommandExecution(id, execution: execution, observedOutcome: nativeOutcome)
                 }
             }
             if commandExecutions.isEmpty { commandCleanupTimer?.cancel(); commandCleanupTimer = nil; commandPollIntervalMilliseconds = nil }
+        }
+    }
+
+    /// The caller owns one request operation. Restore the lock and its guard before publishing any result.
+    private func awaitCommandFilesystem<Value>(_ probe: CommandFilesystemProbe<Value>,
+                                               checkCancellation: () throws -> Void = {}) throws -> Value {
+        guard lock.depth == 1, requestOperationActive else {
+            probe.cancel()
+            throw JournalDatabaseError.transactionActive
+        }
+        do {
+            while true {
+                requestOperationActive = false
+                lock.unlock()
+                probe.waitForProgress()
+                lock.lock()
+                requestOperationActive = true
+                try checkCancellation()
+                if let result = try probe.consumeIfReady() { return result }
+            }
+        } catch {
+            probe.cancel()
+            throw error
+        }
+    }
+
+    private func startExecutionFilesystemProbe(_ execution: CommandExecution) throws -> ExecutionFilesystemProbe {
+        let check = try execution.resources.makeFilesystemRecheck()
+        return try commandFilesystem.start(.execution) { deadline, checkProbe in
+            try check.run(deadline: deadline, checkProbe: checkProbe)
+        }
+    }
+
+    private static func requireDispatchRevision(_ tx: JournalTransaction, requestID: Data,
+                                                approval: CommandExecutionApproval, revision: UInt64) throws {
+        guard let outcome = try tx.consumptionOutcome(requestID: requestID),
+              outcome.receipt == approval.receipt, outcome.revision == revision,
+              outcome.phase == (revision == 0 ? .authorized : .executing) else {
+            throw CommandExecutionError.policyChanged
         }
     }
 
@@ -988,6 +1653,7 @@ extension AuthorityJournal {
         execution.deliverTerminal(delivered)
         if execution.dispose() {
             commandExecutions.removeValue(forKey: id); commandRuntimeChecks.removeValue(forKey: id); commandStreamChecks.removeValue(forKey: id)
+            deferredCommandPreparations.removeValue(forKey: id)
             commandActivity.removeValue(forKey: id)?.close()
         }
         if commandExecutions.isEmpty { commandCleanupTimer?.cancel(); commandCleanupTimer = nil; commandPollIntervalMilliseconds = nil }

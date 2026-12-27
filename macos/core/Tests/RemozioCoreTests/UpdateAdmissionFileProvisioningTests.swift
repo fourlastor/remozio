@@ -14,7 +14,7 @@ final class UpdateAdmissionProvisioningFixture {
         try activity.directory.appendingPathComponent(scope.fileName).path
     }
     func prepare(account: Data? = nil, mode: UpdateAdmissionFileProvisioning.Mode = .createIfAbsent,
-        expected: [UpdateAdmissionScope: PreparationFileIdentity]? = nil,
+        expected: [UpdateAdmissionScope: UpdateAdmissionLockIdentity]? = nil,
         stage: (UpdateAdmissionFileProvisioning.Stage) throws -> Void = { _ in }) throws -> UpdateAdmissionFileProvisioning.Result {
         let barrier = try activity.open(), token = try barrier.acquireExclusive(), directory = try directory()
         defer { token.close(); directory.close() }
@@ -129,7 +129,7 @@ final class UpdateAdmissionFileProvisioningTests: XCTestCase {
             activity: shared, mode: .createIfAbsent, expected: nil, verifyCurrent: {}))
         XCTAssertFalse(FileManager.default.fileExists(atPath: try f.path(.machine)))
         shared.close()
-        XCTAssertThrowsError(try f.prepare(expected: [.account(Data(repeating: 73, count: 16)): .init(device: 1, inode: 1)])) {
+        XCTAssertThrowsError(try f.prepare(expected: [.account(Data(repeating: 73, count: 16)): .init(testVolume: 1, fileID: 1)])) {
             XCTAssertEqual($0 as? UpdateAdmissionProvisioningError, .invalidScope)
         }
     }

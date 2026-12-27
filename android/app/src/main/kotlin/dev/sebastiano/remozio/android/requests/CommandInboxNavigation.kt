@@ -11,7 +11,6 @@ internal data class CommandNavigationState(
     val pending: PendingCommandOpen? = null,
     val inboxRequested: Boolean = false,
     val unavailable: Boolean = false,
-    val showAllScopes: Boolean = false,
 )
 
 /** Notification taps cannot replace an open review or its biometric operation. No method sends a decision. */
@@ -21,14 +20,13 @@ internal class CommandInboxNavigation(private val clock: () -> ElapsedInstant = 
     private var serial = 0L
     @Synchronized fun request(target: CommandNotificationTarget?) {
         serial++
-        mutableState.value = mutableState.value.copy(pending = target?.let { PendingCommandOpen(serial, it) }, inboxRequested = true, unavailable = false, showAllScopes = target == null)
+        mutableState.value = mutableState.value.copy(pending = target?.let { PendingCommandOpen(serial, it) }, inboxRequested = true, unavailable = false)
     }
     @Synchronized fun show(request: ScopedCommandRequest) {
         if (mutableState.value.selected == null) mutableState.value = mutableState.value.copy(selected = request, unavailable = false)
     }
     @Synchronized fun dismiss() { mutableState.value = mutableState.value.copy(selected = null) }
     @Synchronized fun inboxShown() { mutableState.value = mutableState.value.copy(inboxRequested = false) }
-    @Synchronized fun allScopesShown() { mutableState.value = mutableState.value.copy(showAllScopes = false) }
     @Synchronized fun cancelPending() { mutableState.value = mutableState.value.copy(pending = null, unavailable = false) }
     @Synchronized fun expire(serial: Long) {
         val current = mutableState.value
@@ -49,7 +47,7 @@ internal class CommandInboxNavigation(private val clock: () -> ElapsedInstant = 
             else {
                 val request = requests.singleOrNull { it.isCurrent(owners) && pending.target.matches(it) }
                 if (request == null) current else {
-                    val snapshot = request.session.snapshot(clock())
+                    val snapshot = request.session.snapshot(clock)
                     val status = snapshot.status
                     when {
                         snapshot.closed || status != null && (status.status.phase !in setOf(RequestPhase.QUEUED, RequestPhase.PRESENTED) ||

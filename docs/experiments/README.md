@@ -9,6 +9,9 @@ The [design specification](https://remozio-plan.seebrock3r.chatgpt.site/) define
 | Swift/Kotlin approval flow | [Synthetic peer harness](approval-flow.md) | Durable admission, real enrollment, encrypted transport, and device keys |
 | Linux protocol portability | [Existing Swift fixtures on Ubuntu](linux-swift-protocol.md) | Mac regression gate, agreed Linux capture contract, installed host integration |
 | Linux caller identity | [Unprivileged peer/message identity, socket transfer, exec and monitor-loss controls](linux-caller.md) | Protected launch and code policy, full adversarial caller coverage, installed authority |
+| Linux protected launch | [Set-group-ID frontend, `CAP_SYS_PTRACE` monitor and same-UID attack controls; all 14 cases passed in one supervised Root run on Ubuntu 25.10](linux-protected-launch.md) | Monitor confinement, a static production frontend, composition with the handoff, other kernels |
+| Linux monitor confinement | [AppArmor ptrace peer policy for the `CAP_SYS_PTRACE` monitor; in one supervised Root run on Ubuntu 25.10 the `aa-exec` launch passed every case, and the systemd `AppArmorProfile=` launch under `no_new_privs` got a stacked label that loses the frontend peer](linux-monitor-confinement.md) | The Root-instance limit, a working systemd-native launch, the production label check and installer refusals |
+| Linux single owner | [One owner process holds the caller's stop and starts the command through a prepared child; PR1 with a stub authority and 29 cases, no Root run recorded yet](linux-single-owner.md) | The supervised Root run, the Swift authority, the systemd unit, AppArmor and the `sudo` child (PR2) |
 | Linux TPM and TLS | [Simulator and supervised device checks, including reboot retention](linux-tpm-tls.md) | Physical attestation, protected service access, resource bounds, Android peer |
 | Swift build and XPC identity checks | [Measured with ad-hoc signing](macos-xpc.md) | macOS 26 and Developer ID repeats |
 | Single app and background services | [Bundle checks](macos-packaging.md) and [guarded lifecycle harness](service-lifecycle.md) | Interactive registration, protected placement, notarization and replacement |
@@ -27,6 +30,7 @@ The [design specification](https://remozio-plan.seebrock3r.chatgpt.site/) define
 | Streaming encrypted channel | [TLS](tls-channel.md) and [WebSocket carrier](websocket-carrier.md) harnesses | Android keys, Cloudflare integration, protected identities, and reconnect |
 | Restricted pairing setup | [Native/JVM TLS controls passed](evidence/2026-10-14-pairing-setup-tls.json); [wire contract](../../protocol/pairing-setup.md) | Signed app control bridge, setup UI, hardware keys, and installed Root commit |
 | Native TLS key custody | [Disposable enclave identity and TLS exchange measured](macos-enclave-tls.md) | macOS 26 runtime, pre-login access, protected service identity, Android hardware peer |
+| iOS transport key | [Temporary enclave key in a TLS 1.3 handshake on an iPhone](ios-enclave-tls.md) | Permanent keys, locked and before-first-unlock handshakes, Face ID, complete pairing |
 | Presence signals | [One-shot probe prepared](macos-presence.md) | GUI-session observations, remote desktop usability, lock and brightness support |
 | UI adapters | Needs interactive session | Authorized dialog fixtures |
 | Per-Mac push and tunnel | Pending configuration | FCM delivery and independent Mac endpoints |

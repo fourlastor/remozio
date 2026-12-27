@@ -1,24 +1,15 @@
 package dev.sebastiano.remozio.android.updates
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,17 +21,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -66,6 +52,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import dev.sebastiano.remozio.android.ui.OutlinedButton
+import dev.sebastiano.remozio.android.ui.TextButton
 
 private sealed interface MacUpdateOwners {
     data object Loading : MacUpdateOwners
@@ -73,16 +61,19 @@ private sealed interface MacUpdateOwners {
     class Ready(val progress: MacUpdateProgressConnection, val scheduling: MacUpdateSchedulingConnection) : MacUpdateOwners
 }
 
-/** A short first load shows nothing, so a fast read does not flash a loading line. */
-private const val LOADING_DELAY_MILLIS = 400L
+/**
+ * No Mac version offers `remozio-update-progress/1` yet (#1361). Without it this section has nothing to show, and the Mac refuses
+ * each read. Set this to true together with the Mac side.
+ */
+private const val MACS_OFFER_UPDATE_PROGRESS = false
 
 /** The application owns both connections and every explicit scheduling operation. */
 @Composable
 internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
+    if (!MACS_OFFER_UPDATE_PROGRESS) return
     val app = LocalContext.current.applicationContext as RemozioApplication
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var retry by remember(recordID) { mutableLongStateOf(0) }
-    val owners by produceState<MacUpdateOwners>(MacUpdateOwners.Loading, app, recordID, lifecycle, retry) {
+    val owners by produceState<MacUpdateOwners>(MacUpdateOwners.Loading, app, recordID, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             // The application keeps both owners across stops, so the last content stays while they are reacquired.
             if (value !is MacUpdateOwners.Ready) value = MacUpdateOwners.Loading
@@ -102,10 +93,7 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
         }
     }
     val selected = (owners as? MacUpdateOwners.Ready)?.takeIf { it.progress.record.enrollment.recordID == recordID }
-    if (selected == null) {
-        if (owners is MacUpdateOwners.Unavailable) MacUpdateUnavailable(onRetry = { retry++ }) else MacUpdateLoading()
-        return
-    }
+    if (selected == null) return
     key(selected.progress, selected.scheduling) {
         val progress = selected.progress
         val scheduling = selected.scheduling
@@ -114,33 +102,15 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
         val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         var tick by remember { mutableLongStateOf(0) }
-        // Any read in flight blocks a choice, because a newer observation would invalidate it.
-        var checking by remember { mutableStateOf(false) }
-        // Only a read the user asked for changes the Refresh control.
-        var userRefreshing by remember { mutableStateOf(false) }
         var working by remember { mutableStateOf(false) }
         var incomplete by remember { mutableStateOf(false) }
-        suspend fun refresh(requested: Boolean) {
-            if (checking || working) return
-            checking = true
-            userRefreshing = requested
-            try {
-                val progressRead = app.refreshMacUpdateProgress(progress)
-                val schedulingRead = app.refreshMacUpdateScheduling(scheduling)
-                progressRead.await()
-                schedulingRead.await()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Each application owner retains its last verified observation.
-            } finally {
-                checking = false
-                userRefreshing = false
-            }
-        }
-        LaunchedEffect(progress, scheduling, lifecycle) {
+        val watch = remember { MacUpdateWatch(progress, scheduling,
+            readProgress = { app.refreshMacUpdateProgress(progress).await() },
+            readScheduling = { app.refreshMacUpdateScheduling(scheduling).await() },
+            send = { status, action -> app.scheduleMacUpdate(scheduling, status, action).await() }) }
+        LaunchedEffect(watch, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                refresh(requested = false)
+                launch { watch.run { app.routingWorkSettings.read().refreshSeconds * 1000L } }
                 // Eligibility follows freshness every second. Displayed ages change at most once a minute.
                 while (isActive) { tick++; delay(1000) }
             }
@@ -154,17 +124,12 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
             canSchedule = safeEligibility { displayedScheduling?.let(scheduling::canSchedule) == true },
             canOffer = { action -> safeEligibility { displayedProgress != null && displayedScheduling != null &&
                 progress.canOffer(displayedProgress, displayedScheduling, action) } })
-        MacUpdateStatusBody(model, checking, userRefreshing, working, incomplete, onRefresh = {
-            scope.launch { refresh(requested = true) }
-        }, onSchedule = { action ->
-            if (!working && !checking && displayedProgress != null && displayedScheduling != null &&
-                safeEligibility { scheduling.canSchedule(displayedScheduling) &&
-                    progress.canOffer(displayedProgress, displayedScheduling, action) }) {
+        MacUpdateStatusBody(model, working, incomplete, onSchedule = { action ->
+            if (!working && displayedScheduling != null) {
                 working = true
                 incomplete = false
-                val operation = app.scheduleMacUpdate(scheduling, displayedScheduling, action)
                 scope.launch {
-                    try { incomplete = !operation.await() }
+                    try { incomplete = !watch.choose(displayedScheduling, action) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { incomplete = true }
                     finally { working = false }
@@ -175,38 +140,26 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
 }
 
 @Composable
-internal fun MacUpdateLoading() {
-    MacUpdateHeading()
-    DelayedChecking()
-}
-
-@Composable
-internal fun MacUpdateUnavailable(onRetry: () -> Unit) {
-    MacUpdateHeading()
-    Text(stringResource(R.string.mac_update_unavailable), style = leadStyle(), color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    TextButton(onClick = onRetry, modifier = Modifier.offset(x = (-12).dp)) { Text(stringResource(R.string.mac_update_try_again)) }
-}
-
-@Composable
-internal fun MacUpdateStatusBody(model: MacUpdateDisplay, checking: Boolean, userRefreshing: Boolean, working: Boolean,
-    incomplete: Boolean, onRefresh: () -> Unit, onSchedule: (UpdateSchedulingAction) -> Unit, initiallyShowDetails: Boolean = false) {
-    val idle = !working && !checking
-    MacUpdateHeading {
-        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-            if (userRefreshing) {
-                val label = stringResource(R.string.mac_update_checking)
-                CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
-            } else IconButton(onClick = onRefresh, enabled = idle) {
-                Icon(painterResource(R.drawable.ic_refresh), contentDescription = stringResource(R.string.mac_update_refresh))
-            }
-        }
-    }
+internal fun MacUpdateStatusBody(model: MacUpdateDisplay, working: Boolean,
+    incomplete: Boolean, onSchedule: (UpdateSchedulingAction) -> Unit, initiallyShowDetails: Boolean = false) {
+    val idle = !working
     val current = model.current
     val frame = current ?: model.lastKnown
-    if (frame == null) {
-        if (checking) DelayedChecking() else Supporting(stringResource(R.string.mac_update_no_status))
-    } else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val outcome = model.attempt?.outcome
+    val result = if (incomplete && !model.tooLate && outcome != MacUpdateSchedulingOutcome.UNCERTAIN &&
+        outcome != MacUpdateSchedulingOutcome.SUBMITTING) R.string.mac_update_not_confirmed
+    else when (outcome) {
+        MacUpdateSchedulingOutcome.SUBMITTING -> R.string.mac_update_submitting
+        MacUpdateSchedulingOutcome.ACKNOWLEDGED -> R.string.mac_update_acknowledged
+        MacUpdateSchedulingOutcome.UNCERTAIN -> R.string.mac_update_uncertain
+        // Too late already says why the choice did not apply.
+        MacUpdateSchedulingOutcome.FAILED -> R.string.mac_update_not_confirmed.takeUnless { model.tooLate }
+        null -> null
+    }
+    // Without an answer from the Mac there is nothing to say about updates.
+    if (frame == null && result == null) return
+    MacUpdateHeading()
+    if (frame != null) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (frame.security == UpdateSchedulingSecurityStatus.SECURITY) SecurityLabel()
         val phase = stringResource(phaseLabel(frame.phase))
         Text(if (current != null) phase else stringResource(R.string.mac_update_last_known_phase, phase),
@@ -241,17 +194,6 @@ internal fun MacUpdateStatusBody(model: MacUpdateDisplay, checking: Boolean, use
     // Results sit below the actions, so a message never pushes a button away from the finger.
     if (model.tooLate) Text(stringResource(if (current != null) R.string.mac_update_too_late else R.string.mac_update_last_known_too_late),
         style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    val outcome = model.attempt?.outcome
-    val result = if (incomplete && !model.tooLate && outcome != MacUpdateSchedulingOutcome.UNCERTAIN &&
-        outcome != MacUpdateSchedulingOutcome.SUBMITTING) R.string.mac_update_not_confirmed
-    else when (outcome) {
-        MacUpdateSchedulingOutcome.SUBMITTING -> R.string.mac_update_submitting
-        MacUpdateSchedulingOutcome.ACKNOWLEDGED -> R.string.mac_update_acknowledged
-        MacUpdateSchedulingOutcome.UNCERTAIN -> R.string.mac_update_uncertain
-        // Too late already says why the choice did not apply.
-        MacUpdateSchedulingOutcome.FAILED -> R.string.mac_update_not_confirmed.takeUnless { model.tooLate }
-        null -> null
-    }
     result?.let {
         Text(stringResource(it), style = MaterialTheme.typography.bodyMedium, color = if (it == R.string.mac_update_not_confirmed) MaterialTheme.colorScheme.error else Color.Unspecified,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -288,21 +230,9 @@ internal fun MacUpdateStatusBody(model: MacUpdateDisplay, checking: Boolean, use
 private fun leadStyle() = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
 
 @Composable
-private fun MacUpdateHeading(action: @Composable () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(R.string.mac_update_heading), style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.weight(1f).semantics { heading() })
-        action()
-    }
-}
-
-@Composable
-private fun DelayedChecking() {
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { delay(LOADING_DELAY_MILLIS); shown = true }
-    // The line keeps its space while hidden, so the card does not grow when it appears.
-    Supporting(stringResource(R.string.mac_update_checking),
-        if (shown) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier.alpha(0f).clearAndSetSemantics {})
+private fun MacUpdateHeading() {
+    HorizontalDivider()
+    Text(stringResource(R.string.mac_update_heading), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
 }
 
 @Composable

@@ -10,7 +10,7 @@ final class UpdateActivationAdmissionTests: XCTestCase {
 
     func testNativeEntryRefusesOrdinaryIdentityBeforeOpeningPaths() throws {
         XCTAssertNotEqual(getuid(), 0)
-        XCTAssertThrowsError(try UpdateActivationAdmission.open(machineDirectory: "/missing", expected: .init(device: 1, inode: 1))) {
+        XCTAssertThrowsError(try UpdateActivationAdmission.open(machineDirectory: "/missing", expected: .init(testVolume: 1, fileID: 1))) {
             XCTAssertEqual($0 as? JournalLeaseError, .rootRequired)
         }
     }

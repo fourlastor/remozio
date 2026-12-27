@@ -21,6 +21,11 @@ struct AuthorityUpdateSchedulingStartupSelection: Equatable, Sendable {
         return try Self(planBytes: plan.encoded, releaseDigest: InstallationInventory.digest(release))
     }
 
+    /// Compares only the retained plan. It proves nothing about the installed release, which `requireCurrent` checks.
+    func requirePlan(_ plan: RuntimeActivationPlan?) throws {
+        guard try plan?.encoded == planBytes else { throw RuntimeActivationError.changedScope }
+    }
+
     func requireCurrent(plan: RuntimeActivationPlan?, configuration: InstalledAuthorityCommandConfiguration,
         release: SignedReleaseEvidence, bundlePath: String) throws {
         guard try Self.capture(plan: plan, configuration: configuration, release: release, bundlePath: bundlePath) == self else {

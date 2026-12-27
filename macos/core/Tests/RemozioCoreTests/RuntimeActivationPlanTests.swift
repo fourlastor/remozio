@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import RemozioProtocol
@@ -15,12 +16,45 @@ final class RuntimeActivationPlanTests: XCTestCase {
         XCTAssertEqual(decoded.reference, try f.material.reference)
         XCTAssertEqual(decoded.authorityJob.bytes, p.authorityJob.bytes); XCTAssertEqual(decoded.transportJob.bytes, p.transportJob.bytes)
         XCTAssertEqual(decoded.host.jobPlacement, .systemAccount)
-        XCTAssertEqual(decoded.host.command.presence.wake.registration, f.material.gateway)
+        XCTAssertEqual(decoded.host.command.presence.wake.relay.ownerID, f.material.gateway.ownerID)
         XCTAssertEqual(decoded.transport.transport.identityPublicKeyInfo, f.material.transportPublicKeyInfo)
         XCTAssertNil(bytes.range(of: f.material.transportIdentity))
         XCTAssertEqual(String(reflecting: decoded), "RuntimeActivationPlan(redacted)")
         XCTAssertNoThrow(try decoded.validate(account: f.account, reference: f.material.reference))
     }
+    func testVersionedPairingConfigurationKeepsTheProtectedTransportPinCheck() throws {
+        let f = try fixture(), p = f.plan
+        let limits = try CBORLimits(maxBytes: 262_144, maxDepth: 3, maxItems: 512)
+        func replacing(_ key: UInt64, in bytes: Data, with payload: Data) throws -> Data {
+            guard case .map(var fields) = try DeterministicCBOR.decode(bytes, limits: limits), fields[key] != nil else {
+                throw RuntimeActivationError.invalidPlan
+            }
+            fields[key] = .bytes(payload)
+            return try DeterministicCBOR.encode(.map(fields), limits: limits)
+        }
+
+        let correctKey = try f.material.reference.transportPublicKeyX963
+        let otherKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        XCTAssertNotEqual(correctKey, otherKey)
+        for key in [correctKey, otherKey] {
+            let pairing = try AuthorityPairingSetupConfiguration(transportPublicKey: key, v2ActivationEnabled: true)
+            let command = p.host.command
+            let presenceBytes = try replacing(10, in: command.presence.canonicalBytes, with: pairing.canonicalBytes)
+            let commandBytes = try replacing(1, in: command.canonicalBytes, with: presenceBytes)
+            let hostBytes = try replacing(5, in: p.host.canonicalBytes, with: commandBytes)
+            let encoded = try replacing(3, in: p.encoded, with: hostBytes)
+            if key == correctKey {
+                let decoded = try RuntimeActivationPlan.decode(encoded)
+                XCTAssertEqual(decoded.host.command.presence.pairing?.v2ActivationEnabled, true)
+                XCTAssertEqual(try decoded.encoded, encoded)
+            } else {
+                XCTAssertThrowsError(try RuntimeActivationPlan.decode(encoded)) {
+                    XCTAssertEqual($0 as? RuntimeActivationError, .invalidPlan)
+                }
+            }
+        }
+    }
+
     func testEnrollmentAddsOnlyTheExactAccountAndJobsAndIsIdempotent() throws {
         let f = try fixture(), original = try XCTUnwrap(f.machine.inventory())
         let added = try f.plan.enrolledInventory(original)
@@ -93,5 +127,34 @@ extension RuntimeActivationPlanTests {
         XCTAssertEqual(restored.transport.canonicalBytes, original.transport.canonicalBytes)
         XCTAssertEqual(restored.reference, original.reference); XCTAssertEqual(try original.encoded, before)
         XCTAssertFalse(try RuntimeActivationPlan.decode(before).host.gatewaySettingsControlEnabled)
+    }
+}
+
+extension RuntimeActivationPlanTests {
+    func testRetainedValueSupportKeepsEveryOrdinaryPlanWireVersionAndJobBytes() throws {
+        for version in UInt64(1)...5 {
+            let f = try RuntimeActivationFixture(nativeConsumerHosts: version >= 2,
+                phoneRouting: version == 3, phoneAudit: version == 4,
+                phoneUpdateScheduling: version == 5)
+            let plan = f.plan
+            XCTAssertEqual(plan.formatVersion, version)
+            var fields: [UInt64: CBORValue] = [0: .unsigned(version), 1: .bytes(try plan.reference.encoded),
+                2: .text(plan.bundlePath), 3: .bytes(plan.host.canonicalBytes), 4: .bytes(plan.transport.canonicalBytes)]
+            if version >= 2 { fields[5] = .bytes(try XCTUnwrap(plan.gatewaySettingsHost).encoded) }
+            if version >= 3 { fields[6] = version == 3 ? .unsigned(1) : .null }
+            if version >= 4 { fields[7] = version == 4 ? .unsigned(1) : .null }
+            if version == 5 { fields[8] = .unsigned(1) }
+            let expected = try DeterministicCBOR.encode(.map(fields), limits: RuntimeActivationPlan.limits)
+            XCTAssertEqual(try plan.encoded, expected)
+            let restored = try RuntimeActivationPlan.decode(expected)
+            XCTAssertEqual(try restored.encoded, expected)
+            XCTAssertEqual(restored.authorityJob.bytes, plan.authorityJob.bytes)
+            XCTAssertEqual(restored.transportJob.bytes, plan.transportJob.bytes)
+            XCTAssertFalse(plan.authorityJob.machServices.contains(
+                try MachineUpdateRetainedSetupHealthService.authority(accountID: plan.accountID)))
+            XCTAssertThrowsError(try RuntimeRetainedSetupActivationArchive.decode(expected))
+            XCTAssertThrowsError(try RuntimeRetainedSetupActivationPlan.decode(expected))
+        }
+        XCTAssertEqual(RuntimeActivationPlan.supportedVersions, [1, 2, 3, 4, 5])
     }
 }

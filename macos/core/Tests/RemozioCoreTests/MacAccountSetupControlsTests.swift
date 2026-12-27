@@ -9,8 +9,16 @@ final class MacAccountSetupControlsTests: XCTestCase {
     private actor Driver: MacAccountSetupDriver {
         var reads = 0, writes = 0
         let cancelled: Bool
-        init(cancelled: Bool = false) { self.cancelled = cancelled }
-        func progress() -> SetupAccountEnrollmentProgress? { reads += 1; return nil }
+        private var readFailure: (any Error)?
+        init(cancelled: Bool = false, readFailure: (any Error)? = nil) {
+            self.cancelled = cancelled
+            self.readFailure = readFailure
+        }
+        func progress() throws -> SetupAccountEnrollmentProgress? {
+            reads += 1
+            if let failure = readFailure { readFailure = nil; throw failure }
+            return nil
+        }
         func prepare(_ request: AccountEnrollmentRequest) throws -> SetupAccountEnrollmentProgress {
             writes += 1
             if cancelled { throw SetupAdministratorAuthorizationError.cancelled }
@@ -38,6 +46,26 @@ final class MacAccountSetupControlsTests: XCTestCase {
         await controls.refresh()
         XCTAssertTrue(controls.loaded); XCTAssertFalse(controls.working); XCTAssertFalse(controls.failed)
         counts = await driver.counts(); XCTAssertEqual(counts, [1, 0])
+    }
+
+    func testProgressRefreshSeparatesTimeoutFromCancellationAndCanRetry() async {
+        let failures: [(any Error, String, Bool)] = [
+            (AdministrativeSetupChannelError.timedOut, "timed_out", true), (CancellationError(), "cancelled", false),
+        ]
+        for (error, code, failed) in failures {
+            let driver = Driver(readFailure: error), controls = MacAccountSetupControls(driver: driver)
+            XCTAssertEqual(SetupProgressDiagnostics.errorCase(error), code)
+            await controls.refresh()
+            XCTAssertFalse(controls.loaded)
+            XCTAssertFalse(controls.working)
+            XCTAssertEqual(controls.failed, failed)
+            await controls.refresh()
+            XCTAssertTrue(controls.loaded)
+            XCTAssertFalse(controls.failed)
+            let calls = await driver.counts()
+            XCTAssertEqual(calls, [2, 0])
+        }
+        XCTAssertEqual(SetupProgressDiagnostics.errorCase(Failure.lostReply), "unexpected")
     }
     func testLostResponseRequiresAReadBeforeAnotherMutationWithoutAutomaticRetry() async throws {
         let driver = Driver(), controls = MacAccountSetupControls(driver: driver)

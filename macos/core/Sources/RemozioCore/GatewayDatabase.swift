@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import OSLog
 import RemozioProtocol
 import SQLite3
 
@@ -30,6 +31,7 @@ public struct GatewayCandidateAdmission: Sendable {
 /// Candidate admission and recipient changes share one durable revision. No method grants provider dispatch authority.
 public final class GatewayDatabase {
     private static let applicationID: Int64 = 0x524D5A47
+    private static let controlLogger = Logger(subsystem: "dev.sebastiano.remozio.macos.gateway", category: "control")
     private let lease: ProtectedGatewayLease
     private let readOnlyForUpdateHealth: Bool
     private let identity: GatewayRegistrationIdentity
@@ -42,6 +44,8 @@ public final class GatewayDatabase {
     private let clockEpoch: UUID
     private let runID = UUID()
     private var lastMoment: UInt64?
+    private var reportedTombstoneCapacityRefusal = false
+    private let reportTombstoneCapacityRefusal: (String) -> Void
     private var db: OpaquePointer?
     private var active = false
     private var unavailable = false
@@ -75,8 +79,11 @@ public final class GatewayDatabase {
     init(lease: ProtectedGatewayLease, identity: GatewayRegistrationIdentity, payloadLimits: CBORLimits,
          signingLimits: CBORLimits, maximumOperations: Int, maximumPendingPerEnrollment: Int,
          maximumLifetimeMillis: UInt64, clockEpoch: UUID, busyMilliseconds: UInt32, initialize: Bool, migrateLegacyStore: Bool = false, probePolicy: GatewayProbePolicy? = nil,
-         readOnlyForUpdateHealth: Bool = false) throws {
+         readOnlyForUpdateHealth: Bool = false, reportTombstoneCapacityRefusal: ((String) -> Void)? = nil) throws {
         self.readOnlyForUpdateHealth = readOnlyForUpdateHealth
+        self.reportTombstoneCapacityRefusal = reportTombstoneCapacityRefusal ?? { message in
+            GatewayDatabase.controlLogger.error("\(message, privacy: .public)")
+        }
         self.lease = lease; self.identity = identity; self.payloadLimits = payloadLimits; self.signingLimits = signingLimits
         self.maximumOperations = maximumOperations; self.maximumPendingPerEnrollment = maximumPendingPerEnrollment
         self.maximumLifetimeMillis = maximumLifetimeMillis; self.clockEpoch = clockEpoch; self.probePolicy = probePolicy
@@ -98,6 +105,9 @@ public final class GatewayDatabase {
             _ = sqlite3_limit(connection, SQLITE_LIMIT_ATTACHED, 0)
             _ = sqlite3_limit(connection, SQLITE_LIMIT_LENGTH, Int32(payloadLimits.maxBytes + 32768))
             try exec("PRAGMA trusted_schema=OFF"); try exec("PRAGMA foreign_keys=ON")
+            guard try scalar(SQLiteSchemaCatalog.containsUnsupportedObjectsSQL) == 0 else {
+                throw GatewayDatabaseError.incompatibleStore
+            }
             if initialize { try requireEmpty() } else { try validateIdentity(allowLegacy: migrateLegacyStore) }
             if !readOnlyForUpdateHealth { try exec("PRAGMA journal_mode=DELETE") }
             try exec("PRAGMA synchronous=EXTRA"); try exec("PRAGMA fullfsync=ON")
@@ -156,12 +166,14 @@ public final class GatewayDatabase {
     public func headEvidence() throws -> GatewayHeadEvidence {
         try transaction(write: false) {
             let head = try storedHead()
+            let tombstones = try tombstoneHistorySQL()
             let latest: [(Int64, Data, UInt64)] = try statement("""
                 SELECT source,operation,revision FROM (
                     SELECT 1 AS source,operation,revision FROM gateway_candidates_v1
                     UNION ALL
                     SELECT 2 AS source,operation,revision FROM gateway_recipients_v2
                     UNION ALL SELECT 3 AS source,operation,revision FROM gateway_submission_controls_v4
+                    \(tombstones)
                 ) ORDER BY revision DESC LIMIT 2
                 """) { stmt in
                 var rows: [(Int64, Data, UInt64)] = []
@@ -191,11 +203,13 @@ public final class GatewayDatabase {
         guard afterRevision < throughRevision, (1...16).contains(maximumRecords) else { throw GatewayDatabaseError.invalidConfiguration }
         return try transaction(write: false) {
             guard try throughRevision <= storedHead() else { throw GatewayDatabaseError.headMismatch }
+            let tombstones = try tombstoneHistorySQL()
             let rows: [(Int64, Data, UInt64)] = try statement("""
                 SELECT source,operation,revision FROM (
                     SELECT 1 AS source,operation,revision FROM gateway_candidates_v1
                     UNION ALL SELECT 2 AS source,operation,revision FROM gateway_recipients_v2
                     UNION ALL SELECT 3 AS source,operation,revision FROM gateway_submission_controls_v4
+                    \(tombstones)
                 ) WHERE revision>? AND revision<=? ORDER BY revision LIMIT \(maximumRecords + 1)
                 """, [uint(afterRevision), uint(throughRevision)]) { stmt in
                 var result: [(Int64, Data, UInt64)] = []
@@ -238,7 +252,8 @@ public final class GatewayDatabase {
                 return GatewayCandidateAdmission(receipt: previous, inserted: false)
             }
             guard try storedRecipient(operationID: candidate.operationID) == nil,
-                  try storedSubmission(operationID: candidate.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
+                  try storedSubmission(operationID: candidate.operationID) == nil,
+                  try storedTombstone(operationID: candidate.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
             guard try !isRevoked(phone: candidate.binding.phoneID, enrollment: candidate.binding.enrollmentEpoch) else {
                 throw GatewayDatabaseError.revokedEnrollment
             }
@@ -279,35 +294,92 @@ public final class GatewayDatabase {
         return try transaction(write: false) { try isRevoked(phone: phoneID, enrollment: enrollmentEpoch) }
     }
 
+    private enum RecipientAdmission {
+        case live(GatewayCandidateTrust)
+        case recovery(phoneID: Data, enrollment: GatewayPhoneEnrollment?, expectedHead: UInt64)
+    }
+
     /// Applies a current root claim atomically. Historical retries return the original receipt without restoring state.
     public func applyRecipient(canonicalPayload: Data, signature: Data, wireVersion: UInt64, kind: GatewayRecipientKind,
                                trust: GatewayCandidateTrust, nowUnixMillis: UInt64, now: AuthorityMoment) throws -> GatewayRecipientApplication {
+        try applyRecipient(canonicalPayload: canonicalPayload, signature: signature, wireVersion: wireVersion, kind: kind,
+            admission: .live(trust), nowUnixMillis: nowUnixMillis, now: now)
+    }
+
+    func recoverPhoneRevocation(canonicalPayload: Data, signature: Data, registration: GatewayRegistrationIdentity,
+                                phoneID: Data, enrollment: GatewayPhoneEnrollment?, expectedHead: UInt64,
+                                nowUnixMillis: UInt64, now: AuthorityMoment) throws -> GatewayRecipientApplication {
+        guard registration == identity, enrollment == nil || enrollment?.phoneID == phoneID else {
+            throw GatewayDatabaseError.wrongScope
+        }
+        return try applyRecipient(canonicalPayload: canonicalPayload, signature: signature, wireVersion: 1, kind: .phoneRevocation,
+            admission: .recovery(phoneID: phoneID, enrollment: enrollment, expectedHead: expectedHead),
+            nowUnixMillis: nowUnixMillis, now: now)
+    }
+
+    private func applyRecipient(canonicalPayload: Data, signature: Data, wireVersion: UInt64, kind: GatewayRecipientKind,
+                                admission: RecipientAdmission, nowUnixMillis: UInt64, now: AuthorityMoment) throws -> GatewayRecipientApplication {
         try transaction(write: true) {
             try checkClock(now)
-            guard identity.matches(trust), trust.active else { throw GatewayDatabaseError.wrongScope }
-            guard try storedHead() == trust.appliedControlRevision else { throw GatewayDatabaseError.headMismatch }
+            let head: UInt64
+            if case .live(let trust) = admission {
+                guard identity.matches(trust), trust.active else { throw GatewayDatabaseError.wrongScope }
+                head = try storedHead()
+                guard head == trust.appliedControlRevision else { throw GatewayDatabaseError.headMismatch }
+            } else {
+                head = try storedHead()
+            }
             let control = try GatewayStoredRecipient.decode(canonicalPayload, kind: kind, limits: payloadLimits)
-            guard control.matches(identity), control.phoneID == trust.enrollment.phoneID,
-                  control.enrollmentEpoch == trust.enrollment.epoch else { throw GatewayDatabaseError.wrongScope }
+            guard control.matches(identity) else { throw GatewayDatabaseError.wrongScope }
+            let enrollment: GatewayPhoneEnrollment?
+            let recoveryHead: UInt64?
+            switch admission {
+            case .live(let trust):
+                guard control.phoneID == trust.enrollment.phoneID, control.enrollmentEpoch == trust.enrollment.epoch else {
+                    throw GatewayDatabaseError.wrongScope
+                }
+                enrollment = trust.enrollment
+                recoveryHead = nil
+            case .recovery(let phoneID, let currentEnrollment, let expectedHead):
+                // The complete current Root snapshot can omit a revoked phone or name its replacement epoch.
+                // A live authorization for the exact signed epoch prevents recovery.
+                guard control.phoneID == phoneID,
+                      currentEnrollment?.epoch != control.enrollmentEpoch || currentEnrollment?.active == false else {
+                    throw GatewayDatabaseError.wrongScope
+                }
+                enrollment = currentEnrollment
+                recoveryHead = expectedHead
+            }
             guard try GatewayRecipientSignature.verify(signature: signature, publicKey: identity.rootPublicKey, wireVersion: wireVersion,
                 kind: kind, canonicalPayload: canonicalPayload, payloadLimits: payloadLimits, inputLimits: signingLimits) else {
                 throw GatewayCandidateVerificationError.invalidSignature
             }
             if let previous = try storedRecipient(operationID: control.operationID) {
-                guard previous.kind == kind, previous.canonicalPayload == canonicalPayload else { throw GatewayDatabaseError.operationConflict }
+                guard previous.kind == kind, previous.canonicalPayload == canonicalPayload,
+                      recoveryHead == nil || previous.signature == signature else { throw GatewayDatabaseError.operationConflict }
                 return GatewayRecipientApplication(receipt: previous, inserted: false)
             }
             guard try storedReceipt(operationID: control.operationID) == nil,
-                  try storedSubmission(operationID: control.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
-            guard control.revision > trust.appliedControlRevision else { throw GatewayCandidateVerificationError.staleRevision }
+                  try storedSubmission(operationID: control.operationID) == nil,
+                  try storedTombstone(operationID: control.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
+            guard control.revision > head else { throw GatewayCandidateVerificationError.staleRevision }
             guard control.issued <= nowUnixMillis else { throw GatewayCandidateVerificationError.futureIssue }
-            guard nowUnixMillis < control.expires else { throw GatewayCandidateVerificationError.expired }
+            if let recoveryHead {
+                // The original signed revocation can only restrict the exact epoch it identifies.
+                // Fill the next revision under the current Root lease. Keep expiry for ordinary delivery.
+                guard recoveryHead == head, control.revision - recoveryHead == 1 else {
+                    throw GatewayDatabaseError.headMismatch
+                }
+            } else {
+                guard nowUnixMillis < control.expires else { throw GatewayCandidateVerificationError.expired }
+            }
             guard control.expires - control.issued <= maximumLifetimeMillis else { throw GatewayCandidateVerificationError.excessiveLifetime }
-            try requireCapacity()
+            let firstRevocation = try kind == .phoneRevocation && !isRevoked(phone: control.phoneID, enrollment: control.enrollmentEpoch)
+            try requireCapacity(firstRevocation ? .firstPhoneRevocation : .ordinary)
             let token: Data?
             switch control {
             case .activation(let activation):
-                guard trust.enrollment.active, activation.binding.enrollmentTag == trust.enrollment.tag else {
+                guard let enrollment, enrollment.active, activation.binding.enrollmentTag == enrollment.tag else {
                     throw GatewayCandidateVerificationError.unavailableEnrollment
                 }
                 guard try !isRevoked(phone: control.phoneID, enrollment: control.enrollmentEpoch) else { throw GatewayDatabaseError.revokedEnrollment }
@@ -329,7 +401,7 @@ public final class GatewayDatabase {
                 try statement("UPDATE gateway_candidates_v1 SET token=NULL WHERE phone=? AND enrollment=?", [control.phoneID, control.enrollmentEpoch]) { try done($0) }
                 try statement("DELETE FROM gateway_mappings_v2 WHERE phone=? AND enrollment=?", [control.phoneID, control.enrollmentEpoch]) { try done($0) }
             }
-            try advanceHead(control.revision, from: trust.appliedControlRevision)
+            try advanceHead(control.revision, from: head)
             return GatewayRecipientApplication(receipt: GatewayRecipientReceipt(control: control, canonicalPayload: canonicalPayload, signature: signature), inserted: true)
         }
     }
@@ -344,7 +416,8 @@ public final class GatewayDatabase {
             let control = try GatewaySubmissionVerifier.authenticate(canonicalPayload: canonicalPayload, signature: signature,
                 wireVersion: wireVersion, registration: identity, payloadLimits: payloadLimits, signingLimits: signingLimits)
             guard try storedReceipt(operationID: control.operationID) == nil,
-                  try storedRecipient(operationID: control.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
+                  try storedRecipient(operationID: control.operationID) == nil,
+                  try storedTombstone(operationID: control.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
             if let previous = try storedSubmission(operationID: control.operationID) {
                 guard previous.canonicalPayload == canonicalPayload else { throw GatewayDatabaseError.operationConflict }
                 return GatewaySubmissionApplication(receipt: previous, inserted: false)
@@ -380,13 +453,76 @@ public final class GatewayDatabase {
         }
     }
 
+    func abandonGrant(canonicalPayload: Data, signature: Data, expectedHead: UInt64,
+                      now: AuthorityMoment) throws -> GatewayControlTombstoneApplication {
+        try transaction(write: true) {
+            try checkClock(now)
+            let control = try GatewayControlTombstone.authenticate(canonicalPayload, signature: signature, registration: identity)
+            let head = try storedHead()
+            guard expectedHead == control.revision - 1 else { throw GatewayDatabaseError.headMismatch }
+            guard try storedReceipt(operationID: control.operationID) == nil,
+                  try storedRecipient(operationID: control.operationID) == nil,
+                  try storedSubmission(operationID: control.operationID) == nil else { throw GatewayDatabaseError.operationConflict }
+            if let previous = try storedTombstone(operationID: control.operationID) {
+                guard previous.canonicalPayload == canonicalPayload, previous.signature == signature else {
+                    throw GatewayDatabaseError.operationConflict
+                }
+                return GatewayControlTombstoneApplication(receipt: previous, inserted: false)
+            }
+            guard head == expectedHead else { throw GatewayDatabaseError.headMismatch }
+            try requireCapacity(.tombstone)
+            if try !hasTombstones() {
+                try createTombstoneTable()
+                try exec("PRAGMA user_version=5")
+            }
+            try statement("INSERT INTO gateway_control_tombstones_v5 VALUES(?,?,?,?)",
+                [control.operationID, uint(control.revision), canonicalPayload, signature]) { try done($0) }
+            try advanceHead(control.revision, from: head)
+            return GatewayControlTombstoneApplication(
+                receipt: GatewayControlTombstoneReceipt(tombstone: control, canonicalPayload: canonicalPayload, signature: signature),
+                inserted: true)
+        }
+    }
+
+    private func hasTombstones() throws -> Bool { try scalar("PRAGMA user_version") == 5 }
+
+    private func createTombstoneTable() throws {
+        try exec("""
+            CREATE TABLE gateway_control_tombstones_v5 (
+                operation BLOB PRIMARY KEY CHECK(length(operation)=16),
+                revision BLOB NOT NULL UNIQUE CHECK(length(revision)=8),
+                payload BLOB NOT NULL CHECK(length(payload)>0 AND length(payload)<=1024),
+                signature BLOB NOT NULL CHECK(length(signature)=64)
+            ) STRICT, WITHOUT ROWID
+            """)
+    }
+
+    private func tombstoneHistorySQL() throws -> String {
+        try hasTombstones() ? "UNION ALL SELECT 4 AS source,operation,revision FROM gateway_control_tombstones_v5" : ""
+    }
+
+    private func storedTombstone(operationID: Data) throws -> GatewayControlTombstoneReceipt? {
+        guard try hasTombstones() else { return nil }
+        return try statement("SELECT revision,payload,signature FROM gateway_control_tombstones_v5 WHERE operation=?", [operationID]) { row in
+            let rc = sqlite3_step(row)
+            if rc == SQLITE_DONE { return nil }
+            guard rc == SQLITE_ROW else { throw GatewayDatabaseError.storage(rc) }
+            let payload = try blob(row, 1, maximum: 1024), signature = try blob(row, 2, maximum: 64)
+            guard let value = try? GatewayControlTombstone.authenticate(payload, signature: signature, registration: identity),
+                  value.operationID == operationID, value.revision == (try unsigned(blob(row, 0, maximum: 8))),
+                  value.revision <= (try storedHead()) else { throw GatewayDatabaseError.corruptData }
+            return GatewayControlTombstoneReceipt(tombstone: value, canonicalPayload: payload, signature: signature)
+        }
+    }
+
     private func storedControl(source: Int64, operationID: Data) throws -> GatewayControlReceipt {
         let candidate = try storedReceipt(operationID: operationID), recipient = try storedRecipient(operationID: operationID)
-        let submission = try storedSubmission(operationID: operationID)
-        switch (source, candidate, recipient, submission) {
-        case (1, let value?, nil, nil): return .candidate(value)
-        case (2, nil, let value?, nil): return .recipient(value)
-        case (3, nil, nil, let value?): return .submission(value)
+        let submission = try storedSubmission(operationID: operationID), tombstone = try storedTombstone(operationID: operationID)
+        switch (source, candidate, recipient, submission, tombstone) {
+        case (1, let value?, nil, nil, nil): return .candidate(value)
+        case (2, nil, let value?, nil, nil): return .recipient(value)
+        case (3, nil, nil, let value?, nil): return .submission(value)
+        case (4, nil, nil, nil, let value?): return .tombstone(value)
         default: throw GatewayDatabaseError.corruptData
         }
     }
@@ -561,12 +697,57 @@ public final class GatewayDatabase {
               receipt.phoneID == phone, receipt.enrollmentEpoch == enrollment else { throw GatewayDatabaseError.corruptData }
         return true
     }
-    private func operationCount(includeSubmission: Bool = true) throws -> Int64 {
-        let extra = includeSubmission ? "+(SELECT count(*) FROM gateway_submission_controls_v4)" : ""
-        return try scalar("SELECT (SELECT count(*) FROM gateway_candidates_v1)+(SELECT count(*) FROM gateway_recipients_v2)" + extra)
+    private enum ControlCapacity { case ordinary, firstPhoneRevocation, tombstone }
+
+    private struct ControlUsage {
+        let ordinaryControls: Int64
+        let overflowTombstones: Int64
+        let firstRevocations: Int64
+        let tombstones: Int64
+
+        var ordinary: Int64 { ordinaryControls + overflowTombstones }
     }
-    private func requireCapacity() throws {
-        guard try operationCount() < maximumOperations else { throw GatewayDatabaseError.capacityExceeded }
+
+    private func controlUsage(includeSubmission: Bool, includeTombstones: Bool) throws -> ControlUsage {
+        let submission = includeSubmission ? "+(SELECT count(*) FROM gateway_submission_controls_v4)" : ""
+        let tombstones = includeTombstones ? "(SELECT count(*) FROM gateway_control_tombstones_v5)" : "0"
+        let sql = """
+            SELECT (SELECT count(*) FROM gateway_candidates_v1)+(SELECT count(*) FROM gateway_recipients_v2)\(submission),
+                   (SELECT count(*) FROM (
+                       SELECT phone,enrollment FROM gateway_recipients_v2
+                       WHERE kind=? GROUP BY phone,enrollment LIMIT \(EnrollmentJournal.maximumRows)
+                   )),
+                   \(tombstones)
+            """
+        return try statement(sql, [uint(GatewayRecipientKind.phoneRevocation.rawValue)]) { row in
+            guard sqlite3_step(row) == SQLITE_ROW else { throw GatewayDatabaseError.storage(sqlite3_errcode(db)) }
+            let total = sqlite3_column_int64(row, 0)
+            let firstRevocations = sqlite3_column_int64(row, 1)
+            let tombstones = sqlite3_column_int64(row, 2)
+            let ordinaryTombstones = max(0, tombstones - Int64(maximumOperations))
+            return ControlUsage(ordinaryControls: total - firstRevocations, overflowTombstones: ordinaryTombstones,
+                firstRevocations: firstRevocations, tombstones: tombstones)
+        }
+    }
+
+    private func requireCapacity(_ capacity: ControlCapacity = .ordinary) throws {
+        let usage = try controlUsage(includeSubmission: true, includeTombstones: hasTombstones())
+        switch capacity {
+        case .firstPhoneRevocation where usage.firstRevocations < EnrollmentJournal.maximumRows:
+            return
+        case .tombstone where usage.tombstones < maximumOperations:
+            return
+        default:
+            guard usage.ordinary < maximumOperations else {
+                if case .tombstone = capacity, !reportedTombstoneCapacityRefusal {
+                    // A full store retains the counted rows. Retries need only one report per open.
+                    reportedTombstoneCapacityRefusal = true
+                    reportTombstoneCapacityRefusal(
+                        "gateway_tombstone_refused reason=control_capacity_exceeded tombstones=\(usage.tombstones) ordinary_controls=\(usage.ordinaryControls) limit=\(maximumOperations)")
+                }
+                throw GatewayDatabaseError.capacityExceeded
+            }
+        }
     }
     private func advanceHead(_ revision: UInt64, from previous: UInt64) throws {
         try statement("UPDATE gateway_identity_v1 SET head=? WHERE id=1 AND head=?", [uint(revision), uint(previous)]) {
@@ -850,7 +1031,7 @@ public final class GatewayDatabase {
     }
     private func validateIdentity(allowLegacy: Bool = false) throws {
         let version = try scalar("PRAGMA user_version")
-        guard try scalar("PRAGMA application_id") == Self.applicationID, version == 4 || (allowLegacy && (1...3).contains(version)) else {
+        guard try scalar("PRAGMA application_id") == Self.applicationID, (4...5).contains(version) || (allowLegacy && (1...3).contains(version)) else {
             throw GatewayDatabaseError.incompatibleStore
         }
         try statement("SELECT id,identity,head FROM gateway_identity_v1") {
@@ -880,7 +1061,13 @@ public final class GatewayDatabase {
                     guard sqlite3_step($0) == SQLITE_DONE else { throw GatewayDatabaseError.incompatibleStore }
                 }
             }
-            guard try operationCount(includeSubmission: version >= 4) <= maximumOperations else { throw GatewayDatabaseError.capacityExceeded }
+            if version == 5 {
+                try statement("SELECT operation,revision,payload,signature FROM gateway_control_tombstones_v5 LIMIT 0") {
+                    guard sqlite3_step($0) == SQLITE_DONE else { throw GatewayDatabaseError.incompatibleStore }
+                }
+            }
+            let usage = try controlUsage(includeSubmission: version >= 4, includeTombstones: version == 5)
+            guard usage.ordinary <= maximumOperations else { throw GatewayDatabaseError.capacityExceeded }
         } else {
             guard try scalar("SELECT count(*) FROM gateway_candidates_v1") <= maximumOperations else { throw GatewayDatabaseError.capacityExceeded }
         }

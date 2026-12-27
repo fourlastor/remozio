@@ -87,11 +87,114 @@ struct LaunchdJobObservation {
 /// No stop, remove, replacement or blanket launchctl command is exposed here.
 enum RuntimeJobRegistration {
     enum Observation: Equatable { case absent, matching, conflicting }
-    static func ensure(_ job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void) throws {
+    enum CheckAfterBootstrap { case boundary, current }
+
+    /// Only the exact restoring row opened by automatic startup can retain a late match.
+    struct StartupScope {
+        private let resumedWindow: RuntimeMaintenanceWindowRecord?
+
+        init(openedWindow: RuntimeMaintenanceWindowRecord, automatic: Bool) {
+            resumedWindow = automatic && openedWindow.phase == .restoring ? openedWindow : nil
+        }
+
+        fileprivate func acceptsMatch(for window: RuntimeMaintenanceWindowRecord) -> Bool {
+            resumedWindow == window
+        }
+    }
+
+    /// `verifyBoundary` always runs directly before the bootstrap. After it, `.current` leaves only `verifyCurrent`.
+    static func ensure(_ job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void, verifyBoundary: () throws -> Void = {},
+        afterBootstrap: CheckAfterBootstrap = .boundary) throws {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        try reconcile(verifyCurrent: verifyCurrent, inspect: { try inspect(job) }, bootstrap: {
+        try RuntimeMaintenanceBootstrapGuard.withNativeRegistration(job) { verifyAdmission in
+            try reconcile(job: job, verifyCurrent: verifyCurrent, verifyBoundary: verifyBoundary,
+                afterBootstrap: afterBootstrap, requireMaintenanceOpen: { _ in try verifyAdmission() },
+                inspect: { try SetupRunTimings.measure(.launchdWait) { try inspect(job) } }, bootstrap: {
+                    _ = try SetupRunTimings.measure(.launchdWait) {
+                        try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
+                    }
+                })
+        }
+    }
+    /// Restoration only. The permit's held account drain replaces the ordinary shared account lease, so this entry takes none.
+    /// The ordinary M06a guard is unchanged and still refuses every other bootstrap while the window is active.
+    static func ensureRestoration(_ permit: RuntimeMaintenanceRestorationPermit, release: SignedReleaseEvidence) throws {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        let job = permit.cohort.job
+        guard job.declaration.role == .authority, job.declaration.accountID == permit.cohort.accountID else { throw RuntimeActivationError.changedScope }
+        let configuration = try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath)
+        try reconcileRestoration(permit, requireWindow: { window in
+            // The machine store closes before every native inspection or bootstrap, as in the ordinary guard.
+            let machine = try PreparationIntentStore.open(directoryPath: configuration.machineDirectory, macID: configuration.macID)
+            do { try machine.requireRuntimeMaintenanceObservationWindow(window, candidate: release); try machine.close() }
+            catch { try? machine.close(); throw error }
+            guard try AdministrativeSetupConfiguration.load(path: AdministrativeSetupConfiguration.startupPath).canonicalBytes
+                == configuration.canonicalBytes else { throw RuntimePreparationError.changedScope }
+        }, inspect: { try inspect(job) }, bootstrap: {
             _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
         })
+    }
+    /// Startup alone can register under its fresh drain. A live matching job is adopted by the startup owner.
+    static func ensureStartupRestoration(_ custody: RuntimeMaintenanceStartupRecovery.Custody,
+        window: RuntimeMaintenanceWindowRecord) throws {
+        guard getuid() == 0, geteuid() == 0, custody.native else { throw JournalLeaseError.rootRequired }
+        let job = custody.floor.cohort.job
+        func verify() throws {
+            try custody.requireRestoring(window)
+            let directory = try ProtectedSetupDirectory(anchor: "/",
+                relativePath: String(InstalledAccountJobManifest.directory.dropFirst()), owner: 0,
+                visibility: .sharedMetadata, createIfMissing: false)
+            defer { directory.close() }
+            _ = try MachineUpdateRetainedSetupPromotionSourceValidation.retainedJobBytes(job, directory: directory, owner: 0)
+            try custody.requireRestoring(window)
+        }
+        func inspectCurrentJob() throws -> Observation {
+            switch try custody.inspect(job) {
+            case .absent: return .absent
+            case .matching: return .matching
+            case .conflicting: return .conflicting
+            }
+        }
+        try custody.withRegistration(window) {
+            try reconcileStartupRestoration(custody.startupRegistration, window: window,
+                verifyCurrent: verify, inspect: inspectCurrentJob, bootstrap: {
+                    _ = try BoundedNativeCommand.run(executable: "/bin/launchctl", arguments: ["bootstrap", "system", job.path])
+                })
+        }
+    }
+
+    // The caller holds registration custody and verifies the protected job and exact restoring row.
+    static func reconcileStartupRestoration(_ scope: StartupScope, window: RuntimeMaintenanceWindowRecord,
+        verifyCurrent: () throws -> Void, inspect: () throws -> Observation, bootstrap: () throws -> Void) throws {
+        try verifyCurrent()
+        switch try inspect() {
+        case .matching:
+            guard scope.acceptsMatch(for: window) else { throw RuntimeActivationError.conflictingPlan }
+            try verifyCurrent()
+        case .conflicting:
+            throw RuntimeActivationError.conflictingPlan
+        case .absent:
+            try reconcile(verifyCurrent: verifyCurrent, inspect: inspect, bootstrap: bootstrap)
+        }
+    }
+
+    /// Same restoration order with ordinary-owner callbacks. Root cannot select them.
+    static func reconcileOwnedRestoration(_ permit: RuntimeMaintenanceRestorationPermit,
+        requireWindow: (RuntimeMaintenanceWindowRecord) throws -> Void, inspect: () throws -> Observation,
+        bootstrap: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        try reconcileRestoration(permit, requireWindow: requireWindow, inspect: inspect, bootstrap: bootstrap)
+    }
+    // The stopped job must still be absent. A matching registration here is not ours to adopt.
+    private static func reconcileRestoration(_ permit: RuntimeMaintenanceRestorationPermit,
+        requireWindow: (RuntimeMaintenanceWindowRecord) throws -> Void, inspect: () throws -> Observation,
+        bootstrap: () throws -> Void) throws {
+        try permit.withRegistration { _, validate in
+            func verify() throws { try validate(); try requireWindow(permit.window); try validate() }
+            try verify()
+            guard try inspect() == .absent else { throw RuntimeActivationError.conflictingPlan }
+            try reconcile(verifyCurrent: verify, inspect: inspect, bootstrap: bootstrap)
+        }
     }
     static func inspect(_ job: InstalledAccountJobManifest) throws -> Observation {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
@@ -101,18 +204,28 @@ enum RuntimeJobRegistration {
         guard result.exitCode == 0, result.errorOutput.isEmpty else { throw RuntimeActivationError.unavailable }
         return try LaunchdJobObservation.decode(result.output, target: target).matches(job) ? .matching : .conflicting
     }
+    static func reconcile(job: InstalledAccountJobManifest, verifyCurrent: () throws -> Void,
+        verifyBoundary: () throws -> Void = {}, afterBootstrap: CheckAfterBootstrap = .boundary,
+        requireMaintenanceOpen: (InstalledAccountJobManifest) throws -> Void,
+        inspect: () throws -> Observation, bootstrap: () throws -> Void) throws {
+        func verify() throws { try verifyCurrent(); try requireMaintenanceOpen(job); try verifyCurrent() }
+        try reconcile(verifyCurrent: verify, inspect: inspect, bootstrap: bootstrap, verifyBoundary: verifyBoundary,
+            afterBootstrap: afterBootstrap)
+    }
     // Sequencing fixtures do not prove system-domain admission or the loaded process's identity.
     static func reconcile(verifyCurrent: () throws -> Void, inspect: () throws -> Observation,
-                          bootstrap: () throws -> Void) throws {
+                          bootstrap: () throws -> Void, verifyBoundary: () throws -> Void = {},
+                          afterBootstrap: CheckAfterBootstrap = .boundary) throws {
         try verifyCurrent()
         switch try inspect() {
         case .matching: try verifyCurrent(); return
         case .conflicting: throw RuntimeActivationError.conflictingPlan
         case .absent: break
         }
-        try verifyCurrent()
+        try verifyBoundary(); try verifyCurrent()
         // A failed or timed-out call can still have registered the exact job. Reconcile without replacing it.
         do { try bootstrap() } catch { }
+        if afterBootstrap == .boundary { try verifyBoundary() }
         try verifyCurrent()
         switch try inspect() {
         case .matching: try verifyCurrent()

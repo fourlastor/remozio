@@ -16,7 +16,7 @@ public struct GatewayWakeEndpointConfiguration: Sendable {
     public init(serviceName: String, transportUID: uid_t, teamID: String, componentIdentifier: String,
                 approvedCodeDirectoryHashes: Set<Data>, maximumConnections: Int = 4, maximumOperations: Int = 8,
                 challengeLifetimeMillis: UInt64 = 5000) throws {
-        guard Self.validServiceName(serviceName), transportUID > 0, transportUID < UInt32.max,
+        guard MacServiceNamespace.validServiceName(serviceName), transportUID > 0, transportUID < UInt32.max,
               (1...64).contains(maximumConnections), (1...64).contains(maximumOperations),
               (1...60_000).contains(challengeLifetimeMillis) else { throw GatewayServiceError.invalidConfiguration }
         policy = try XPCPeerPolicy(teamID: teamID, componentIdentifier: componentIdentifier,
@@ -44,9 +44,5 @@ public struct GatewayWakeEndpointConfiguration: Sendable {
         return try Self(serviceName: name, transportUID: uid, teamID: team, componentIdentifier: component,
             approvedCodeDirectoryHashes: Set(values), maximumConnections: connections, maximumOperations: operations,
             challengeLifetimeMillis: lifetime)
-    }
-    static func validServiceName(_ name: String) -> Bool {
-        MacServiceNamespace.accepts(name) && (1...255).contains(name.utf8.count) &&
-            name.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46 || $0 == 45 }
     }
 }

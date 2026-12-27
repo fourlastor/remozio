@@ -19,7 +19,7 @@ final class CloudflareProvisioningScopeClientTests: XCTestCase, @unchecked Senda
         try JSONSerialization.data(withJSONObject: ["success": true, "errors": [], "result": [
             "id": zone, "account": ["id": account], "name": name, "status": status, "paused": paused]])
     }
-    private func client(_ reply: FCMHTTPReply, probe: Probe? = nil) -> CloudflareProvisioningScopeClient {
+    private func client(_ reply: HTTPSReply, probe: Probe? = nil) -> CloudflareProvisioningScopeClient {
         .init(send: { request in await probe?.record(request); return reply })
     }
     private func failure(_ expected: CloudflareProvisioningError, client: CloudflareProvisioningScopeClient,
@@ -90,7 +90,7 @@ final class CloudflareProvisioningScopeClientTests: XCTestCase, @unchecked Senda
     }
     func testOversizedProviderResponsesCannotReachTheDecoder() async throws {
         try await failure(.responseTooLarge, client: client(.init(status: 200, retryAfter: nil,
-            body: Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))))
+            body: Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))))
     }
     func testTransportDiagnosticsAreReducedToTypedErrors() async throws {
         try await failure(.unavailable, client: .init(send: { _ in throw URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: "synthetic-sensitive-diagnostic"]) }))

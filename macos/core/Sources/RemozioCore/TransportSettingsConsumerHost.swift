@@ -6,7 +6,6 @@ protocol OwnedTransportSettingsControl: Sendable {
     func poll() async throws
     func close() async throws
 }
-extension GatewaySettingsConsumerHost: OwnedTransportSettingsControl {}
 
 /// Closing prevents later connector startup. The host also joins any outstanding poll before releasing activity.
 protocol OwnedTransportRelayConnector: Sendable {
@@ -21,7 +20,7 @@ protocol OwnedTransportSettingsForeground: AnyObject, Sendable {
     func closeAndWait() async throws
 }
 
-/// Keeps direct service polling independent from the optional wake handshake and its settings controls.
+/// Keeps direct service polling independent from the control listener and the push relay forwarder.
 actor TransportSettingsConsumerHost {
     private final class Completion: Sendable { let done = Mutex(false) }
     private let control: any OwnedTransportSettingsControl
@@ -89,14 +88,15 @@ actor TransportSettingsConsumerHost {
         connectorPoll = (UUID(), task, completion)
     }
     /// Optional failure leaves direct routes available. Invalid whole-process scope still stops this host.
+    /// The check at the start covers the turn. A failed check retires the shared role lock, so a later turn cannot miss it.
     func poll() async throws {
         guard started, !retiring else { throw GatewayServiceError.unavailable }
         guard !polling else { return }
         polling = true; defer { polling = false }
-        try Task.checkCancellation(); try lifetime.validate(); try await pollControl(); await pollConnector()
+        try Task.checkCancellation(); try lifetime.validatePolling(); try await pollControl(); await pollConnector()
         if cleanupRequired {
             do { try await settleForeground() } catch {}
-            try lifetime.validate(); return
+            try lifetime.validatePolling(); return
         }
         guard ContinuousClock.now >= retryAt else { return }
         do {
@@ -116,9 +116,10 @@ actor TransportSettingsConsumerHost {
             if retiring { throw error }
             do { try await settleForeground() } catch {}
             retryAt = ContinuousClock.now.advanced(by: retryDelay)
+            guard !retiring else { throw GatewayServiceError.unavailable }
+            try lifetime.validatePolling()
         }
         guard !retiring else { throw GatewayServiceError.unavailable }
-        try lifetime.validate()
     }
     private func beginForegroundCleanup() -> (id: UUID, task: Task<Void, Error>)? {
         if let foregroundCleanup { return foregroundCleanup }

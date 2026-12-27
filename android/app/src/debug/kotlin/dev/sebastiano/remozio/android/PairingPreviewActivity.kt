@@ -12,6 +12,7 @@ import androidx.compose.material3.Surface
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.enrollment.PairingScreenState
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSurface
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Debug display fixtures. This activity never constructs a setup owner, reads storage, or creates keys. */
 class PairingPreviewActivity : ComponentActivity() {
@@ -37,7 +38,7 @@ class PairingPreviewActivity : ComponentActivity() {
                         delay(1500)
                         displayed = displayed.copy(phase = PairingPhase.COMPARING)
                     }
-                    PairingSetupSurface(displayed, onConnect = {}, onCompare = {}, onExpire = {
+                    PairingSetupSurface(displayed, onConnect = { false }, onCompare = {}, onExpire = {
                         if (displayed.phase == PairingPhase.COMPARING) displayed = displayed.copy(phase = PairingPhase.EXPIRED)
                     }, onClose = ::finish, preview = true)
                 }

@@ -1,0 +1,4 @@
+<!-- Only for -PremozioRefuseOverlayProtection=true. Without this permission, Android refuses setHideOverlayWindows. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" tools:node="remove" />
+</manifest>

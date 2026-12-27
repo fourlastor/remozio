@@ -36,7 +36,7 @@ final class GatewayRecipientTests: XCTestCase {
             if row.kind == 2 {
                 let value = try GatewayMappingActivation.decode(bytes, limits: limits), b = value.binding
                 revision = value.revision; issued = value.issuedAtUnixMillis; expires = value.expiresAtUnixMillis; operation = value.operationID
-                fields = [b.ownerID, b.macID, b.accountID, b.gatewayID, b.lifecycleEpoch, b.phoneID, b.enrollmentEpoch,
+                fields = [b.ownerID, b.macID, b.accountID, b.relaySenderID, b.lifecycleEpoch, b.phoneID, b.enrollmentEpoch,
                     b.candidateID, b.tokenDigest, b.challenge, b.enrollmentTag]
             } else {
                 let value = try GatewayPhoneRevocation.decode(bytes, limits: limits), b = value.binding

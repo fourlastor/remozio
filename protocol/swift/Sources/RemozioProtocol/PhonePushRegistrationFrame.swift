@@ -41,7 +41,7 @@ public struct PhonePushRegistrationMetadata: Equatable, Sendable, CustomStringCo
     public var ownerID: Data { identifiers[0] }
     public var macID: Data { identifiers[1] }
     public var accountID: Data { identifiers[2] }
-    public var gatewayID: Data { identifiers[3] }
+    public var relaySenderID: Data { identifiers[3] }
     public var lifecycleEpoch: Data { identifiers[4] }
     public var phoneID: Data { identifiers[5] }
     public var enrollmentEpoch: Data { identifiers[6] }
@@ -50,7 +50,7 @@ public struct PhonePushRegistrationMetadata: Equatable, Sendable, CustomStringCo
     public var enrollmentTag: Data { identifiers[9] }
     public init(_ candidate: GatewayTokenCandidate) throws {
         let b = candidate.binding
-        try self.init(identifiers: [b.ownerID, b.macID, b.accountID, b.gatewayID, b.lifecycleEpoch,
+        try self.init(identifiers: [b.ownerID, b.macID, b.accountID, b.relaySenderID, b.lifecycleEpoch,
             b.phoneID, b.enrollmentEpoch, b.candidateID, b.tokenDigest, b.enrollmentTag], revision: candidate.revision,
             operationID: candidate.operationID, issuedAtUnixMillis: candidate.issuedAtUnixMillis, expiresAtUnixMillis: candidate.expiresAtUnixMillis)
     }
@@ -66,7 +66,7 @@ public struct PhonePushRegistrationMetadata: Equatable, Sendable, CustomStringCo
     /// Receive this challenge through the provider. Recheck current trust and deadlines separately.
     public func proof(_ challenge: PushTokenChallenge) throws -> GatewayTokenProof {
         guard challenge.candidateID == candidateID, challenge.enrollmentTag == enrollmentTag else { throw PhonePushRegistrationError.invalidFrame }
-        return GatewayTokenProof(binding: try .init(ownerID: ownerID, macID: macID, accountID: accountID, gatewayID: gatewayID,
+        return GatewayTokenProof(binding: try .init(ownerID: ownerID, macID: macID, accountID: accountID, relaySenderID: relaySenderID,
             lifecycleEpoch: lifecycleEpoch, phoneID: phoneID, enrollmentEpoch: enrollmentEpoch, candidateID: candidateID,
             tokenDigest: tokenDigest, challenge: challenge.challenge, enrollmentTag: enrollmentTag))
     }

@@ -166,8 +166,8 @@ final class MachineUpdateAdmissionRecoveryValueTests: XCTestCase {
         let foreign = try UpdateAdmissionRegistrationRecord(macID: f.inventory.macID,
             installationID: f.inventory.installationID,
             // A fresh inode distinct from every registered file; inode ^ 1 can equal the account file's inode.
-            machine: .init(device: f.files.identity.device,
-                inode: ([f.files.identity.inode] + f.registration.accounts.map(\.identity.inode)).max()! + 1),
+            machine: .init(volumeUUID: f.files.identity.volumeUUID!,
+                fileID: ([f.files.identity.fileID] + f.registration.accounts.map(\.identity.fileID)).max()! + 1),
             accounts: f.registration.accounts, designatedOwner: nil)
         f.snapshot.value = .init(inventory: f.inventory, registration: foreign, activation: nil)
         XCTAssertThrowsError(try recovery.prepareAdmission()) { XCTAssertEqual($0 as? RuntimePreparationError, .changedScope) }

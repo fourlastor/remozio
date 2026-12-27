@@ -47,7 +47,7 @@ final class MachineUpdateGatewayHealthOwnerTests: XCTestCase {
             if withHead {
                 let token = "synthetic-update-health-token", id: (UInt8) -> Data = { Data(repeating: $0, count: 16) }
                 let candidate = try GatewayTokenCandidate(binding: .init(ownerID: id(1), macID: id(2), accountID: id(3),
-                    gatewayID: id(4), lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
+                    relaySenderID: id(4), lifecycleEpoch: id(5), phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(8),
                     tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Data(repeating: 9, count: 32),
                     enrollmentTag: Data(repeating: 6, count: 32)), revision: 1, operationID: id(10),
                     issuedAtUnixMillis: 1000, expiresAtUnixMillis: 2000)

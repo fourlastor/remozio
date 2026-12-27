@@ -237,9 +237,9 @@ final class SharedSetupImportRelayPlanTests: XCTestCase {
     }
     func testActivationOwnerUsesTheRetainedRelayPlanBeforeRegistration() throws {
         let h = try Harness(); _ = try h.prepare(); _ = try h.publishRuntime(); var ports: [UInt16?] = [], registrations = 0
-        let operations = RuntimeActivationOperations(prepare: { plan, _, _, _, verify in ports.append(plan.transport.relayPort); try verify() },
-            validate: { plan, _, _, _, verify in XCTAssertEqual(plan.transport.relayPort, 51001); try verify() },
-            register: { _, verify in registrations += 1; try verify() }, didStage: { _ in })
+        let operations = RuntimeActivationOperations(prepare: { plan, _, _, _, verify, _ in ports.append(plan.transport.relayPort); try verify() },
+            validate: { plan, _, _, _, verify, _ in XCTAssertEqual(plan.transport.relayPort, 51001); try verify() },
+            register: { _, verify, _ in registrations += 1; try verify() }, didStage: { _ in })
         let owner = try h.owner(operations: operations); defer { try? owner.close() }
         let result = try owner.resumeActivation(callerUID: getuid(), expected: XCTUnwrap(owner.activationProgress(callerUID: getuid())))
         XCTAssertTrue(result.jobsRegistered); XCTAssertEqual(ports, [51001]); XCTAssertEqual(registrations, 2)

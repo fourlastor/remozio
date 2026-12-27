@@ -37,6 +37,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
         return try RuntimeActivationPlan.decode(encode(fields))
     }
     private func fixture(customized: Bool = false, maximumControls: Int = 4096, rootSettingsControl: Bool = false,
+                         pairingPolicy: SetupPairingPolicy = .disabled,
                          _ body: (RuntimeActivationPlan, GatewayPreparationMaterial, InstallationInventory) throws -> Void) throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Ordinary-owner configuration fixture") }
         let roles: [AuthorityCodeRole] = [.app, .authority, .transport, .notificationGateway, .commandFrontend, .commandMonitor, .commandChild] + (rootSettingsControl ? [.setupController] : [])
@@ -46,7 +47,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
         })
         let f = try AccountPreparationFixture(policy: policy), machine = try f.open(initialize: true)
         defer { try? machine.close() }
-        let account = try f.resume(machine, f.begin(machine))
+        let account = try f.resume(machine, f.begin(machine, pairingPolicy: pairingPolicy))
         let services = try ServiceAccountPlan(account: account, planID: AccountPreparationIntent.randomID(), claims: [
             .init(accountID: account.accountID, role: .transport, number: 20000, userID: UUID(), groupID: UUID()),
             .init(accountID: account.accountID, role: .gateway, number: 20001, userID: UUID(), groupID: UUID())])
@@ -85,6 +86,23 @@ final class GatewayConfigurationBundleTests: XCTestCase {
         try .init(foreground: foreground, material: material.reference, inventory: inventory, settings: settings())
     }
 
+    func testGatewayRenewalPreservesEnabledAndColdDisabledPairingBytes() throws {
+        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
+        try fixture(pairingPolicy: .v2WithDecisionProof(lanScope: scope)) { foreground, material, inventory in
+            let disabledHost = try PairingColdDisableConfiguration(source: foreground.host).target
+            let disabled = try foreground.replacingPairingHost(disabledHost)
+            for source in [foreground, disabled] {
+                let stored = try XCTUnwrap(source.host.command.presence.pairing)
+                let renewed = try self.bundle(source, material, inventory)
+                XCTAssertEqual(renewed.commandHost.command.presence.pairing?.canonicalBytes, stored.canonicalBytes)
+                XCTAssertTrue(stored.decisionProofRequired)
+            }
+            let stopped = try XCTUnwrap(disabled.host.command.presence.pairing)
+            XCTAssertEqual(stopped.v2ActivationEnabled, false)
+            XCTAssertNil(stopped.lanScope)
+        }
+    }
+
     func testPushProposalPreservesAnEnabledRootSettingsControlEndpoint() throws {
         try fixture(rootSettingsControl: true) { foreground, material, inventory in
             XCTAssertTrue(foreground.host.gatewaySettingsControlEnabled)
@@ -106,7 +124,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
             XCTAssertEqual(value.gateway.wakeEndpoint?.serviceName, paths.gatewayWakeService)
             XCTAssertEqual(value.gateway.directoryPath, paths.gatewayDirectory)
             XCTAssertEqual(value.gateway.providerPath, paths.gatewayProvider); XCTAssertEqual(value.gateway.receiptKeyPath, paths.gatewayReceiptKey)
-            XCTAssertEqual(value.commandHost.command.presence.wake.phonePush?.canonicalBytes, material.phonePush.canonicalBytes)
+            XCTAssertEqual(value.commandHost.canonicalBytes, foreground.host.canonicalBytes)
             let wake = try XCTUnwrap(value.transport.wake)
             XCTAssertEqual(wake.wake.publicKey, try material.reference.wakePublicKey)
             XCTAssertEqual(wake.wake.credentialID, material.wakeCredentialID); XCTAssertEqual(wake.wake.custody, .protectedFile)
@@ -126,7 +144,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
         try fixture(customized: true) { foreground, material, inventory in
             let value = try bundle(foreground, material, inventory)
             let old = foreground.host.command, new = value.commandHost.command
-            var wake = try map(new.presence.wake.canonicalBytes); wake[0] = .unsigned(1); wake.removeValue(forKey: 11)
+            var wake = try map(new.presence.wake.canonicalBytes); wake[0] = .unsigned(AuthorityWakeStartupConfiguration.formatVersion); wake.removeValue(forKey: 11)
             XCTAssertEqual(try encode(wake), old.presence.wake.canonicalBytes)
             var presence = try map(new.presence.canonicalBytes); presence[1] = .bytes(old.presence.wake.canonicalBytes)
             XCTAssertEqual(try encode(presence), old.presence.canonicalBytes)
@@ -191,14 +209,13 @@ final class GatewayConfigurationBundleTests: XCTestCase {
                     let value = try GatewayConfigurationBundle(foreground: foreground, material: material.reference,
                         inventory: inventory, settings: settings(storedControls: gatewayCapacity))
                     XCTAssertEqual(value.gateway.settings.maximumStoredControls, gatewayCapacity)
-                    XCTAssertEqual(value.commandHost.command.presence.wake.phonePush?.maximumControls, authorityCapacity)
                 }
             }
         }
     }
     func testImpossibleLifetimeLeaseAndWakeSettingsCannotProduceAProposal() throws {
         try fixture { foreground, material, inventory in
-            for policy in [try settings(candidateLifetime: 1), try settings(lease: 200)] {
+            for policy in [try settings(candidateLifetime: 1)] {
                 XCTAssertThrowsError(try GatewayConfigurationBundle(foreground: foreground, material: material.reference,
                     inventory: inventory, settings: policy))
             }

@@ -47,7 +47,7 @@ final class CloudflareDNSRecordClientTests: XCTestCase, @unchecked Sendable {
     func testAmbiguousCreationRepliesAreNeverRetried() async throws {
         let f = try DNSRecordFixture()
         for step in [RelayIngressProbe.Step.lost, .cancelled, RelayIngressProbe.reply(Data("not-json".utf8)),
-            RelayIngressProbe.reply(Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))] {
+            RelayIngressProbe.reply(Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))] {
             let probe = RelayIngressProbe([step])
             guard case .unknown = try await create(f, probe: probe) else { return XCTFail() }
             let requests = await probe.all(); XCTAssertEqual(requests.count, 1)

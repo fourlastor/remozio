@@ -28,7 +28,7 @@ class PhonePushRegistrationMetadata private constructor(
     val ownerID get() = identifiers[0].copyBytes()
     val macID get() = identifiers[1].copyBytes()
     val accountID get() = identifiers[2].copyBytes()
-    val gatewayID get() = identifiers[3].copyBytes()
+    val relaySenderID get() = identifiers[3].copyBytes()
     val lifecycleEpoch get() = identifiers[4].copyBytes()
     val phoneID get() = identifiers[5].copyBytes()
     val enrollmentEpoch get() = identifiers[6].copyBytes()
@@ -43,14 +43,14 @@ class PhonePushRegistrationMetadata private constructor(
         require(revision > 0uL && operationID.size == 16 && expiresAtUnixMillis > issuedAtUnixMillis)
     }
     constructor(candidate: GatewayTokenCandidate) : this(candidate.binding.let { binding ->
-        listOf(binding.ownerID, binding.macID, binding.accountID, binding.gatewayID, binding.lifecycleEpoch,
+        listOf(binding.ownerID, binding.macID, binding.accountID, binding.relaySenderID, binding.lifecycleEpoch,
             binding.phoneID, binding.enrollmentEpoch, binding.candidateID, binding.tokenDigest, binding.enrollmentTag).map { CborValue.Bytes(it) }
     }, candidate.revision, candidate.operationID, candidate.issuedAtUnixMillis, candidate.expiresAtUnixMillis)
 
     /** The caller must receive this challenge through the provider and recheck current trust and deadlines separately. */
     fun proof(challenge: PushData.TokenChallenge): GatewayTokenProof {
         require(challenge.candidateID.contentEquals(candidateID) && challenge.enrollmentTag.contentEquals(enrollmentTag))
-        return GatewayTokenProof(GatewayTokenBinding(ownerID, macID, accountID, gatewayID, lifecycleEpoch,
+        return GatewayTokenProof(GatewayTokenBinding(ownerID, macID, accountID, relaySenderID, lifecycleEpoch,
             phoneID, enrollmentEpoch, candidateID, tokenDigest, challenge.challenge, enrollmentTag))
     }
     override fun toString() = "PhonePushRegistrationMetadata(redacted)"

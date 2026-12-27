@@ -17,21 +17,38 @@ public final class TransportPairingXPCListener: NSObject, NSXPCListenerDelegate,
     private let listener: NSXPCListener
     private let registry: AuthorityConnectionRegistry
     private let policy: XPCPeerPolicy
-    private let ownerFactory: @Sendable () throws -> TransportPairingSetupOwner
+    private let ownerFactory: @Sendable (TransportPairingSetupOwner.AwaitAcceptance?) throws -> TransportPairingSetupOwner
+    private var awaitAcceptance: TransportPairingSetupOwner.AwaitAcceptance?
     private var endpoints: [UUID: TransportPairingXPCEndpoint] = [:]
     private var retired: [UUID: TransportPairingXPCEndpoint] = [:]
     private var started = false
     private var closed = false
-    public init(configuration: TransportPairingControlConfiguration, identity: SecIdentity) throws {
+    public convenience init(configuration: TransportPairingControlConfiguration, identity: SecIdentity) throws {
+        try self.init(configuration: configuration, identity: identity, installedAuthority: nil)
+    }
+
+    public init(configuration: TransportPairingControlConfiguration, identity: SecIdentity,
+                installedAuthority: ApprovalTransportConfiguration?) throws {
         try DedicatedServiceAccount.requireCurrent(serviceUID: configuration.transportUID, ownerUID: configuration.ownerUID)
         let holder = TransportPairingListenerIdentity(identity)
-        ownerFactory = { try TransportPairingSetupOwner(configuration: configuration, identity: holder.value) }
+        let rePairAdmission = TransportRePairAdmission()
+        ownerFactory = { awaitAcceptance in
+            try TransportPairingSetupOwner(configuration: configuration, identity: holder.value, rePairAdmission: rePairAdmission,
+                                           installedAuthority: installedAuthority, awaitAcceptance: awaitAcceptance)
+        }
         policy = configuration.appPolicy
         registry = try AuthorityConnectionRegistry(maximum: 1, timeoutMilliseconds: configuration.timeoutMilliseconds)
         listener = NSXPCListener(machServiceName: configuration.serviceName)
         super.init(); policy.configure(listener); listener.delegate = self
     }
     deinit { listener.invalidate(); registry.close() }
+    /// Call before start. Each setup then holds the phone's receipt until this service accepts the new phone.
+    public func holdReceipts(until service: DirectApprovalTransportService) throws {
+        try lock.withLock {
+            guard !started, !closed else { throw TransportPairingControlError.closed }
+            awaitAcceptance = { await service.waitUntilAccepting($0, timeoutMilliseconds: $1) }
+        }
+    }
     public func start() throws {
         try lock.withLock {
             guard !started, !closed else { throw TransportPairingControlError.closed }
@@ -55,7 +72,7 @@ public final class TransportPairingXPCListener: NSObject, NSXPCListenerDelegate,
             guard listener === self.listener, started, !closed, let id = registry.reserve() else { connection.invalidate(); return false }
             do {
                 policy.configure(connection)
-                let endpoint = try TransportPairingXPCEndpoint(connection: connection, policy: policy, owner: ownerFactory(),
+                let endpoint = try TransportPairingXPCEndpoint(connection: connection, policy: policy, owner: ownerFactory(awaitAcceptance),
                     onHandshake: { [weak registry] in registry?.handshake(id) }, onClose: { [weak self] in self?.retire(id) })
                 connection.exportedInterface = NSXPCInterface(with: TransportPairingXPCProtocol.self)
                 connection.exportedObject = endpoint

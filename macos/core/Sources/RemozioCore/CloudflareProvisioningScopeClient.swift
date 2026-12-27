@@ -22,16 +22,16 @@ enum CloudflareProvisioningError: Error, Equatable {
 
 /// Fixed provider origin, bounded response, no redirects or retries. Each attempt owns its network session.
 struct CloudflareProvisioningScopeClient: Sendable {
-    typealias Send = @Sendable (URLRequest) async throws -> FCMHTTPReply
+    typealias Send = @Sendable (URLRequest) async throws -> HTTPSReply
     private let send: Send
     init(send: @escaping Send) { self.send = send }
     static func native(timeoutSeconds: TimeInterval = 30) throws -> Self {
-        let transport = try FCMHTTPTransport(timeoutSeconds: timeoutSeconds)
+        let transport = try HTTPSTransport(timeoutSeconds: timeoutSeconds)
         return .init(send: { try await transport.send($0) })
     }
     func inspect(_ configuration: SetupCloudflareConfiguration) async throws -> CloudflareProvisioningScope {
         try Task.checkCancellation()
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(configuration.zoneInspectionRequest()) }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -39,7 +39,7 @@ struct CloudflareProvisioningScopeClient: Sendable {
             throw CloudflareProvisioningError.unavailable
         }
         try Task.checkCancellation()
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { throw CloudflareProvisioningError.responseTooLarge }
         switch reply.status {
         case 200: break
         case 401, 403: throw CloudflareProvisioningError.unauthorized

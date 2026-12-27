@@ -76,3 +76,18 @@ The [initial package builder](macos-initial-package.md) now prepares a guarded a
 Its privileged installation, native resume and visible app behavior remain test gates in issue #363.
 Account enrollment, dedicated service accounts, authority keys, runtime configuration and production registration also remain pending.
 Do not treat this entry point as a complete first installation or a working Mac–Pixel flow.
+
+## First-install diagnostics
+
+The installer runs `--prepare-package` before payload installation. Its postinstall runs `--inspect-package`, conditionally `--bootstrap-installation`, then `--ensure-app-entry`. Each helper reports a stage and error type on stderr when it fails. Known POSIX, Security and SQLite errors can add a numeric code. Error payloads, descriptions, user paths and authorization data are excluded. The existing exit values still control the installer.
+
+| Wait or bound | Where it applies |
+| --- | --- |
+| 2 seconds from the first inspection start, with 250 ms and 750 ms retry pauses | `ProtectedReleaseTreeInspection.inspectPackage`. Only a root ctime change qualifies for a retry. The initial walk has no deadline. The retry deadline applies to subsequent walks. Package inspection and entry creation use this check. |
+| 1 second per busy SQLite operation | `PreparationIntentStore` configures `sqlite3_busy_timeout` after opening the database. Protected file and lease checks can also return busy immediately. |
+| No Remozio deadline around signature checks | `SignedReleaseInspection` and `DynamicCodeValidation` call Security synchronously. A slow platform lookup can delay an installer helper. |
+| No XPC reply wait or readiness poll in the installer helpers | The generated package script calls the helpers synchronously. App registration, the daemon listener and post-registration XPC run later. |
+| 5 seconds on the daemon and up to 60 seconds on the app's normal Setup channel | The daemon's default slot timer starts after a client connection. `NativeMacSetupServiceDriver` passes 60 seconds to the ordinary app channel for a request. The status and recovery channel uses a separate 5-second timeout. These waits do not bound `--bootstrap-installation`. |
+| 180 seconds for each installer invocation in the native package CI experiment | This is an outer test harness deadline, separate from the product installer script. The harness defaults to 120 seconds for its other subprocess calls. |
+
+A signed proof VM took about 55 seconds to open the Setup listener after launchd started the daemon. The first-install report also recorded a failed attempt with DNS unavailable and a later successful bootstrap of about 57 seconds. These observations make cold signature validation a candidate. The failing installer stage and cause still need an offline reproduction. [Issue #1156](https://github.com/rock3r/remozio/issues/1156) [Cold-start observation](https://github.com/rock3r/remozio/issues/1156#issuecomment-7338508107)

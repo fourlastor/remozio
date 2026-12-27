@@ -42,6 +42,8 @@ struct ServiceAccountPlan: Hashable, Sendable, CustomStringConvertible {
     let accountID: Data
     let accountSetupID: Data
     let installationID: Data
+    /// Random and created once with the plan. Phones bind push relay registrations to it.
+    let relaySenderID: Data
     let releaseDigest: Data
     let ownerUID: UInt32
     let ownerDirectoryID: UUID
@@ -49,16 +51,17 @@ struct ServiceAccountPlan: Hashable, Sendable, CustomStringConvertible {
     let claims: [ServiceAccountClaim]
     var description: String { "ServiceAccountPlan(redacted)" }
 
-    init(account: AccountPreparationIntent, planID: Data, claims: [ServiceAccountClaim]) throws {
+    init(account: AccountPreparationIntent, planID: Data, claims: [ServiceAccountClaim],
+         relaySenderID: Data = AccountPreparationIntent.randomID()) throws {
         guard account.storagePrepared, let pin = account.authorityPublicKey else { throw ServiceAccountProvisioningError.incomplete }
         try self.init(planID: planID, macID: account.macID, accountID: account.accountID, accountSetupID: account.setupID,
-            installationID: account.installationID, releaseDigest: account.releaseDigest, ownerUID: account.ownerUID,
+            installationID: account.installationID, relaySenderID: relaySenderID, releaseDigest: account.releaseDigest, ownerUID: account.ownerUID,
             ownerDirectoryID: account.directoryID, authorityPublicKey: pin, claims: claims)
     }
     private init(planID: Data, macID: Data, accountID: Data, accountSetupID: Data, installationID: Data,
-                 releaseDigest: Data, ownerUID: UInt32, ownerDirectoryID: UUID, authorityPublicKey: Data,
+                 relaySenderID: Data, releaseDigest: Data, ownerUID: UInt32, ownerDirectoryID: UUID, authorityPublicKey: Data,
                  claims: [ServiceAccountClaim]) throws {
-        guard [planID, macID, accountID, accountSetupID, installationID].allSatisfy({ $0.count == 16 }),
+        guard [planID, macID, accountID, accountSetupID, installationID, relaySenderID].allSatisfy({ $0.count == 16 }),
               releaseDigest.count == 32, ownerUID > 0, ownerUID < UInt32.max,
               authorityPublicKey.count == 65, authorityPublicKey.first == 4,
               (try? P256.Signing.PublicKey(x963Representation: authorityPublicKey)) != nil,
@@ -71,7 +74,7 @@ struct ServiceAccountPlan: Hashable, Sendable, CustomStringConvertible {
             throw ServiceAccountProvisioningError.invalidPlan
         }
         self.planID = planID; self.macID = macID; self.accountID = accountID; self.accountSetupID = accountSetupID
-        self.installationID = installationID; self.releaseDigest = releaseDigest; self.ownerUID = ownerUID
+        self.installationID = installationID; self.relaySenderID = relaySenderID; self.releaseDigest = releaseDigest; self.ownerUID = ownerUID
         self.ownerDirectoryID = ownerDirectoryID; self.authorityPublicKey = authorityPublicKey
         self.claims = claims.sorted { $0.role.rawValue < $1.role.rawValue }
     }
@@ -91,18 +94,18 @@ struct ServiceAccountPlan: Hashable, Sendable, CustomStringConvertible {
         try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .bytes(macID), 2: .bytes(accountID), 3: .bytes(accountSetupID),
             4: .bytes(installationID), 5: .bytes(releaseDigest), 6: .unsigned(UInt64(ownerUID)),
             7: .bytes(Self.bytes(ownerDirectoryID)), 8: .bytes(authorityPublicKey), 9: .bytes(planID),
-            10: .array(claims.map(\.value))]), limits: Self.limits)
+            10: .array(claims.map(\.value)), 11: .bytes(relaySenderID)]), limits: Self.limits)
     }
     static func decode(_ bytes: Data) throws -> Self {
         try decodings.value(for: bytes) { try decodeUncached(bytes) }
     }
     private static func decodeUncached(_ bytes: Data) throws -> Self {
-        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys) == Set(UInt64(0)...10),
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys) == Set(UInt64(0)...11),
               f[0] == .unsigned(1), case .bytes(let mac) = f[1], case .bytes(let account) = f[2],
               case .bytes(let setup) = f[3], case .bytes(let installation) = f[4], case .bytes(let release) = f[5],
               case .unsigned(let rawUID) = f[6], let uid = UInt32(exactly: rawUID),
               case .bytes(let owner) = f[7], case .bytes(let pin) = f[8], case .bytes(let plan) = f[9],
-              case .array(let rows) = f[10], rows.count == Self.roles.count else {
+              case .array(let rows) = f[10], rows.count == Self.roles.count, case .bytes(let relaySender) = f[11] else {
             throw ServiceAccountProvisioningError.invalidPlan
         }
         let claims = try rows.map { row -> ServiceAccountClaim in
@@ -112,7 +115,7 @@ struct ServiceAccountPlan: Hashable, Sendable, CustomStringConvertible {
             return try .init(accountID: account, role: kind, number: number, userID: uuid(user), groupID: uuid(group))
         }
         let value = try Self(planID: plan, macID: mac, accountID: account, accountSetupID: setup, installationID: installation,
-            releaseDigest: release, ownerUID: uid, ownerDirectoryID: uuid(owner), authorityPublicKey: pin, claims: claims)
+            relaySenderID: relaySender, releaseDigest: release, ownerUID: uid, ownerDirectoryID: uuid(owner), authorityPublicKey: pin, claims: claims)
         guard try value.encoded == bytes else { throw ServiceAccountProvisioningError.invalidPlan }
         return value
     }

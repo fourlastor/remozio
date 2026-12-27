@@ -61,7 +61,7 @@ The body is an ordered array with exactly fourteen values:
 
 | Index | Value |
 | --- | --- |
-| 0–7 | ownerID, macID, accountID, gatewayID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID: bytes16 each |
+| 0–7 | ownerID, macID, accountID, relaySenderID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID: bytes16 each |
 | 8 | Token digest: bytes32 |
 | 9 | Enrollment routing tag: bytes32 |
 | 10 | Positive candidate revision |

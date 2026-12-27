@@ -27,6 +27,30 @@ public enum ProtectedServiceConfiguration {
         try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
             privateFile: false, ancestorOwner: nil, allowMissingLeaf: true)
     }
+    enum OptionalPrivateOwner { case root, service(uid_t) }
+    /// Only a missing private leaf is optional. Root-owned ancestors must already exist.
+    static func readOptionalPrivate(path: String, kind: OptionalPrivateOwner) throws -> Data? {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        let owner: uid_t
+        switch kind {
+        case .root: owner = 0
+        case .service(let serviceUID):
+            guard serviceUID > 0, serviceUID < UInt32.max else { throw ApprovalTransportStartupError.wrongAccount }
+            owner = serviceUID
+        }
+        guard path.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
+        return try readOptionalPrivate(anchor: "/", relativePath: String(path.dropFirst()), owner: owner, ancestorOwner: 0)
+    }
+    /// Owned fixtures exercise the same checked private reader, without granting native file authority.
+    static func readOptionalPrivate(anchor: String, relativePath: String, owner: uid_t, ancestorOwner: uid_t? = nil) throws -> Data? {
+        try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
+            privateFile: true, ancestorOwner: ancestorOwner, allowMissingLeaf: true)
+    }
+    static func readOptionalUninstallPlan(anchor: String, owner: uid_t) throws -> Data? {
+        try readRecord(anchor: anchor, relativePath: UninstallRemovalJournal.planName, owner: owner,
+            privateFile: true, ancestorOwner: nil, allowMissingLeaf: true, byteLimit: UninstallRemovalPlan.maximumBytes)
+    }
+
     /// Reads a service-owned private file under Root-owned ancestors. The interactive account cannot select an anchor.
     static func readServicePrivate(path: String, serviceUID: uid_t) throws -> Data {
         guard serviceUID > 0, serviceUID < UInt32.max, getuid() == serviceUID, geteuid() == serviceUID else {
@@ -71,8 +95,39 @@ public enum ProtectedServiceConfiguration {
         return try readRecord(anchor: anchor, relativePath: relativeDirectory + "/" + RuntimeAuditUpgradeStartupFence.fileName,
             owner: owner, privateFile: false, ancestorOwner: owner, allowMissingLeaf: true, allowMissingAncestors: true)
     }
+    static func readOptionalInstalledJob(path: String) throws -> IdentityRead? {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard path.hasPrefix(InstalledAccountJobManifest.directory + "/") else { throw JournalLeaseError.invalidPath }
+        var identity: PreparationFileIdentity?
+        guard let bytes = try readRecord(anchor: "/", relativePath: String(path.dropFirst()), owner: 0,
+            privateFile: false, ancestorOwner: 0, allowMissingLeaf: true, reportIdentity: { identity = $0 }) else { return nil }
+        guard let identity else { throw JournalLeaseError.identityChanged }
+        return IdentityRead(bytes: bytes, identity: identity)
+    }
+
+    struct IdentityRead {
+        let bytes: Data
+        let identity: PreparationFileIdentity
+        func requireSame(as other: Self) throws {
+            guard identity == other.identity, bytes == other.bytes else { throw JournalLeaseError.identityChanged }
+        }
+    }
+    static func readIdentity(path: String) throws -> IdentityRead {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard path.hasPrefix("/") else { throw JournalLeaseError.invalidPath }
+        return try readIdentity(anchor: "/", relativePath: String(path.dropFirst()), owner: 0)
+    }
+    /// Owned reads use the same protected descriptor checks. They do not establish native custody.
+    static func readIdentity(anchor: String, relativePath: String, owner: uid_t) throws -> IdentityRead {
+        var identity: PreparationFileIdentity?
+        let bytes = try readRecord(anchor: anchor, relativePath: relativePath, owner: owner,
+            privateFile: true, ancestorOwner: nil, allowMissingLeaf: false, reportIdentity: { identity = $0 })
+        guard let bytes, let identity else { throw JournalLeaseError.identityChanged }
+        return IdentityRead(bytes: bytes, identity: identity)
+    }
     private static func readRecord(anchor: String, relativePath: String, owner: uid_t, privateFile: Bool,
-                                   ancestorOwner: uid_t?, allowMissingLeaf: Bool, byteLimit: Int = maximumBytes, allowMissingAncestors: Bool = false) throws -> Data? {
+                                   ancestorOwner: uid_t?, allowMissingLeaf: Bool, byteLimit: Int = maximumBytes, allowMissingAncestors: Bool = false,
+                                   reportIdentity: ((PreparationFileIdentity) -> Void)? = nil) throws -> Data? {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, !anchor.utf8.contains(0),
               anchor.utf8.count + relativePath.utf8.count + 1 < Int(PATH_MAX),
@@ -137,6 +192,7 @@ public enum ProtectedServiceConfiguration {
             offset += count
         }
         try validateNodes()
+        reportIdentity?(.init(device: UInt32(bitPattern: file.info.st_dev), inode: file.info.st_ino))
         return result
     }
 }

@@ -30,7 +30,7 @@ struct CloudflareImportedRelayInspection: Equatable, Sendable, CustomStringConve
     }
     static func native(configuration: SetupCloudflareConfiguration, expected: SharedSetupImportIntent,
                        plan: SharedSetupImportRelayPlan) async throws -> Self {
-        let transport = try FCMHTTPTransport(timeoutSeconds: 30)
+        let transport = try HTTPSTransport(timeoutSeconds: 30)
         return try await inspect(configuration: configuration, expected: expected, plan: plan, send: { try await transport.send($0) })
     }
     /// One scoped read sequence. Absence needs a complete inventory; presence also needs exact ingress readback.

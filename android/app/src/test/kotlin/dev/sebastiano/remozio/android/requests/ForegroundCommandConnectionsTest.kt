@@ -1,13 +1,16 @@
 package dev.sebastiano.remozio.android.requests
 
 import dev.remozio.phone.enrollment.*
+import dev.remozio.phone.requests.CommandRequestEnrollment
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.phone.requests.RequestLimits
 import dev.remozio.protocol.CborLimits
 import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import dev.sebastiano.remozio.android.R
 import org.junit.Test
 import kotlin.test.*
 
@@ -25,6 +28,7 @@ class ForegroundCommandConnectionsTest {
         override suspend fun send(bytes: ByteArray) = Unit
         override fun close() { closed = true; ended.complete(Unit) }
     }
+    private val enrollments = mutableMapOf<Int, CommandRequestEnrollment>()
     private fun owner(n: Int, open: suspend () -> CommandConnectionWire): StoredCommandOwner {
         fun key(role: EnrollmentKeyRole): EnrollmentKeyReference {
             val public = publicKey()
@@ -35,7 +39,7 @@ class ForegroundCommandConnectionsTest {
         val record = StoredPhoneEnrollment(PhoneEnrollment(id(n), id(n + 20), id(100), id(101), id(102),
             "Synthetic Mac", publicKey().takeLast(65).toByteArray(), publicKey(), key(EnrollmentKeyRole.TRANSPORT),
             key(EnrollmentKeyRole.DECISION), key(EnrollmentKeyRole.BIOMETRIC), ByteArray(32), null), EnrollmentPhase.ACTIVE)
-        val connection = CommandConnection(record, limits, { _, _ -> open() }, { ElapsedInstant(0, 0u) }, dispatcher = Dispatchers.Unconfined)
+        val connection = CommandConnection(record, limits, { _, enrollment -> enrollments[n] = enrollment; open() }, { ElapsedInstant(0, 0u) }, dispatcher = Dispatchers.Unconfined)
         val e = record.enrollment
         return StoredCommandOwner(e.recordID, e.macID, e.accountID, e.label, connection)
     }
@@ -43,6 +47,193 @@ class ForegroundCommandConnectionsTest {
         state.first { it is ForegroundCommandState.Ready } as ForegroundCommandState.Ready
     }
     private suspend fun waitUntil(predicate: () -> Boolean) = withTimeout(5000) { while (!predicate()) yield() }
+
+    @Test fun aDenialKeepsTheConnectionsAfterTheAppIsLeft() = runBlocking<Unit> {
+        val visible = MutableStateFlow(true); val denying = MutableStateFlow(false)
+        var starts = 0; var active = 0
+        val job = launch(Dispatchers.Unconfined) {
+            runWhileNeeded(visible, denying) { starts++; active++; try { awaitCancellation() } finally { active-- } }
+        }
+        try {
+            assertEquals(1, active)
+            denying.value = true; visible.value = false
+            assertEquals(1 to 1, starts to active)
+            denying.value = false
+            assertEquals(0, active)
+            denying.value = true
+            assertEquals(2 to 1, starts to active)
+        } finally { job.cancelAndJoin() }
+    }
+
+    @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterTwentySeconds() = runBlocking<Unit> {
+        var attempts = 0; var fail = true; var now = 0L
+        val first = owner(1) { attempts++; now += 5_000; if (fail) error("Synthetic network failure"); Wire() }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }, wallClock = { 1_000_000 + now }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { attempts >= 2 }
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            val shown = runtime.manualRetry.value.getValue(first.recordID)
+            waitUntil { runtime.manualRetry.value.getValue(first.recordID) > shown }
+            assertTrue(attempts >= 5, "retry is offered only after 20 s of failed automatic attempts")
+            fail = false
+            waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            waitUntil { runtime.manualRetry.value.isEmpty() }
+        } finally { running.cancelAndJoin() }
+        assertTrue(runtime.manualRetry.value.isEmpty())
+        first.connection!!.close()
+    }
+
+    @Test fun aShortLossKeepsTheMacReachedAndALongOneDoesNot() = runBlocking<Unit> {
+        var fail = false; var now = 0L; var attempts = 0
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { attempts++; now += 5_000; if (fail) error("Synthetic network failure"); Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            assertTrue(runtime.reached.value.isEmpty(), "a Mac counts only after it had time to send its requests")
+            waitUntil { first.recordID in runtime.reached.value }
+            val before = attempts
+            fail = true; wires.last().ended.complete(Unit)
+            waitUntil { attempts >= before + 2 }
+            assertTrue(first.recordID in runtime.reached.value)
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            assertTrue(runtime.reached.value.isEmpty())
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
+    }
+
+    @Test fun aConnectionThatOpensAndEndsAtOnceCountsAsAFailure() = runBlocking<Unit> {
+        var ends = false; var now = 0L
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { now += 5_000; Wire().also { wires += it; if (ends) it.ended.complete(Unit) } }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { first.recordID in runtime.reached.value }
+            ends = true; wires.last().ended.complete(Unit)
+            waitUntil { first.recordID in runtime.manualRetry.value }
+            assertTrue(runtime.reached.value.isEmpty())
+            // The mark must not go away each time that the connection opens for a moment.
+            val before = wires.size
+            waitUntil { assertTrue(first.recordID in runtime.manualRetry.value); wires.size >= before + 3 }
+            ends = false
+            waitUntil { first.recordID in runtime.reached.value && runtime.manualRetry.value.isEmpty() }
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
+    }
+
+    @Test fun aMacWithMissingRequestsIsNotKeptAfterALoss() = runBlocking<Unit> {
+        var fail = false
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { if (fail) error("Synthetic network failure"); Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready()
+            waitUntil { first.recordID in runtime.reached.value }
+            // Only a full store of signed requests sets this, which this test does not build.
+            val limited = CommandRequestEnrollment::class.java.getDeclaredField("limited").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (limited.get(enrollments.getValue(1)) as MutableStateFlow<Boolean>).value = true
+            fail = true; wires.last().ended.complete(Unit)
+            waitUntil { runtime.reached.value.isEmpty() }
+            assertTrue(runtime.manualRetry.value.isEmpty())
+        } finally { running.cancelAndJoin(); first.connection!!.close() }
+    }
+
+    @Test fun closedTransportReconnectsWithoutATap() = runBlocking<Unit> {
+        val wires = mutableListOf<Wire>()
+        val first = owner(1) { Wire().also { wires += it } }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready(); waitUntil { wires.size == 1 }
+            wires[0].ended.complete(Unit)
+            waitUntil { wires.size == 2 && first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            assertTrue(runtime.manualRetry.value.isEmpty())
+        } finally { running.cancelAndJoin() }
+        first.connection!!.close()
+    }
+
+    @Test fun aNetworkThatArrivesEndsTheWaitAndKeepsAWorkingConnection() = runBlocking<Unit> {
+        var attempts = 0; var fail = true; val delays = mutableListOf<Int>()
+        val first = owner(1) { attempts++; if (fail) error("Synthetic network failure"); Wire() }
+        var healthyOpens = 0; val healthy = Wire()
+        val second = owner(2) { healthyOpens++; healthy }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { delays += it; 60_000L }) { listOf(first, second) }
+        val running = launch { runtime.runForeground() }
+        try {
+            runtime.ready(); waitUntil { delays.size == 1 }
+            runtime.networkAvailable()
+            waitUntil { delays.size == 2 }
+            assertEquals(listOf(1, 1), delays, "the backoff starts again")
+            assertEquals(2, attempts)
+            fail = false; runtime.networkAvailable()
+            waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }
+            runtime.networkAvailable(); repeat(20) { yield() }
+            assertEquals(3, attempts); assertEquals(1, healthyOpens); assertFalse(healthy.closed)
+        } finally { running.cancelAndJoin(); first.connection!!.close(); second.connection!!.close() }
+    }
+
+    @Test fun aNetworkThatArrivesDuringAFailingAttemptIsNotMissed() = runBlocking<Unit> {
+        var attempts = 0
+        lateinit var runtime: ForegroundCommandConnections
+        val first = owner(1) { if (++attempts == 1) { runtime.networkAvailable(); error("Synthetic network failure") }; Wire() }
+        runtime = ForegroundCommandConnections(reconnectDelayMillis = { 60_000L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try { waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED } }
+        finally { running.cancelAndJoin(); first.connection!!.close() }
+        assertEquals(2, attempts)
+    }
+
+    @Test fun aTimeoutInsideAnAttemptDoesNotEndTheRetries() = runBlocking<Unit> {
+        var attempts = 0
+        val first = owner(1) { if (++attempts == 1) withTimeout(1) { awaitCancellation() }; Wire() }
+        val runtime = ForegroundCommandConnections(reconnectDelayMillis = { 1L }) { listOf(first) }
+        val running = launch { runtime.runForeground() }
+        try { waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED } }
+        finally { running.cancelAndJoin(); first.connection!!.close() }
+        assertEquals(2, attempts)
+    }
+
+    @Test fun reconnectBackoffDoublesToFifteenSeconds() {
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L), (1..6).map(::commandReconnectDelayMillis))
+    }
+
+    @Test fun onlyALongFailureReadsAsOutOfReach() {
+        fun link(state: CommandConnectionState, offerRetry: Boolean = false, limited: Boolean = false, settled: Boolean = true,
+            unreadable: Boolean = false, held: Boolean = false) = macLink(state, limited, settled, offerRetry, unreadable = unreadable, held = held)
+        assertEquals(MacLink.CONNECTING, link(CommandConnectionState.DISCONNECTED))
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.DISCONNECTED, offerRetry = true))
+        assertEquals(MacLink.CONNECTING, link(CommandConnectionState.CONNECTED, settled = false))
+        // A new automatic attempt does not hide the failure.
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.CONNECTING, offerRetry = true, held = true))
+        assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.CONNECTED, offerRetry = true, settled = false))
+        assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED, offerRetry = true))
+        // A short loss of the connection changes nothing.
+        CommandConnectionState.entries.filter { it != CommandConnectionState.CLOSED && it != CommandConnectionState.RECOVERY_REQUIRED }
+            .forEach { assertEquals(MacLink.CONNECTED, link(it, settled = false, held = true)) }
+        assertEquals(MacLink.NEEDS_PAIRING, link(CommandConnectionState.RECOVERY_REQUIRED, held = true))
+        assertEquals(setOf(MacLink.UNREACHABLE, MacLink.UNAVAILABLE, MacLink.NEEDS_PAIRING, MacLink.INCOMPLETE, MacLink.UNREADABLE),
+            MacLink.entries.filter { it.troubled }.toSet())
+        assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED))
+        assertEquals(MacLink.INCOMPLETE, link(CommandConnectionState.CONNECTED, limited = true))
+        assertEquals(MacLink.UNREADABLE, link(CommandConnectionState.CONNECTED, unreadable = true))
+        assertEquals(MacLink.UNAVAILABLE, link(CommandConnectionState.CLOSED))
+        // A pairing that expired never reads as a Mac that is only out of reach.
+        assertEquals(MacLink.NEEDS_PAIRING, link(CommandConnectionState.RECOVERY_REQUIRED, offerRetry = true))
+    }
+
+    @Test fun aMacOffersARepairOnlyWhenOneHelps() {
+        fun repair(link: MacLink) = macRepair(link, connection = null, onRetry = {}, onReconnect = {}, onRepair = {})?.label
+        assertEquals(null, repair(MacLink.CONNECTED))
+        assertEquals(null, repair(MacLink.CONNECTING))
+        assertEquals(null, repair(MacLink.UNREADABLE))
+        assertEquals(R.string.commands_pair_again, repair(MacLink.NEEDS_PAIRING))
+        assertEquals(R.string.macs_retry, repair(MacLink.UNAVAILABLE))
+    }
 
     @Test fun allPeersRunAndRefreshKeepsHealthyTransports() = runBlocking<Unit> {
         val wires = mutableListOf<Wire>()

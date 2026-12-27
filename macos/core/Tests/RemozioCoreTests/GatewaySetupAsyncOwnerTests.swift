@@ -69,8 +69,9 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
             owner = try .init(openMachine: { opens.value.withLock { $0 += 1 }; return try f.runtime.f.open() }, expectedReleaseDigest: f.runtime.f.release,
                 resume: { _, _ in throw Interrupted() }, accountCodePolicy: f.runtime.f.policy,
                 lookupAccount: { uid in guard uid == identity.uid else { throw AdministrativeSetupError.wrongAccount }; return identity },
-                activationOperations: .init(prepare: { _, _, _, _, _ in throw Interrupted() },
-                    validate: { _, _, _, _, _ in throw Interrupted() }, register: { _, _ in throw Interrupted() }, didStage: { _ in }),
+                activationOperations: .init(prepare: { _, _, _, _, _, _ in throw Interrupted() },
+                    validate: { _, _, _, _, _, _ in throw Interrupted() },
+                    register: { _, _, _ in throw Interrupted() }, didStage: { _ in }),
                 releaseActivity: a.open(), gatewayJournalOperation: backend.operation)
         }
         deinit { try? owner.close() }
@@ -171,7 +172,11 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
         let h = try Harness(), expected = try h.read(), gate = Gate(), started = expectation(description: "backend entered")
         h.hold(gate, started)
         let placement = try ReleaseDestinationLease(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid())
-        let shutdown = AdministrativeSetupShutdown(owner: h.owner, placement: placement), installer = try h.activity.open()
+        func acquireProcess() throws -> SetupProcessLease {
+            try .openOwned(directory: ReleaseDestinationLease(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
+        }
+        let processLease = try acquireProcess()
+        let shutdown = AdministrativeSetupShutdown(owner: h.owner, placement: placement, processLease: processLease), installer = try h.activity.open()
         let task = Task { try await h.owner.resumeGatewayJournal(callerUID: getuid(), expected: expected) }
         await fulfillment(of: [started], timeout: 5)
         // Synchronous close closes admission but must refuse to release active resources.
@@ -180,12 +185,14 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
         let closing = Task { try await shutdown.close(); closed.withLock { $0 = true } }
         closing.cancel(); await Task.yield()
         XCTAssertFalse(closed.withLock { $0 }); XCTAssertNoThrow(try placement.validate())
+        XCTAssertThrowsError(try acquireProcess()) { XCTAssertEqual($0 as? JournalLeaseError, .busy) }
         XCTAssertThrowsError(try installer.acquireExclusive()) { XCTAssertEqual($0 as? ReleaseActivityError, .busy) }
         XCTAssertThrowsError(try h.owner.gatewayProgress(callerUID: getuid()))
         await gate.release()
         do { _ = try await task.value; XCTFail() } catch { XCTAssertEqual(error as? AdministrativeSetupError, .unavailable) }
         try await closing.value
         XCTAssertTrue(closed.withLock { $0 }); XCTAssertThrowsError(try placement.validate())
+        let replacement = try acquireProcess(); replacement.close()
         let update = try installer.acquireExclusive(); update.close()
         let machine = try h.fixture.runtime.f.open(); defer { try? machine.close() }
         XCTAssertTrue(try machine.gatewayJournalPreparation(accountID: h.fixture.intent.accountID).initialized)
@@ -209,4 +216,32 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
         catch { XCTAssertEqual(error as? JournalLeaseError, .rootRequired) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: path))
     }
+    func testClaimRefusesAsyncOnlyJournalAdmissionAfterLastExecutorHolderClosed() async throws {
+        let h = try await SetupExecutorAdmissionTestFixture.make { try Harness() }
+        let ended = Mutex<SetupAccountOwner.ExecutorAdmission?>(nil)
+        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
+        try await h.owner.performAuditUpgradeWork(authorization: grant) { _, admission in ended.withLock { $0 = admission } }
+        XCTAssertNotNil(ended.withLock { $0 })
+        let expected = try h.read(), gate = Gate(), entered = expectation(description: "Async journal owns only its work token")
+        h.backend.state.withLock { $0.beforeOpenGate = gate; $0.beforeOpenStarted = entered }
+        let process = try SetupProcessLease.openOwned(directory: .init(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
+        defer { process.close(); Task { await gate.release() } }
+        let operation = Task { try await h.owner.resumeGatewayJournal(callerUID: getuid(), expected: expected) }
+        await fulfillment(of: [entered], timeout: 5)
+        let reply = try h.owner.acquireSetupReplyAdmission(); reply.close()
+        let identity = h.fixture.runtime.f.identity, checks = Mutex(0)
+        let rights = try SetupRetainedRecoveryAuthorization.openOwned(
+            peer: .init(processID: getpid(), userID: identity.uid, auditSessionID: 1), currentOwner: identity,
+            incarnation: UUID(), verifyRights: { checks.withLock { $0 += 1 } })
+        let baseline = checks.withLock { $0 }, start = ContinuousClock.now
+        do {
+            _ = try await SetupRestartRecovery.Claim.openOwned(owner: h.owner, authorization: rights, processLease: process,
+                accountID: h.fixture.runtime.account.accountID, until: .now.advanced(by: .seconds(5)))
+            XCTFail("An async-only holder was treated as the old executor run")
+        } catch { XCTAssertEqual(error as? AdministrativeSetupError, .unavailable) }
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(100)); XCTAssertEqual(checks.withLock { $0 }, baseline)
+        await gate.release(); let result = try await operation.value; XCTAssertTrue(result.progress.journalInitialized)
+        try h.owner.verifyCurrent(); withExtendedLifetime(ended) {}
+    }
+
 }

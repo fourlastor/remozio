@@ -153,3 +153,69 @@ extension InstalledAccountJobManifestTests {
         XCTAssertThrowsError(try readiness.validate(settings.bytes, inventory: inventory(), release: release()))
     }
 }
+
+extension InstalledAccountJobManifestTests {
+    func testRetainedHealthJobValueIsOptInAndRequiresTheAuthoritySettingsJob() throws {
+        let ordinary = try InstalledAccountJobManifest(accountID: account, role: .authority, executionUID: 0,
+            userName: "root", bundlePath: bundle, gatewaySettingsControlEnabled: true)
+        let retained = try InstalledAccountJobManifest(accountID: account, role: .authority, executionUID: 0,
+            userName: "root", bundlePath: bundle, gatewaySettingsControlEnabled: true, retainedSetupHealthEnabled: true)
+        let health = try MachineUpdateRetainedSetupHealthService.authority(accountID: account)
+        let startupView = try MachineUpdateRetainedSetupHealthService.transportStartupView(accountID: account)
+        XCTAssertNotEqual(health, startupView)
+        XCTAssertEqual(retained.machServices, ordinary.machServices.union([health, startupView]))
+        let plist = try dictionary(retained.bytes)
+        let declared = try XCTUnwrap(plist["MachServices"] as? [String: Bool])
+        XCTAssertEqual(Set(declared.keys), retained.machServices)
+        XCTAssertTrue(declared.values.allSatisfy { $0 })
+        XCTAssertEqual(retained.arguments, ordinary.arguments); XCTAssertEqual(retained.declaration, ordinary.declaration)
+        XCTAssertEqual(retained.path, ordinary.path); XCTAssertEqual(retained.configurationPath, ordinary.configurationPath)
+        let explicitFalse = try InstalledAccountJobManifest(accountID: account, role: .authority, executionUID: 0,
+            userName: "root", bundlePath: bundle, gatewaySettingsControlEnabled: true, retainedSetupHealthEnabled: false)
+        XCTAssertEqual(explicitFalse.bytes, ordinary.bytes)
+        XCTAssertThrowsError(try InstalledAccountJobManifest(accountID: account, role: .authority, executionUID: 0,
+            userName: "root", bundlePath: bundle, retainedSetupHealthEnabled: true)) {
+            XCTAssertEqual($0 as? InstallationServiceManifestError, .invalidExpectation)
+        }
+        for role: AuthorityCodeRole in [.transport, .notificationGateway] {
+            let original = try job(role)
+            XCTAssertThrowsError(try InstalledAccountJobManifest(accountID: account, role: role,
+                executionUID: original.declaration.executionUID, userName: original.userName, bundlePath: bundle,
+                retainedSetupHealthEnabled: true)) {
+                XCTAssertEqual($0 as? InstallationServiceManifestError, .invalidExpectation)
+            }
+        }
+    }
+}
+
+extension InstalledAccountJobManifestTests {
+    func testOrdinaryAuthorityJobStillUsesItsOriginalManifest() throws {
+        let fixture = try RuntimeActivationFixture()
+        let config = fixture.plan.host
+        let selected = try InstalledAuthorityCommandRegistration.systemAccountJob(
+            configuration: config, bundlePath: fixture.plan.bundlePath)
+        XCTAssertEqual(selected.bytes, fixture.plan.authorityJob.bytes)
+        XCTAssertFalse(selected.machServices.contains(try MachineUpdateRetainedSetupHealthService.authority(
+            accountID: config.command.accountID)))
+    }
+
+    func testRegisteredRetainedAuthorityJobRequiresExactV6Bytes() throws {
+        try MachineUpdateReplacementTests.withRetainedRuntimeCompatibilityFixture { fixture in
+            let plan = fixture.plan
+            let inventory = try plan.enrolledInventory(plan.retainedSetupInventory)
+            let selected = try InstalledAuthorityCommandRegistration.systemAccountJob(
+                configuration: plan.host, bundlePath: plan.bundlePath, retained: .init(plan: plan, jobsRegistered: true))
+            XCTAssertEqual(selected.bytes, plan.authorityJob.bytes)
+            XCTAssertNoThrow(try selected.validate(plan.authorityJob.bytes, inventory: inventory, release: fixture.candidate))
+            let ordinary = try InstalledAuthorityCommandRegistration.systemAccountJob(
+                configuration: plan.host, bundlePath: plan.bundlePath)
+            XCTAssertThrowsError(try selected.validate(ordinary.bytes, inventory: inventory, release: fixture.candidate)) {
+                XCTAssertEqual($0 as? InstallationServiceManifestError, .declarationMismatch)
+            }
+            XCTAssertThrowsError(try InstalledAuthorityCommandRegistration.systemAccountJob(configuration: plan.host,
+                bundlePath: plan.bundlePath, retained: .init(plan: plan, jobsRegistered: false))) {
+                XCTAssertEqual($0 as? InstalledAuthorityCommandError, .changedConfiguration)
+            }
+        }
+    }
+}

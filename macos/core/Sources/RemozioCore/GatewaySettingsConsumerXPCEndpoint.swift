@@ -29,7 +29,33 @@ final class GatewaySettingsConsumerXPCEndpoint: NSObject, GatewaySettingsConsume
                      budget: AuthorityXPCWorkBudget,
                      acquireActivity: @escaping @Sendable () throws -> any OwnedReleaseActivity,
                      onHandshake: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void) throws {
-        try access.requireNativeProcess()
+        try self.init(setupConnection: connection, setupCode: setupCode, binding: access.binding,
+            requireNativeProcess: access.requireNativeProcess, verifyCurrent: access.verifyCurrent,
+            acquireActivity: acquireActivity, budget: budget, onHandshake: onHandshake, onClose: onClose,
+            execute: { try await access.execute($0) })
+    }
+    /// Transport has no settings control. Setup can still prove that the ordinary process is up with hello, and every control request fails.
+    convenience init(helloConnection connection: NSXPCConnection, setupCode: AuthorityCodeEntry,
+                     binding: GatewaySettingsConsumerBinding, requireNativeProcess: @escaping @Sendable () throws -> Void,
+                     verifyCurrent: @escaping @Sendable () throws -> Void, budget: AuthorityXPCWorkBudget,
+                     onHandshake: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void) throws {
+        try self.init(setupConnection: connection, setupCode: setupCode, binding: binding,
+            requireNativeProcess: requireNativeProcess, verifyCurrent: verifyCurrent, acquireActivity: { nil },
+            budget: budget, onHandshake: onHandshake, onClose: onClose, execute: Self.refuseControl)
+    }
+    /// Transport answers only `hello`. A control request is refused with its own error, not as a changed scope.
+    enum TransportControlError: Error, Equatable { case refused }
+    static let refuseControl: @Sendable (GatewaySettingsConsumerRequest) async throws -> GatewaySettingsConsumerObservation = { _ in
+        throw TransportControlError.refused
+    }
+    private convenience init(setupConnection connection: NSXPCConnection, setupCode: AuthorityCodeEntry,
+                             binding: GatewaySettingsConsumerBinding, requireNativeProcess: () throws -> Void,
+                             verifyCurrent: @escaping @Sendable () throws -> Void,
+                             acquireActivity: @escaping @Sendable () throws -> (any OwnedReleaseActivity)?,
+                             budget: AuthorityXPCWorkBudget, onHandshake: @escaping @Sendable () -> Void,
+                             onClose: @escaping @Sendable () -> Void,
+                             execute: @escaping @Sendable (GatewaySettingsConsumerRequest) async throws -> GatewaySettingsConsumerObservation) throws {
+        try requireNativeProcess()
         guard setupCode.role == .setupController, setupCode.active else {
             throw GatewayPreparationError.changedScope
         }
@@ -37,9 +63,9 @@ final class GatewaySettingsConsumerXPCEndpoint: NSObject, GatewaySettingsConsume
             approvedCodeDirectoryHashes: [setupCode.codeDirectoryHash], expectedUserID: 0)
         _ = try policy.verifyCredentials(connection)
         let invocation = XPCInvocationGuard(connection: connection, policy: policy)
-        self.init(binding: access.binding, verify: { _ = try invocation.verifyInvocation() }, verifyCurrent: access.verifyCurrent,
+        self.init(binding: binding, verify: { _ = try invocation.verifyInvocation() }, verifyCurrent: verifyCurrent,
             acquireActivity: acquireActivity, budget: budget, onHandshake: onHandshake,
-            invalidate: { [weak connection] in connection?.invalidate(); onClose() }, execute: { try await access.execute($0) })
+            invalidate: { [weak connection] in connection?.invalidate(); onClose() }, execute: execute)
         policy.configure(connection)
         connection.exportedInterface = NSXPCInterface(with: GatewaySettingsConsumerXPCProtocol.self)
         connection.exportedObject = self

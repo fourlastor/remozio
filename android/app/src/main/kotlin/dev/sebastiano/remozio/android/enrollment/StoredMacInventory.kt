@@ -13,7 +13,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Display metadata only. A stored phase establishes neither current peer trust nor presence. */
-internal class StoredMac(val recordID: CborValue.Bytes, val label: String, val setupIncomplete: Boolean) {
+internal class StoredMac(
+    val recordID: CborValue.Bytes,
+    val label: String,
+    val setupIncomplete: Boolean,
+    val revision: ULong,
+    val rePair: Boolean,
+) {
     override fun toString() = "StoredMac(redacted)"
 }
 
@@ -27,12 +33,16 @@ internal sealed interface MacInventoryState {
 }
 
 internal fun storedMacs(snapshot: EnrollmentSnapshot): MacInventoryState.Ready = MacInventoryState.Ready(
-    snapshot.entries.filter { it.phase != EnrollmentPhase.REMOVED }.map {
-        StoredMac(it.enrollment.recordID, it.enrollment.label, it.phase == EnrollmentPhase.PREPARED)
+    snapshot.entries.filter {
+        it.phase != EnrollmentPhase.REMOVED &&
+            (it.phase != EnrollmentPhase.PREPARED || it.rePair?.proofMayHaveBeenSent != false)
+    }.map {
+        StoredMac(it.enrollment.recordID, it.enrollment.label, it.phase == EnrollmentPhase.PREPARED, snapshot.revision,
+            it.rePair != null)
     },
 )
 
-/** Serializes readers across activities and closes the archive before exposing metadata to Compose. */
+/** Closes the read-only archive before exposing inventory metadata to Compose. */
 internal class StoredMacReader(
     private val open: () -> EncryptedEnrollmentStore?,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,

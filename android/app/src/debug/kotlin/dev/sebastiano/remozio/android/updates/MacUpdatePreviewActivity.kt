@@ -16,10 +16,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -32,10 +30,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
+import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.RoutingStatusContent
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.ChannelScope
@@ -50,13 +48,14 @@ import dev.remozio.protocol.UpdateSchedulingProgressPhase
 import dev.remozio.protocol.UpdateSchedulingProgressResponse
 import dev.remozio.protocol.UpdateSchedulingSecurityStatus
 import dev.remozio.protocol.UpdateSchedulingStatusResponse
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /**
  * Static display models only. No pairing, keys, host connection or scheduling operation.
  * Extras: `scene` (a [Scene] name), `dark`, `largeFont` and `end` (scroll to the end).
  */
 class MacUpdatePreviewActivity : ComponentActivity() {
-    private enum class Scene { READY, DRAINING, LOADING, UNAVAILABLE, LAST_KNOWN, TOO_LATE, SENDING, UNCERTAIN, FAILED }
+    private enum class Scene { READY, DRAINING, LAST_KNOWN, TOO_LATE, SENDING, UNCERTAIN, FAILED }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,18 +87,10 @@ class MacUpdatePreviewActivity : ComponentActivity() {
                                             Text(stringResource(R.string.routing_preview_studio), style = MaterialTheme.typography.titleLarge,
                                                 modifier = Modifier.semantics { heading() })
                                             if (!largeFont) {
-                                                RoutingStatusContent(routing(), working = false, refreshing = false, incomplete = false,
-                                                    onSetAway = {}, onRefresh = {})
-                                                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                                                RoutingStatusContent(MacRoutingControls(routing()), stringResource(R.string.routing_preview_studio))
                                             }
-                                            when (scene) {
-                                                Scene.LOADING -> MacUpdateLoading()
-                                                Scene.UNAVAILABLE -> MacUpdateUnavailable(onRetry = {})
-                                                else -> MacUpdateStatusBody(display(scene), checking = scene == Scene.SENDING,
-                                                    userRefreshing = false, working = scene == Scene.SENDING, incomplete = false,
-                                                    onRefresh = {}, onSchedule = {}, initiallyShowDetails = scene == Scene.DRAINING)
-                                            }
-                                            TextButton(onClick = {}) { Text(stringResource(R.string.commands_open)) }
+                                            MacUpdateStatusBody(display(scene), working = scene == Scene.SENDING, incomplete = false,
+                                                onSchedule = {}, initiallyShowDetails = scene == Scene.DRAINING)
                                         }
                                     }
                                 }
@@ -149,7 +140,6 @@ class MacUpdatePreviewActivity : ComponentActivity() {
                     Scene.UNCERTAIN -> MacUpdateSchedulingOutcome.UNCERTAIN
                     else -> MacUpdateSchedulingOutcome.FAILED
                 }), tooLate = false, canInstall = false, canDefer = false, canCancelDrain = false)
-            Scene.LOADING, Scene.UNAVAILABLE -> error("No display model")
         }
     }
 

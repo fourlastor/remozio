@@ -18,7 +18,7 @@ final class PhonePushRegistrationFrameTests: XCTestCase {
     }
     private func binding() throws -> GatewayTokenBinding {
         try .init(ownerID: Data(repeating: 1, count: 16), macID: Data(repeating: 2, count: 16),
-            accountID: Data(repeating: 3, count: 16), gatewayID: Data(repeating: 4, count: 16), lifecycleEpoch: Data(repeating: 5, count: 16),
+            accountID: Data(repeating: 3, count: 16), relaySenderID: Data(repeating: 4, count: 16), lifecycleEpoch: Data(repeating: 5, count: 16),
             phoneID: Data(repeating: 6, count: 16), enrollmentEpoch: Data(repeating: 7, count: 16), candidateID: Data(repeating: 8, count: 16),
             tokenDigest: Data(repeating: 9, count: 32), challenge: Data(repeating: 170, count: 32), enrollmentTag: Data(repeating: 11, count: 32))
     }

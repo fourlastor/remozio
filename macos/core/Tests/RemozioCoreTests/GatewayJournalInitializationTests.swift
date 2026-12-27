@@ -84,7 +84,7 @@ final class GatewayJournalInitializationTests: XCTestCase {
     func testExistingSignedHistoryCannotBeResetEvenWhenInitializationIsAllowed() throws {
         let f = try Fixture(); _ = try f.resume(true)
         let binding = try GatewayTokenBinding(ownerID: f.registration.ownerID, macID: f.registration.macID, accountID: f.registration.accountID,
-            gatewayID: f.registration.gatewayID, lifecycleEpoch: f.registration.lifecycleEpoch, phoneID: bytes(6), enrollmentEpoch: bytes(7),
+            relaySenderID: f.registration.gatewayID, lifecycleEpoch: f.registration.lifecycleEpoch, phoneID: bytes(6), enrollmentEpoch: bytes(7),
             candidateID: bytes(8), tokenDigest: Data(SHA256.hash(data: Data("synthetic-token".utf8))), challenge: bytes(9, 32), enrollmentTag: bytes(10, 32))
         let candidate = try GatewayTokenCandidate(binding: binding, revision: 1, operationID: bytes(11), issuedAtUnixMillis: 1000, expiresAtUnixMillis: 2000)
         let payload = try candidate.encode(limits: f.limits)

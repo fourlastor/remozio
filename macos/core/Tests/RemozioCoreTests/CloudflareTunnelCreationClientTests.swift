@@ -13,9 +13,9 @@ final class CloudflareTunnelCreationClientTests: XCTestCase, @unchecked Sendable
     }
     private actor Probe {
         private var requests: [URLRequest] = []
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         init(_ body: Data, status: Int = 200) { reply = .init(status: status, retryAfter: nil, body: body) }
-        func send(_ request: URLRequest) -> FCMHTTPReply { requests.append(request); return reply }
+        func send(_ request: URLRequest) -> HTTPSReply { requests.append(request); return reply }
         func all() -> [URLRequest] { requests }
     }
     private func input() throws -> Input {
@@ -106,7 +106,7 @@ final class CloudflareTunnelCreationClientTests: XCTestCase, @unchecked Sendable
         for bytes in bodies { assertUnknown(try await create(i, probe: Probe(bytes))) }
     }
     func testOversizedSuccessResponseRemainsUnresolved() async throws {
-        let i = try input(), probe = Probe(Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1))
+        let i = try input(), probe = Probe(Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1))
         assertUnknown(try await create(i, probe: probe))
         let requests = await probe.all(); XCTAssertEqual(requests.count, 1)
     }

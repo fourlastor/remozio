@@ -5,5 +5,6 @@ import PackageDescription
 let package = Package(name: "SetupPreviewSnapshots", platforms: [.macOS("26.0")],
     dependencies: [.package(path: "../core")],
     targets: [.executableTarget(name: "SetupPreviewSnapshots", dependencies: [.product(name: "RemozioCore", package: "core")],
-        path: ".", exclude: ["Authority", "Setup", "App/PresenceControls.swift", "Gateway", "Transport", "CommandChild", "CommandMonitor", "CommandFrontend", "Remozio.xcodeproj", "README.md", "App/RemozioApp.swift", "App/en.lproj"],
-        sources: ["App/AuditUpgradeSheet.swift", "App/SetupFilePreview.swift", "App/PairingSheet.swift", "App/GatewaySetupSheet.swift", "Snapshots/Render.swift"])])
+        path: ".", exclude: ["Authority", "Setup", "Gateway", "Transport", "CommandChild", "CommandMonitor", "CommandFrontend", "Remozio.xcodeproj", "README.md", "App/RemozioApp.swift", "App/en.lproj", "App/Resources", "Tests", "Snapshots/Sample-Info.plist", "Snapshots/Sample.entitlements"],
+        sources: ["App/Look.swift", "App/MainWindow.swift", "App/OrdinarySetupSheet.swift", "App/AuditUpgradeSheet.swift", "App/SetupRecoverySheet.swift", "App/SetupFilePreview.swift", "App/PairingSheet.swift", "App/GatewaySetupSheet.swift", "App/UninstallSheet.swift", "App/PresenceControls.swift", "App/SettingsWindow.swift", "App/PushRelaySettingsSection.swift", "Snapshots/Render.swift", "Snapshots/Sample.swift", "Snapshots/SampleWindow.swift"]),
+        .testTarget(name: "UninstallAccessibilityTests", dependencies: ["SetupPreviewSnapshots", .product(name: "RemozioCore", package: "core")])])

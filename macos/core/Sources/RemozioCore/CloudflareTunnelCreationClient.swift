@@ -13,17 +13,17 @@ struct CloudflareTunnelCreationClient: Sendable {
     private let send: Send
     init(send: @escaping Send) { self.send = send }
     static func native() throws -> Self {
-        let transport = try FCMHTTPTransport(timeoutSeconds: 30)
+        let transport = try HTTPSTransport(timeoutSeconds: 30)
         return .init(send: { try await transport.send($0) })
     }
     func create(_ configuration: SetupCloudflareConfiguration, expected: SharedSetupImportIntent, plan: SharedSetupImportRelayPlan,
                 dispatched: SharedSetupRelayProvisioningRecord) async throws -> CloudflareTunnelCreationOutcome {
         try Task.checkCancellation()
         let request = try configuration.tunnelCreationRequest(expected: expected, plan: plan, dispatched: dispatched)
-        let reply: FCMHTTPReply
+        let reply: HTTPSReply
         do { reply = try await send(request) } catch { return .unknown }
         // Preserve a validated acknowledgement even if cancellation raced its receipt. The owner records it before reporting cancellation.
-        guard reply.body.count <= FCMHTTPTransport.maximumResponseBytes else { return .unknown }
+        guard reply.body.count <= HTTPSTransport.maximumResponseBytes else { return .unknown }
         switch reply.status {
         case 401, 403: return .rejected(.unauthorized)
         case 429: return .rejected(.rateLimited)

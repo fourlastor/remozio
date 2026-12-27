@@ -2,19 +2,27 @@ import Foundation
 
 /// A dormant temporary setup job. Demand starts only its authenticated setup listener, never journal initialization by itself.
 struct GatewayJournalSetupJobManifest {
-    let configuration: GatewayJournalSetupServiceConfiguration
+    let accountID: Data
+    let intentID: Data
     let label: String
     let userName: String
     let arguments: [String]
     var path: String { InstalledAccountJobManifest.directory + "/" + label + ".plist" }
-    var executablePath: String { configuration.executablePath }
+    let executablePath: String
     var machServices: Set<String> { [label] }
     init(configuration: GatewayJournalSetupServiceConfiguration) throws {
-        self.configuration = configuration
         guard let claim = configuration.intent.material.runtime.services.claims.first(where: { $0.role == .gateway }),
               claim.number == configuration.intent.configuration.serviceUID else { throw GatewayPreparationError.invalidRecord }
-        label = try configuration.serviceName; userName = ServiceAccountClaim.recordName(accountID: configuration.intent.accountID, role: .gateway)
-        arguments = [configuration.executablePath, "--journal-setup", try configuration.configurationPath]
+        try self.init(accountID: configuration.intent.accountID, intentID: configuration.intent.id, bundlePath: configuration.bundlePath)
+    }
+    init(accountID: Data, intentID: Data, bundlePath: String) throws {
+        self.accountID = accountID
+        self.intentID = intentID
+        label = try GatewayJournalSetupAddress.serviceName(accountID: accountID, intentID: intentID)
+        userName = ServiceAccountClaim.recordName(accountID: accountID, role: .gateway)
+        executablePath = bundlePath + "/" + GatewayJournalSetupServiceConfiguration.executableRelativePath
+        let paths = try RuntimePreparationPaths(accountID: accountID)
+        arguments = [executablePath, "--journal-setup", paths.serviceDirectory + "/" + GatewayJournalSetupServiceConfiguration.fileName]
     }
     var bytes: Data {
         var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"

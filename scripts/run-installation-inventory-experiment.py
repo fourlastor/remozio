@@ -63,7 +63,8 @@ def main():
     build = ["/usr/bin/swift", "build", "--package-path", str(PACKAGE),
              "--triple", "arm64-apple-macosx26.0", "--disable-keychain", "--disable-netrc",
              "-Xswiftc", "-enable-testing"]
-    command(build, timeout=240)
+    # A cold Mac build cache takes about 200 s per experiment package. Match the other experiment build bounds.
+    command(build, timeout=600)
     products = Path(command(build + ["--show-bin-path"], timeout=30).decode().strip())
     raw = command([str(products / "InventoryProbe")], timeout=20)
     if len(raw) > 4096:

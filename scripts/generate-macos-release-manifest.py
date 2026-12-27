@@ -7,6 +7,10 @@ import plistlib
 import re
 import subprocess
 
+CLOUDFLARED_IDENTIFIER = 'dev.sebastiano.remozio.macos.cloudflared'
+CLOUDFLARED_PRODUCT = 'RemozioCloudflared'
+CLOUDFLARED_PATH = 'Contents/Helpers/' + CLOUDFLARED_PRODUCT
+
 # Role numbers are stable AuthorityCodeRole values. No service registration is installed here.
 COMPONENTS = (
     (1, 'mac', 'Contents/MacOS/Remozio', None, None),
@@ -26,7 +30,7 @@ def format_declaration(name, versions, migrations=None):
 
 def declarations(role):
     names = {
-        1: [('authority.presence-client-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        1: [('authority.presence-client-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]),
             ('setup.audit-upgrade-progress', [1]),
             ('transport.pairing-control-config', [1]), ('transport.pairing-control', [1]),
             ('authority.pairing-ipc', [1]), ('pairing.invitation', [1]), ('pairing.transcript', [1])],
@@ -41,33 +45,61 @@ def declarations(role):
             ('command.capture', [1, 2, 3]), ('approval.message', [1])],
         5: [('command.frontend-config', [1]), ('command.submission', [1])],
         6: [('gateway.service-config', [1, 2]), ('gateway.wake-endpoint-config', [1]), ('gateway.wake-signer-config', [1])],
-        8: [('setup.service-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        8: [('setup.service-config', [1]), ('setup.local-ipc', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14]),
             ('setup.audit-upgrade-progress', [1]), ('authority.code-policy', [1, 2, 3]),
-            ('authority.installation-inventory', [1, 2]), ('authority.installation-preparation', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]),
-            ('authority.journal', [12, 13, 14, 15, 16, 17])],
+            ('authority.installation-inventory', [1, 2]), ('authority.installation-preparation', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]),
+            ('authority.journal', list(range(12, 21)))],
         11: [('command.child-frame', [1, 2])],
         12: [('command.monitor-frame', [2]), ('command.child-frame', [1, 2])],
     }
     values = [format_declaration(name, versions, {1: 2} if name == 'authority.installation-inventory' else None)
               for name, versions in names[role]]
+    if role in (1, 8):
+        values.append(format_declaration('setup.retained-status', [3]))
+        values.append(format_declaration('setup.phase-status', [1]))
+        values.append(format_declaration('setup.service-status', [1]))
+        values.append(format_declaration('setup.run-admission', [1]))
+        values.append(format_declaration('setup.run-execution', [1]))
+        for name in ('setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result'):
+            values.append(format_declaration(name, [1]))
     if role in (2, 8):
         values.append(format_declaration('authority.update-scheduling-candidate', [1]))
-        values.append(format_declaration('authority.update-admission-registration', [1]))
-        values.append(format_declaration('authority.machine-update-activation', [1, 2]))
+        values.append({0: 'authority.update-admission-registration', 1: [1, 2], 2: [2], 3: {}})
+        values.append({0: 'authority.machine-update-activation', 1: list(range(1, 9)), 2: list(range(5, 9)), 3: {}})
         values.append(format_declaration('authority.machine-update-replacement', [1]))
         values.append(format_declaration('authority.machine-update-completion-intent', [1]))
         values.append(format_declaration('authority.machine-update-policy-intent', [1]))
+        values.append(format_declaration('authority.machine-update-completion-publication', [1, 2]))
+        values.append(format_declaration('authority.installed-release-state', [1, 2]))
+        values.append(format_declaration('authority.stable-release-state', [1]))
     if role == 1:
         values.append({0: 'setup.portable', 1: [1, 2, 3, 4], 2: [], 3: {}})
     if role == 8:
+        values.append({0: 'setup.registered-uninstall-drain', 1: [4], 2: [4], 3: {}})
         for name, versions in [('setup.portable', [1, 2, 3, 4]), ('setup.shared-import-journal', [2]),
                                ('setup.shared-import-relay-plan', [1]), ('setup.shared-import-relay-provisioning', [1]),
                                ('setup.shared-import-access-application', [1]), ('setup.shared-import-dns', [1])]:
             values.append(format_declaration(name, versions))
     if role == 2:
         values.append(format_declaration('authority.installation-inventory', [1, 2], {1: 2}))
-        values.append(format_declaration('authority.installation-preparation', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], {1: 2}))
-        values.append(format_declaration('authority.journal', [12, 13, 14, 15, 16, 17], {v: 12 for v in range(1, 12)}))
+        values.append(format_declaration('authority.installation-preparation', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], {1: 2}))
+        # Both readers support format 20. Replay migration remains an explicit, inactive operation.
+        journal_migrations = {v: 12 for v in range(1, 12)} | {v: 19 for v in range(12, 19)}
+        values.append(format_declaration('authority.journal', list(range(12, 21)), journal_migrations))
+    if role in (2, 8):
+        values.append(format_declaration('authority.journal-replay-counters', [1]))
+        preparation = next(value for value in values if value[0] == 'authority.installation-preparation')
+        preparation[1].extend((25, 26, 27, 28, 29))
+        preparation[2].append(25)
+        preparation[3][24] = 25
+        if role == 8:
+            preparation[2].append(29)
+            preparation[3][28] = 29
+        values.append({0: 'authority.retained-setup-policy-intent', 1: [2], 2: [2], 3: {}})
+        values.append({0: 'authority.retained-setup-completion-intent', 1: [1, 2], 2: [2] if role == 8 else [], 3: {}})
+        values.append({0: 'authority.retained-setup-promotion-intent', 1: [1], 2: [1] if role == 8 else [], 3: {}})
+        values.append({0: 'authority.retained-setup-promotion-ready', 1: [1], 2: [], 3: {}})
+        values.append({0: 'runtime.maintenance-window-record', 1: [1, 2, 3, 4, 5], 2: [1, 3, 4] if role == 8 else [], 3: {}})
     if role in (2, 12):
         values.append({0: 'command.monitor-activity', 1: [1], 2: [1] if role == 2 else [], 3: {}})
     # Recovery fences include the retained settings revision and selected commit.
@@ -109,22 +141,29 @@ def declarations(role):
         values.append({0: 'runtime.audit-upgrade-cutover-record', 1: [1], 2: [1] if role == 8 else [], 3: {}})
     if role in (2, 4, 6, 8):
         values.append({0: 'runtime.audit-upgrade-startup-fence', 1: [1], 2: [1] if role == 8 else [], 3: {}})
+    if role in (2, 8):
+        # Swift pins the channel version in AuthorityMaintenanceChannelScope.
+        values.append({0: 'authority.maintenance-channel', 1: [4], 2: [4], 3: {}})
+        values.append({0: 'authority.maintenance-gate', 1: [2], 2: [2], 3: {}})
+        for name in ('authority.maintenance-unbound-release', 'authority.maintenance-unbound-gate'):
+            values.append({0: name, 1: [2], 2: [2], 3: {}})
+        values.append({0: 'authority.maintenance-close-marker', 1: [1, 2], 2: [2] if role == 2 else [], 3: {}})
     host_formats = {
-        2: [('runtime.activation-plan', [1, 2, 3, 4, 5], []),
-            ('runtime.gateway-settings-consumer-host', [1], []),
+        2: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], []),
+            ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], []),
             ('runtime.gateway-settings-fence', [1, 2], [2]),
             ('gateway.gateway-settings-control', [2], [2]), ('transport.gateway-settings-control', [2], [2]),
             ('transport.pairing-config', [1, 2], []), ('gateway.service-config', [1, 2], [])],
-        4: [('runtime.gateway-settings-consumer-host', [1], []),
+        4: [('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], []),
             ('runtime.gateway-settings-fence', [1, 2], []),
             ('transport.gateway-settings-control', [1, 2], [1, 2]),
             ('transport.pairing-config', [1, 2], [1, 2]), ('gateway.service-config', [1, 2], [])],
-        6: [('runtime.gateway-settings-consumer-host', [1], []),
+        6: [('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], []),
             ('runtime.gateway-settings-fence', [1, 2], []),
             ('gateway.gateway-settings-control', [1, 2], [1, 2]),
             ('transport.pairing-config', [1, 2], [])],
-        8: [('runtime.activation-plan', [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
-            ('runtime.gateway-settings-consumer-host', [1], [1]),
+        8: [('runtime.activation-plan', [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]),
+            ('runtime.gateway-settings-consumer-host', [1, 2, 3, 4], [1, 4]),
             ('runtime.gateway-settings-fence', [1, 2], [1]),
             ('transport.pairing-config', [1, 2], [1, 2]), ('gateway.service-config', [1, 2], [1, 2])],
     }
@@ -133,6 +172,18 @@ def declarations(role):
         raise ValueError('duplicate format declaration before host overrides')
     for name, readers, writers in host_formats.get(role, []):
         by_name[name] = {0: name, 1: readers, 2: writers, 3: {}}
+    retained_readers = ()
+    if role in (2, 4, 6, 8):
+        retained_readers += ('runtime.retained-setup-release', 'runtime.retained-setup-completion')
+    if role in (2, 8):
+        retained_readers += ('runtime.retained-setup-completion-archive',
+                             'runtime.retained-setup-completion-configuration',
+                             'runtime.retained-setup-completion-publication')
+    for name in retained_readers:
+        if name in by_name:
+            raise ValueError('duplicate retained runtime format declaration')
+        writers = [1] if role == 8 and name != 'runtime.retained-setup-release' else []
+        by_name[name] = {0: name, 1: [1], 2: writers, 3: {}}
     if role in (2, 4):
         for name in ('authority.routing-ipc', 'phone.routing-frame', 'routing.away-challenge',
                      'routing.away-control', 'routing.status-response'):
@@ -230,11 +281,10 @@ def generate(environment):
         requests = [{0: 0, 1: 1, 2: schema, 3: [0, 2], 4: [1, 2, 4, 5]} for schema in (1, 2, 3)] if role in (2, 4) else []
         components.append({0: role, 1: expected, 2: int(generation), 3: path, 4: digest, 5: component_build,
                            6: team, 7: declarations(role), 8: requests, 9: 0})
-    connector_identifier = 'dev.sebastiano.remozio.macos.cloudflared' + suffix
-    connector_hash, connector_team = signed_connector_identity(products / 'RemozioCloudflared', connector_identifier)
+    connector_identifier = CLOUDFLARED_IDENTIFIER + suffix
+    connector_hash, connector_team = signed_connector_identity(products / CLOUDFLARED_PRODUCT, connector_identifier)
     teams.add(connector_team)
-    connector_path = 'Contents/Helpers/RemozioCloudflared'
-    dependencies = [{0: 4, 1: 4, 2: connector_path, 3: connector_path, 4: connector_identifier,
+    dependencies = [{0: 4, 1: 4, 2: CLOUDFLARED_PATH, 3: CLOUDFLARED_PATH, 4: connector_identifier,
                      5: connector_hash, 6: connector_team, 7: None, 8: []}]
     if len(teams) != 1:
         raise ValueError('helper Team IDs differ')
@@ -262,8 +312,8 @@ def generate(environment):
     manifest = encode(value)
     if len(manifest) > 65536:
         raise ValueError('manifest exceeds size limit')
-    return {'CFBundleIdentifier': identifier, 'CFBundleName': 'Remozio', 'CFBundleExecutable': 'Remozio',
-            'CFBundlePackageType': 'APPL', 'CFBundleVersion': build, 'CFBundleShortVersionString': release,
+    return {'CFBundleIdentifier': identifier, 'CFBundleName': 'Remozio', 'CFBundleIconFile': 'Remozio',
+            'CFBundleExecutable': 'Remozio', 'CFBundlePackageType': 'APPL', 'CFBundleVersion': build, 'CFBundleShortVersionString': release,
             'LSMinimumSystemVersion': '26.0', 'LSApplicationCategoryType': 'public.app-category.utilities',
             'RemozioSecurityGeneration': '1', 'RemozioReleaseManifest': manifest}
 

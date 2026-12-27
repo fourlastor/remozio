@@ -32,12 +32,12 @@ struct RelayIngressProviderFixture: Sendable {
     }
 }
 actor RelayIngressProbe {
-    enum Step: Sendable { case reply(FCMHTTPReply), lost, cancelled }
+    enum Step: Sendable { case reply(HTTPSReply), lost, cancelled }
     private let steps: [Step]
     private let hook: @Sendable (Int, URLRequest) throws -> Void
     private var requests: [URLRequest] = []
     init(_ steps: [Step], hook: @escaping @Sendable (Int, URLRequest) throws -> Void = { _, _ in }) { self.steps = steps; self.hook = hook }
-    func send(_ request: URLRequest) throws -> FCMHTTPReply {
+    func send(_ request: URLRequest) throws -> HTTPSReply {
         requests.append(request); try hook(requests.count, request)
         guard requests.count <= steps.count else { throw URLError(.cannotConnectToHost) }
         switch steps[requests.count - 1] {
@@ -96,7 +96,7 @@ final class CloudflareCreatedTunnelClientTests: XCTestCase, @unchecked Sendable 
     }
     func testMalformedAndOversizedMetadataAreRejected() async throws {
         let i = try RelayIngressProviderFixture()
-        for bytes in [Data("not-json".utf8), Data(repeating: 32, count: FCMHTTPTransport.maximumResponseBytes + 1)] {
+        for bytes in [Data("not-json".utf8), Data(repeating: 32, count: HTTPSTransport.maximumResponseBytes + 1)] {
             do { _ = try await metadata(i, probe: RelayIngressProbe([RelayIngressProbe.reply(bytes)])); XCTFail() } catch {}
         }
     }

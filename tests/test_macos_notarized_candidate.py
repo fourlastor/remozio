@@ -28,7 +28,19 @@ class NotarizedCandidateTests(unittest.TestCase):
         self.folder.mkdir(mode=0o700)
         app = self.folder / 'Remozio.app'
         (app / 'Contents').mkdir(parents=True)
-        (app / 'Contents/helper').write_bytes(b'signed fixture')
+        resource = app / 'Contents/helper'
+        resource.write_bytes(b'signed fixture')
+        resource.chmod(0o644)
+        manifest = READER.load_manifest()
+        for relative in [relative for _, _, relative, _, _ in manifest.COMPONENTS] + [manifest.CLOUDFLARED_PATH]:
+            executable = app / relative
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.write_bytes(b'signed fixture')
+            executable.chmod(0o755)
+        app.chmod(0o755)
+        for path in app.rglob('*'):
+            if path.is_dir():
+                path.chmod(0o755)
         archive = self.folder / NAME; archive.write_bytes(b'fixed archive'); archive.chmod(0o600)
         self.value = {'schemaVersion': 1, 'source': SOURCE, 'phase': 'prepared', 'archiveName': NAME,
             'archiveSHA256': RUNNER.sha256(archive), 'appFingerprint': READER.fingerprint(app),
@@ -70,6 +82,16 @@ class NotarizedCandidateTests(unittest.TestCase):
         with patch.object(RUNNER, 'native') as native:
             with self.assertRaises(FileExistsError): RUNNER.prepare(destination, app, 'ABCDEFGHIJ')
             native.assert_not_called()
+
+    def test_prepare_rejects_private_bundle_before_creating_workspace(self):
+        destination = self.folder.parent / 'fresh-workspace'
+        app = self.folder / 'Remozio.app'
+        app.chmod(0o700)
+        with patch.object(RUNNER, 'native') as native:
+            with self.assertRaisesRegex(ValueError, 'mode 0700 at Remozio.app. Expected 0755'):
+                RUNNER.prepare(destination, app, 'ABCDEFGHIJ')
+            native.assert_not_called()
+        self.assertFalse(destination.exists())
 
     def test_prepare_failure_preserves_workspace_and_prevents_upload(self):
         destination = self.folder.parent / 'failed-workspace'

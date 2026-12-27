@@ -1,5 +1,5 @@
+<!-- The app's own layout as a mark: a command between two lines. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF" android:pathData="M36,25 L72,25 Q77,25 77,30 L77,78 Q77,83 72,83 L36,83 Q31,83 31,78 L31,30 Q31,25 36,25 Z M37,33 L37,75 L71,75 L71,33 Z" android:fillType="evenOdd" />
-    <path android:fillColor="#FFFFFF" android:pathData="M40,54 L44,50 L51,57 L64,44 L68,48 L51,65 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M30,34h48v4h-48z M30,70h48v4h-48z M30,47h29v14h-29z M64,47h14v14h-14z" />
 </vector>

@@ -6,20 +6,83 @@ import SQLite3
 enum PreparationStoreError: Error, Equatable {
     case invalidConfiguration, incompatibleStore, wrongMac, closed, unavailable, transactionActive
     case capacity, notFound, staleRevision, invalidTransition, corruptRecord, inventoryNotEnabled, wrongInstallation
+    case stableCommitUnconfirmed
     case storage(Int32)
 }
 
 /// Serialized machine-scoped bookkeeping. Stored copy metadata grants no activation authority.
 public final class PreparationIntentStore {
-    public static let supportedSchemaVersions: Set<Int64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    enum Opening { case mutable, retainedPolicyVerification }
+    private let opening: Opening
+    enum InitialRuntimeRead: Hashable { case readTransaction, writeTransaction, runtime, frame, activation, policyScan, policyMarker, sharedImport, protectedRows, importInputs }
+    // Test-only, never assigned in Sources. The observer carries read kinds, without payload or authority.
+    var observeStoreRead: ((InitialRuntimeRead) -> Void)?
+    enum StableFrameCacheEvent: Hashable { case hit, miss }
+    // Test-only, never assigned in Sources. Reports whether a stable frame came from the read-transaction cache.
+    var observeStableFrameCache: ((StableFrameCacheEvent) -> Void)?
+    public static let supportedSchemaVersions: Set<Int64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     private let lease: InstallationStorageLease
     private var db: OpaquePointer?
     private let maximumRecords: Int
     private let macID: Data
     private let didCommit: (() throws -> Void)?
     private let inventoryRecordLimit: Int32
+    /// Decode and pure-validation caches for immutable epoch archives. `.unshared()` gives this store its own set,
+    /// which no other store sees; the store reuses it for every epoch archive it loads, for its whole life.
+    private let epochCaches = PreparationEpochDecodeCaches.unshared()
     private var active = false
+    /// Incremented at every successful BEGIN. Part of the stable frame cache key, so no entry survives into another transaction.
+    private var transactionSerial: UInt64 = 0
+    private var transactionWrites = false
+    /// One stable frame for the current read transaction on this connection only. See `cachedStableMachineUpdateFrame`.
+    /// `external` holds every shared-import capture the load made (the installationID passed and the external digest it
+    /// produced). That state lives outside this SQLite file, so the SHARED lock does not cover it; each hit recaptures it.
+    private var stableFrameCache: (serial: UInt64, changes: Int64, candidate: Data, frame: StableMachineUpdateFrame,
+        external: [StableFrameExternalCapture])?
+    private struct StableFrameExternalCapture: Equatable { let installationID: Data?; let digest: Data }
+    /// Non-nil only while `loadStableMachineUpdateFrame` runs an uncached load; `machineEpochSourceDigest` appends to it.
+    private var stableFrameExternalRecorder: [StableFrameExternalCapture]?
     private var unavailable = false
+    private var retainedSetupPromotionAuthorization: RetainedSetupPromotionAuthorization?
+    private var retainedSetupCompletionAuthorization: RetainedSetupCompletionAuthorization?
+    private var retainedSetupActivationAuthorization: RetainedSetupActivationAuthorization?
+    private final class RetainedSetupActivationAuthorization {
+        private let process = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let verify: () throws -> Void
+        let mutation: RetainedSetupActivationMutation
+
+        init(writer: PreparationIntentStore, mutation: RetainedSetupActivationMutation, verify: @escaping () throws -> Void) {
+            self.writer = writer; self.mutation = mutation; self.verify = verify
+        }
+
+        func capture(in owner: PreparationIntentStore) throws {
+            guard getpid() == process, pthread_equal(pthread_self(), thread) != 0, writer === owner,
+                  owner.active, owner.retainedSetupActivationAuthorization === self, let db = owner.db,
+                  sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try verify()
+        }
+    }
+    private var stableAccountReservationAuthorization: StableAccountReservationAuthorization?
+    private var stableAccountStorageAuthorization: StableAccountStorageAuthorization?
+    private var stableServiceAccountAuthorization: StableServiceAccountAuthorization?
+    private var retainedSetupPolicyAuthorization: RetainedSetupPolicyAuthorization?
+    private var retainedMaterialAuthorization: RetainedMaterialAuthorization?
+    private var retainedPublicationAuthorization: RetainedPublicationAuthorization?
+    private var stableRuntimePreparationAuthorization: StableRuntimePreparationAuthorization?
+    private final class RuntimeMaintenanceAuthorization {
+        private let process = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let verify: () throws -> Void
+        init(writer: PreparationIntentStore, verify: @escaping () throws -> Void) { self.writer = writer; self.verify = verify }
+        func capture(in owner: PreparationIntentStore) throws {
+            guard getpid() == process, pthread_equal(pthread_self(), thread) != 0, writer === owner,
+                  owner.active, owner.runtimeMaintenanceAuthorization === self, let db = owner.db,
+                  sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try verify()
+        }
+    }
+    private var runtimeMaintenanceAuthorization: RuntimeMaintenanceAuthorization?
     private static let applicationID: Int64 = 0x524D4953
 
     public static func open(directoryPath: String, macID: Data, maximumRecords: Int = 64,
@@ -30,16 +93,20 @@ public final class PreparationIntentStore {
     // Internal fixture seam. The connection owns the lease even when initialization fails.
     // A fixture may only lower the ordinary record limit, to model records above it with small fixture values.
     init(lease: InstallationStorageLease, macID: Data, maximumRecords: Int, initialize: Bool,
-         didCommit: (() throws -> Void)? = nil, inventoryRecordLimit: Int32 = 278_528) throws {
+         didCommit: (() throws -> Void)? = nil, inventoryRecordLimit: Int32 = 278_528, opening: Opening = .mutable) throws {
+        self.opening = opening
         self.lease = lease; self.maximumRecords = maximumRecords; self.macID = macID; self.didCommit = didCommit
         self.inventoryRecordLimit = inventoryRecordLimit
         do {
             guard macID.count == 16, (1...4096).contains(maximumRecords),
-                  (32_768...278_528).contains(inventoryRecordLimit) else { throw PreparationStoreError.invalidConfiguration }
+                  (32_768...278_528).contains(inventoryRecordLimit), !initialize || opening == .mutable else { throw PreparationStoreError.invalidConfiguration }
+            guard !lease.isReadOnlySnapshot || opening == .retainedPolicyVerification else {
+                throw PreparationStoreError.invalidConfiguration
+            }
             try lease.validate()
             var connection: OpaquePointer?
             let result = sqlite3_open_v2(lease.databasePath, &connection,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
+                (opening == .mutable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
             db = connection
             guard result == SQLITE_OK, let connection else { throw PreparationStoreError.storage(result) }
             try lease.validate()
@@ -55,11 +122,15 @@ public final class PreparationIntentStore {
                     throw PreparationStoreError.incompatibleStore
                 }
             } else { try identity(macID) }
-            try exec("PRAGMA journal_mode=DELETE")
-            try exec("PRAGMA synchronous=EXTRA")
-            try exec("PRAGMA fullfsync=ON")
-            guard try scalar("PRAGMA synchronous") == 3, try scalar("PRAGMA fullfsync") == 1,
-                  try scalar("PRAGMA trusted_schema") == 0,
+            if opening == .mutable {
+                try exec("PRAGMA journal_mode=DELETE")
+                try exec("PRAGMA synchronous=EXTRA")
+                try exec("PRAGMA fullfsync=ON")
+                guard try scalar("PRAGMA synchronous") == 3, try scalar("PRAGMA fullfsync") == 1 else { throw PreparationStoreError.invalidConfiguration }
+            } else {
+                guard sqlite3_db_readonly(connection, "main") == 1 else { throw PreparationStoreError.invalidConfiguration }
+            }
+            guard try scalar("PRAGMA trusted_schema") == 0,
                   try statement("PRAGMA journal_mode", { row in
                       guard try step(row) == SQLITE_ROW, let value = sqlite3_column_text(row, 0) else { return false }
                       return String(cString: value) == "delete"
@@ -86,13 +157,13 @@ public final class PreparationIntentStore {
     func validateStorageLease(nativeDirectory: String? = nil) throws {
         guard !unavailable else { throw PreparationStoreError.unavailable }
         guard db != nil else { throw PreparationStoreError.closed }
-        guard !active else { throw PreparationStoreError.transactionActive }
+        guard !active, retainedImportAuthorization == nil, runtimeMaintenanceAuthorization == nil else { throw PreparationStoreError.transactionActive }
         if let nativeDirectory { try lease.requireNativeLocation(nativeDirectory) }
         else { try lease.validate() }
     }
 
     public func close() throws {
-        guard !active else { throw PreparationStoreError.transactionActive }
+        guard !active, retainedImportAuthorization == nil, runtimeMaintenanceAuthorization == nil else { throw PreparationStoreError.transactionActive }
         shutdown()
     }
     /// Explicit storage upgrade only. It grants no service registration or update activation authority.
@@ -129,6 +200,65 @@ public final class PreparationIntentStore {
     func inventory() throws -> InstallationInventory? {
         try transaction(write: false) { try requireInventorySchema(); return try loadInventoryRecord() }
     }
+    func uninstallPreviewScope() throws -> UninstallPreview.MachineScope {
+        _ = try lease.uninstallSnapshotStamp()
+        guard opening == .retainedPolicyVerification, let db, sqlite3_db_readonly(db, "main") == 1 else {
+            throw PreparationStoreError.invalidConfiguration
+        }
+        return try transaction(write: false) {
+            try requireInventorySchema()
+            guard let inventory = try loadInventoryRecord() else { throw UninstallPreviewError.unsupportedScope }
+            let version = try scalar("PRAGMA user_version")
+            let preparations = version >= 4 ? try loadAccountPreparations() : []
+            var plans: [Data: ServiceAccountPlan] = [:]
+            if version >= 5 {
+                for account in preparations {
+                    plans[account.accountID] = try loadServiceAccountPlan(accountID: account.accountID).plan
+                }
+                let numbers = Set(plans.values.flatMap { $0.claims.map(\.number) })
+                guard try loadReservedServiceAccountNumbers() == numbers else { throw UninstallPreviewError.unsupportedScope }
+            }
+            var journalIntentIDs: [Data: Data] = [:]
+            if version >= 9 {
+                for (id, state) in try loadGatewayJournalPreparations() {
+                    guard let intent = state.intent, intent.material.runtime.services == plans[id] else { throw UninstallPreviewError.unsupportedScope }
+                    journalIntentIDs[id] = intent.id
+                }
+            }
+            return .init(inventory: inventory, preparations: preparations, servicePlans: plans, journalIntentIDs: journalIntentIDs)
+        }
+    }
+
+    /// Reads the registered boundary or proves that this store predates update scheduling.
+    /// File absence and the installed release are verified by the uninstall coordinator.
+    func uninstallAdmissionRegistration(in directory: ReleaseDestinationLease, installationID: Data,
+                                         releaseDigest: Data) throws -> UpdateAdmissionRegistrationRecord? {
+        let stamp = try lease.uninstallSnapshotStamp()
+        guard opening == .retainedPolicyVerification else { throw PreparationStoreError.invalidConfiguration }
+        let registration: UpdateAdmissionRegistrationRecord? = try transaction(write: false) {
+            try requireInventorySchema()
+            try requireUpdateAdmissionDirectory(directory)
+            guard try directory.withDirectory({ try !UpdateAdmissionFirstRegistrationIntent.isPresent(parent: $0) }) else {
+                throw UninstallDrainError.wrongInstallation
+            }
+            guard let inventory = try loadInventoryRecord(), inventory.installationID == installationID,
+                  inventory.releaseDigest == releaseDigest else { throw UninstallDrainError.wrongInstallation }
+            let schema = try scalar("PRAGMA user_version")
+            if schema >= 16, let registration = try loadUpdateAdmissionRegistration() {
+                if schema >= 17, try loadMachineUpdateActivation()?.phase.blocksMachineWrites == true {
+                    throw UninstallDrainError.wrongInstallation
+                }
+                return registration
+            }
+            guard (2...14).contains(schema), try loadAll().isEmpty else { throw UninstallDrainError.wrongInstallation }
+            return nil
+        }
+        if registration == nil {
+            guard try stamp == lease.uninstallSnapshotStamp() else { throw UninstallPreviewError.unstable }
+        }
+        return registration
+    }
+
     @discardableResult
     func writeInventory(_ value: InstallationInventory, expectedRevision: Data?) throws -> InstallationInventory {
         guard value.macID == macID, expectedRevision == nil || expectedRevision?.count == 16 else {
@@ -169,10 +299,68 @@ public final class PreparationIntentStore {
             return retained
         }
     }
+    private final class SharedImportReadBorrow {
+        private let processID = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private var active = true
+        let journal: SharedSetupImportJournal
+        let directory: ProtectedSetupDirectory
+        let owner: uid_t
+        let installationID: Data
+        init(writer: PreparationIntentStore, journal: SharedSetupImportJournal, directory: ProtectedSetupDirectory,
+            owner: uid_t, installationID: Data) {
+            self.writer = writer; self.journal = journal; self.directory = directory; self.owner = owner
+            self.installationID = installationID
+        }
+        func validate(in actual: PreparationIntentStore, journal: SharedSetupImportJournal? = nil) throws {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else { throw JournalLeaseError.invalidated }
+            guard active, let writer, writer === actual, !writer.unavailable, writer.db != nil, writer.sharedImportReadBorrow === self,
+                  journal == nil || journal === self.journal else { throw JournalLeaseError.invalidated }
+            try writer.lease.validate()
+            try self.journal.requireDestination(macID: writer.macID, installationID: installationID)
+            try self.journal.requireDirectory(directory)
+        }
+        func capture(in actual: PreparationIntentStore, installationID: Data?) throws -> SharedSetupImportCompatibilitySnapshot {
+            try validate(in: actual)
+            guard installationID == self.installationID else { throw SharedSetupImportError.wrongScope }
+            return try journal.compatibilitySnapshot(directory: directory)
+        }
+        func expire() { active = false; writer = nil }
+    }
+    private var sharedImportReadBorrow: SharedImportReadBorrow?
+    /// Uses the same actual journal for nested source reads. Every capture remains fresh and the callback expires synchronously.
+    func withSharedImportSnapshot<Value>(journal: SharedSetupImportJournal,
+        _ body: (ProtectedSetupDirectory, uid_t) throws -> Value) throws -> Value {
+        guard !unavailable else { throw PreparationStoreError.unavailable }
+        guard db != nil else { throw PreparationStoreError.closed }
+        guard !active, retainedImportAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        if let borrowed = sharedImportReadBorrow {
+            try borrowed.validate(in: self, journal: journal)
+            let value = try body(borrowed.directory, borrowed.owner)
+            try borrowed.validate(in: self, journal: journal); return value
+        }
+        guard let inventory = try self.inventory() else { throw PreparationStoreError.inventoryNotEnabled }
+        try journal.requireDestination(macID: macID, installationID: inventory.installationID)
+        return try lease.withSharedImportRelayDirectory { directory, owner in
+            let borrowed = SharedImportReadBorrow(writer: self, journal: journal, directory: directory,
+                owner: owner, installationID: inventory.installationID)
+            sharedImportReadBorrow = borrowed
+            defer { sharedImportReadBorrow = nil; borrowed.expire() }
+            try borrowed.validate(in: self)
+            let value = try body(directory, owner)
+            try borrowed.validate(in: self); return value
+        }
+    }
+    private func sharedImportCompatibilitySnapshot(installationID: Data?) throws -> SharedSetupImportCompatibilitySnapshot? {
+        observeStoreRead?(.sharedImport)
+        if let borrowed = sharedImportReadBorrow { return try borrowed.capture(in: self, installationID: installationID) }
+        return try lease.sharedImportCompatibilitySnapshot(macID: macID, installationID: installationID)
+    }
+
     func withSharedImportJournal<Value>(_ body: (SharedSetupImportJournal?) throws -> Value) throws -> Value {
         guard !unavailable else { throw PreparationStoreError.unavailable }
         guard db != nil else { throw PreparationStoreError.closed }
-        guard !active else { throw PreparationStoreError.transactionActive }
+        guard !active, retainedImportAuthorization == nil else { throw PreparationStoreError.transactionActive }
         guard let inventory = try self.inventory() else { throw PreparationStoreError.inventoryNotEnabled }
         return try lease.withSharedImportJournal(macID: macID, installationID: inventory.installationID, body: body)
     }
@@ -180,7 +368,7 @@ public final class PreparationIntentStore {
     func withSharedImportRelayDirectory<Value>(_ body: (ProtectedSetupDirectory, uid_t) throws -> Value) throws -> Value {
         guard !unavailable else { throw PreparationStoreError.unavailable }
         guard db != nil else { throw PreparationStoreError.closed }
-        guard !active else { throw PreparationStoreError.transactionActive }
+        guard !active, retainedImportAuthorization == nil else { throw PreparationStoreError.transactionActive }
         return try lease.withSharedImportRelayDirectory(body)
     }
     func sharedImportRelayPlan(expected: SharedSetupImportIntent) throws -> SharedSetupImportRelayPlan? {
@@ -197,7 +385,7 @@ public final class PreparationIntentStore {
                              didStage: (SharedSetupImportPublication.Stage) throws -> Void) throws -> SharedSetupImportIntent {
         guard !unavailable else { throw PreparationStoreError.unavailable }
         guard db != nil else { throw PreparationStoreError.closed }
-        guard !active else { throw PreparationStoreError.transactionActive }
+        guard !active, retainedImportAuthorization == nil else { throw PreparationStoreError.transactionActive }
         guard let inventory = try self.inventory(), intent.scope.macID == macID,
               let account = try accountPreparation(ownerUID: intent.scope.ownerUID),
               intent.scope == (try SharedSetupImportIntent.Scope(account: account, inventory: inventory)) else {
@@ -218,11 +406,108 @@ public final class PreparationIntentStore {
     func retainedRuntimeCompatibilityInputs() throws -> RuntimeReleaseCompatibilitySnapshot.Inputs {
         try transaction(write: false) { try loadRetainedRuntimeCompatibilityInputs() }
     }
-    private func loadRetainedRuntimeCompatibilityInputs() throws -> RuntimeReleaseCompatibilitySnapshot.Inputs {
+    /// Enumerates protected v6 ownership claims. Directory resolution belongs outside this transaction.
+    func retainedSetupCompatibilityOwners(expected: MachineUpdateStableRuntimeSource, candidate: SignedReleaseEvidence)
+        throws -> [RuntimeStableCompatibilityOwner] {
+        try transaction(write: false) {
+            try loadStableRuntimeSource(candidate: candidate).requireSame(as: expected)
+            let ids: [Data] = try statement("SELECT account FROM runtime_activation_v1 ORDER BY account") { row in
+                var values: [Data] = []
+                while try step(row) == SQLITE_ROW {
+                    guard values.count < 64 else { throw PreparationStoreError.corruptRecord }
+                    values.append(try blob(row, column: 0, maximum: 16))
+                }
+                return values
+            }
+            var claims: [RuntimeStableCompatibilityOwner] = []
+            for id in ids {
+                guard let row = try loadCompatibilityActivation(accountID: id).plan else { throw PreparationStoreError.corruptRecord }
+                if case .retained(let plan) = row {
+                    guard let account = expected.accounts.first(where: { $0.accountID == id }), account.origin == .retained,
+                          let preparation = account.preparation, account.ownerUID == plan.reference.services.ownerUID else {
+                        throw PreparationStoreError.corruptRecord
+                    }
+                    try plan.validate(account: preparation, reference: plan.reference)
+                    claims.append(.init(accountID: id, ownerUID: preparation.ownerUID, directoryID: preparation.directoryID))
+                }
+            }
+            try loadStableRuntimeSource(candidate: candidate).requireSame(as: expected)
+            return claims
+        }
+    }
+
+    /// Reads checked stable compatibility without granting ordinary activation or write authority.
+    func stableRuntimeCompatibilitySnapshot(expected: MachineUpdateStableRuntimeSource,
+        retained: [MachineUpdateRetainedSetupActivationSnapshot], candidate: SignedReleaseEvidence)
+        throws -> RuntimeReleaseCompatibilitySnapshot {
+        let ids = retained.map { $0.runtime.preparation.accountID }
+        guard Set(ids).count == ids.count else { throw RuntimeActivationCompatibilityError.unexpectedRetainedSnapshot }
+        return try transaction(write: false) {
+            try withStableRuntimeCompatibilityRead(expected: expected, retained: retained, candidate: candidate) { $0 }
+        }
+    }
+
+    /// Reads compatibility and current gateway journal values under the same checked transaction.
+    func stableRuntimeViewInputs(expected: MachineUpdateStableRuntimeSource,
+        retained: [MachineUpdateRetainedSetupActivationSnapshot], candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableRuntimeViewInputs {
+        let ids = retained.map { $0.runtime.preparation.accountID }
+        guard Set(ids).count == ids.count else { throw RuntimeActivationCompatibilityError.unexpectedRetainedSnapshot }
+        return try transaction(write: false) {
+            try withStableRuntimeCompatibilityRead(expected: expected, retained: retained, candidate: candidate) { runtime in
+                var journals: [Data: GatewayJournalPreparationState] = [:]
+                for account in expected.accounts where account.origin == .currentRelease &&
+                    runtime.inputs.gateways.contains(where: { $0.accountID == account.accountID }) {
+                    let state = try loadGatewayJournalPreparation(accountID: account.accountID)
+                    if let intent = state.intent { try requireGatewayJournalScope(intent) }
+                    journals[account.accountID] = state
+                }
+                return try .init(source: expected, retained: retained, runtime: runtime, currentJournals: journals)
+            }
+        }
+    }
+
+    private func withStableRuntimeCompatibilityRead<Value>(expected: MachineUpdateStableRuntimeSource,
+        retained: [MachineUpdateRetainedSetupActivationSnapshot], candidate: SignedReleaseEvidence,
+        _ body: (RuntimeReleaseCompatibilitySnapshot) throws -> Value) throws -> Value {
+        guard active, let db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+        let context = StableCompatibilityRead(source: expected, retained: retained)
+        func capture() throws -> RuntimeReleaseCompatibilitySnapshot.Inputs {
+            try self.loadStableRuntimeSource(candidate: candidate).requireSame(as: expected)
+            for supplied in retained {
+                guard supplied.state.plan != nil else { throw RuntimeActivationCompatibilityError.unexpectedRetainedSnapshot }
+                try supplied.runtime.setup.source.requireSame(as: expected)
+                try self.loadRetainedSetupActivationSnapshot(owner: supplied.runtime.setup.owner,
+                    candidate: candidate).requireSame(as: supplied)
+            }
+            return try self.loadRetainedRuntimeCompatibilityInputs(stable: context)
+        }
+        let inputs = try capture()
+        let result = try RuntimeReleaseCompatibilitySnapshot.describe(inputs: inputs)
+        let value = try body(result)
+        guard try capture() == inputs else { throw PreparationStoreError.staleRevision }
+        return value
+    }
+    private struct StableCompatibilityRead {
+        let source: MachineUpdateStableRuntimeSource
+        let retained: [MachineUpdateRetainedSetupActivationSnapshot]
+    }
+    private func loadRetainedRuntimeCompatibilityInputs(finishing: MachineUpdateInstalledSourceSnapshot? = nil,
+        stable: StableCompatibilityRead? = nil) throws -> RuntimeReleaseCompatibilitySnapshot.Inputs {
         try identity(macID)
         let schema = try scalar("PRAGMA user_version")
-        let inventory = try schema >= 2 ? loadInventoryRecord() : nil
-        let sharedImport = try lease.sharedImportCompatibilitySnapshot(macID: macID, installationID: inventory?.installationID)
+        let actualInventory = try schema >= 2 ? loadInventoryRecord() : nil
+        if let stable {
+            guard case nil = finishing, schema == stable.source.actual.schemaVersion,
+                  schema >= 24, actualInventory == stable.source.actual.inventory else { throw PreparationStoreError.staleRevision }
+        } else if let finishing {
+            guard schema == 23, finishing.actual.inventory == actualInventory else { throw PreparationStoreError.staleRevision }
+        } else {
+            // The ordinary reader cannot treat a finishing store as a stable runtime.
+            guard schema <= 22 else { throw PreparationStoreError.invalidTransition }
+        }
+        let inventory = finishing?.historicalInventory ?? actualInventory
+        let sharedImport = try sharedImportCompatibilitySnapshot(installationID: inventory?.installationID)
         guard schema >= 6 else {
             guard sharedImport?.records.allSatisfy({ $0.runCredential == nil }) ?? true else { throw PreparationStoreError.corruptRecord }
             return .init(schemaVersion: schema, macID: macID, inventory: inventory?.canonicalBytes, runtimes: [], gateways: [], sharedImport: sharedImport)
@@ -240,23 +525,58 @@ public final class PreparationIntentStore {
         let ids = try accounts("SELECT account FROM runtime_preparation_v1 ORDER BY account")
         let activated = try schema >= 7 ? accounts("SELECT account FROM runtime_activation_v1 ORDER BY account") : []
         guard activated.allSatisfy({ ids.contains($0) }) else { throw PreparationStoreError.corruptRecord }
+        func historicalInventory(for reference: RuntimeMaterialReference) throws -> InstallationInventory? {
+            if let stable {
+                return try stable.source.provisioningInventory(accountID: reference.services.accountID,
+                    ownerUID: reference.services.ownerUID, releaseDigest: reference.services.releaseDigest)
+            }
+            return finishing?.historicalInventory
+        }
+        var retainedIDs = Set<Data>()
         var values: [RuntimeReleaseCompatibilitySnapshot.Runtime] = []
         for id in ids {
             let state = try loadRuntimePreparation(accountID: id)
             guard let reference = state.reference else { throw PreparationStoreError.corruptRecord }
-            try requireRuntimeMaterialScope(reference)
+            let historical = try historicalInventory(for: reference)
+            try requireRuntimeMaterialScope(reference, historicalInventory: historical)
             var record: Data?, registered = false
             if activated.contains(id) {
-                let activation = try loadRuntimeActivation(accountID: id)
-                guard let plan = activation.plan, plan.reference == reference else { throw PreparationStoreError.corruptRecord }
-                try requireRuntimeActivationScope(plan)
-                if activation.jobsRegistered {
-                    guard let inventory, try plan.enrolledInventory(inventory) == inventory else { throw PreparationStoreError.corruptRecord }
+                let projection: RuntimeActivationCompatibilityProjection
+                if let stable {
+                    let row = try loadCompatibilityActivation(accountID: id)
+                    guard let plan = row.plan, plan.reference == reference else { throw PreparationStoreError.corruptRecord }
+                    projection = plan; registered = row.registered
+                    if case .retained(let value) = plan {
+                        guard let supplied = stable.retained.first(where: { $0.runtime.preparation.accountID == id }) else {
+                            throw RuntimeActivationCompatibilityError.missingRetainedSnapshot
+                        }
+                        guard try supplied.state.plan?.encoded == value.encoded,
+                              supplied.state.jobsRegistered == registered else { throw PreparationStoreError.staleRevision }
+                        retainedIDs.insert(id)
+                    }
+                } else {
+                    let activation = try loadRuntimeActivation(accountID: id)
+                    guard let plan = activation.plan else { throw PreparationStoreError.corruptRecord }
+                    projection = .ordinary(plan); registered = activation.jobsRegistered
                 }
-                record = try plan.encoded; registered = activation.jobsRegistered
+                guard projection.reference == reference else { throw PreparationStoreError.corruptRecord }
+                if case .ordinary(let plan) = projection {
+                    try requireRuntimeActivationScope(plan, historicalInventory: historical)
+                    if registered {
+                        guard let scope = historical ?? inventory, try plan.enrolledInventory(scope) == scope else {
+                            throw PreparationStoreError.corruptRecord
+                        }
+                    }
+                }
+                record = try projection.encoded
             }
             values.append(.init(reference: reference, configurationPublished: state.configurationPublished,
                 activationRecord: record, jobsRegistered: registered))
+        }
+        if let stable {
+            guard retainedIDs == Set(stable.retained.map { $0.runtime.preparation.accountID }) else {
+                throw RuntimeActivationCompatibilityError.unexpectedRetainedSnapshot
+            }
         }
         for record in sharedImport?.records ?? [] {
             if let retained = record.runCredential {
@@ -275,13 +595,17 @@ public final class PreparationIntentStore {
         for id in gatewayIDs {
             let state = try loadGatewayRuntimeActivation(accountID: id)
             guard let plan = state.plan else { throw PreparationStoreError.corruptRecord }
-            let scope = try requireGatewayRuntimeActivationScope(plan)
+            guard let reference = values.first(where: { $0.reference.services.accountID == id })?.reference else {
+                throw PreparationStoreError.corruptRecord
+            }
+            let historical = try historicalInventory(for: reference)
+            let scope = try requireGatewayRuntimeActivationScope(plan, historicalInventory: historical)
             if state.jobRegistered {
                 let proposal = try plan.proposal(journal: scope.journal, foreground: scope.foreground, inventory: scope.inventory)
                 guard try proposal.enrolledInventory(scope.inventory) == scope.inventory else { throw PreparationStoreError.corruptRecord }
             }
             let settings = try schema >= 11 ? loadGatewaySettingsTransition(accountID: id) : .empty
-            if let revision = settings.pending ?? settings.active { _ = try requireGatewaySettingsScope(revision) }
+            if let revision = settings.pending ?? settings.active { _ = try requireGatewaySettingsScope(revision, historicalInventory: historical) }
             gateways.append(.init(accountID: id, activationRecord: try plan.encoded,
                 configurationPublished: state.filesPublished, jobRegistered: state.jobRegistered,
                 activeSettings: try settings.active?.encoded, pendingSettings: try settings.pending?.encoded,
@@ -291,7 +615,7 @@ public final class PreparationIntentStore {
         guard upgradeIDs.allSatisfy({ ids.contains($0) }) else { throw PreparationStoreError.corruptRecord }
         let auditUpgrades = try upgradeIDs.map { id -> RuntimeAuditUpgradeRecord in
             guard let record = try loadRuntimeAuditUpgrade(accountID: id) else { throw PreparationStoreError.corruptRecord }
-            try requireRuntimeAuditUpgradeScope(record.intent, allowCommitted: true); return record
+            try requireRuntimeAuditUpgradeScope(record.intent, allowCommitted: true, historicalInventory: historicalInventory(for: record.intent.source)); return record
         }
         let auditGraphs: [RuntimeAuditUpgradeGraphRecord]
         if schema >= 13 {
@@ -317,12 +641,25 @@ public final class PreparationIntentStore {
         } : []
         try identity(macID)
         let admission = try schema >= 16 ? loadUpdateAdmissionRegistration()?.encoded : nil
+        if let installed = finishing?.actual.installed ?? stable?.source.actual.installed,
+           let activation = finishing?.actual.activation ?? stable?.source.actual.activation {
+            return try .init(schemaVersion: schema, macID: macID, inventory: actualInventory?.canonicalBytes, runtimes: values,
+                gateways: gateways, sharedImport: sharedImport, auditUpgrades: auditUpgrades, auditGraphs: auditGraphs,
+                auditCutovers: auditCutovers, updateAdmissionRegistration: admission,
+                machineUpdateActivation: activation.encoded,
+                machineUpdateConfigurationEpoch: installed.configuration().record.encoded,
+                machineUpdateBackendEpoch: installed.backend().record.encoded,
+                completionIntent: MachineUpdateActivationRecord.digest(installed.completionIntent().record.encoded),
+                completionPublication: MachineUpdateActivationRecord.digest(installed.publicationSource().encoded),
+                installedRelease: installed.record.encoded)
+        }
         return try .init(schemaVersion: schema, macID: macID, inventory: inventory?.canonicalBytes, runtimes: values, gateways: gateways, sharedImport: sharedImport, auditUpgrades: auditUpgrades, auditGraphs: auditGraphs, auditCutovers: auditCutovers,
             updateAdmissionRegistration: admission, machineUpdateActivation: schema >= 17 ? loadMachineUpdateActivation()?.encoded : nil,
             machineUpdateReplacement: schema >= 18 ? loadMachineUpdateReplacement()?.encoded : nil,
             machineUpdateConfigurationEpoch: schema >= 19 ? loadMachineUpdateConfigurationEpoch()?.record.encoded : nil,
             machineUpdateBackendEpoch: schema >= 20 ? loadRequiredMachineUpdateBackendEpochHeader() : nil,
-            completionIntent: schema >= 21 ? completionIntentFingerprint() : nil)
+            completionIntent: schema >= 21 ? completionIntentFingerprint() : nil,
+            completionPublication: schema >= 22 ? MachineUpdateActivationRecord.digest(loadCompletionPublication().encoded) : nil)
     }
     func runtimeActivation(accountID: Data) throws -> RuntimeActivationState {
         guard accountID.count == 16 else { throw RuntimeActivationError.invalidPlan }
@@ -354,6 +691,27 @@ public final class PreparationIntentStore {
             try identity(macID)
         }
     }
+    func retainColdDisabledPairing(expected: RuntimeActivationPlan, target: RuntimeActivationPlan) throws {
+        let before = try expected.encoded
+        let after = try target.encoded
+        guard target.host.command.presence.pairing?.v2ActivationEnabled == false,
+              target.host.command.presence.pairing?.lanScope == nil,
+              try expected.replacingPairingHost(target.host).encoded == after else {
+            throw RuntimeActivationError.changedScope
+        }
+        try transaction(write: true) {
+            try identity(macID)
+            try requireRuntimeActivationScope(target)
+            let current = try loadRuntimeActivation(accountID: expected.accountID)
+            guard current.jobsRegistered, let plan = current.plan else { throw RuntimeActivationError.incomplete }
+            let retained = try plan.encoded
+            if retained == after { return }
+            guard retained == before else { throw PreparationStoreError.staleRevision }
+            try replaceRuntimeAuditRow("UPDATE runtime_activation_v1 SET digest=?,record=? WHERE account=? AND record=?",
+                account: expected.accountID, before: before, after: after, digest: PairingColdDisableIntent.digest(after))
+        }
+    }
+
     // Publish exact host/job files first. Native registration follows only after this writer's lease is released.
     func enrollRuntimeActivation(_ plan: RuntimeActivationPlan) throws -> InstallationInventory {
         let before: InstallationInventory = try transaction(write: false) {
@@ -386,30 +744,57 @@ public final class PreparationIntentStore {
             }
         }
     }
-    private func requireRuntimeActivationScope(_ plan: RuntimeActivationPlan) throws {
+    private func requireRuntimeActivationScope(_ plan: RuntimeActivationPlan, historicalInventory: InstallationInventory? = nil) throws {
         guard try scalar("PRAGMA user_version") >= 6 else { throw RuntimeActivationError.incomplete }
-        try requireRuntimeMaterialScope(plan.reference)
+        try requireRuntimeMaterialScope(plan.reference, historicalInventory: historicalInventory)
         let runtime = try loadRuntimePreparation(accountID: plan.accountID)
         guard runtime.configurationPublished, runtime.reference == plan.reference,
               let account = try loadAccountPreparation(ownerUID: plan.reference.services.ownerUID),
-              let inventory = try loadInventoryRecord() else { throw RuntimeActivationError.incomplete }
+              let inventory = try historicalInventory ?? loadInventoryRecord() else { throw RuntimeActivationError.incomplete }
         try plan.validate(account: account, reference: plan.reference)
         _ = try plan.enrolledInventory(inventory)
     }
+    private func loadCompatibilityActivation(accountID: Data)
+        throws -> (plan: RuntimeActivationCompatibilityProjection?, registered: Bool) {
+        try withRetainedSetupRecordLimit(maximumBytes: RuntimeRetainedSetupActivationPlan.maximumBytes) {
+            try statement("SELECT material,digest,registered,record FROM runtime_activation_v1 WHERE account=?") { row in
+                try bind(accountID, column: 1, row: row)
+                if try step(row) == SQLITE_DONE { return (nil, false) }
+                let bytes = try blob(row, column: 3, maximum: RuntimeRetainedSetupActivationPlan.maximumBytes)
+                let plan: RuntimeActivationCompatibilityProjection
+                do { plan = try .decode(bytes) } catch { throw PreparationStoreError.corruptRecord }
+                guard plan.reference.services.accountID == accountID, plan.reference.services.macID == macID,
+                      try blob(row, column: 0, maximum: 16) == plan.reference.materialID,
+                      try blob(row, column: 1, maximum: 32) == MachineUpdateActivationRecord.digest(bytes),
+                      sqlite3_column_type(row, 2) == SQLITE_INTEGER, [0, 1].contains(sqlite3_column_int64(row, 2)) else {
+                    throw PreparationStoreError.corruptRecord
+                }
+                let registered = sqlite3_column_int64(row, 2) == 1
+                guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                return (plan, registered)
+            }
+        }
+    }
     private func loadRuntimeActivation(accountID: Data) throws -> RuntimeActivationState {
-        try statement("SELECT material,digest,registered,record FROM runtime_activation_v1 WHERE account=?") { row in
+        observeStoreRead?(.activation)
+        return try statement("SELECT material,digest,registered,record FROM runtime_activation_v1 WHERE account=?") { row in
             try bind(accountID, column: 1, row: row)
             if try step(row) == SQLITE_DONE { return .init(plan: nil, jobsRegistered: false) }
-            let bytes = try blob(row, column: 3, maximum: 262144), plan: RuntimeActivationPlan
-            do { plan = try .decode(bytes) } catch { throw PreparationStoreError.corruptRecord }
-            guard plan.accountID == accountID, plan.reference.services.macID == macID,
-                  try blob(row, column: 0, maximum: 16) == plan.reference.materialID,
-                  try blob(row, column: 1, maximum: 32) == Data(SHA256.hash(data: bytes)),
+            let bytes = try blob(row, column: 3, maximum: 262144)
+            let material = try blob(row, column: 0, maximum: 16)
+            guard material.count == 16, try blob(row, column: 1, maximum: 32) == Data(SHA256.hash(data: bytes)),
                   sqlite3_column_type(row, 2) == SQLITE_INTEGER, [0, 1].contains(sqlite3_column_int64(row, 2)) else {
                 throw PreparationStoreError.corruptRecord
             }
             let registered = sqlite3_column_int64(row, 2) == 1
             guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+            let plan: RuntimeActivationPlan
+            do { plan = try .decode(bytes) }
+            catch RuntimeActivationError.retainedSetupPlanRequiresRetainedReader {
+                throw RuntimeActivationError.retainedSetupPlanRequiresRetainedReader
+            } catch { throw PreparationStoreError.corruptRecord }
+            guard plan.accountID == accountID, plan.reference.services.macID == macID,
+                  material == plan.reference.materialID else { throw PreparationStoreError.corruptRecord }
             return .init(plan: plan, jobsRegistered: registered)
         }
     }
@@ -576,12 +961,12 @@ public final class PreparationIntentStore {
             }
         }
     }
-    private func requireGatewaySettingsScope(_ revision: GatewayRuntimeSettingsRevision) throws -> GatewayRuntimeActivationPlan {
+    private func requireGatewaySettingsScope(_ revision: GatewayRuntimeSettingsRevision, historicalInventory: InstallationInventory? = nil) throws -> GatewayRuntimeActivationPlan {
         guard revision.sequence <= UInt64(Int64.max) else { throw GatewayPreparationError.exhausted }
         guard try scalar("PRAGMA user_version") >= 10 else { throw GatewayPreparationError.incomplete }
         let state = try loadGatewayRuntimeActivation(accountID: revision.accountID)
         guard state.filesPublished, state.jobRegistered, let activation = state.plan else { throw GatewayPreparationError.incomplete }
-        let scope = try requireGatewayRuntimeActivationScope(activation)
+        let scope = try requireGatewayRuntimeActivationScope(activation, historicalInventory: historicalInventory)
         _ = try revision.proposal(activation: activation, journal: scope.journal, foreground: scope.foreground, inventory: scope.inventory)
         return activation
     }
@@ -625,15 +1010,15 @@ public final class PreparationIntentStore {
             return result
         }
     }
-    private func requireGatewayRuntimeActivationScope(_ plan: GatewayRuntimeActivationPlan) throws
+    private func requireGatewayRuntimeActivationScope(_ plan: GatewayRuntimeActivationPlan, historicalInventory: InstallationInventory? = nil) throws
         -> (journal: GatewayJournalPreparationState, foreground: RuntimeActivationPlan, inventory: InstallationInventory) {
         guard try scalar("PRAGMA user_version") >= 9 else { throw GatewayPreparationError.incomplete }
         let journal = try loadGatewayJournalPreparation(accountID: plan.accountID)
         let activation = try loadRuntimeActivation(accountID: plan.accountID)
         guard journal.initialized, let intent = journal.intent, activation.jobsRegistered, let foreground = activation.plan,
-              let inventory = try loadInventoryRecord(), intent.id == plan.journalIntentID,
+              let inventory = try historicalInventory ?? loadInventoryRecord(), intent.id == plan.journalIntentID,
               try intent.digest == plan.journalIntentDigest else { throw GatewayPreparationError.incomplete }
-        try requireGatewayJournalScope(intent)
+        try requireGatewayJournalScope(intent, historicalInventory: historicalInventory)
         _ = try plan.proposal(journal: journal, foreground: foreground, inventory: inventory)
         return (journal, foreground, inventory)
     }
@@ -713,23 +1098,26 @@ public final class PreparationIntentStore {
             return .init(intent: intent, initialized: true)
         }
     }
-    private func requireGatewayJournalScope(_ intent: GatewayJournalSetupIntent) throws {
+    private func requireGatewayJournalScope(_ intent: GatewayJournalSetupIntent, historicalInventory: InstallationInventory? = nil) throws {
         guard try scalar("PRAGMA user_version") >= 8 else { throw GatewayPreparationError.incomplete }
-        try requireGatewayMaterialScope(intent.material)
+        try requireGatewayMaterialScope(intent.material, historicalInventory: historicalInventory)
         guard try loadGatewayPreparation(accountID: intent.accountID).reference == intent.material,
               let foreground = try loadRuntimeActivation(accountID: intent.accountID).plan,
-              let inventory = try loadInventoryRecord() else { throw GatewayPreparationError.incomplete }
+              let inventory = try historicalInventory ?? loadInventoryRecord() else { throw GatewayPreparationError.incomplete }
         try intent.validate(foreground: foreground, inventory: inventory)
     }
     private func loadGatewayJournalPreparation(accountID: Data) throws -> GatewayJournalPreparationState {
+        try loadGatewayJournalPreparations()[accountID] ?? .init(intent: nil, initialized: false)
+    }
+    private func loadGatewayJournalPreparations() throws -> [Data: GatewayJournalPreparationState] {
         try statement("SELECT account,intent,material,files,digest,initialized,record FROM gateway_journal_preparation_v1 ORDER BY account LIMIT 65") { row in
-            var result = GatewayJournalPreparationState(intent: nil, initialized: false), accounts = Set<Data>()
+            var result: [Data: GatewayJournalPreparationState] = [:]
             while try step(row) == SQLITE_ROW {
-                guard accounts.count < 64 else { throw PreparationStoreError.corruptRecord }
+                guard result.count < 64 else { throw PreparationStoreError.corruptRecord }
                 let intent: GatewayJournalSetupIntent
                 do { intent = try .decode(blob(row, column: 6, maximum: 131072)) } catch { throw PreparationStoreError.corruptRecord }
                 let account = try blob(row, column: 0, maximum: 16)
-                guard accounts.insert(account).inserted, intent.accountID == account, intent.material.runtime.services.macID == macID,
+                guard result[account] == nil, intent.accountID == account, intent.material.runtime.services.macID == macID,
                       try blob(row, column: 1, maximum: 16) == intent.id,
                       try blob(row, column: 2, maximum: 16) == intent.material.materialID,
                       try blob(row, column: 3, maximum: 32) == intent.fileDigest,
@@ -737,7 +1125,7 @@ public final class PreparationIntentStore {
                       sqlite3_column_type(row, 5) == SQLITE_INTEGER, [0, 1].contains(sqlite3_column_int64(row, 5)) else {
                     throw PreparationStoreError.corruptRecord
                 }
-                if account == accountID { result = .init(intent: intent, initialized: sqlite3_column_int64(row, 5) == 1) }
+                result[account] = .init(intent: intent, initialized: sqlite3_column_int64(row, 5) == 1)
             }
             return result
         }
@@ -781,17 +1169,17 @@ public final class PreparationIntentStore {
             try identity(macID)
         }
     }
-    private func requireGatewayMaterialScope(_ reference: GatewayMaterialReference) throws {
-        try requireRuntimeMaterialScope(reference.runtime)
+    private func requireGatewayMaterialScope(_ reference: GatewayMaterialReference, historicalInventory: InstallationInventory? = nil) throws {
+        try requireRuntimeMaterialScope(reference.runtime, historicalInventory: historicalInventory)
         guard try scalar("PRAGMA user_version") >= 7 else { throw GatewayPreparationError.incomplete }
         let runtime = try loadRuntimePreparation(accountID: reference.runtime.services.accountID)
         let activation = try loadRuntimeActivation(accountID: reference.runtime.services.accountID)
         guard runtime.configurationPublished, runtime.reference == reference.runtime, activation.jobsRegistered,
               let plan = activation.plan, plan.reference == reference.runtime,
-              let inventory = try loadInventoryRecord(), try plan.enrolledInventory(inventory) == inventory else {
+              let inventory = try historicalInventory ?? loadInventoryRecord(), try plan.enrolledInventory(inventory) == inventory else {
             throw GatewayPreparationError.incomplete
         }
-        try requireRuntimeActivationScope(plan)
+        try requireRuntimeActivationScope(plan, historicalInventory: historicalInventory)
     }
     private func loadGatewayPreparation(accountID: Data) throws -> GatewayPreparationState {
         try statement("SELECT account,material,receipt,credential,wake,digest,record FROM gateway_preparation_v1 ORDER BY account LIMIT 65") { row in
@@ -869,9 +1257,10 @@ public final class PreparationIntentStore {
             return next
         }
     }
-    private func requireRuntimeAuditUpgradeScope(_ intent: RuntimeAuditUpgradeIntent, allowCommitted: Bool = false) throws {
+    private func requireRuntimeAuditUpgradeScope(_ intent: RuntimeAuditUpgradeIntent, allowCommitted: Bool = false,
+        historicalInventory: InstallationInventory? = nil) throws {
         guard try scalar("PRAGMA user_version") >= 6 else { throw RuntimePreparationError.incomplete }
-        try requireRuntimeMaterialScope(intent.source)
+        try requireRuntimeMaterialScope(intent.source, historicalInventory: historicalInventory)
         let current = try loadRuntimePreparation(accountID: intent.source.services.accountID)
         guard current.configurationPublished else { throw RuntimePreparationError.changedScope }
         if current.reference == intent.source { return }
@@ -993,7 +1382,7 @@ public final class PreparationIntentStore {
             throw RuntimePreparationError.changedScope
         }
         if verifyImport {
-            let imports = try lease.sharedImportCompatibilitySnapshot(macID: macID, installationID: p.sourceInventory.installationID)
+            let imports = try sharedImportCompatibilitySnapshot(installationID: p.sourceInventory.installationID)
             guard imports?.records.first(where: { $0.accountID == account }) == p.sourceImport?.source else { throw RuntimePreparationError.changedScope }
         }
     }
@@ -1204,7 +1593,7 @@ public final class PreparationIntentStore {
     }
     private func requireRuntimeAuditCutoverImport(_ graph: RuntimeAuditUpgradeGraph, target: Bool) throws {
         let p = graph.snapshot.plan
-        let imports = try lease.sharedImportCompatibilitySnapshot(macID: macID, installationID: p.sourceInventory.installationID)
+        let imports = try sharedImportCompatibilitySnapshot(installationID: p.sourceInventory.installationID)
         let current = imports?.records.first { $0.accountID == p.sourceAccount.accountID }
         if !target { guard current == p.sourceImport?.source else { throw RuntimePreparationError.changedScope }; return }
         guard let old = p.sourceImport?.source else {
@@ -1347,8 +1736,8 @@ public final class PreparationIntentStore {
             }
         }
     }
-    private func requireRuntimeMaterialScope(_ reference: RuntimeMaterialReference) throws {
-        try requireServiceAccountScope(reference.services)
+    private func requireRuntimeMaterialScope(_ reference: RuntimeMaterialReference, historicalInventory: InstallationInventory? = nil) throws {
+        try requireServiceAccountScope(reference.services, historicalInventory: historicalInventory)
         guard try scalar("PRAGMA user_version") >= 5 else { throw RuntimePreparationError.incomplete }
         let current = try loadServiceAccountPlan(accountID: reference.services.accountID)
         guard current.plan == reference.services, current.complete else { throw RuntimePreparationError.incomplete }
@@ -1383,20 +1772,25 @@ public final class PreparationIntentStore {
         try transaction(write: false) {
             try identity(macID)
             if try scalar("PRAGMA user_version") < 5 { return [] }
-            return try statement("SELECT account FROM service_accounts_v1 ORDER BY account LIMIT 65") { row in
-                var numbers = Set<UInt32>(), count = 0
-                while try step(row) == SQLITE_ROW {
-                    guard count < 64 else { throw PreparationStoreError.corruptRecord }; count += 1
-                    let account = try blob(row, column: 0, maximum: 16)
-                    guard let plan = try loadServiceAccountPlan(accountID: account).plan else { throw PreparationStoreError.corruptRecord }
-                    for claim in plan.claims {
-                        guard numbers.insert(claim.number).inserted else { throw PreparationStoreError.corruptRecord }
-                    }
-                }
-                return numbers
-            }
+            return try loadReservedServiceAccountNumbers()
         }
     }
+
+    private func loadReservedServiceAccountNumbers() throws -> Set<UInt32> {
+        try statement("SELECT account FROM service_accounts_v1 ORDER BY account LIMIT 65") { row in
+            var numbers = Set<UInt32>(), count = 0
+            while try step(row) == SQLITE_ROW {
+                guard count < 64 else { throw PreparationStoreError.corruptRecord }; count += 1
+                let account = try blob(row, column: 0, maximum: 16)
+                guard let plan = try loadServiceAccountPlan(accountID: account).plan else { throw PreparationStoreError.corruptRecord }
+                for claim in plan.claims {
+                    guard numbers.insert(claim.number).inserted else { throw PreparationStoreError.corruptRecord }
+                }
+            }
+            return numbers
+        }
+    }
+
     func retainServiceAccountPlan(_ plan: ServiceAccountPlan) throws {
         try transaction(write: true) {
             try requireInventorySchema(); try requireServiceAccountScope(plan)
@@ -1441,10 +1835,10 @@ public final class PreparationIntentStore {
             }
         }
     }
-    private func requireServiceAccountScope(_ plan: ServiceAccountPlan) throws {
+    private func requireServiceAccountScope(_ plan: ServiceAccountPlan, historicalInventory: InstallationInventory? = nil) throws {
         guard plan.macID == macID, try scalar("PRAGMA user_version") >= 4,
               let account = try loadAccountPreparation(ownerUID: plan.ownerUID),
-              let inventory = try loadInventoryRecord(), inventory.installationID == plan.installationID,
+              let inventory = try historicalInventory ?? loadInventoryRecord(), inventory.installationID == plan.installationID,
               inventory.releaseDigest == plan.releaseDigest else { throw ServiceAccountProvisioningError.changedScope }
         try plan.validate(account: account)
     }
@@ -1471,7 +1865,7 @@ public final class PreparationIntentStore {
     }
     // Account reservation precedes any key, journal or service creation. Only the authenticated setup owner calls this.
     func beginAccountPreparation(owner: LocalAccountIdentity, allowedTargetUIDs: Set<UInt32>,
-                                 disclosureAccepted: Bool, expectedInventoryRevision: Data,
+                                 disclosureAccepted: Bool, expectedInventoryRevision: Data, pairingPolicy: SetupPairingPolicy = .disabled,
                                  makeInitial: (Data, Data) throws -> AuthorityJournalInitialization) throws -> AccountPreparationIntent {
         return try transaction(write: true) {
             try requireInventorySchema()
@@ -1497,7 +1891,8 @@ public final class PreparationIntentStore {
             let initial = try makeInitial(macID, accountID)
             let value = try AccountPreparationIntent(setupID: AccountPreparationIntent.randomID(), revision: AccountPreparationIntent.randomID(),
                 macID: macID, installationID: inventory.installationID, releaseDigest: inventory.releaseDigest, accountID: accountID,
-                ownerUID: owner.uid, directoryID: owner.directoryID, policyBytes: policy.canonicalBytes, initializationBytes: initial.initializationBytes)
+                ownerUID: owner.uid, directoryID: owner.directoryID, policyBytes: policy.canonicalBytes,
+                initializationBytes: initial.initializationBytes, pairingPolicy: pairingPolicy)
             if try scalar("PRAGMA user_version") == 2 { try upgradeInitializationStorage() }
             if try scalar("PRAGMA user_version") == 3 {
                 try exec("CREATE TABLE account_preparation_v1(owner INTEGER PRIMARY KEY CHECK(owner>0 AND owner<4294967295),account BLOB UNIQUE NOT NULL CHECK(length(account)=16),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 147456)) STRICT")
@@ -1804,28 +2199,32 @@ public final class PreparationIntentStore {
     /// Explicit storage upgrade. The caller first verifies the installed reader declarations.
     func upgradeUpdateCandidateStorage(expectedInstalledReleaseDigest: Data) throws {
         try transaction(write: true) {
-            try identity(macID)
-            var version = try scalar("PRAGMA user_version")
-            guard version >= 6 else { throw RuntimePreparationError.incomplete }
-            guard expectedInstalledReleaseDigest.count == 32, let inventory = try loadInventoryRecord(),
-                  inventory.releaseDigest == expectedInstalledReleaseDigest else { throw RuntimePreparationError.changedScope }
-            if version >= 15 { _ = try loadUpdateCandidate(); return }
-            _ = try loadAll()
-            if version < 12 { try upgradeAuditPreparationStorage(); version = try scalar("PRAGMA user_version") }
-            if version == 12 {
-                try exec("CREATE TABLE runtime_audit_graph_v1(account BLOB NOT NULL CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase IN (1,2)),content BLOB NOT NULL CHECK(length(content)=32),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 28672),PRIMARY KEY(account,content)) STRICT, WITHOUT ROWID")
-                try exec("CREATE TABLE runtime_audit_graph_chunks_v1(account BLOB NOT NULL CHECK(length(account)=16),content BLOB NOT NULL CHECK(length(content)=32),part INTEGER NOT NULL CHECK(part BETWEEN 0 AND 511),bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 16384),PRIMARY KEY(account,content,part)) STRICT, WITHOUT ROWID")
-                try exec("PRAGMA user_version=13"); version = 13
-            }
-            if version == 13 {
-                try exec("CREATE TABLE runtime_audit_cutover_v1(account BLOB PRIMARY KEY CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),content BLOB NOT NULL CHECK(length(content)=32),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 1 AND 4),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 30720)) STRICT, WITHOUT ROWID")
-                try exec("PRAGMA user_version=14"); version = 14
-            }
-            guard version == 14 else { throw PreparationStoreError.incompatibleStore }
-            try exec("CREATE TABLE update_scheduling_candidate_v1(id INTEGER PRIMARY KEY CHECK(id=1),generation BLOB NOT NULL CHECK(length(generation)=8),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
-            try exec("PRAGMA user_version=15")
-            try identity(macID)
+            try upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
         }
+    }
+
+    private func upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: Data) throws {
+        try identity(macID)
+        var version = try scalar("PRAGMA user_version")
+        guard version >= 6 else { throw RuntimePreparationError.incomplete }
+        guard expectedInstalledReleaseDigest.count == 32, let inventory = try loadInventoryRecord(),
+              inventory.releaseDigest == expectedInstalledReleaseDigest else { throw RuntimePreparationError.changedScope }
+        if version >= 15 { _ = try loadUpdateCandidate(); return }
+        _ = try loadAll()
+        if version < 12 { try upgradeAuditPreparationStorage(); version = try scalar("PRAGMA user_version") }
+        if version == 12 {
+            try exec("CREATE TABLE runtime_audit_graph_v1(account BLOB NOT NULL CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase IN (1,2)),content BLOB NOT NULL CHECK(length(content)=32),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 28672),PRIMARY KEY(account,content)) STRICT, WITHOUT ROWID")
+            try exec("CREATE TABLE runtime_audit_graph_chunks_v1(account BLOB NOT NULL CHECK(length(account)=16),content BLOB NOT NULL CHECK(length(content)=32),part INTEGER NOT NULL CHECK(part BETWEEN 0 AND 511),bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 16384),PRIMARY KEY(account,content,part)) STRICT, WITHOUT ROWID")
+            try exec("PRAGMA user_version=13"); version = 13
+        }
+        if version == 13 {
+            try exec("CREATE TABLE runtime_audit_cutover_v1(account BLOB PRIMARY KEY CHECK(length(account)=16),attempt BLOB NOT NULL CHECK(length(attempt)=16),content BLOB NOT NULL CHECK(length(content)=32),revision BLOB NOT NULL UNIQUE CHECK(length(revision)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 1 AND 4),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 30720)) STRICT, WITHOUT ROWID")
+            try exec("PRAGMA user_version=14"); version = 14
+        }
+        guard version == 14 else { throw PreparationStoreError.incompatibleStore }
+        try exec("CREATE TABLE update_scheduling_candidate_v1(id INTEGER PRIMARY KEY CHECK(id=1),generation BLOB NOT NULL CHECK(length(generation)=8),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
+        try exec("PRAGMA user_version=15")
+        try identity(macID)
     }
     func updateCandidate() throws -> UpdateSchedulingCandidateRecord? {
         try transaction(write: false) {
@@ -1949,16 +2348,73 @@ public final class PreparationIntentStore {
             try upgradeUpdateCandidateStorage(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
         }
         try transaction(write: true) {
-            try identity(macID)
-            guard let inventory = try loadInventoryRecord(), inventory.releaseDigest == expectedInstalledReleaseDigest else {
-                throw RuntimePreparationError.changedScope
+            try upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: expectedInstalledReleaseDigest)
+        }
+    }
+
+    private func upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: Data) throws {
+        try identity(macID)
+        guard let inventory = try loadInventoryRecord(), inventory.releaseDigest == expectedInstalledReleaseDigest else {
+            throw RuntimePreparationError.changedScope
+        }
+        let version = try scalar("PRAGMA user_version")
+        if version >= 16 { _ = try loadUpdateAdmissionRegistration(); return }
+        guard version == 15 else { throw PreparationStoreError.incompatibleStore }
+        _ = try loadAll(); _ = try loadUpdateCandidate()
+        try exec("CREATE TABLE update_admission_registration_v1(id INTEGER PRIMARY KEY CHECK(id=1),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
+        try exec("PRAGMA user_version=16"); try identity(macID)
+    }
+
+    /// Commits the first registration and its schema in the same writer transaction.
+    func commitFirstUpdateAdmissionRegistration(directory: ReleaseDestinationLease,
+        runtime: RuntimeReleaseCompatibilitySnapshot.Inputs, inventory: InstallationInventory,
+        prepareFiles: (_ verifySource: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord,
+        verifyFiles: (UpdateAdmissionRegistrationRecord) throws -> Void,
+        beforeCommit: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord {
+        var written: UpdateAdmissionRegistrationRecord?
+        let value = try transaction(write: true, beforeCommit: {
+            try beforeCommit()
+            guard let written else { throw PreparationStoreError.invalidTransition }
+            try verifyFiles(written)
+        }) {
+            func verifySource() throws {
+                try identity(macID); try requireUpdateAdmissionDirectory(directory)
+                guard (6...14).contains(runtime.schemaVersion),
+                      try loadRetainedRuntimeCompatibilityInputs() == runtime,
+                      try loadInventoryRecord() == inventory else { throw PreparationStoreError.staleRevision }
             }
-            let version = try scalar("PRAGMA user_version")
-            if version >= 16 { _ = try loadUpdateAdmissionRegistration(); return }
-            guard version == 15 else { throw PreparationStoreError.incompatibleStore }
-            _ = try loadAll(); _ = try loadUpdateCandidate()
-            try exec("CREATE TABLE update_admission_registration_v1(id INTEGER PRIMARY KEY CHECK(id=1),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 32768)) STRICT")
-            try exec("PRAGMA user_version=16"); try identity(macID)
+            try verifySource()
+            let prepared = try prepareFiles(verifySource)
+            try verifySource()
+            guard prepared.designatedOwner == nil,
+                  prepared.accounts.map(\.accountID) == inventory.accounts.map(\.accountID) else {
+                throw PreparationStoreError.invalidTransition
+            }
+            try upgradeUpdateCandidateStorageInTransaction(expectedInstalledReleaseDigest: inventory.releaseDigest)
+            try upgradeUpdateAdmissionStorageInTransaction(expectedInstalledReleaseDigest: inventory.releaseDigest)
+            let retained = try retainUpdateAdmissionRegistrationInTransaction(prepared, replacing: nil,
+                runtime: loadRetainedRuntimeCompatibilityInputs()) {
+                try self.requireUpdateAdmissionDirectory(directory); try verifyFiles(prepared)
+            }
+            written = retained
+            return retained
+        }
+        do {
+            try verifyCommittedFirstUpdateAdmissionRegistration(value, directory: directory, inventory: inventory, verifyFiles: verifyFiles)
+            return value
+        } catch {
+            unavailable = true; shutdown(); throw error
+        }
+    }
+
+    func verifyCommittedFirstUpdateAdmissionRegistration(_ value: UpdateAdmissionRegistrationRecord,
+        directory: ReleaseDestinationLease, inventory: InstallationInventory,
+        verifyFiles: (UpdateAdmissionRegistrationRecord) throws -> Void) throws {
+        try transaction(write: false) {
+            try identity(macID); try requireUpdateAdmissionDirectory(directory)
+            guard try scalar("PRAGMA user_version") == 16, try loadInventoryRecord() == inventory,
+                  try loadUpdateAdmissionRegistration() == value else { throw PreparationStoreError.staleRevision }
+            try verifyFiles(value); try requireUpdateAdmissionDirectory(directory)
         }
     }
 
@@ -2034,6 +2490,7 @@ public final class PreparationIntentStore {
         replacing expected: UpdateAdmissionRegistrationRecord?, runtime: RuntimeReleaseCompatibilitySnapshot.Inputs,
         verifyFiles: () throws -> Void) throws -> UpdateAdmissionRegistrationRecord {
         try identity(macID)
+        try value.requirePersistentLocks()
         guard try scalar("PRAGMA user_version") >= 16 else { throw PreparationStoreError.incompatibleStore }
         guard try loadRetainedRuntimeCompatibilityInputs() == runtime,
               let inventory = try loadInventoryRecord(), value.macID == macID, value.installationID == inventory.installationID else {
@@ -2107,6 +2564,21 @@ public final class PreparationIntentStore {
         try transaction(write: false) {
             try identity(macID)
             let schema = try scalar("PRAGMA user_version")
+            return try .init(inventory: schema >= 2 ? loadInventoryRecord() : nil,
+                registration: schema >= 16 ? loadUpdateAdmissionRegistration() : nil,
+                activation: schema >= 17 ? loadMachineUpdateActivation() : nil)
+        }
+    }
+
+    /// Stable admission uses the exact installed release and its verified terminal frame. Legacy writers keep their original reader.
+    func updateAdmissionState(candidate: SignedReleaseEvidence) throws -> MachineUpdateAdmissionState {
+        try transaction(write: false) {
+            try identity(macID)
+            let schema = try scalar("PRAGMA user_version")
+            if schema >= 24, try loadMachineUpdateActivationRecord()?.phase == .completed {
+                let current = try loadStableMachineUpdateFrame(candidate: candidate).snapshot
+                return .init(inventory: current.inventory, registration: current.admission, activation: current.activation)
+            }
             return try .init(inventory: schema >= 2 ? loadInventoryRecord() : nil,
                 registration: schema >= 16 ? loadUpdateAdmissionRegistration() : nil,
                 activation: schema >= 17 ? loadMachineUpdateActivation() : nil)
@@ -2187,7 +2659,7 @@ public final class PreparationIntentStore {
             admission: admission, replacement: nil, runtime: runtime)
         let accounts = try loadMachineUpdateAccounts(context)
         // These schemas cannot contain an installed-release archive. Later readers must load its exact history.
-        guard try [Int64(17), 18, 19, 20, 21].contains(scalar("PRAGMA user_version")) else { throw PreparationStoreError.incompatibleStore }
+        guard try [Int64(17), 18, 19, 20, 21, 22].contains(scalar("PRAGMA user_version")) else { throw PreparationStoreError.incompatibleStore }
         let history: MachineUpdateProvisioningHistory? = nil
         return .init(replacement: context, accounts: accounts, provisioningHistory: history)
     }
@@ -2274,8 +2746,7 @@ public final class PreparationIntentStore {
 
     private func loadMachineUpdateActivation() throws -> MachineUpdateActivationRecord? {
         guard let value = try loadMachineUpdateActivationRecord() else { return nil }
-        // Stable-state readers and their schema writer must qualify this marker before the store can accept it.
-        guard value.phase != .finishing, value.phase != .completed else { throw PreparationStoreError.incompatibleStore }
+        guard value.phase != .completed else { throw PreparationStoreError.incompatibleStore }
         if value.phase.blocksMachineWrites {
             guard let inventory = try loadInventoryRecord(), let candidate = try loadUpdateCandidate(),
                   let admission = try loadUpdateAdmissionRegistration(),
@@ -2283,15 +2754,23 @@ public final class PreparationIntentStore {
                 throw PreparationStoreError.corruptRecord
             }
             do {
-                try value.requireScope(candidate: candidate, inventory: inventory, admission: admission)
+                if value.phase == .finishing {
+                    try requireFinishingActivation(value, inventory: inventory, candidate: candidate, admission: admission)
+                } else {
+                    try value.requireScope(candidate: candidate, inventory: inventory, admission: admission)
+                }
             } catch { throw PreparationStoreError.corruptRecord }
         }
         return value
     }
 
     private func writeMachineUpdateActivation(_ value: MachineUpdateActivationRecord,
-        replacing previous: MachineUpdateActivationRecord?) throws {
-        guard value.phase != .finishing, value.phase != .completed else { throw PreparationStoreError.invalidTransition }
+        replacing previous: MachineUpdateActivationRecord?, allowFinishing: Bool = false) throws {
+        guard value.phase != .completed else { throw PreparationStoreError.invalidTransition }
+        if value.phase == .finishing {
+            guard allowFinishing, let previous else { throw PreparationStoreError.invalidTransition }
+            try value.requireFinalizationSource(previous)
+        }
         if let previous {
             try statement("UPDATE machine_update_activation_v1 SET revision=?,record=? WHERE id=1 AND revision=?") { row in
                 try bind(bytes(value.revision), column: 1, row: row); try bind(value.encoded, column: 2, row: row)
@@ -2306,8 +2785,8 @@ public final class PreparationIntentStore {
         }
     }
 
-    private func loadMachineUpdateAccounts(_ context: MachineUpdateReplacementContext) throws -> [MachineUpdateRestartSource.Account] {
-        let reservations: [AccountPreparationIntent] = try statement("SELECT owner FROM account_preparation_v1 ORDER BY owner LIMIT 65") { row in
+    private func loadAccountPreparations() throws -> [AccountPreparationIntent] {
+        try statement("SELECT owner FROM account_preparation_v1 ORDER BY owner LIMIT 65") { row in
             var values: [AccountPreparationIntent] = []
             while try step(row) == SQLITE_ROW {
                 guard values.count < 64, sqlite3_column_type(row, 0) == SQLITE_INTEGER,
@@ -2317,6 +2796,10 @@ public final class PreparationIntentStore {
             }
             return values
         }
+    }
+
+    private func loadMachineUpdateAccounts(_ context: MachineUpdateReplacementContext) throws -> [MachineUpdateRestartSource.Account] {
+        let reservations = try loadAccountPreparations()
         var owners = Dictionary(uniqueKeysWithValues: context.inventory.accounts.map { ($0.accountID, $0.ownerUID) })
         for account in reservations {
             guard account.macID == context.inventory.macID, account.installationID == context.inventory.installationID,
@@ -2453,7 +2936,7 @@ public final class PreparationIntentStore {
                 let provenance = try MachineUpdateConfigurationEpoch.provisioningHistory(source: expected, candidate: candidate)
                 let artifacts = try MachineUpdateConfigurationEpoch.artifacts(source: expected, policies: policies,
                     configurations: configurations, provenance: provenance)
-                let archive = MachineUpdateConfigurationEpoch.Archive(record: record, artifacts: artifacts); try archive.validate()
+                let archive = MachineUpdateConfigurationEpoch.Archive(record: record, artifacts: artifacts, caches: epochCaches); try archive.validate()
                 if let existing {
                     guard existing.record == record, existing.artifacts == artifacts else { throw PreparationStoreError.staleRevision }
                 } else {
@@ -2539,7 +3022,7 @@ public final class PreparationIntentStore {
         directory: ReleaseDestinationLease, allowCompletionSchema: Bool = false) throws -> MachineUpdateRestartSource {
         try identity(macID); try requireUpdateAdmissionDirectory(directory)
         let schema = try scalar("PRAGMA user_version")
-        guard schema == 19 || schema == 20 || (allowCompletionSchema && schema == 21), let epoch = try loadMachineUpdateConfigurationEpoch(), epoch.record == expected,
+        guard schema == 19 || schema == 20 || (allowCompletionSchema && (schema == 21 || schema == 22)), let epoch = try loadMachineUpdateConfigurationEpoch(), epoch.record == expected,
               let activation = try loadMachineUpdateActivation(), activation.phase.irreversible else { throw PreparationStoreError.staleRevision }
         let source = try loadMachineUpdateRestartSource(activation), context = source.replacement
         if schema >= 20 {
@@ -2578,7 +3061,7 @@ public final class PreparationIntentStore {
         let artifacts = rows.dropFirst().map {
             MachineUpdateConfigurationEpoch.Artifact(kind: $0.kind, account: $0.account, bytes: $0.payload)
         }
-        let archive = MachineUpdateConfigurationEpoch.Archive(record: header, artifacts: artifacts)
+        let archive = MachineUpdateConfigurationEpoch.Archive(record: header, artifacts: artifacts, caches: epochCaches)
         try archive.validate()
         return archive
     }
@@ -2687,7 +3170,7 @@ public final class PreparationIntentStore {
     }
 
     private static func requireRestartSnapshotLoan(_ readiness: MachineUpdateRestartReadinessLoan,
-        source: MachineUpdateRestartSource, directory: ReleaseDestinationLease, machine: PreparationFileIdentity) throws {
+        source: MachineUpdateRestartSource, directory: ReleaseDestinationLease, machine: UpdateAdmissionLockIdentity) throws {
         let activation = source.replacement.activation
         try readiness.requireScope(macID: activation.macID, installationID: activation.installationID,
             activationAttempt: activation.attemptID)
@@ -2695,7 +3178,7 @@ public final class PreparationIntentStore {
     }
 
     private func withRestartSnapshotScope<Value>(_ expected: MachineUpdateRestartSnapshot,
-        directory: ReleaseDestinationLease, validateBoundary: @escaping (PreparationFileIdentity) throws -> Void,
+        directory: ReleaseDestinationLease, validateBoundary: @escaping (UpdateAdmissionLockIdentity) throws -> Void,
         _ body: (HealthSnapshotScope) throws -> Value) throws -> Value {
         try transaction(write: false) {
             let initial = try loadMachineUpdateRestartSnapshot(expected: expected.source, directory: directory,
@@ -2716,7 +3199,7 @@ public final class PreparationIntentStore {
     }
 
     private func loadMachineUpdateRestartSnapshot(expected: MachineUpdateRestartSource,
-        directory: ReleaseDestinationLease, validateBoundary: (PreparationFileIdentity) throws -> Void) throws -> MachineUpdateRestartSnapshot {
+        directory: ReleaseDestinationLease, validateBoundary: (UpdateAdmissionLockIdentity) throws -> Void) throws -> MachineUpdateRestartSnapshot {
         try identity(macID)
         guard expected.replacement.activation.phase == .restartChecking, try scalar("PRAGMA user_version") == 20,
               let configuration = try loadMachineUpdateConfigurationEpoch(),
@@ -2854,6 +3337,4203 @@ public final class PreparationIntentStore {
                 }
             } catch { unavailable = true; shutdown(); throw error }
         }
+    }
+
+    /// This callback lends one finalization frame on its opening thread while admission stays closed.
+    final class CompletionFinalizationScope: @unchecked Sendable {
+        private let lock = NSRecursiveLock()
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private let frame: MachineUpdateFinalizationFrame
+        private var verifyCurrent: (() throws -> Void)?
+        private var readSource: ((MachineUpdateFinalizationSnapshot) throws -> MachineUpdateInstalledSourceSnapshot)?
+        private var readRuntime: ((MachineUpdateInstalledSourceSnapshot) throws -> RuntimeReleaseCompatibilitySnapshot)?
+        fileprivate init(frame: MachineUpdateFinalizationFrame, verifyCurrent: @escaping () throws -> Void,
+            readSource: @escaping (MachineUpdateFinalizationSnapshot) throws -> MachineUpdateInstalledSourceSnapshot,
+            readRuntime: @escaping (MachineUpdateInstalledSourceSnapshot) throws -> RuntimeReleaseCompatibilitySnapshot) {
+            self.frame = frame; self.verifyCurrent = verifyCurrent
+            self.readSource = readSource; self.readRuntime = readRuntime
+        }
+        func read() throws -> MachineUpdateFinalizationFrame {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            return try lock.withLock {
+                guard let verifyCurrent else { throw JournalLeaseError.invalidated }
+                do { try verifyCurrent(); return frame }
+                catch { expire(); throw error }
+            }
+        }
+        func readRetainedSource() throws -> MachineUpdateInstalledSourceSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            return try lock.withLock {
+                guard case .installed(let installed) = try read() else { throw PreparationStoreError.invalidTransition }
+                guard let readSource else { throw JournalLeaseError.invalidated }
+                do {
+                    let result = try readSource(installed)
+                    _ = try read()
+                    return result
+                } catch { expire(); throw error }
+            }
+        }
+        func readCompatibility() throws -> MachineUpdateInstalledCompatibilitySnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            return try lock.withLock {
+                let source = try readRetainedSource()
+                guard let readRuntime else { throw JournalLeaseError.invalidated }
+                do {
+                    let runtime = try readRuntime(source)
+                    try readRetainedSource().requireSame(as: source)
+                    return .init(source: source, runtime: runtime)
+                } catch { expire(); throw error }
+            }
+        }
+        fileprivate func expire() { lock.withLock { verifyCurrent = nil; readSource = nil; readRuntime = nil } }
+    }
+
+    private static let completionRetirementTables = ["machine_update_completion_publication_v1",
+        "machine_update_completion_intent_v1", "machine_update_backend_epoch_v1",
+        "machine_update_configuration_epoch_v1", "machine_update_replacement_v1"]
+
+    private func withFinalizationScope<Value>(_ capture: @escaping () throws -> MachineUpdateFinalizationFrame,
+        _ body: (CompletionFinalizationScope) throws -> Value) throws -> Value {
+        let frame = try capture()
+        let scope = CompletionFinalizationScope(frame: frame, verifyCurrent: { [weak self] in
+            guard let self, self.active else { throw JournalLeaseError.invalidated }
+            try capture().requireSame(as: frame)
+        }, readSource: { [weak self] actual in
+            guard let self, self.active else { throw JournalLeaseError.invalidated }
+            return try self.loadInstalledRuntimeSource(actual: actual)
+        }, readRuntime: { [weak self] source in
+            guard let self, self.active else { throw JournalLeaseError.invalidated }
+            let inputs = try self.loadRetainedRuntimeCompatibilityInputs(finishing: source)
+            return try RuntimeReleaseCompatibilitySnapshot.describe(inputs: inputs)
+        })
+        defer { scope.expire() }
+        _ = try scope.read()
+        let result = try body(scope)
+        _ = try scope.read()
+        return result
+    }
+
+    /// Commits the inventory and retained operands together. The finishing phase keeps admission closed.
+    func finalizeMachineUpdateCompletion(_ installed: MachineUpdateInstalledReleaseEpoch.Archive,
+        publication: MachineUpdateCompletionPublicationRecord, plan: MachineUpdateCompletionPublicationPlan,
+        expected: MachineUpdateCompletionIntentArchive, restartSnapshot: MachineUpdateRestartSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        ownedFileDirectory: ((MachineUpdateCompletionPublicationPlan.Entry) throws -> ProtectedSetupDirectory)? = nil,
+        verifyScoped: (CompletionIntentStorageStage, CompletionFinalizationScope) throws -> Void) throws -> MachineUpdateFinalizationSnapshot {
+        try requireInstalledReleaseFormats(candidate)
+        try installed.validate(candidate: candidate)
+        guard publication.filesPublished, publication.inventoryState == .pending,
+              try installed.publicationSource() == publication, installed.record.sourceSchemaVersion == 22,
+              try installed.completionIntent() == expected, try installed.inventory() == plan.inventory,
+              try installed.configuration().record == restartSnapshot.configuration.record,
+              try installed.configuration().artifacts == restartSnapshot.configuration.artifacts,
+              try installed.backend().record == restartSnapshot.backend.record,
+              try installed.backend().artifacts == restartSnapshot.backend.artifacts else { throw PreparationStoreError.staleRevision }
+        func verifyFiles() throws {
+            func verifyAdmission() throws {
+                try restart.validate()
+                try restart.validateMachineBoundary(directory: directory, expected: restartSnapshot.source.replacement.admission.machine)
+            }
+            if let ownedFileDirectory {
+                try MachineUpdateCompletionPublicationFiles.requireInLeases(plan, publication: publication, owner: getuid(),
+                    directory: ownedFileDirectory, verifyCurrent: verifyAdmission)
+            } else {
+                try MachineUpdateCompletionPublicationFiles.requireBackendMetadataNative(restartSnapshot, verifyCurrent: verifyAdmission)
+                try MachineUpdateCompletionPublicationFiles.requireNative(plan, publication: publication, verifyCurrent: verifyAdmission)
+            }
+        }
+        let before: () throws -> MachineUpdateFinalizationFrame = {
+            guard try self.scalar("PRAGMA user_version") == 22 else { throw PreparationStoreError.staleRevision }
+            let current = try self.completionPublicationSnapshot(expected: expected, publication: publication, plan: plan,
+                restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart)
+            try verifyFiles()
+            return .publication(current)
+        }
+        let after: () throws -> MachineUpdateFinalizationFrame = {
+            try self.requireUpdateAdmissionDirectory(directory)
+            let actual = try self.loadMachineUpdateFinalization(candidate: candidate)
+            guard actual.installed.record == installed.record, actual.installed.artifacts == installed.artifacts else {
+                throw PreparationStoreError.staleRevision
+            }
+            try restart.validate()
+            try restart.validateMachineBoundary(directory: directory, expected: actual.admission.machine)
+            try verifyFiles()
+            return .installed(actual)
+        }
+        return try restart.withClosedAdmission {
+            try transaction(write: false) {
+                try withFinalizationScope(before) { try verifyScoped(.beforeTransaction, $0) }
+            }
+            try transaction(write: true, activationWrite: true) {
+                try withFinalizationScope(before) { try verifyScoped(.inTransaction, $0) }
+                let context = restartSnapshot.source.replacement, next = try context.activation.finalizing()
+                let retired = try UpdateSchedulingCandidateRecord(macID: context.candidate.macID,
+                    installationID: context.candidate.installationID, inventoryRevision: context.candidate.inventoryRevision,
+                    preparation: context.candidate.preparation, generation: context.candidate.generation, selected: false)
+                try exec("CREATE TABLE installed_release_state_v1(kind INTEGER NOT NULL CHECK(kind IN(0,1,2,3,4,5,101,102,103,104,105,106,107,108,109,201,202,203,300)),account BLOB NOT NULL CHECK(length(account)=CASE WHEN kind IN(0,1,2,3,4,5,105,106,107,108,109) THEN 1 ELSE 16 END),id BLOB NOT NULL CHECK(length(id)=16),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND CASE WHEN kind=1 THEN 65536 WHEN kind IN(2,3,4) THEN 131072 WHEN kind=5 THEN 524288 WHEN kind=201 THEN 1048576 WHEN kind IN(202,203) THEN 2097152 ELSE 262400 END),PRIMARY KEY(kind,account)) STRICT")
+                try writeInstalledReleaseRow(kind: 0, account: MachineUpdateInstalledReleaseEpoch.global,
+                    record: installed.record.encoded, header: installed.record)
+                for artifact in installed.artifacts {
+                    try writeInstalledReleaseRow(kind: artifact.kind, account: artifact.accountID,
+                        record: artifact.bytes, header: installed.record)
+                }
+                try writeMachineUpdateActivation(next, replacing: context.activation, allowFinishing: true)
+                try writeUpdateCandidate(retired, replacing: context.candidate)
+                guard try loadInventoryRecord() == context.inventory else { throw PreparationStoreError.staleRevision }
+                try statement("UPDATE installation_inventory_v1 SET revision=?,record=? WHERE id=1 AND installation=? AND revision=?") { row in
+                    try bind(plan.inventory.revision, column: 1, row: row); try bind(plan.inventory.canonicalBytes, column: 2, row: row)
+                    try bind(context.inventory.installationID, column: 3, row: row); try bind(context.inventory.revision, column: 4, row: row)
+                    guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+                for table in Self.completionRetirementTables { try exec("DELETE FROM \(table)") }
+                try exec("PRAGMA user_version=23")
+                try withFinalizationScope(after) { try verifyScoped(.afterMutation, $0) }
+            }
+            do {
+                return try transaction(write: false) {
+                    try withFinalizationScope(after) { scope in
+                        try verifyScoped(.afterCommit, scope)
+                        guard case .installed(let actual) = try scope.read() else { throw PreparationStoreError.staleRevision }
+                        return actual
+                    }
+                }
+            } catch { unavailable = true; shutdown(); throw error }
+        }
+    }
+
+    /// Supplies a new finishing read to one live readiness owner under its shared admission loan.
+    func withCurrentMachineUpdateReadiness<Value>(candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, loan: MachineUpdateRestartReadinessLoan,
+        _ body: (CompletionFinalizationScope) throws -> Value) throws -> Value {
+        try loan.withClosedAdmission {
+            try transaction(write: false) {
+                try withFinalizationScope({
+                    try self.requireUpdateAdmissionDirectory(directory)
+                    let actual = try self.loadMachineUpdateFinalization(candidate: candidate)
+                    try loan.requireScope(macID: actual.inventory.macID, installationID: actual.inventory.installationID,
+                        activationAttempt: actual.activation.attemptID)
+                    try loan.validateMachineBoundary(directory: directory, expected: actual.admission.machine)
+                    return .installed(actual)
+                }, body)
+            }
+        }
+    }
+
+    func machineUpdateFinalizationSnapshot(candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease) throws -> MachineUpdateFinalizationSnapshot {
+        try transaction(write: false) {
+            try requireUpdateAdmissionDirectory(directory)
+            return try loadMachineUpdateFinalization(candidate: candidate)
+        }
+    }
+
+    func withCurrentMachineUpdateFinalization<Value>(candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        _ body: (CompletionFinalizationScope) throws -> Value) throws -> Value {
+        try restart.withClosedAdmission {
+            try transaction(write: false) {
+                try withFinalizationScope({
+                    try self.requireUpdateAdmissionDirectory(directory)
+                    let current = try self.loadMachineUpdateFinalization(candidate: candidate)
+                    try restart.validateMachineBoundary(directory: directory, expected: current.admission.machine)
+                    return .installed(current)
+                }, body)
+            }
+        }
+    }
+
+    /// The transaction lends its actual current frame. It grants no admission release.
+    final class StableCompletionScope: @unchecked Sendable {
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private let lock = NSRecursiveLock()
+        private let expected: MachineUpdateStableCompletionFrame
+        private var capture: (() throws -> MachineUpdateStableCompletionFrame)?
+
+        fileprivate init(expected: MachineUpdateStableCompletionFrame,
+            capture: @escaping () throws -> MachineUpdateStableCompletionFrame) {
+            self.expected = expected
+            self.capture = capture
+        }
+
+        func read() throws -> MachineUpdateStableCompletionFrame {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else { throw JournalLeaseError.invalidated }
+            return try lock.withLock {
+                guard let capture else { throw JournalLeaseError.invalidated }
+                do {
+                    let current = try capture()
+                    try current.requireSame(as: expected)
+                    return current
+                } catch {
+                    self.capture = nil
+                    throw error
+                }
+            }
+        }
+
+        fileprivate func expire() { lock.withLock { capture = nil } }
+    }
+
+    /// Confirms the exact durable stable state and the checks run during its read. It grants no admission.
+    final class StableCompletionCommit: Sendable {
+        private let processID = getpid()
+        private let snapshot: MachineUpdateStableReleaseSnapshot
+
+        fileprivate init(snapshot: MachineUpdateStableReleaseSnapshot) { self.snapshot = snapshot }
+
+        func read() throws -> MachineUpdateStableReleaseSnapshot {
+            guard getpid() == processID else { throw JournalLeaseError.invalidated }
+            return snapshot
+        }
+
+        func requireSource(_ plan: MachineUpdateInstalledReadinessPlan, candidate: SignedReleaseEvidence) throws {
+            try read().requireInitialTransition(from: plan, release: candidate)
+        }
+
+        func requireCurrent(machine: PreparationIntentStore, candidate: SignedReleaseEvidence) throws {
+            try machine.stableMachineUpdateSnapshot(candidate: candidate).requireSame(as: read())
+        }
+    }
+
+    /// Native readiness is checked against both sides of the transition under the original admission loan.
+    func commitStableMachineUpdate(expected: MachineUpdateInstalledReadinessPlan, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, loan: MachineUpdateRestartReadinessLoan,
+        verifyScoped: (CompletionIntentStorageStage, StableCompletionScope) throws -> Void) throws -> StableCompletionCommit {
+        try MachineUpdateStableReleaseRecord.requireFormats(candidate)
+        let source = expected.view.compatibility.source.actual
+        let completed = try source.activation.completing()
+        let seal = try MachineUpdateStableReleaseRecord(readiness: expected, completed: completed, candidate: candidate)
+
+        func verifyAdmission() throws {
+            try requireUpdateAdmissionDirectory(directory)
+            try loan.requireScope(macID: source.inventory.macID, installationID: source.inventory.installationID,
+                activationAttempt: source.activation.attemptID)
+            try loan.validateMachineBoundary(directory: directory, expected: source.admission.machine)
+        }
+
+        func before() throws -> MachineUpdateStableCompletionFrame {
+            try verifyAdmission()
+            let plan = try withFinalizationScope({
+                .installed(try self.loadMachineUpdateFinalization(candidate: candidate))
+            }) { scope in
+                try MachineUpdateInstalledReadinessPlan(scope: scope, candidate: candidate)
+            }
+            try plan.requireSame(as: expected)
+            try verifyAdmission()
+            return .finishing(plan)
+        }
+
+        func after() throws -> MachineUpdateStableCompletionFrame {
+            try verifyAdmission()
+            let snapshot = try loadStableMachineUpdate(candidate: candidate)
+            try snapshot.requireInitialTransition(from: expected, release: candidate)
+            guard try snapshot.seal.encoded == seal.encoded else { throw PreparationStoreError.staleRevision }
+            try verifyAdmission()
+            return .stable(snapshot)
+        }
+
+        func verify(_ stage: CompletionIntentStorageStage,
+            capture: @escaping () throws -> MachineUpdateStableCompletionFrame) throws -> MachineUpdateStableCompletionFrame {
+            let scope = try StableCompletionScope(expected: capture(), capture: capture)
+            defer { scope.expire() }
+            try verifyScoped(stage, scope)
+            return try scope.read()
+        }
+
+        var commitAttempted = false
+        do {
+            try loan.withClosedAdmission {
+                try transaction(write: false) { _ = try verify(.beforeTransaction, capture: before) }
+                try transaction(write: true, activationWrite: true, willCommit: { commitAttempted = true }) {
+                    _ = try verify(.inTransaction, capture: before)
+                    try exec("CREATE TABLE stable_release_state_v1(id INTEGER PRIMARY KEY CHECK(id=1),epoch BLOB NOT NULL CHECK(length(epoch)=16),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 16384)) STRICT")
+                    try statement("INSERT INTO stable_release_state_v1 VALUES(1,?,?,?)") { row in
+                        try bind(bytes(seal.id), column: 1, row: row)
+                        try bind(bytes(seal.revision), column: 2, row: row)
+                        try bind(seal.encoded, column: 3, row: row)
+                        guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                    }
+                    try statement("UPDATE machine_update_activation_v1 SET revision=?,record=? WHERE id=1 AND revision=? AND record=?") { row in
+                        try bind(bytes(completed.revision), column: 1, row: row)
+                        try bind(completed.encoded, column: 2, row: row)
+                        try bind(bytes(source.activation.revision), column: 3, row: row)
+                        try bind(source.activation.encoded, column: 4, row: row)
+                        guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                    }
+                    try exec("PRAGMA user_version=24")
+                    _ = try verify(.afterMutation, capture: after)
+                }
+            }
+            return try adoptStableMachineUpdate(expected: expected, candidate: candidate, directory: directory,
+                loan: loan, verifyScoped: verifyScoped)
+        } catch {
+            guard commitAttempted else { throw error }
+            unavailable = true
+            shutdown()
+            throw PreparationStoreError.stableCommitUnconfirmed
+        }
+    }
+
+    /// Verifies the expected finishing plan and durable stable rows under the original loan before issuing a receipt.
+    /// The native caller must check the live installation in the scoped callback. This path never writes.
+    func adoptStableMachineUpdate(expected: MachineUpdateInstalledReadinessPlan, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, loan: MachineUpdateRestartReadinessLoan,
+        verifyScoped: (CompletionIntentStorageStage, StableCompletionScope) throws -> Void) throws -> StableCompletionCommit {
+        try loan.withClosedAdmission {
+            try transaction(write: false) {
+                func read() throws -> MachineUpdateStableCompletionFrame {
+                    try self.requireUpdateAdmissionDirectory(directory)
+                    let snapshot = try self.loadStableMachineUpdate(candidate: candidate)
+                    try loan.requireScope(macID: snapshot.inventory.macID, installationID: snapshot.inventory.installationID,
+                        activationAttempt: snapshot.activation.attemptID)
+                    try loan.validateMachineBoundary(directory: directory, expected: snapshot.admission.machine)
+                    try snapshot.requireInitialTransition(from: expected, release: candidate)
+                    return .stable(snapshot)
+                }
+                let scope = try StableCompletionScope(expected: read(), capture: read)
+                defer { scope.expire() }
+                try verifyScoped(.afterCommit, scope)
+                guard case .stable(let snapshot) = try scope.read() else { throw PreparationStoreError.invalidTransition }
+                return StableCompletionCommit(snapshot: snapshot)
+            }
+        }
+    }
+
+    func installedRuntimeSource(candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease)
+        throws -> MachineUpdateInstalledSourceSnapshot {
+        try transaction(write: false) {
+            try requireUpdateAdmissionDirectory(directory)
+            return try loadInstalledRuntimeSource(actual: loadMachineUpdateFinalization(candidate: candidate))
+        }
+    }
+
+    private enum HistoricalMachineColumn {
+        case integer(Int64), blob(Data)
+    }
+
+    /// Recreates the original row hash for a singleton replaced by finalization.
+    private func historicalSingletonTableDigest(_ table: String, columns: [HistoricalMachineColumn]) throws -> Data {
+        var row = SHA256(); row.update(data: Data("Remozio/MachineEpochRow/v1\0".utf8))
+        row.update(data: candidateGeneration(UInt64(columns.count)))
+        for column in columns {
+            switch column {
+            case .integer(let value):
+                row.update(data: Data([UInt8(SQLITE_INTEGER)]))
+                row.update(data: candidateGeneration(UInt64(bitPattern: value)))
+            case .blob(let bytes):
+                guard bytes.count <= 278528 else { throw PreparationStoreError.corruptRecord }
+                row.update(data: Data([UInt8(SQLITE_BLOB)]))
+                row.update(data: candidateGeneration(UInt64(bytes.count)))
+                row.update(data: bytes)
+            }
+        }
+        return machineEpochTableDigest(table, rows: [Data(row.finalize())])
+    }
+
+    private func loadInstalledRuntimeSource(actual: MachineUpdateFinalizationSnapshot) throws
+        -> MachineUpdateInstalledSourceSnapshot {
+        try identity(macID)
+        guard actual.schemaVersion == 23, try scalar("PRAGMA user_version") == 23,
+              actual.activation.phase == .finishing, try loadInventoryRecord() == actual.inventory else {
+            throw PreparationStoreError.staleRevision
+        }
+        let current = try installedCurrentSourceProjection(inventory: actual.inventory, installed: actual.installed, schema: 23)
+        guard try current.digest == actual.installed.backend().record.currentSourceDigest,
+              try current.digest == actual.installed.completionIntent().record.sourceMachineDigest else {
+            throw PreparationStoreError.staleRevision
+        }
+        return .init(actual: actual, historicalInventory: current.historicalInventory,
+            historicalSchemaVersion: current.historicalSchemaVersion, historicalSourceDigest: current.digest)
+    }
+
+    /// Hashes the current protected rows with the original inventory, candidate and replacement operands.
+    private func installedCurrentSourceProjection(inventory: InstallationInventory,
+        installed: MachineUpdateInstalledReleaseEpoch.Archive, schema: Int64)
+        throws -> (historicalInventory: InstallationInventory, historicalSchemaVersion: Int64, digest: Data) {
+        guard (23...RuntimeMaintenanceWindowStorage.schemaVersion).contains(schema),
+              try scalar("PRAGMA user_version") == schema,
+              try loadInventoryRecord() == inventory else { throw PreparationStoreError.staleRevision }
+        let configuration = try installed.configuration(), intent = try installed.completionIntent()
+        guard intent.record.sourceSchemaVersion == 20 else { throw PreparationStoreError.incompatibleStore }
+        let historical = try InstallationInventory.decode(configuration.artifact(5), expectedMacID: macID)
+        let candidate = try UpdateSchedulingCandidateRecord.decode(configuration.artifact(6))
+        let replacement = try MachineUpdateReplacementRecord.decode(configuration.artifact(9))
+        guard historical.installationID == inventory.installationID,
+              historical.revision == candidate.inventoryRevision,
+              historical.revision == intent.record.sourceInventoryRevision else { throw PreparationStoreError.staleRevision }
+
+        let historicalTables = [
+            "installation_inventory_v1": try historicalSingletonTableDigest("installation_inventory_v1", columns: [
+                .integer(1), .blob(historical.installationID), .blob(historical.revision), .blob(historical.canonicalBytes)]),
+            "update_scheduling_candidate_v1": try historicalSingletonTableDigest("update_scheduling_candidate_v1", columns: [
+                .integer(1), .blob(candidateGeneration(candidate.generation)), .blob(bytes(candidate.revision)), .blob(candidate.encoded)]),
+            "machine_update_replacement_v1": try historicalSingletonTableDigest("machine_update_replacement_v1", columns: [
+                .integer(1), .blob(bytes(replacement.revision)), .blob(replacement.encoded)]),
+        ]
+        let digest = try machineEpochSourceDigest(schema: schema, digestSchema: intent.record.sourceSchemaVersion,
+            installationID: inventory.installationID, historicalTables: historicalTables)
+        return (historical, intent.record.sourceSchemaVersion, digest)
+    }
+
+    private func requireInstalledReleaseFormats(_ candidate: SignedReleaseEvidence) throws {
+        for requirement in try MachineUpdateInstalledReleaseRecord.requirements + MachineUpdateActivationRecord.finalizationRequirements {
+            guard let format = candidate.manifest.components.first(where: { $0.role == requirement.role })?.formats.first(where: { $0.name == requirement.name }),
+                  requirement.readVersions.isSubset(of: format.readers), requirement.writeVersions.isSubset(of: format.writers) else {
+                throw PreparationStoreError.incompatibleStore
+            }
+        }
+    }
+
+    private func writeInstalledReleaseRow(kind: Int64, account: Data, record: Data,
+        header: MachineUpdateInstalledReleaseRecord) throws {
+        try withBackendRecordLimit {
+            try statement("INSERT INTO installed_release_state_v1 VALUES(?,?,?,?,?)") { row in
+                try bind(kind, column: 1, row: row); try bind(account, column: 2, row: row)
+                try bind(bytes(header.id), column: 3, row: row); try bind(bytes(header.revision), column: 4, row: row)
+                try bind(record, column: 5, row: row)
+                guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+            }
+        }
+    }
+
+    private func loadInstalledReleaseRows() throws -> (MachineUpdateInstalledReleaseRecord, [MachineUpdateInstalledReleaseEpoch.Artifact]) {
+        try withBackendRecordLimit {
+            try statement("SELECT kind,account,id,revision,record FROM installed_release_state_v1 ORDER BY kind,account") { row in
+                guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_INTEGER,
+                      sqlite3_column_int64(row, 0) == 0,
+                      try blob(row, column: 1, maximum: 16) == MachineUpdateInstalledReleaseEpoch.global else { throw PreparationStoreError.corruptRecord }
+                let header = try MachineUpdateInstalledReleaseRecord.decode(blob(row, column: 4, maximum: MachineUpdateInstalledReleaseRecord.maximumBytes))
+                guard try blob(row, column: 2, maximum: 16) == bytes(header.id),
+                      try blob(row, column: 3, maximum: 16) == bytes(header.revision) else { throw PreparationStoreError.corruptRecord }
+                var rows: [MachineUpdateInstalledReleaseEpoch.Artifact] = []
+                for operand in header.operands {
+                    guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_INTEGER,
+                          sqlite3_column_int64(row, 0) == operand.kind,
+                          try blob(row, column: 1, maximum: 16) == operand.accountID,
+                          try blob(row, column: 2, maximum: 16) == bytes(header.id),
+                          try blob(row, column: 3, maximum: 16) == bytes(header.revision) else { throw PreparationStoreError.corruptRecord }
+                    let data = try blob(row, column: 4, maximum: MachineUpdateInstalledReleaseRecord.maximumArtifactBytes(kind: operand.kind))
+                    guard data.count == operand.length, MachineUpdateActivationRecord.digest(data) == operand.digest else { throw PreparationStoreError.corruptRecord }
+                    rows.append(.init(kind: operand.kind, accountID: operand.accountID, bytes: data))
+                }
+                guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                return (header, rows)
+            }
+        }
+    }
+
+    private func requireFinishingActivation(_ value: MachineUpdateActivationRecord, inventory: InstallationInventory,
+        candidate: UpdateSchedulingCandidateRecord, admission: UpdateAdmissionRegistrationRecord, schema: Int64 = 23) throws {
+        guard try scalar("PRAGMA user_version") == schema, !candidate.selected else { throw PreparationStoreError.corruptRecord }
+        let (header, rows) = try loadInstalledReleaseRows()
+        func artifact(_ kind: Int64) throws -> Data {
+            guard let value = rows.first(where: { $0.kind == kind && $0.accountID == MachineUpdateInstalledReleaseEpoch.global }) else {
+                throw PreparationStoreError.corruptRecord
+            }
+            return value.bytes
+        }
+        let intent = try MachineUpdateCompletionIntentRecord.decode(artifact(4))
+        let historical = try UpdateSchedulingCandidateRecord.decode(artifact(106))
+        try value.requireFinalizationSource(.decode(intent.activation))
+        guard header.macID == macID, header.installationID == inventory.installationID,
+              header.inventoryRevision == inventory.revision, header.releaseDigest == inventory.releaseDigest,
+              header.activationAttempt == value.attemptID, inventory.canonicalBytes == intent.targetInventory,
+              try artifact(1) == inventory.canonicalBytes, try artifact(107) == admission.encoded,
+              historical.macID == candidate.macID, historical.installationID == candidate.installationID,
+              historical.inventoryRevision == candidate.inventoryRevision, historical.preparation == candidate.preparation,
+              historical.generation == candidate.generation, historical.updateID == value.updateID,
+              try MachineUpdateActivationRecord.digest(historical.encoded) == value.candidateDigest,
+              try MachineUpdateActivationRecord.digest(admission.encoded) == value.admissionDigest,
+              admission.machine == value.machineAdmission else { throw PreparationStoreError.corruptRecord }
+    }
+
+    /// Reads the terminal release without granting ordinary startup or write authority.
+    func stableMachineUpdateSnapshot(candidate: SignedReleaseEvidence) throws -> MachineUpdateStableReleaseSnapshot {
+        try transaction(write: false) { try loadStableMachineUpdate(candidate: candidate) }
+    }
+
+    #if DEBUG
+    /// Test-only, never called in Sources. Runs `body` inside one ordinary read transaction on this connection so tests
+    /// can load the stable frame repeatedly, run a statement on this same connection, and read the journal mode.
+    struct StableFrameCacheProbe {
+        let load: (SignedReleaseEvidence) throws -> MachineUpdateStableReleaseSnapshot
+        let execute: (String) throws -> Void
+        let journalMode: () throws -> String
+    }
+    func withStableFrameCacheProbe<T>(_ body: (StableFrameCacheProbe) throws -> T) throws -> T {
+        try transaction(write: false) {
+            try body(.init(load: { try self.loadStableMachineUpdate(candidate: $0) }, execute: { try self.exec($0) },
+                journalMode: {
+                    try self.statement("PRAGMA journal_mode") { row in
+                        guard try self.step(row) == SQLITE_ROW, let text = sqlite3_column_text(row, 0) else {
+                            throw PreparationStoreError.incompatibleStore
+                        }
+                        return String(cString: text)
+                    }
+                }))
+        }
+    }
+    #endif
+
+    /// Captures the exact account rows and sealed release in one read transaction.
+    func stableRuntimeSource(candidate: SignedReleaseEvidence) throws -> MachineUpdateStableRuntimeSource {
+        try transaction(write: false) { try loadStableRuntimeSource(candidate: candidate) }
+    }
+
+    /// Captures selection facts together. Directory lookup and invocation verification run outside this transaction.
+    func retainedSetupCallerState(candidate: SignedReleaseEvidence) throws -> SetupRetainedCallerBinding.State {
+        try transaction(write: false) {
+            let source = try loadStableRuntimeSource(candidate: candidate)
+            let runtimes = try source.accounts.map { account in
+                let state = try loadRuntimePreparation(accountID: account.accountID)
+                let activation = try loadCompatibilityActivation(accountID: account.accountID)
+                guard activation.plan == nil || activation.plan?.reference == state.reference else {
+                    throw PreparationStoreError.corruptRecord
+                }
+                return try SetupRetainedCallerBinding.Runtime(accountID: account.accountID, state: state,
+                    activationRecord: activation.plan?.encoded, jobsRegistered: activation.registered)
+            }
+            let shared = try sharedImportCompatibilitySnapshot(installationID: source.actual.inventory.installationID)
+            try loadStableRuntimeSource(candidate: candidate).requireSame(as: source)
+            guard try sharedImportCompatibilitySnapshot(installationID: source.actual.inventory.installationID) == shared else {
+                throw PreparationStoreError.staleRevision
+            }
+            return .init(source: source, runtimes: runtimes, sharedImport: shared)
+        }
+    }
+
+    private func loadStableRuntimeSource(candidate: SignedReleaseEvidence) throws -> MachineUpdateStableRuntimeSource {
+        let actual = try loadStableMachineUpdate(candidate: candidate)
+        let preparations = try loadAccountPreparations()
+        let initializations: [AuthorityInitializationIntent] = try statement(
+            "SELECT account FROM authority_initialization_v1 ORDER BY account LIMIT 65") { row in
+                var values: [AuthorityInitializationIntent] = []
+                while try step(row) == SQLITE_ROW {
+                    guard values.count < 64,
+                          let value = try loadInitialization(accountID: blob(row, column: 0, maximum: 16)) else {
+                        throw PreparationStoreError.corruptRecord
+                    }
+                    values.append(value)
+                }
+                return values
+            }
+        let source = try MachineUpdateStableRuntimeSource(actual: actual, preparations: preparations,
+            initializations: initializations, candidate: candidate)
+        try loadStableMachineUpdate(candidate: candidate).requireSame(as: actual)
+        return source
+    }
+
+    func stableServiceAccountSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence) throws -> MachineUpdateStableServiceAccountSnapshot {
+        try transaction(write: false) { try loadStableServiceAccountSnapshot(owner: owner, candidate: candidate) }
+    }
+    private func loadStableServiceAccountSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence) throws -> MachineUpdateStableServiceAccountSnapshot {
+        let setup = try MachineUpdateStableAccountSetupSnapshot(source: loadStableRuntimeSource(candidate: candidate), owner: owner)
+        guard setup.account?.origin == .currentRelease else { throw ServiceAccountProvisioningError.changedScope }
+        guard let preparation = setup.preparation else { throw AccountPreparationError.missing }
+        return try .init(setup: setup, state: loadServiceAccountPlan(accountID: preparation.accountID), reservedNumbers: loadReservedServiceAccountNumbers())
+    }
+
+    private final class StableServiceAccountAuthorization {
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateStableServiceAccountSnapshot
+        private var expected: MachineUpdateStableServiceAccountSnapshot
+        private let candidate: SignedReleaseEvidence
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateStableServiceAccountSnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope) {
+            self.writer = writer; self.original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateStableServiceAccountSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.stableServiceAccountAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory, expected: original.setup.source.actual.admission.machine)
+            let actual = try writer.loadStableServiceAccountSnapshot(owner: original.setup.owner, candidate: candidate)
+            try actual.requireSame(as: expected)
+            let digest = try writer.stableServiceAccountProtectedDigest(excluding: original.preparation.accountID)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(plan: ServiceAccountPlan, complete: Bool, in owner: PreparationIntentStore) throws {
+            let actual = try owner.loadStableServiceAccountSnapshot(owner: original.setup.owner, candidate: candidate)
+            try actual.requireChange(plan: plan, complete: complete, from: original)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+
+    /// Retains exact numeric and UUID claims before directory work. It creates no system account.
+    func retainStableServiceAccountPlan(_ plan: ServiceAccountPlan, expected: MachineUpdateStableServiceAccountSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableServiceAccountSnapshot) throws -> Void) throws -> ServiceAccountPlanStorage.State {
+        try changeStableServiceAccountPlan(plan, complete: false, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+    /// The native owner verifies every directory record around this metadata transition. This marker grants no runtime authority.
+    func completeStableServiceAccountPlan(_ plan: ServiceAccountPlan, expected: MachineUpdateStableServiceAccountSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableServiceAccountSnapshot) throws -> Void) throws -> ServiceAccountPlanStorage.State {
+        try changeStableServiceAccountPlan(plan, complete: true, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+    private func changeStableServiceAccountPlan(_ plan: ServiceAccountPlan, complete: Bool,
+        expected: MachineUpdateStableServiceAccountSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableServiceAccountSnapshot) throws -> Void) throws -> ServiceAccountPlanStorage.State {
+        guard expected.setup.account?.origin == .currentRelease else { throw ServiceAccountProvisioningError.changedScope }
+        try plan.validate(account: expected.preparation); try MachineUpdateStableReleaseRecord.requireFormats(candidate)
+        guard stableServiceAccountAuthorization == nil, stableAccountStorageAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil,
+              stableAccountReservationAuthorization == nil, retainedSetupPromotionAuthorization == nil else {
+            throw PreparationStoreError.transactionActive
+        }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = StableServiceAccountAuthorization(writer: self, expected: expected, candidate: candidate,
+                directory: directory, admission: loan)
+            stableServiceAccountAuthorization = authorization
+            defer { stableServiceAccountAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if let retained = before.state.plan {
+                guard retained == plan else { throw ServiceAccountProvisioningError.conflictingRecord }
+                if !complete || before.state.complete { return before.state }
+            } else {
+                guard !complete else { throw ServiceAccountProvisioningError.missingRecord }
+                guard Set(plan.claims.map(\.number)).isDisjoint(with: before.reservedNumbers) else { throw ServiceAccountProvisioningError.conflictingRecord }
+            }
+            guard before.setup.account?.inInventory == false else { throw ServiceAccountProvisioningError.changedScope }
+            try transaction(write: true, activationWrite: true, stableServiceAccount: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                if complete {
+                    try statement("UPDATE service_accounts_v1 SET complete=1 WHERE account=? AND record=? AND complete=0") { row in
+                        try bind(plan.accountID, column: 1, row: row); try bind(plan.encoded, column: 2, row: row)
+                        guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw ServiceAccountProvisioningError.conflictingRecord }
+                    }
+                } else {
+                    guard try scalar("SELECT COUNT(*) FROM service_accounts_v1") < 64 else { throw ServiceAccountProvisioningError.exhausted }
+                    try statement("INSERT INTO service_accounts_v1 VALUES(?,?,?,0,?)") { row in
+                        try bind(plan.accountID, column: 1, row: row)
+                        try bind(Int64(serviceAccountNumber(plan, role: .transport)), column: 2, row: row)
+                        try bind(Int64(serviceAccountNumber(plan, role: .gateway)), column: 3, row: row)
+                        try bind(plan.encoded, column: 4, row: row)
+                        guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                    }
+                }
+                try authorization.adopt(plan: plan, complete: complete, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do {
+                return try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self); return actual.state
+                }
+            } catch { unavailable = true; shutdown(); throw error }
+        } } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+    private func stableServiceAccountProtectedDigest(excluding accountID: Data) throws -> Data {
+        guard accountID.count == 16 else { throw PreparationStoreError.corruptRecord }
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") { row in
+            var names: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard names.count < 128, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                names.append(String(cString: name))
+            }
+            return names
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/StableServiceAccountProtectedRows/v1\0".utf8)); hash.update(data: accountID)
+        hash.update(data: try machineTableDigest("sqlite_schema", maximumCellBytes: RuntimeReleaseBackendPlan.maximumBytes))
+        for table in tables {
+            hash.update(data: try machineTableDigest(table, excludingAccount: table == "service_accounts_v1" ? accountID : nil,
+                maximumCellBytes: max(RuntimeReleaseBackendPlan.maximumBytes,
+                    max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))))
+        }
+        return Data(hash.finalize())
+    }
+
+    private final class RetainedSetupPolicyAuthorization {
+        enum Change { case retention, transition }
+        private let change: Change
+        private let processID = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateRetainedSetupPolicySnapshot
+        private var expected: MachineUpdateRetainedSetupPolicySnapshot
+        private let candidate: SignedReleaseEvidence
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateRetainedSetupPolicySnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope, change: Change = .retention) {
+            self.writer = writer; original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission; self.change = change
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateRetainedSetupPolicySnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.retainedSetupPolicyAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory); try writer.identity(writer.macID)
+            try admission.validateMachineBoundary(directory: directory, expected: original.activation.runtime.setup.source.actual.admission.machine)
+            let actual = try writer.loadRetainedSetupPolicySnapshot(owner: original.activation.runtime.setup.owner, candidate: candidate)
+            try actual.requireSame(as: expected)
+            let digest = try writer.retainedSetupPolicyProtectedDigest(excluding: original.activation.runtime.preparation.accountID)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(_ intent: MachineUpdateRetainedSetupPolicyIntentRecord, in owner: PreparationIntentStore) throws {
+            let actual = try owner.loadRetainedSetupPolicySnapshot(owner: original.activation.runtime.setup.owner, candidate: candidate)
+            switch change {
+            case .retention: try actual.requireRetention(intent, from: original)
+            case .transition: try actual.requireTransition(intent, from: original)
+            }
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+    /// Retains prepared v2 operands only. The owner separately verifies the actual paired journal and native custody.
+    func retainRetainedSetupPolicyIntent(_ intent: MachineUpdateRetainedSetupPolicyIntentRecord,
+        expected: MachineUpdateRetainedSetupPolicySnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPolicySnapshot) throws -> Void) throws -> MachineUpdateRetainedSetupPolicyIntentRecord {
+        guard intent.phase == .prepared, !expected.activation.runtime.state.configurationPublished else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try intent.requireSnapshot(expected.activation, candidate: candidate)
+        try MachineUpdateRetainedSetupPolicyStorage.requireSchema(expected.activation.runtime.setup.source.actual.schemaVersion, candidate: candidate)
+        let encoded = try intent.encoded
+        guard retainedSetupPolicyAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, stableServiceAccountAuthorization == nil,
+              stableAccountStorageAuthorization == nil, stableAccountReservationAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = RetainedSetupPolicyAuthorization(writer: self, expected: expected, candidate: candidate,
+                directory: directory, admission: loan)
+            retainedSetupPolicyAuthorization = authorization; defer { retainedSetupPolicyAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if let retained = before.intent {
+                guard try retained.encoded == encoded else { throw PreparationStoreError.staleRevision }; return retained
+            }
+            try transaction(write: true, activationWrite: true, retainedSetupPolicy: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                if try scalar("PRAGMA user_version") == 24 { try exec(MachineUpdateRetainedSetupPolicyStorage.createSQL); try exec("PRAGMA user_version=25") }
+                guard try scalar("SELECT COUNT(*) FROM retained_setup_policy_intents_v1") < 64 else { throw PreparationStoreError.capacity }
+                try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPolicyIntentRecord.maximumBytes) {
+                    try statement("INSERT INTO retained_setup_policy_intents_v1 VALUES(?,?,?,?)") { row in
+                        try bind(intent.accountID, column: 1, row: row); try bind(bytes(intent.id), column: 2, row: row)
+                        try bind(bytes(intent.revision), column: 3, row: row); try bind(encoded, column: 4, row: row)
+                        guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                    }
+                }
+                try authorization.adopt(intent, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do { return try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self)
+                guard actual.intent == intent else { throw PreparationStoreError.staleRevision }; return intent
+            } } catch { unavailable = true; shutdown(); throw error }
+        } } catch { if commitAttempted { unavailable = true; shutdown() }; throw error }
+    }
+    /// Requires this exact machine connection to close before a future journal permit can use an acknowledgement.
+    func requireClosedForRetainedSetupPolicyWrite() throws {
+        guard !active, db == nil else { throw PreparationStoreError.transactionActive }
+    }
+    /// Acknowledges metadata only. The future permit owner separately checks the actual journal and native custody.
+    final class RetainedSetupPolicyWriteReceipt {
+        struct Use {
+            fileprivate weak var receipt: RetainedSetupPolicyWriteReceipt?
+            let intent: MachineUpdateRetainedSetupPolicyIntentRecord
+            func validate() throws {
+                guard let receipt else { throw JournalLeaseError.invalidated }
+                try receipt.validateUse(intent: intent)
+            }
+            func verifyCurrentMarker(candidate: SignedReleaseEvidence) throws {
+                guard let receipt else { throw JournalLeaseError.invalidated }
+                try receipt.validateUse(intent: intent)
+                guard let writer = receipt.writer else { throw JournalLeaseError.invalidated }
+                let lease = try writer.lease.reopenForRetainedPolicyVerification(expected: receipt.machineIdentity)
+                let reader = try PreparationIntentStore(lease: lease, macID: writer.macID, maximumRecords: writer.maximumRecords,
+                    initialize: false, inventoryRecordLimit: writer.inventoryRecordLimit, opening: .retainedPolicyVerification)
+                defer { try? reader.close() }
+                let owner = receipt.snapshot.activation.runtime.setup.owner
+                let actual = try reader.retainedSetupPolicySnapshot(owner: owner, candidate: candidate)
+                try actual.requireSame(as: receipt.snapshot)
+                try reader.retainedSetupPolicySnapshot(owner: owner, candidate: candidate).requireSame(as: actual)
+                try reader.close(); try receipt.validateUse(intent: intent)
+            }
+            func claimJournalWrite() throws {
+                guard let receipt else { throw JournalLeaseError.invalidated }
+                try receipt.validateUse(intent: intent)
+                guard !receipt.journalWriteClaimed else { throw JournalLeaseError.invalidated }
+                receipt.journalWriteClaimed = true
+            }
+        }
+        let previous: MachineUpdateRetainedSetupPolicyIntentRecord
+        let current: MachineUpdateRetainedSetupPolicyIntentRecord
+        let snapshot: MachineUpdateRetainedSetupPolicySnapshot
+        let changed: Bool
+        private weak var writer: PreparationIntentStore?
+        private let machineIdentity: InstallationStorageLease.RetainedPolicyVerificationIdentity
+        private let processID = getpid(), thread = pthread_self()
+        private var consumed = false, active = false, journalWriteClaimed = false
+        fileprivate init(previous: MachineUpdateRetainedSetupPolicyIntentRecord, current: MachineUpdateRetainedSetupPolicyIntentRecord,
+            snapshot: MachineUpdateRetainedSetupPolicySnapshot, changed: Bool, writer: PreparationIntentStore) throws {
+            self.previous = previous; self.current = current; self.snapshot = snapshot; self.changed = changed; self.writer = writer
+            machineIdentity = try writer.lease.retainedPolicyVerificationIdentity()
+        }
+        /// The synchronous loan expires on return or throw. A repeated marker cannot grant another first write.
+        func withFirstWritingUse<Value>(_ body: (Use) throws -> Value) throws -> Value {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  changed, previous.phase == .prepared, current.phase == .writing, !consumed, !active,
+                  let writer else { throw JournalLeaseError.invalidated }
+            try writer.requireClosedForRetainedSetupPolicyWrite()
+            consumed = true; active = true; defer { active = false }
+            let use = Use(receipt: self, intent: current)
+            try use.validate(); let result = try body(use); try use.validate(); return result
+        }
+        private func validateUse(intent: MachineUpdateRetainedSetupPolicyIntentRecord) throws {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  active, consumed, changed, current == intent, let writer else { throw JournalLeaseError.invalidated }
+            try writer.requireClosedForRetainedSetupPolicyWrite()
+        }
+    }
+    private enum RetainedSetupPolicyMutation {
+        case writing(MachineUpdateRetainedSetupActivationSource)
+        case recorded(AuthorityJournal.MachineUpdatePolicyBoundary)
+        func validate(_ next: MachineUpdateRetainedSetupPolicyIntentRecord) throws {
+            switch self {
+            case .writing(let source):
+                guard next.phase == .writing else { throw PreparationStoreError.invalidTransition }
+                try next.requireSource(source)
+            case .recorded(let boundary): try next.requireRecorded(boundary)
+            }
+        }
+    }
+    func beginRetainedSetupPolicyWrite(_ writing: MachineUpdateRetainedSetupPolicyIntentRecord,
+        source: MachineUpdateRetainedSetupActivationSource, expected: MachineUpdateRetainedSetupPolicySnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPolicySnapshot) throws -> Void) throws -> RetainedSetupPolicyWriteReceipt {
+        try changeRetainedSetupPolicyIntent(writing, mutation: .writing(source), expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+    func recordRetainedSetupPolicyWrite(_ recorded: MachineUpdateRetainedSetupPolicyIntentRecord,
+        boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPolicySnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPolicySnapshot) throws -> Void) throws -> RetainedSetupPolicyWriteReceipt {
+        try changeRetainedSetupPolicyIntent(recorded, mutation: .recorded(boundary), expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+    private func changeRetainedSetupPolicyIntent(_ next: MachineUpdateRetainedSetupPolicyIntentRecord,
+        mutation: RetainedSetupPolicyMutation, expected: MachineUpdateRetainedSetupPolicySnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPolicySnapshot) throws -> Void) throws -> RetainedSetupPolicyWriteReceipt {
+        guard let previous = expected.intent, !expected.activation.runtime.state.configurationPublished,
+              MachineUpdateRetainedSetupPolicyStorage.policySchemaVersions.contains(expected.activation.runtime.setup.source.actual.schemaVersion) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try mutation.validate(next); try next.requireSnapshot(expected.activation, candidate: candidate)
+        try MachineUpdateRetainedSetupPolicyStorage.requireSchema(expected.activation.runtime.setup.source.actual.schemaVersion, candidate: candidate)
+        if previous != next { try next.requireTransition(from: previous) }
+        let encoded = try next.encoded
+        guard retainedSetupPolicyAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, stableServiceAccountAuthorization == nil,
+              stableAccountStorageAuthorization == nil, stableAccountReservationAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = RetainedSetupPolicyAuthorization(writer: self, expected: expected, candidate: candidate,
+                directory: directory, admission: loan, change: .transition)
+            retainedSetupPolicyAuthorization = authorization; defer { retainedSetupPolicyAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if before.intent == next {
+                return try RetainedSetupPolicyWriteReceipt(previous: previous, current: next, snapshot: before, changed: false, writer: self)
+            }
+            try transaction(write: true, activationWrite: true, retainedSetupPolicy: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPolicyIntentRecord.maximumBytes) {
+                    try statement("UPDATE retained_setup_policy_intents_v1 SET revision=?,record=? WHERE account=? AND id=? AND revision=?") { row in
+                        try bind(bytes(next.revision), column: 1, row: row); try bind(encoded, column: 2, row: row)
+                        try bind(previous.accountID, column: 3, row: row); try bind(bytes(previous.id), column: 4, row: row)
+                        try bind(bytes(previous.revision), column: 5, row: row)
+                        guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                    }
+                }
+                try authorization.adopt(next, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do { return try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self)
+                guard actual.intent == next else { throw PreparationStoreError.staleRevision }
+                return try RetainedSetupPolicyWriteReceipt(previous: previous, current: next, snapshot: actual, changed: true, writer: self)
+            } } catch { unavailable = true; shutdown(); throw error }
+        } } catch { if commitAttempted { unavailable = true; shutdown() }; throw error }
+    }
+
+    private func retainedSetupPolicyProtectedDigest(excluding accountID: Data) throws -> Data {
+        guard accountID.count == 16 else { throw PreparationStoreError.corruptRecord }
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' AND name<>'retained_setup_policy_intents_v1' ORDER BY name") { row in
+            var names: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard names.count < 128, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                names.append(String(cString: name))
+            }
+            return names
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/RetainedSetupPolicyProtectedRows/v2\0".utf8)); hash.update(data: accountID)
+        let sharedImport = try sharedImportCompatibilitySnapshot(installationID: loadInventoryRecord()?.installationID)
+        hash.update(data: try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport))
+        let maximum = max(RuntimeReleaseBackendPlan.maximumBytes,
+            max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))
+        try withRetainedSetupRecordLimit(maximumBytes: maximum) {
+            hash.update(data: try machineTableDigest("sqlite_schema", maximumCellBytes: maximum, catalogScope: .retainedPolicyMetadata))
+            for table in tables { hash.update(data: try machineTableDigest(table, maximumCellBytes: maximum)) }
+        }
+        if try scalar("PRAGMA user_version") >= 25 {
+            guard let inventory = try loadInventoryRecord() else { throw PreparationStoreError.corruptRecord }
+            for value in try loadRetainedSetupPolicyIntents(installationID: inventory.installationID) where value.accountID != accountID {
+                let bytes = try value.encoded; hash.update(data: candidateGeneration(UInt64(bytes.count))); hash.update(data: bytes)
+            }
+        }
+        return Data(hash.finalize())
+    }
+
+    private final class RetainedPublicationAuthorization {
+        private let processID = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateRetainedSetupPolicySnapshot
+        private var expected: MachineUpdateRetainedSetupPolicySnapshot
+        private let candidate: SignedReleaseEvidence
+        private let reference: RuntimeMaterialReference
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateRetainedSetupPolicySnapshot,
+            reference: RuntimeMaterialReference, candidate: SignedReleaseEvidence,
+            directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope) {
+            self.writer = writer; original = expected; self.expected = expected; self.reference = reference
+            self.candidate = candidate; self.directory = directory; self.admission = admission
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateRetainedSetupPolicySnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.retainedPublicationAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory); try writer.identity(writer.macID)
+            try admission.validateMachineBoundary(directory: directory, expected: original.activation.runtime.setup.source.actual.admission.machine)
+            let actual = try writer.loadRetainedSetupPolicySnapshot(owner: original.activation.runtime.setup.owner, candidate: candidate)
+            try actual.requireSame(as: expected)
+            let maximum = max(RuntimeReleaseBackendPlan.maximumBytes, MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes)
+            let digest = try writer.withRetainedSetupRecordLimit(maximumBytes: maximum) {
+                var hash = SHA256()
+                hash.update(data: try writer.stableRuntimePreparationProtectedDigest(excluding: reference.services.accountID))
+                let sharedImport = try writer.sharedImportCompatibilitySnapshot(installationID: original.activation.runtime.setup.source.actual.inventory.installationID)
+                hash.update(data: try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport))
+                return Data(hash.finalize())
+            }
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(in owner: PreparationIntentStore) throws {
+            let actual = try owner.loadRetainedSetupPolicySnapshot(owner: original.activation.runtime.setup.owner, candidate: candidate)
+            try actual.requirePublication(from: original, reference: reference)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+    /// The publication owner verifies files and the paired journal around each actual frame. This grants no runtime admission.
+    func completeRetainedSetupRuntimePublication(_ reference: RuntimeMaterialReference,
+        expected: MachineUpdateStableRuntimePreparationSnapshot, policy: MachineUpdateRetainedSetupPolicyIntentRecord,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        fileCustodyAccepted: Bool,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPolicySnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupPolicySnapshot {
+        guard expected.setup.account?.origin == .retained else { throw RuntimePreparationError.changedScope }
+        guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
+        guard policy.phase == .recorded,
+              MachineUpdateRetainedSetupPolicyStorage.policySchemaVersions.contains(expected.setup.source.actual.schemaVersion) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try reference.validate(account: expected.preparation, services: expected.plan)
+        guard expected.state.reference == reference else { throw RuntimePreparationError.conflictingMaterial }
+        try MachineUpdateRetainedSetupPolicyStorage.requireSchema(expected.setup.source.actual.schemaVersion, candidate: candidate)
+        let activation = try MachineUpdateStableRuntimeActivationSnapshot.retainedSetupPolicyMaterial(runtime: expected,
+            state: .init(plan: nil, jobsRegistered: false), candidate: candidate)
+        let snapshot = try MachineUpdateRetainedSetupPolicySnapshot(activation: activation, intent: policy, candidate: candidate)
+        guard retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil, retainedMaterialAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, stableServiceAccountAuthorization == nil,
+              stableAccountStorageAuthorization == nil, stableAccountReservationAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = RetainedPublicationAuthorization(writer: self, expected: snapshot, reference: reference,
+                candidate: candidate, directory: directory, admission: loan)
+            retainedPublicationAuthorization = authorization; defer { retainedPublicationAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if before.activation.runtime.state.configurationPublished { return before }
+            try transaction(write: true, activationWrite: true, retainedPublication: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                try statement("UPDATE runtime_preparation_v1 SET complete=1 WHERE account=? AND record=? AND complete=0") { row in
+                    try bind(reference.services.accountID, column: 1, row: row); try bind(reference.encoded, column: 2, row: row)
+                    guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw RuntimePreparationError.conflictingMaterial }
+                }
+                try authorization.adopt(in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do { return try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self); return actual
+            } } catch { unavailable = true; shutdown(); throw error }
+        } } catch { if commitAttempted { unavailable = true; shutdown() }; throw error }
+    }
+
+    private final class RetainedMaterialAuthorization {
+        private let processID = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateRetainedSetupMaterialSnapshot
+        private var expected: MachineUpdateRetainedSetupMaterialSnapshot
+        private let candidate: SignedReleaseEvidence
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateRetainedSetupMaterialSnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope) {
+            self.writer = writer; original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateRetainedSetupMaterialSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.retainedMaterialAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory, expected: original.runtime.setup.source.actual.admission.machine)
+            let actual = try writer.loadRetainedSetupMaterialSnapshot(owner: original.runtime.setup.owner, candidate: candidate)
+            try actual.requireSame(as: expected)
+            let digest = try writer.stableRuntimePreparationProtectedDigest(excluding: original.runtime.preparation.accountID)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(_ reference: RuntimeMaterialReference, in owner: PreparationIntentStore) throws {
+            let actual = try owner.loadRetainedSetupMaterialSnapshot(owner: original.runtime.setup.owner, candidate: candidate)
+            try actual.requireRetained(reference, from: original)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+
+    /// Retains only an unpublished reference for an archived unconfigured retained account.
+    func retainRetainedSetupRuntimeMaterial(_ reference: RuntimeMaterialReference,
+        expected: MachineUpdateRetainedSetupMaterialSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease, fileCustodyAccepted: Bool,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupMaterialSnapshot) throws -> Void) throws -> RuntimePreparationState {
+        guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
+        try expected.requireReference(reference); try RuntimeRetainedSetupReleaseBinding.requireFormats(candidate)
+        try MachineUpdateRetainedSetupPolicyStorage.requireMaintenanceWriteFormats(expected.runtime.setup.source.actual.schemaVersion, candidate: candidate)
+        guard retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil, stableRuntimePreparationAuthorization == nil,
+              stableServiceAccountAuthorization == nil, stableAccountStorageAuthorization == nil,
+              stableAccountReservationAuthorization == nil, retainedSetupPromotionAuthorization == nil else {
+            throw PreparationStoreError.transactionActive
+        }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = RetainedMaterialAuthorization(writer: self, expected: expected, candidate: candidate,
+                directory: directory, admission: loan)
+            retainedMaterialAuthorization = authorization
+            defer { retainedMaterialAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if let previous = before.runtime.state.reference {
+                guard previous == reference else { throw RuntimePreparationError.conflictingMaterial }
+                return before.runtime.state
+            }
+            try transaction(write: true, activationWrite: true, retainedMaterial: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                guard try scalar("SELECT COUNT(*) FROM runtime_preparation_v1") < 64 else { throw RuntimePreparationError.exhausted }
+                try statement("SELECT COUNT(*) FROM runtime_preparation_v1 WHERE material=? OR pin=?") { row in
+                    try bind(reference.materialID, column: 1, row: row); try bind(reference.transportPublicKeyInfo, column: 2, row: row)
+                    guard try step(row) == SQLITE_ROW, sqlite3_column_int64(row, 0) == 0 else { throw RuntimePreparationError.conflictingMaterial }
+                }
+                try statement("INSERT INTO runtime_preparation_v1 VALUES(?,?,?,?,0,?)") { row in
+                    try bind(reference.services.accountID, column: 1, row: row); try bind(reference.materialID, column: 2, row: row)
+                    try bind(reference.transportPublicKeyInfo, column: 3, row: row); try bind(reference.materialDigest, column: 4, row: row)
+                    try bind(reference.encoded, column: 5, row: row)
+                    guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                }
+                try authorization.adopt(reference, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do { return try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self); return actual.runtime.state
+            } } catch { unavailable = true; shutdown(); throw error }
+        } } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+
+    func retainedSetupMaterialSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupMaterialSnapshot {
+        try transaction(write: false) { try loadRetainedSetupMaterialSnapshot(owner: owner, candidate: candidate) }
+    }
+    private func loadRetainedSetupMaterialSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupMaterialSnapshot {
+        let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+        return try .init(runtime: runtime, activation: loadRuntimeActivation(accountID: runtime.preparation.accountID))
+    }
+
+    private final class StableRuntimePreparationAuthorization {
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateStableRuntimePreparationSnapshot
+        private var expected: MachineUpdateStableRuntimePreparationSnapshot
+        private let candidate: SignedReleaseEvidence
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateStableRuntimePreparationSnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope) {
+            self.writer = writer; original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateStableRuntimePreparationSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.stableRuntimePreparationAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory, expected: original.setup.source.actual.admission.machine)
+            let actual = try writer.loadStableRuntimePreparationSnapshot(owner: original.setup.owner, candidate: candidate)
+            guard actual.setup.account?.origin == .currentRelease else { throw RuntimePreparationError.changedScope }
+            try actual.requireSame(as: expected)
+            let digest = try writer.stableRuntimePreparationProtectedDigest(excluding: original.preparation.accountID)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(reference: RuntimeMaterialReference, published: Bool, in owner: PreparationIntentStore) throws {
+            let actual = try owner.loadStableRuntimePreparationSnapshot(owner: original.setup.owner, candidate: candidate)
+            try actual.requireChange(reference: reference, published: published, from: original)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+    /// Retains public identities after the authorized owner accepts the existing file custody disclosure.
+    func retainStableRuntimeMaterial(_ reference: RuntimeMaterialReference, expected: MachineUpdateStableRuntimePreparationSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        fileCustodyAccepted: Bool,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableRuntimePreparationSnapshot) throws -> Void) throws -> RuntimePreparationState {
+        try changeStableRuntimePreparation(reference, published: false, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, fileCustodyAccepted: fileCustodyAccepted, verifyScoped: verifyScoped)
+    }
+    /// The native publication owner verifies actual files around this metadata transition. Completion grants no runtime admission.
+    func completeStableRuntimePublication(_ reference: RuntimeMaterialReference, expected: MachineUpdateStableRuntimePreparationSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        fileCustodyAccepted: Bool,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableRuntimePreparationSnapshot) throws -> Void) throws -> RuntimePreparationState {
+        try changeStableRuntimePreparation(reference, published: true, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, fileCustodyAccepted: fileCustodyAccepted, verifyScoped: verifyScoped)
+    }
+    private func changeStableRuntimePreparation(_ reference: RuntimeMaterialReference, published: Bool,
+        expected: MachineUpdateStableRuntimePreparationSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease, fileCustodyAccepted: Bool,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableRuntimePreparationSnapshot) throws -> Void) throws -> RuntimePreparationState {
+        guard expected.setup.account?.origin == .currentRelease else { throw RuntimePreparationError.changedScope }
+        guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
+        try reference.validate(account: expected.preparation, services: expected.plan)
+        try MachineUpdateStableReleaseRecord.requireFormats(candidate)
+        guard stableRuntimePreparationAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil, stableServiceAccountAuthorization == nil,
+              stableAccountStorageAuthorization == nil, stableAccountReservationAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = StableRuntimePreparationAuthorization(writer: self, expected: expected, candidate: candidate,
+                directory: directory, admission: loan)
+            stableRuntimePreparationAuthorization = authorization
+            defer { stableRuntimePreparationAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+            }
+            if let retained = before.state.reference {
+                guard retained == reference else { throw RuntimePreparationError.conflictingMaterial }
+                if !published || before.state.configurationPublished { return before.state }
+            } else {
+                guard !published else { throw RuntimePreparationError.incomplete }
+            }
+            guard before.setup.account?.inInventory == false else { throw RuntimePreparationError.changedScope }
+            try transaction(write: true, activationWrite: true, stableRuntimePreparation: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                if published {
+                    try statement("UPDATE runtime_preparation_v1 SET complete=1 WHERE account=? AND record=? AND complete=0") { row in
+                        try bind(reference.services.accountID, column: 1, row: row); try bind(reference.encoded, column: 2, row: row)
+                        guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw RuntimePreparationError.conflictingMaterial }
+                    }
+                } else {
+                    guard try scalar("SELECT COUNT(*) FROM runtime_preparation_v1") < 64 else { throw RuntimePreparationError.exhausted }
+                    try statement("SELECT COUNT(*) FROM runtime_preparation_v1 WHERE material=? OR pin=?") { row in
+                        try bind(reference.materialID, column: 1, row: row); try bind(reference.transportPublicKeyInfo, column: 2, row: row)
+                        guard try step(row) == SQLITE_ROW, sqlite3_column_int64(row, 0) == 0 else { throw RuntimePreparationError.conflictingMaterial }
+                    }
+                    try statement("INSERT INTO runtime_preparation_v1 VALUES(?,?,?,?,0,?)") { row in
+                        try bind(reference.services.accountID, column: 1, row: row); try bind(reference.materialID, column: 2, row: row)
+                        try bind(reference.transportPublicKeyInfo, column: 3, row: row); try bind(reference.materialDigest, column: 4, row: row)
+                        try bind(reference.encoded, column: 5, row: row)
+                        guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                    }
+                }
+                try authorization.adopt(reference: reference, published: published, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+            }
+            do {
+                return try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self); return actual.state
+                }
+            } catch { unavailable = true; shutdown(); throw error }
+        } } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+    private enum RetainedSetupRegistrationRows {
+        case activationAndPrepared(account: Data)
+    }
+
+    private func stableRuntimePreparationProtectedDigest(excluding accountID: Data?, maintenanceAccount: Data? = nil,
+        activationAccount: Data? = nil, excludingInventory: Bool = false, completionAccount: Data? = nil,
+        registrationRows: RetainedSetupRegistrationRows? = nil) throws -> Data {
+        observeStoreRead?(.protectedRows)
+        guard accountID == nil || accountID?.count == 16,
+              maintenanceAccount == nil || accountID == nil && maintenanceAccount?.count == 16,
+              activationAccount == nil || accountID == nil && maintenanceAccount == nil && activationAccount?.count == 16,
+              !excludingInventory || accountID == nil && maintenanceAccount == nil && activationAccount == nil,
+              completionAccount == nil || accountID == nil && maintenanceAccount == nil && activationAccount == nil
+                && !excludingInventory && completionAccount?.count == 16 else {
+            throw PreparationStoreError.corruptRecord
+        }
+        let registeringAccount: Data?
+        if case .activationAndPrepared(let account)? = registrationRows {
+            guard account.count == 16, accountID == nil, maintenanceAccount == nil, activationAccount == nil,
+                  completionAccount == nil, !excludingInventory else { throw PreparationStoreError.corruptRecord }
+            registeringAccount = account
+        } else {
+            registeringAccount = nil
+        }
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") { row in
+            var names: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard names.count < 128, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                names.append(String(cString: name))
+            }
+            return names
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/StableRuntimePreparationProtectedRows/v1\0".utf8)); hash.update(data: Data([accountID == nil ? 0 : 1])); if let accountID { hash.update(data: accountID) }
+        hash.update(data: try machineTableDigest("sqlite_schema", maximumCellBytes: RuntimeReleaseBackendPlan.maximumBytes,
+            catalogScope: maintenanceAccount == nil ? nil : .maintenanceMetadata))
+        if let maintenanceAccount {
+            hash.update(data: maintenanceAccount)
+            hash.update(data: try scalar("PRAGMA user_version") >= 29
+                ? machineTableDigest(RuntimeMaintenanceWindowStorage.tableName, excludingAccount: maintenanceAccount)
+                : machineEpochTableDigest(RuntimeMaintenanceWindowStorage.tableName, rows: []))
+        }
+        if let activationAccount {
+            hash.update(data: Data("Remozio/RetainedSetupActivationProtectedRows/v1\0".utf8))
+            hash.update(data: activationAccount)
+        }
+        if excludingInventory { hash.update(data: Data("Remozio/RetainedSetupInventoryProtectedRows/v1\0".utf8)) }
+        if let registeringAccount {
+            hash.update(data: Data("Remozio/RetainedSetupRegistrationProtectedRows/v1\0".utf8))
+            hash.update(data: registeringAccount)
+        }
+        for table in tables {
+            if maintenanceAccount != nil && table == RuntimeMaintenanceWindowStorage.tableName { continue }
+            if excludingInventory && table == "installation_inventory_v1" { continue }
+            let excluded: Data?
+            switch table {
+            case "runtime_preparation_v1": excluded = accountID
+            case "runtime_activation_v1": excluded = registeringAccount ?? activationAccount
+            case MachineUpdateRetainedSetupCompletionStorage.tableName: excluded = registeringAccount ?? completionAccount
+            default: excluded = nil
+            }
+            hash.update(data: try machineTableDigest(table, excludingAccount: excluded,
+                maximumCellBytes: max(RuntimeReleaseBackendPlan.maximumBytes,
+                    max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))))
+        }
+        return Data(hash.finalize())
+    }
+
+    private final class RetainedImportAuthorization {}
+    private var retainedImportAuthorization: RetainedImportAuthorization?
+    typealias RetainedImportFrame = (entry: MachineUpdateRetainedSetupInitialRuntimeEntry, inputs: MachineUpdateRetainedSetupRuntimeInputs)
+    enum RetainedImportStage { case beforeJournal, afterJournal }
+    struct RetainedImportScope: CustomStringConvertible, CustomDebugStringConvertible {
+        fileprivate let readValue: (Bool) throws -> RetainedImportFrame
+        fileprivate let leave: () -> Void
+        var description: String { "RetainedImportScope(redacted)" }
+        var debugDescription: String { description }
+        func read() throws -> RetainedImportFrame { try readValue(false) }
+        func requireActive() throws { _ = try read() }
+        func withActive<Value>(_ body: (RetainedImportFrame) throws -> Value) throws -> Value {
+            let frame = try readValue(true); defer { leave() }
+            let result = try body(frame); _ = try read(); return result
+        }
+    }
+    /// Advances only the held journal. Callbacks verify actual files and the pair without querying either store.
+    /// Recovery observes completion only. It invents no previous revision and issues no transition receipt.
+    func acknowledgeRetainedSetupImport(expected: MachineUpdateRetainedSetupInitialRuntimeEntry,
+        expectedInputs: MachineUpdateRetainedSetupRuntimeInputs, journal: SharedSetupImportJournal,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        fileCustodyAccepted: Bool, verifyScoped: (RetainedImportStage, RetainedImportScope) throws -> Void)
+        throws -> (frame: RetainedImportFrame, advanced: Bool) {
+        guard fileCustodyAccepted else { throw RuntimePreparationError.custodyNotAccepted }
+        guard !active else { throw PreparationStoreError.transactionActive }
+        guard opening == .mutable else { throw PreparationStoreError.invalidTransition }
+        try requireRetainedSetupPromotionWriterAvailable()
+        guard expected.runtime.state.configurationPublished, expected.intent?.phase == .recorded,
+              expectedInputs.journalPresent, let previous = expectedInputs.intent,
+              previous.phase == .retained || previous.phase == .runtimePublished,
+              let borrowed = sharedImportReadBorrow else { throw RuntimePreparationError.incomplete }
+        try RuntimeRetainedSetupReleaseBinding.requireFormats(candidate)
+        guard let format = candidate.manifest.components.first(where: { $0.role == .setupController })?.formats
+                .first(where: { $0.name == SharedSetupImportJournal.formatName }),
+              SharedSetupImportJournal.supportedVersions.isSubset(of: format.readers),
+              previous.phase == .runtimePublished || SharedSetupImportJournal.supportedVersions.isSubset(of: format.writers) else {
+            throw PreparationStoreError.incompatibleStore
+        }
+        try expectedInputs.requireSource(expected.runtime); try borrowed.validate(in: self, journal: journal)
+        let token = RetainedImportAuthorization(), processID = getpid(), thread = pthread_self()
+        retainedImportAuthorization = token; defer { retainedImportAuthorization = nil }
+        weak var writer = self
+        var live = true
+        defer { live = false; writer = nil }
+        do { return try admission.withMachineAdmission { loan in
+            func validate() throws {
+                guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0, live,
+                      let writer, writer.retainedImportAuthorization === token, !writer.unavailable, writer.db != nil else {
+                    throw JournalLeaseError.invalidated
+                }
+                try writer.lease.validate()
+                try loan.validateMachineBoundary(directory: directory, expected: expected.runtime.setup.source.actual.admission.machine)
+            }
+            func inputs() throws -> MachineUpdateRetainedSetupRuntimeInputs {
+                try validate(); observeStoreRead?(.importInputs)
+                return try .capture(expected: expected.runtime, journal: journal, verifyCurrent: validate,
+                    readRelay: { try .read($0, directory: borrowed.directory, owner: borrowed.owner) })
+            }
+            func compatibility() throws -> SharedSetupImportCompatibilitySnapshot {
+                try validate(); try borrowed.validate(in: self, journal: journal)
+                guard let value = try sharedImportCompatibilitySnapshot(installationID: previous.scope.installationID) else {
+                    throw SharedSetupImportError.wrongScope
+                }
+                return value
+            }
+            func observe(_ stage: RetainedImportStage, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+                compatibility expectedCompatibility: SharedSetupImportCompatibilitySnapshot,
+                verify: (RetainedImportFrame, Data) throws -> Void) throws -> (RetainedImportFrame, Data) {
+                try withRetainedSetupInitialRuntimeEntry(owner: expected.runtime.setup.owner, candidate: candidate, retainedImport: token) { entry in
+                    try validate(); try inputs.requireSource(entry.runtime)
+                    let frame: RetainedImportFrame = (entry, inputs)
+                    let digest = try stableRuntimePreparationProtectedDigest(excluding: nil)
+                    try verify(frame, digest)
+                    var lent = true, operating = false
+                    defer { lent = false }
+                    let scope = RetainedImportScope(readValue: { enter in
+                        try validate(); guard lent else { throw JournalLeaseError.invalidated }
+                        guard !enter || !operating else { throw PreparationStoreError.transactionActive }
+                        if enter { operating = true }; return frame
+                    }, leave: { operating = false })
+                    _ = try scope.read(); try verifyScoped(stage, scope); _ = try scope.read()
+                    guard try compatibility() == expectedCompatibility else { throw PreparationStoreError.staleRevision }
+                    return (frame, digest)
+                }
+            }
+            let beforeCompatibility = try compatibility(), beforeInputs = try inputs()
+            let before = try observe(.beforeJournal, inputs: beforeInputs, compatibility: beforeCompatibility) { frame, _ in
+                try frame.entry.requireSame(as: expected); try frame.inputs.requireSame(as: expectedInputs)
+            }
+            try validate(); try borrowed.validate(in: self, journal: journal)
+            let advanced = previous.phase == .retained
+            let next: SharedSetupImportIntent
+            if advanced { next = try journal.advance(previous, to: .runtimePublished) } else { next = previous }
+            let afterCompatibility = try compatibility(), afterInputs = try inputs()
+            let after = try observe(.afterJournal, inputs: afterInputs, compatibility: afterCompatibility) { frame, digest in
+                guard digest == before.1, frame.inputs.intent == next else { throw PreparationStoreError.staleRevision }
+                if advanced {
+                    try frame.entry.requireAcknowledgement(inputs: frame.inputs, from: before.0.entry, previousInputs: before.0.inputs)
+                } else {
+                    try frame.entry.requireSame(as: before.0.entry); try frame.inputs.requireSame(as: before.0.inputs)
+                }
+            }
+            try validate(); return (after.0, advanced)
+        } } catch {
+            unavailable = true; shutdown(); try? journal.close(); throw error
+        }
+    }
+
+    /// Advances only the held import journal. Every machine row remains exact while the external source digest changes.
+    func advanceStableRuntimeImport(expected: MachineUpdateStableRuntimePreparationSnapshot, previous: SharedSetupImportIntent,
+        journal: SharedSetupImportJournal, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease) throws -> (intent: SharedSetupImportIntent, snapshot: MachineUpdateStableRuntimePreparationSnapshot) {
+        guard expected.setup.account?.origin == .currentRelease else { throw RuntimePreparationError.changedScope }
+        guard let borrowed = sharedImportReadBorrow else { throw SharedSetupImportError.wrongScope }
+        try borrowed.validate(in: self, journal: journal)
+        try expected.requireCurrent(machine: self, candidate: candidate)
+        guard expected.state.configurationPublished, expected.state.reference != nil, previous.phase == .retained else {
+            throw RuntimePreparationError.incomplete
+        }
+        let provisioning = try expected.setup.source.provisioningInventory(accountID: expected.preparation.accountID,
+            ownerUID: expected.preparation.ownerUID, releaseDigest: expected.preparation.releaseDigest)
+        guard previous.scope == (try SharedSetupImportIntent.Scope(account: expected.preparation, inventory: provisioning)) else {
+            throw SharedSetupImportError.wrongScope
+        }
+        try admission.validateMachineBoundary(directory: directory, expected: expected.setup.source.actual.admission.machine)
+        let before = try transaction(write: false) { try stableRuntimePreparationProtectedDigest(excluding: nil) }
+        try borrowed.validate(in: self, journal: journal)
+        let next = try journal.advance(previous, to: .runtimePublished)
+        try borrowed.validate(in: self, journal: journal)
+        let after = try transaction(write: false) { try stableRuntimePreparationProtectedDigest(excluding: nil) }
+        guard before == after, try journal.current(scope: previous.scope) == next else { throw PreparationStoreError.staleRevision }
+        let actual = try stableRuntimePreparationSnapshot(owner: expected.setup.owner, candidate: candidate)
+        try actual.requirePublished(from: expected)
+        guard actual.state == expected.state else { throw RuntimePreparationError.changedScope }
+        try admission.validateMachineBoundary(directory: directory, expected: expected.setup.source.actual.admission.machine)
+        try borrowed.validate(in: self, journal: journal)
+        return (next, actual)
+    }
+
+    private enum StableAccountStorageMutation {
+        case pin(Data)
+        case beginInitialization(journalPath: String, continuityPath: String)
+        case captureCheckpoint(JournalDatabase)
+        case completeInitialization(JournalDatabase, ContinuityStore)
+        case completePreparation
+        var changesPreparation: Bool {
+            switch self { case .pin, .completePreparation: return true; default: return false }
+        }
+    }
+    private final class StableAccountStorageAuthorization {
+        private let processID = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateStableAccountSetupSnapshot
+        private var expected: MachineUpdateStableAccountSetupSnapshot
+        private let candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private let mutation: StableAccountStorageMutation
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateStableAccountSetupSnapshot, candidate: SignedReleaseEvidence,
+            directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope, mutation: StableAccountStorageMutation) {
+            self.writer = writer; original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission; self.mutation = mutation
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateStableAccountSetupSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.stableAccountStorageAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0,
+                  let preparation = original.preparation else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory, expected: original.source.actual.admission.machine)
+            let actual = try MachineUpdateStableAccountSetupSnapshot(source: writer.loadStableRuntimeSource(candidate: candidate),
+                owner: original.owner)
+            try actual.requireSame(as: expected)
+            try writer.requireStableAccountStorageBoundary(mutation, actual: actual)
+            let digest = try writer.stableAccountStorageProtectedDigest(preparation: preparation, changesPreparation: mutation.changesPreparation)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(preparation: AccountPreparationIntent, initialization: AuthorityInitializationIntent?, in owner: PreparationIntentStore) throws {
+            let actual = try MachineUpdateStableAccountSetupSnapshot(source: owner.loadStableRuntimeSource(candidate: candidate), owner: original.owner)
+            try actual.requireAccountStorageState(preparation: preparation, initialization: initialization, from: original)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+
+    /// Pins metadata only. The native owner separately proves possession and protected key placement.
+    func pinStableAccountPreparation(publicKey: Data, expected: MachineUpdateStableAccountSetupSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AccountPreparationIntent {
+        let actual = try changeStableAccountStorage(.pin(publicKey), expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+        guard let preparation = actual.preparation else { throw AccountPreparationError.missing }; return preparation
+    }
+    /// Retains frozen initialization and checked paths. It creates no directories or account databases.
+    func beginStableAccountInitialization(journalPath: String, continuityPath: String, expected: MachineUpdateStableAccountSetupSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AuthorityInitializationIntent {
+        let actual = try changeStableAccountStorage(.beginInitialization(journalPath: journalPath, continuityPath: continuityPath),
+            expected: expected, candidate: candidate, directory: directory, admission: admission, verifyScoped: verifyScoped)
+        guard let initialization = actual.account?.initialization else { throw AuthorityInitializationError.missingIntent }; return initialization
+    }
+    /// Captures the actual pristine journal boundary. A retained checkpoint cannot follow later journal changes.
+    func captureStableAccountInitialization(journal: JournalDatabase, expected: MachineUpdateStableAccountSetupSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AuthorityInitializationIntent {
+        let actual = try changeStableAccountStorage(.captureCheckpoint(journal), expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+        guard let initial = actual.account?.initialization else { throw AuthorityInitializationError.missingIntent }; return initial
+    }
+
+    /// Requires both live stores at the exact retained checkpoint. Completion grants no runtime admission.
+    func completeStableAccountInitialization(journal: JournalDatabase, continuity: ContinuityStore,
+        expected: MachineUpdateStableAccountSetupSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AuthorityInitializationIntent {
+        let actual = try changeStableAccountStorage(.completeInitialization(journal, continuity), expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+        guard let initial = actual.account?.initialization else { throw AuthorityInitializationError.missingIntent }; return initial
+    }
+
+    /// Records completed setup progress. It grants no current health proof and never repairs missing storage.
+    func completeStableAccountPreparation(expected: MachineUpdateStableAccountSetupSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AccountPreparationIntent {
+        let actual = try changeStableAccountStorage(.completePreparation, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, verifyScoped: verifyScoped)
+        guard let preparation = actual.preparation else { throw AccountPreparationError.missing }; return preparation
+    }
+
+    private func requireStableAccountStorageBoundary(_ mutation: StableAccountStorageMutation,
+        actual: MachineUpdateStableAccountSetupSnapshot) throws {
+        switch mutation {
+        case .pin, .beginInitialization: return
+        default:
+            guard actual.account?.origin == .currentRelease else { throw AccountPreparationError.conflict }
+        }
+        switch mutation {
+        case .captureCheckpoint(let journal):
+            guard let preparation = actual.preparation, preparation.authorityPublicKey != nil,
+                  let initial = actual.account?.initialization else { throw AuthorityInitializationError.missingIntent }
+            guard !initial.complete else { throw AuthorityInitializationError.completed }
+            let checkpoint = try journal.initialAuthorityCheckpoint(initial: preparation.initialAuthority, databasePath: initial.journalPath)
+            if let retained = initial.checkpoint, retained != checkpoint { throw AuthorityInitializationError.invalidBoundary }
+        case .completeInitialization(let journal, let continuity):
+            guard let preparation = actual.preparation, preparation.authorityPublicKey != nil,
+                  let initial = actual.account?.initialization, let checkpoint = initial.checkpoint else {
+                throw AuthorityInitializationError.invalidBoundary
+            }
+            try journal.requireInitializationPath(initial.journalPath)
+            try continuity.requireInitializationScope(path: initial.continuityPath, mac: initial.macID, account: initial.accountID)
+            guard let journalDirectory = try journal.directoryIdentities().last,
+                  let continuityDirectory = try continuity.directoryIdentities().last,
+                  journalDirectory != continuityDirectory,
+                  !(try continuity.directoryIdentities()).contains(journalDirectory),
+                  !(try journal.directoryIdentities()).contains(continuityDirectory) else { throw AuthorityInitializationError.invalidBoundary }
+            let state = try continuity.read()
+            guard !state.recoveryRequired, state.pending == nil, state.committed == checkpoint,
+                  try journal.read({ try CheckpointedJournal.checkpoint(transaction: $0, epoch: checkpoint.journalEpoch,
+                    generation: 1, authorityGeneration: 1) }) == checkpoint else { throw AuthorityInitializationError.invalidBoundary }
+        case .completePreparation:
+            guard let preparation = actual.preparation, let initial = actual.account?.initialization else {
+                throw AccountPreparationError.incomplete
+            }
+            guard preparation.authorityPublicKey != nil, initial.complete,
+                  initial.macID == preparation.macID, initial.accountID == preparation.accountID,
+                  initial.installationID == preparation.installationID, initial.releaseDigest == preparation.releaseDigest,
+                  initial.initializationBytes == preparation.initializationBytes else { throw AccountPreparationError.incomplete }
+        case .pin, .beginInitialization: break
+        }
+    }
+
+    private func stableAccountStorageValues(_ mutation: StableAccountStorageMutation, actual: MachineUpdateStableAccountSetupSnapshot)
+        throws -> (AccountPreparationIntent, AuthorityInitializationIntent?) {
+        guard let preparation = actual.preparation, let account = actual.account else { throw AccountPreparationError.missing }
+        guard account.origin == .currentRelease else { throw AccountPreparationError.conflict }
+        let existing = account.initialization
+        switch mutation {
+        case .pin(let key):
+            let next = try preparation.pinning(key)
+            if next != preparation {
+                guard !preparation.storagePrepared, !account.inInventory, existing == nil else { throw AccountPreparationError.conflict }
+            }
+            return (next, existing)
+        case .beginInitialization(let journal, let continuity):
+            guard preparation.authorityPublicKey != nil else { throw AccountPreparationError.incomplete }
+            if let existing {
+                guard existing.journalPath == journal, existing.continuityPath == continuity,
+                      existing.macID == preparation.macID, existing.accountID == preparation.accountID,
+                      existing.installationID == preparation.installationID, existing.releaseDigest == preparation.releaseDigest,
+                      existing.initializationBytes == preparation.initializationBytes else { throw AuthorityInitializationError.conflictingIntent }
+                return (preparation, existing)
+            }
+            guard !preparation.storagePrepared, !account.inInventory, actual.source.initializations.count < 64 else {
+                throw AccountPreparationError.conflict
+            }
+            _ = try MachineUpdateRetainedSetupPromotionNativeSupport.Paths(accountID: preparation.accountID,
+                journalPath: journal, continuityPath: continuity)
+            let initial = try preparation.initialAuthority
+            return (preparation, try AuthorityInitializationIntent(setupID: bytes(UUID()), revision: bytes(UUID()),
+                installationID: preparation.installationID, macID: preparation.macID, accountID: preparation.accountID,
+                releaseDigest: preparation.releaseDigest, initializationDigest: initial.initializationDigest,
+                initializationBytes: preparation.initializationBytes, journalPath: journal, continuityPath: continuity))
+        case .captureCheckpoint(let journal):
+            guard let existing else { throw AuthorityInitializationError.missingIntent }
+            let checkpoint = try journal.initialAuthorityCheckpoint(initial: preparation.initialAuthority, databasePath: existing.journalPath)
+            if let retained = existing.checkpoint {
+                guard retained == checkpoint else { throw AuthorityInitializationError.invalidBoundary }; return (preparation, existing)
+            }
+            guard !preparation.storagePrepared, !account.inInventory else { throw AccountPreparationError.conflict }
+            return (preparation, try existing.advancing(checkpoint: checkpoint, complete: false))
+        case .completeInitialization:
+            guard let existing, let checkpoint = existing.checkpoint else { throw AuthorityInitializationError.invalidBoundary }
+            if existing.complete { return (preparation, existing) }
+            guard !preparation.storagePrepared, !account.inInventory else { throw AccountPreparationError.conflict }
+            return (preparation, try existing.advancing(checkpoint: checkpoint, complete: true))
+        case .completePreparation:
+            guard let existing else { throw AccountPreparationError.incomplete }
+            let next = try preparation.prepared(initialization: existing)
+            if next != preparation { guard !account.inInventory else { throw AccountPreparationError.conflict } }
+            return (next, existing)
+        }
+    }
+    private func changeStableAccountStorage(_ mutation: StableAccountStorageMutation, expected: MachineUpdateStableAccountSetupSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> MachineUpdateStableAccountSetupSnapshot {
+        try MachineUpdateStableReleaseRecord.requireFormats(candidate)
+        guard expected.preparation != nil else { throw AccountPreparationError.missing }
+        guard stableAccountStorageAuthorization == nil, stableAccountReservationAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil, stableServiceAccountAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        var commitAttempted = false
+        do {
+            return try admission.withMachineAdmission { loan in
+                let authorization = StableAccountStorageAuthorization(writer: self, expected: expected, candidate: candidate,
+                    directory: directory, admission: loan, mutation: mutation)
+                stableAccountStorageAuthorization = authorization
+                defer { stableAccountStorageAuthorization = nil }
+                let (before, preparation, initialization) = try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self)
+                    let (preparation, initialization) = try stableAccountStorageValues(mutation, actual: actual)
+                    return (actual, preparation, initialization)
+                }
+                if before.preparation == preparation, before.account?.initialization == initialization { return before }
+                try transaction(write: true, activationWrite: true, stableAccountStorage: authorization,
+                    willCommit: { commitAttempted = true }) {
+                    let actual = try authorization.capture(in: self)
+                    try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                    if mutation.changesPreparation {
+                        guard let previous = before.preparation else { throw AccountPreparationError.missing }
+                        try statement("UPDATE account_preparation_v1 SET revision=?,record=? WHERE owner=? AND revision=?") { row in
+                            try bind(preparation.revision, column: 1, row: row); try bind(preparation.bytes, column: 2, row: row)
+                            try bind(Int64(preparation.ownerUID), column: 3, row: row); try bind(previous.revision, column: 4, row: row)
+                            guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw AccountPreparationError.staleRevision }
+                        }
+                    } else {
+                        guard let initialization else { throw AuthorityInitializationError.conflictingIntent }
+                        if let previous = before.account?.initialization {
+                            try saveInitialization(initialization, expected: previous)
+                        } else {
+                            try statement("INSERT INTO authority_initialization_v1 VALUES(?,?,?)") { row in
+                                try bind(initialization.accountID, column: 1, row: row); try bind(initialization.revision, column: 2, row: row)
+                                try bind(initialization.bytes, column: 3, row: row)
+                                guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                            }
+                        }
+                    }
+                    try authorization.adopt(preparation: preparation, initialization: initialization, in: self)
+                    try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+                }
+                return try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self); return actual
+                }
+            }
+        } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+    private func stableAccountStorageProtectedDigest(preparation: AccountPreparationIntent, changesPreparation: Bool) throws -> Data {
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") { row in
+            var names: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard names.count < 128, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                names.append(String(cString: name))
+            }
+            return names
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/StableAccountStorageProtectedRows/v1\0".utf8))
+        hash.update(data: preparation.accountID); hash.update(data: Data([changesPreparation ? 1 : 0]))
+        hash.update(data: try machineTableDigest("sqlite_schema", maximumCellBytes: RuntimeReleaseBackendPlan.maximumBytes))
+        for table in tables {
+            hash.update(data: try machineTableDigest(table,
+                excludingOwnerUID: changesPreparation && table == "account_preparation_v1" ? preparation.ownerUID : nil,
+                excludingAccount: !changesPreparation && table == "authority_initialization_v1" ? preparation.accountID : nil,
+                maximumCellBytes: max(RuntimeReleaseBackendPlan.maximumBytes,
+                    max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))))
+        }
+        return Data(hash.finalize())
+    }
+
+    private final class StableAccountReservationAuthorization {
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateStableAccountSetupSnapshot
+        private var expected: MachineUpdateStableAccountSetupSnapshot
+        private let candidate: SignedReleaseEvidence
+        private let directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private var protectedDigest: Data?
+        init(writer: PreparationIntentStore, expected: MachineUpdateStableAccountSetupSnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope) {
+            self.writer = writer; self.original = expected; self.expected = expected
+            self.candidate = candidate; self.directory = directory; self.admission = admission
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateStableAccountSetupSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0,
+                  let writer, writer === owner, writer.active, writer.stableAccountReservationAuthorization === self,
+                  let db = writer.db, sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory, expected: original.source.actual.admission.machine)
+            let actual = try MachineUpdateStableAccountSetupSnapshot(source: writer.loadStableRuntimeSource(candidate: candidate),
+                owner: original.owner)
+            try actual.requireSame(as: expected)
+            let digest = try writer.stableAccountReservationProtectedDigest(excluding: original.owner.uid)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            try admission.validate(); return actual
+        }
+        func adopt(_ value: AccountPreparationIntent, in owner: PreparationIntentStore) throws {
+            let actual = try MachineUpdateStableAccountSetupSnapshot(source: owner.loadStableRuntimeSource(candidate: candidate),
+                owner: original.owner)
+            try actual.requireReservation(value, from: original)
+            expected = actual; _ = try capture(in: owner)
+        }
+    }
+
+    /// Reserves inputs before key creation. The authenticated owner separately verifies the current account and installed code.
+    func beginStableAccountPreparation(owner: LocalAccountIdentity, allowedTargetUIDs: Set<UInt32>, disclosureAccepted: Bool,
+        expected: MachineUpdateStableAccountSetupSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        makeInitial: (Data, Data) throws -> AuthorityJournalInitialization,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateStableAccountSetupSnapshot) throws -> Void) throws -> AccountPreparationIntent {
+        try expected.requireOwner(owner); try MachineUpdateStableReleaseRecord.requireFormats(candidate)
+        guard stableAccountReservationAuthorization == nil, stableAccountStorageAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil,
+              retainedSetupPromotionAuthorization == nil, stableServiceAccountAuthorization == nil else {
+            throw PreparationStoreError.transactionActive
+        }
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { loan in
+            let authorization = StableAccountReservationAuthorization(writer: self, expected: expected,
+                candidate: candidate, directory: directory, admission: loan)
+            stableAccountReservationAuthorization = authorization
+            defer { stableAccountReservationAuthorization = nil }
+            let before = try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.beforeTransaction, actual); _ = try authorization.capture(in: self)
+                return actual
+            }
+            // Recovery returns the original grants, key pin, and initial epoch without another write or factory call.
+            if let retained = before.preparation {
+                guard before.account?.origin == .currentRelease, disclosureAccepted,
+                      try retained.commandPolicy.allowedTargetUIDs == allowedTargetUIDs else {
+                    throw AccountPreparationError.conflict
+                }
+                return retained
+            }
+            let value = try transaction(write: true, activationWrite: true, stableReservation: authorization,
+                willCommit: { commitAttempted = true }) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.inTransaction, actual); _ = try authorization.capture(in: self)
+                guard actual.account == nil, actual.source.preparations.count < 64 else { throw AccountPreparationError.conflict }
+                var accountID = AccountPreparationIntent.randomID()
+                while actual.source.accounts.contains(where: { $0.accountID == accountID }) {
+                    accountID = AccountPreparationIntent.randomID()
+                }
+                let policy = try CommandElevationPolicy(macID: macID, accountID: accountID, callerUID: owner.uid,
+                    allowedTargetUIDs: allowedTargetUIDs, independentPolicyDisclosureAccepted: disclosureAccepted)
+                let initial = try makeInitial(macID, accountID)
+                try ReleaseGenerationPreflight.validate(candidate, against: initial.codePolicy)
+                for entry in initial.codePolicy.entries {
+                    if let component = candidate.manifest.components.first(where: { $0.role == entry.role }) {
+                        guard entry.installedGeneration == component.generation,
+                              entry.codeDirectoryHash == candidate.codeDirectoryHashes[entry.role] else {
+                            throw AccountPreparationError.conflict
+                        }
+                    }
+                }
+                let inventory = actual.source.actual.inventory
+                let value = try AccountPreparationIntent(setupID: AccountPreparationIntent.randomID(), revision: AccountPreparationIntent.randomID(),
+                    macID: macID, installationID: inventory.installationID, releaseDigest: inventory.releaseDigest, accountID: accountID,
+                    ownerUID: owner.uid, directoryID: owner.directoryID, policyBytes: policy.canonicalBytes,
+                    initializationBytes: initial.initializationBytes)
+                try statement("INSERT INTO account_preparation_v1 VALUES(?,?,?,?)") { row in
+                    try bind(Int64(owner.uid), column: 1, row: row); try bind(accountID, column: 2, row: row)
+                    try bind(value.revision, column: 3, row: row); try bind(value.bytes, column: 4, row: row)
+                    guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                }
+                try authorization.adopt(value, in: self)
+                try verifyScoped(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+                return value
+            }
+            return try transaction(write: false) {
+                let actual = try authorization.capture(in: self)
+                try verifyScoped(.afterCommit, actual); _ = try authorization.capture(in: self)
+                guard actual.preparation == value else { throw PreparationStoreError.staleRevision }
+                return value
+            }
+        } } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+
+    private func stableAccountReservationProtectedDigest(excluding ownerUID: UInt32) throws -> Data {
+        guard ownerUID > 0, ownerUID < UInt32.max else { throw PreparationStoreError.corruptRecord }
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") { row in
+            var names: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard names.count < 128, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                names.append(String(cString: name))
+            }
+            return names
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/StableAccountReservationProtectedRows/v1\0".utf8))
+        hash.update(data: candidateGeneration(UInt64(ownerUID)))
+        hash.update(data: try machineTableDigest("sqlite_schema", maximumCellBytes: RuntimeReleaseBackendPlan.maximumBytes))
+        for table in tables {
+            hash.update(data: try machineTableDigest(table,
+                excludingOwnerUID: table == "account_preparation_v1" ? ownerUID : nil, maximumCellBytes: max(RuntimeReleaseBackendPlan.maximumBytes,
+                    max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))))
+        }
+        return Data(hash.finalize())
+    }
+
+    func stableAccountSetupSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableAccountSetupSnapshot {
+        try .init(source: stableRuntimeSource(candidate: candidate), owner: owner)
+    }
+
+    /// Reads the retained service claims and runtime reference under the same sealed account snapshot.
+    func stableRuntimePreparationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableRuntimePreparationSnapshot {
+        try transaction(write: false) { try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate) }
+    }
+
+    private func loadStableRuntimePreparationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableRuntimePreparationSnapshot {
+        observeStoreRead?(.runtime)
+        let setup = try MachineUpdateStableAccountSetupSnapshot(source: loadStableRuntimeSource(candidate: candidate), owner: owner)
+        guard let preparation = setup.preparation else { throw AccountPreparationError.missing }
+        let account = preparation.accountID
+        let result = try MachineUpdateStableRuntimePreparationSnapshot(setup: setup,
+            services: loadServiceAccountPlan(accountID: account), state: loadRuntimePreparation(accountID: account),
+            reservedNumbers: loadReservedServiceAccountNumbers())
+        try loadStableMachineUpdate(candidate: candidate).requireSame(as: setup.source.actual)
+        return result
+    }
+
+    /// Reads activation facts in one transaction. It grants no enrollment or native registration authority.
+    func stableRuntimeActivationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableRuntimeActivationSnapshot {
+        try transaction(write: false) { try loadStableRuntimeActivationSnapshot(owner: owner, candidate: candidate) }
+    }
+
+    private func loadStableRuntimeActivationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateStableRuntimeActivationSnapshot {
+        let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+        let state = try loadRuntimeActivation(accountID: runtime.preparation.accountID)
+        let result = try MachineUpdateStableRuntimeActivationSnapshot(runtime: runtime, state: state, candidate: candidate)
+        try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate).requireSame(as: runtime)
+        try result.requireState(loadRuntimeActivation(accountID: runtime.preparation.accountID))
+        return result
+    }
+
+    /// Reads policy operands and the activation row in one transaction.
+    func retainedSetupPolicyMaterial(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPolicyMaterial {
+        try transaction(write: false) { try loadRetainedSetupPolicyMaterial(owner: owner, candidate: candidate) }
+    }
+
+    private func loadRetainedSetupPolicyMaterial(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPolicyMaterial {
+        let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+        return try .init(runtime: runtime, activation: loadRuntimeActivation(accountID: runtime.preparation.accountID))
+    }
+
+    /// Reads initial material and policy in one transaction. The entry grants no write or native authority.
+    func retainedSetupInitialRuntimeEntry(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupInitialRuntimeEntry {
+        try withRetainedSetupInitialRuntimeEntry(owner: owner, candidate: candidate) { $0 }
+    }
+    private func withRetainedSetupInitialRuntimeEntry<Value>(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence,
+        retainedImport: RetainedImportAuthorization? = nil, _ body: (MachineUpdateRetainedSetupInitialRuntimeEntry) throws -> Value) throws -> Value {
+        try transaction(write: false, retainedImport: retainedImport) {
+            let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+            let state = try loadRuntimeActivation(accountID: runtime.preparation.accountID)
+            let actual = runtime.setup.source.actual
+            let intent: MachineUpdateRetainedSetupPolicyIntentRecord?
+            if actual.schemaVersion >= MachineUpdateRetainedSetupPolicyStorage.schemaVersion {
+                observeStoreRead?(.policyMarker)
+                intent = try loadRetainedSetupPolicyIntents(installationID: actual.inventory.installationID)
+                    .first { $0.accountID == runtime.preparation.accountID }
+            } else { intent = nil }
+            let result = try MachineUpdateRetainedSetupInitialRuntimeEntry(runtime: runtime, activation: state,
+                intent: intent, candidate: candidate)
+            try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate).requireSame(as: runtime)
+            try result.requireActivation(loadRuntimeActivation(accountID: runtime.preparation.accountID))
+            return try body(result)
+        }
+    }
+
+    /// Reads policy metadata and activation facts in one transaction. It grants no journal write or publication authority.
+    func retainedSetupPolicySnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPolicySnapshot {
+        try transaction(write: false) { try loadRetainedSetupPolicySnapshot(owner: owner, candidate: candidate) }
+    }
+
+    private func loadRetainedSetupPolicySnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPolicySnapshot {
+        let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+        let state = try loadRuntimeActivation(accountID: runtime.preparation.accountID)
+        let activation = try MachineUpdateStableRuntimeActivationSnapshot.retainedSetupPolicyMaterial(
+            runtime: runtime, state: state, candidate: candidate)
+        let actual = runtime.setup.source.actual
+        let intent: MachineUpdateRetainedSetupPolicyIntentRecord?
+        if actual.schemaVersion >= MachineUpdateRetainedSetupPolicyStorage.schemaVersion {
+            intent = try loadRetainedSetupPolicyIntents(installationID: actual.inventory.installationID)
+                .first { $0.accountID == runtime.preparation.accountID }
+        } else { intent = nil }
+        let result = try MachineUpdateRetainedSetupPolicySnapshot(activation: activation, intent: intent, candidate: candidate)
+        try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate).requireSame(as: runtime)
+        try activation.requireState(loadRuntimeActivation(accountID: runtime.preparation.accountID))
+        return result
+    }
+
+    /// Reads retained activation and its exact startup receipt in one transaction. It grants no write authority.
+    func retainedSetupActivationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        try transaction(write: false) { try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate) }
+    }
+
+    /// A retained account on the same release must use its protected startup route.
+    func hasRetainedSetupRoute(accountID: Data, releaseDigest: Data) throws -> Bool {
+        try transaction(write: false) {
+            guard try scalar("PRAGMA user_version") >= 25 else { return false }
+            let state = try loadRetainedSetupActivation(accountID: accountID)
+            return state.plan?.retainedSetupBinding.installedReleaseDigest == releaseDigest
+        }
+    }
+
+    /// Observes the exact Transport startup state without a retained writer permit.
+    func retainedSetupTransportStartupProjection(scope: RetainedSetupTransportStartupScope, owner: LocalAccountIdentity,
+        candidate: SignedReleaseEvidence) throws -> RetainedSetupTransportStartupProjection {
+        guard opening == .retainedPolicyVerification else { throw PreparationStoreError.invalidTransition }
+        return try transaction(write: false) {
+            try identity(macID)
+            guard try scalar("PRAGMA user_version") == RuntimeMaintenanceWindowStorage.schemaVersion,
+                  let inventory = try loadInventoryRecord(),
+                  inventory.macID == scope.binding.macID, inventory.installationID == scope.binding.installationID,
+                  inventory.releaseDigest == scope.binding.installedReleaseDigest, inventory.bundlePath == scope.job.bundlePath,
+                  owner.uid == scope.binding.ownerUID,
+                  inventory.accounts.contains(where: { $0.accountID == scope.binding.accountID && $0.ownerUID == owner.uid }),
+                  inventory.services.contains(scope.job.declaration) else { throw GatewayPreparationError.changedScope }
+            try inventory.compareRelease(candidate)
+            let state = try loadRetainedSetupActivation(accountID: scope.binding.accountID)
+            guard let plan = state.plan else { throw RuntimeActivationError.incomplete }
+            try scope.require(plan)
+            if state.jobsRegistered {
+                let completion = try loadRetainedSetupCompletionSnapshot(owner: owner, candidate: candidate)
+                try completion.activation.state.requireSame(as: state)
+                guard let record = completion.intent else {
+                    guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
+                    return .ordinary
+                }
+                guard record.phase == .recorded else {
+                    guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
+                    return .promotionPending
+                }
+                let promotion = try loadRetainedSetupPromotionSnapshot(owner: owner, candidate: candidate)
+                try promotion.completion.requireSame(as: completion)
+                return try promotion.requireStartupInputs(scope: scope, authority: nil, verifySelected: {
+                    try MachineUpdateRetainedSetupPromotionFiles.requireSelectedNative($0)
+                }) ? .ordinary : .promotionPending
+            }
+            guard scope.completedBinding == nil else { throw RuntimeActivationError.changedScope }
+            let current = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+            try current.state.requireSame(as: state)
+            try current.requireExactInventoryEnrollment(plan)
+            return .activationHealth(try .init(plan: plan, inventory: inventory))
+        }
+    }
+
+    private func loadRetainedSetupActivationSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        let runtime = try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate)
+        let actual = runtime.setup.source.actual, account = runtime.preparation.accountID
+        guard (25...RuntimeMaintenanceWindowStorage.schemaVersion).contains(actual.schemaVersion),
+              let intent = try loadRetainedSetupPolicyIntents(installationID: actual.inventory.installationID)
+                .first(where: { $0.accountID == account }) else { throw RuntimeActivationError.incomplete }
+        let state = try loadRetainedSetupActivation(accountID: account)
+        let result = try MachineUpdateRetainedSetupActivationSnapshot(runtime: runtime, state: state,
+            intent: intent, candidate: candidate)
+        try loadStableRuntimePreparationSnapshot(owner: owner, candidate: candidate).requireSame(as: runtime)
+        try state.requireSame(as: loadRetainedSetupActivation(accountID: account))
+        guard try loadRetainedSetupPolicyIntents(installationID: actual.inventory.installationID)
+            .first(where: { $0.accountID == account }) == intent else { throw PreparationStoreError.staleRevision }
+        return result
+    }
+
+    /// Joins the actual retained activation and completion rows in one read transaction.
+    func retainedSetupCompletionSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try transaction(write: false) { try loadRetainedSetupCompletionSnapshot(owner: owner, candidate: candidate) }
+    }
+
+    private func loadRetainedSetupCompletionSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+        let activation = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+        let account = activation.runtime.preparation.accountID
+        let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+        try frame.snapshot.requireSame(as: activation.runtime.setup.source.actual)
+        let intent = frame.completionIntents.first { $0.binding.accountID == account }
+        let result = try MachineUpdateRetainedSetupCompletionSnapshot(activation: activation, intent: intent, candidate: candidate)
+        try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate).requireSame(as: activation)
+        let current = try loadStableMachineUpdateFrame(candidate: candidate)
+        try current.snapshot.requireSame(as: frame.snapshot)
+        guard current.completionIntents.first(where: { $0.binding.accountID == account }) == intent else {
+            throw PreparationStoreError.staleRevision
+        }
+        return result
+    }
+
+    private final class RetainedSetupCompletionAuthorization {
+        private weak var owner: PreparationIntentStore?
+        private let process = getpid(), thread = pthread_self()
+        private let verify: () throws -> Void
+
+        init(owner: PreparationIntentStore, verify: @escaping () throws -> Void) {
+            self.owner = owner; self.verify = verify
+        }
+
+        func capture(in store: PreparationIntentStore) throws {
+            guard owner === store, store.retainedSetupCompletionAuthorization === self,
+                  getpid() == process, pthread_equal(pthread_self(), thread) != 0,
+                  store.active, let db = store.db, sqlite3_get_autocommit(db) == 0 else {
+                throw JournalLeaseError.invalidated
+            }
+            try verify()
+        }
+    }
+
+    #if DEBUG
+    /// Exercises the private CAS on an owned fixture. The fixture supplies the pair and any process identity.
+    func compareAndSwapRetainedSetupCompletionOwned(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
+        expected: MachineUpdateRetainedSetupCompletionSnapshot, boundary: AuthorityJournal.MachineUpdatePolicyBoundary,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void = { _, _ in }) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try compareAndSwapRetainedSetupCompletion(next, expected: expected, boundary: boundary,
+            candidate: candidate, directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+    #endif
+
+    func advanceRetainedSetupCompletionNative(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
+        expected: MachineUpdateRetainedSetupCompletionSnapshot, boundary: AuthorityJournal.MachineUpdatePolicyBoundary,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verify: () throws -> Void,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void = { _, _ in }) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        let schema = expected.activation.runtime.setup.source.actual.schemaVersion
+        try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate, schema: schema)
+        guard expected.intent != nil, next.phase == .writing || next.phase == .recorded else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try verify()
+        return try compareAndSwapRetainedSetupCompletion(next, expected: expected, boundary: boundary,
+            candidate: candidate, directory: directory, admission: admission, verifyScoped: { stage, actual in
+                try verify()
+                try verifyScoped(stage, actual)
+                try verify()
+            })
+    }
+
+    private struct RetainedSetupCompletionRearmCheck {
+        let readPair: () throws -> AuthorityJournal.MachineUpdatePolicyBoundary
+        let observeExit: (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation
+
+        func requireSource(_ previous: MachineUpdateRetainedSetupCompletionIntentRecord) throws
+            -> AuthorityJournal.MachineUpdatePolicyBoundary {
+            guard let incarnation = previous.writingIncarnation, try observeExit(incarnation) != .unconfirmed else {
+                throw RuntimeActivationError.completionRecoveryRequired
+            }
+            let boundary = try readPair()
+            guard case .sourceUnchanged = try previous.reconciling(boundary) else {
+                throw PreparationStoreError.staleRevision
+            }
+            return boundary
+        }
+    }
+
+    #if DEBUG
+    func rearmRetainedSetupCompletionOwned(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readPair: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        observeExit: @escaping (RetainedSetupProcessIdentity) throws -> RetainedSetupProcessIdentity.ExitObservation,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void = { _, _ in }) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try rearmRetainedSetupCompletion(expected: expected, candidate: candidate, directory: directory, admission: admission,
+            check: .init(readPair: readPair, observeExit: observeExit), verifyScoped: verifyScoped)
+    }
+    #endif
+
+    func rearmRetainedSetupCompletionNative(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readPair: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        witness: RetainedSetupJobReadiness.RearmWitness,
+        verify: @escaping () throws -> Void) throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        try verify()
+        let check = RetainedSetupCompletionRearmCheck(readPair: readPair, observeExit: { identity in
+            try verify()
+            return try witness.requireExit(of: identity)
+        })
+        return try rearmRetainedSetupCompletion(expected: expected, candidate: candidate, directory: directory,
+            admission: admission, check: check, verifyScoped: { _, _ in try verify() })
+    }
+
+    private func rearmRetainedSetupCompletion(expected: MachineUpdateRetainedSetupCompletionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        check: RetainedSetupCompletionRearmCheck,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        guard let previous = expected.intent, previous.phase == .writing else { throw PreparationStoreError.invalidTransition }
+        try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate,
+            schema: expected.activation.runtime.setup.source.actual.schemaVersion)
+        let boundary = try check.requireSource(previous)
+        let prepared = try previous.rearming(from: boundary)
+        return try compareAndSwapRetainedSetupCompletion(prepared, expected: expected, boundary: boundary, candidate: candidate,
+            directory: directory, admission: admission, rearm: check, verifyScoped: verifyScoped)
+    }
+
+    private func compareAndSwapRetainedSetupCompletion(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
+        expected: MachineUpdateRetainedSetupCompletionSnapshot, boundary: AuthorityJournal.MachineUpdatePolicyBoundary,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        rearm: RetainedSetupCompletionRearmCheck? = nil, verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupCompletionSnapshot {
+        try requireRetainedSetupPromotionWriterAvailable()
+        guard !active, retainedSetupCompletionAuthorization == nil else { throw PreparationStoreError.transactionActive }
+        let source = expected.activation.runtime.setup.source.actual
+        try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(candidate, schema: source.schemaVersion,
+            recordVersions: [MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion])
+        try next.requireSnapshot(expected.activation, candidate: candidate)
+        if let previous = expected.intent {
+            if rearm != nil { try next.requireRearm(from: previous) }
+            else { try next.requireTransition(from: previous) }
+        } else {
+            guard rearm == nil, next.phase == .prepared else { throw PreparationStoreError.invalidTransition }
+        }
+        guard next.formatVersion == MachineUpdateRetainedSetupCompletionIntentRecord.incarnationFormatVersion else {
+            throw PreparationStoreError.invalidTransition
+        }
+        if next.phase == .recorded { try next.requireRecorded(boundary) } else { try next.requireSource(boundary) }
+
+        let accountID = next.binding.accountID
+        var commitAttempted = false
+        do {
+            return try admission.withMachineAdmission { scope in
+                var approved = expected
+                var protectedRows: Data?
+                func capture() throws -> MachineUpdateRetainedSetupCompletionSnapshot {
+                    try requireUpdateAdmissionDirectory(directory)
+                    try scope.validateMachineBoundary(directory: directory, expected: source.admission.machine)
+                    guard try scalar("PRAGMA user_version") == RuntimeMaintenanceWindowStorage.schemaVersion else {
+                        throw PreparationStoreError.incompatibleStore
+                    }
+                    let actual = try loadRetainedSetupCompletionSnapshot(owner: expected.activation.runtime.setup.owner,
+                        candidate: candidate)
+                    try actual.requireSame(as: approved)
+                    if let rearm, let previous = expected.intent {
+                        guard try rearm.requireSource(previous) == boundary else { throw PreparationStoreError.staleRevision }
+                    }
+                    let maximum = max(RuntimeReleaseBackendPlan.maximumBytes,
+                        max(MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes, MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))
+                    let rows = try withRetainedSetupRecordLimit(maximumBytes: maximum) {
+                        try stableRuntimePreparationProtectedDigest(excluding: nil, completionAccount: accountID)
+                    }
+                    let sharedImport = try sharedImportCompatibilitySnapshot(installationID: source.inventory.installationID)
+                    var hash = SHA256()
+                    hash.update(data: rows)
+                    hash.update(data: try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport))
+                    let digest = Data(hash.finalize())
+                    if let protectedRows {
+                        guard digest == protectedRows else { throw PreparationStoreError.staleRevision }
+                    } else { protectedRows = digest }
+                    try scope.validate()
+                    return actual
+                }
+
+                let authorization = RetainedSetupCompletionAuthorization(owner: self) { _ = try capture() }
+                retainedSetupCompletionAuthorization = authorization
+                defer { retainedSetupCompletionAuthorization = nil }
+                try transaction(write: false, retainedSetupCompletion: authorization) {
+                    try verifyScoped(.beforeTransaction, capture())
+                }
+                try transaction(write: true, activationWrite: true, retainedSetupCompletion: authorization,
+                    willCommit: { commitAttempted = true }) {
+                    try verifyScoped(.inTransaction, capture())
+                    try authorization.capture(in: self)
+                    try writeRetainedSetupCompletionRow(next, replacing: expected.intent, authorization: authorization)
+                    let actual = try loadRetainedSetupCompletionSnapshot(owner: expected.activation.runtime.setup.owner,
+                        candidate: candidate)
+                    if rearm != nil {
+                        guard actual.intent == next else { throw PreparationStoreError.staleRevision }
+                        try actual.requireRearm(from: expected)
+                    } else {
+                        try actual.requireCompletionCompareAndSwap(next, from: expected)
+                    }
+                    approved = actual
+                    try verifyScoped(.afterMutation, capture())
+                }
+                return try transaction(write: false, retainedSetupCompletion: authorization) {
+                    try verifyScoped(.afterCommit, capture())
+                    return try capture()
+                }
+            }
+        } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+
+    private func writeRetainedSetupCompletionRow(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
+        replacing previous: MachineUpdateRetainedSetupCompletionIntentRecord?,
+        authorization: RetainedSetupCompletionAuthorization) throws {
+        guard transactionWrites else { throw JournalLeaseError.invalidated }
+        try authorization.capture(in: self)
+        let payload = try next.encoded
+        let accountID = next.binding.accountID
+        try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupCompletionIntentRecord.maximumBytes) {
+            if let previous {
+                try statement("UPDATE retained_setup_completion_intents_v1 SET revision=?, record=? WHERE account=? AND id=? AND revision=? AND record=?") { row in
+                    try bind(bytes(next.revision), column: 1, row: row)
+                    try bind(payload, column: 2, row: row)
+                    try bind(accountID, column: 3, row: row)
+                    try bind(bytes(previous.id), column: 4, row: row)
+                    try bind(bytes(previous.revision), column: 5, row: row)
+                    try bind(previous.encoded, column: 6, row: row)
+                    guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+            } else {
+                try insertRetainedSetupCompletionRow(next, payload: payload)
+            }
+        }
+    }
+
+    /// The callers validate their own typed authorization before lending this SQL insert.
+    private func insertRetainedSetupCompletionRow(_ next: MachineUpdateRetainedSetupCompletionIntentRecord,
+        payload: Data) throws {
+        let accountID = next.binding.accountID
+        guard try scalar("SELECT COUNT(*) FROM retained_setup_completion_intents_v1") < 64 else {
+            throw PreparationStoreError.capacity
+        }
+        try statement("INSERT INTO retained_setup_completion_intents_v1(account,id,revision,record) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM retained_setup_completion_intents_v1 WHERE account=? OR id=?)") { row in
+            try bind(accountID, column: 1, row: row)
+            try bind(bytes(next.id), column: 2, row: row)
+            try bind(bytes(next.revision), column: 3, row: row)
+            try bind(payload, column: 4, row: row)
+            try bind(accountID, column: 5, row: row)
+            try bind(bytes(next.id), column: 6, row: row)
+            guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+        }
+    }
+
+    /// Captures promotion and its exact completion chain in one read transaction. It grants no writer authority.
+    func retainedSetupPromotionSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPromotionSnapshot {
+        try transaction(write: false) { try loadRetainedSetupPromotionSnapshot(owner: owner, candidate: candidate) }
+    }
+
+    private func loadRetainedSetupPromotionSnapshot(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPromotionSnapshot {
+        let completion = try loadRetainedSetupCompletionSnapshot(owner: owner, candidate: candidate)
+        let actual = completion.activation.runtime.setup.source.actual, account = completion.activation.runtime.preparation.accountID
+        let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+        try frame.snapshot.requireSame(as: actual)
+        let intent = try frame.promotionIntents.first { try $0.publication().configuration.archive.binding.startupBinding.accountID == account }
+        let result = try MachineUpdateRetainedSetupPromotionSnapshot(completion: completion, intent: intent, candidate: candidate)
+        try loadRetainedSetupCompletionSnapshot(owner: owner, candidate: candidate).requireSame(as: completion)
+        let current = try loadStableMachineUpdateFrame(candidate: candidate)
+        try current.snapshot.requireSame(as: frame.snapshot)
+        guard try current.promotionIntents.first(where: { try $0.publication().configuration.archive.binding.startupBinding.accountID == account }) == intent else {
+            throw PreparationStoreError.staleRevision
+        }
+        return result
+    }
+
+    /// A synchronous loan of this writer's actual private frame. Other files cannot construct it.
+    final class RetainedSetupPromotionFrameLoan {
+        private let process = getpid(), thread = pthread_self(), lock = NSRecursiveLock()
+        private var read: ((MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void)?
+        private var executing = false
+        fileprivate init(_ read: @escaping (MachineUpdateRetainedSetupCompletionSnapshot) throws -> Void) { self.read = read }
+        func verify(_ expected: MachineUpdateRetainedSetupCompletionSnapshot) throws {
+            guard getpid() == process, pthread_equal(pthread_self(), thread) != 0 else { throw JournalLeaseError.invalidated }
+            try lock.withLock {
+                guard !executing, let read else { throw JournalLeaseError.invalidated }
+                executing = true; defer { executing = false }
+                try read(expected)
+                guard self.read != nil else { throw JournalLeaseError.invalidated }
+            }
+        }
+        fileprivate func expire() { lock.withLock { read = nil } }
+    }
+
+    private final class RetainedSetupPromotionAuthorization {
+        private let process = getpid(), thread = pthread_self()
+        private weak var writer: PreparationIntentStore?
+        private let original: MachineUpdateRetainedSetupPromotionSnapshot
+        private var expected: MachineUpdateRetainedSetupPromotionSnapshot
+        private let candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease
+        private let admission: UpdateOrdinaryAdmissionLease.Scope
+        private let owners: [LocalAccountIdentity]
+        private let retaining: Bool
+        private var protectedDigest: Data?
+        private var catalog: MachineUpdateRetainedSetupPromotionCatalog.Frame?
+        init(writer: PreparationIntentStore, expected: MachineUpdateRetainedSetupPromotionSnapshot,
+            candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease.Scope,
+            owners: [LocalAccountIdentity], retaining: Bool) {
+            self.writer = writer; original = expected; self.expected = expected; self.candidate = candidate
+            self.directory = directory; self.admission = admission; self.owners = owners; self.retaining = retaining
+        }
+        private func requireScope(_ owner: PreparationIntentStore) throws {
+            guard getpid() == process, pthread_equal(pthread_self(), thread) != 0, let writer, writer === owner,
+                  writer.active, writer.retainedSetupPromotionAuthorization === self, let db = writer.db,
+                  sqlite3_get_autocommit(db) == 0 else { throw JournalLeaseError.invalidated }
+            try writer.requireUpdateAdmissionDirectory(directory)
+            try admission.validateMachineBoundary(directory: directory,
+                expected: original.completion.activation.runtime.setup.source.actual.admission.machine)
+        }
+        func capture(in owner: PreparationIntentStore) throws -> MachineUpdateRetainedSetupPromotionSnapshot {
+            try requireScope(owner)
+            let actual = try owner.loadRetainedSetupPromotionSnapshot(owner: original.completion.activation.runtime.setup.owner, candidate: candidate)
+            try actual.requireSame(as: expected)
+            let digest = try owner.retainedSetupPromotionProtectedDigest(excluding: original.completion.activation.runtime.preparation.accountID, candidate: candidate)
+            if let protectedDigest { guard digest == protectedDigest else { throw PreparationStoreError.staleRevision } }
+            else { protectedDigest = digest }
+            let current = try MachineUpdateRetainedSetupPromotionCatalog.capture(owner.db!)
+            if let catalog { try current.requireSame(as: catalog) } else { catalog = current }
+            try owner.captureRetainedSetupPromotionCompatibility(expected: actual.completion.activation.runtime.setup.source,
+                owners: owners, candidate: candidate)
+            try owner.loadRetainedSetupPromotionSnapshot(owner: original.completion.activation.runtime.setup.owner,
+                candidate: candidate).requireSame(as: actual)
+            try admission.validate(); return actual
+        }
+        func adopt(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord, in owner: PreparationIntentStore) throws {
+            try requireScope(owner)
+            let actual = try owner.loadRetainedSetupPromotionSnapshot(owner: original.completion.activation.runtime.setup.owner, candidate: candidate)
+            if retaining { try actual.requireRetention(intent, from: original) } else { try actual.requireTransition(intent, from: original) }
+            try intent.requireSnapshot(actual.completion, candidate: candidate)
+            guard let catalog else { throw JournalLeaseError.invalidated }
+            let current = try MachineUpdateRetainedSetupPromotionCatalog.capture(owner.db!)
+            if retaining { try current.requireRetention(from: catalog) } else { try current.requireSame(as: catalog) }
+            self.catalog = current; expected = actual; _ = try capture(in: owner)
+        }
+    }
+
+    private func captureRetainedSetupPromotionCompatibility(expected: MachineUpdateStableRuntimeSource,
+        owners: [LocalAccountIdentity], candidate: SignedReleaseEvidence) throws {
+        try loadStableRuntimeSource(candidate: candidate).requireSame(as: expected)
+        let retained = try owners.map { owner in
+            let value = try loadRetainedSetupActivationSnapshot(owner: owner, candidate: candidate)
+            try value.runtime.setup.source.requireSame(as: expected); return value
+        }
+        guard Set(retained.map { $0.runtime.preparation.accountID }).count == retained.count else {
+            throw RuntimeActivationCompatibilityError.unexpectedRetainedSnapshot
+        }
+        let context = StableCompatibilityRead(source: expected, retained: retained)
+        let inputs = try loadRetainedRuntimeCompatibilityInputs(stable: context)
+        _ = try RuntimeReleaseCompatibilitySnapshot.describe(inputs: inputs)
+        guard try loadRetainedRuntimeCompatibilityInputs(stable: context) == inputs else { throw PreparationStoreError.staleRevision }
+    }
+
+    /// Retains one prepared intent. Only G4 can supply native custody proof.
+    func retainRetainedSetupPromotionIntent(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
+        boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair? = nil,
+        observation: RuntimeRetainedSetupCompletionPublication.Observation? = nil,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupPromotionSnapshot {
+        guard intent.phase == .prepared else { throw PreparationStoreError.invalidTransition }
+        return try writeRetainedSetupPromotionIntent(intent, boundary: boundary, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, native: native, retaining: true, heldPair: heldPair, observation: observation, verifyScoped: verifyScoped)
+    }
+    /// Changes one adjacent phase. The file marker requires a fresh read-only observation.
+    func changeRetainedSetupPromotionIntent(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
+        boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair? = nil,
+        observation: RuntimeRetainedSetupCompletionPublication.Observation? = nil,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupPromotionSnapshot {
+        guard let previous = expected.intent, intent.phase != .prepared else { throw PreparationStoreError.invalidTransition }
+        if previous != intent { try intent.requireTransition(from: previous) }
+        return try writeRetainedSetupPromotionIntent(intent, boundary: boundary, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, native: native, retaining: false, heldPair: heldPair, observation: observation, verifyScoped: verifyScoped)
+    }
+    func requireRetainedSetupPromotionWriterAvailable() throws {
+        guard retainedSetupActivationAuthorization == nil, runtimeMaintenanceAuthorization == nil,
+              retainedImportAuthorization == nil, retainedSetupPromotionAuthorization == nil, stableServiceAccountAuthorization == nil,
+              stableRuntimePreparationAuthorization == nil, retainedMaterialAuthorization == nil, retainedPublicationAuthorization == nil, retainedSetupPolicyAuthorization == nil,
+              stableAccountReservationAuthorization == nil, stableAccountStorageAuthorization == nil else {
+            throw PreparationStoreError.transactionActive
+        }
+    }
+    private func writeRetainedSetupPromotionIntent(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
+        boundary: AuthorityJournal.MachineUpdatePolicyBoundary, expected: MachineUpdateRetainedSetupPromotionSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        native: MachineUpdateRetainedSetupPromotionNativeContext.NativeContext, retaining: Bool,
+        heldPair: MachineUpdateRetainedSetupPromotionNativeContext.HeldPair?,
+        observation: RuntimeRetainedSetupCompletionPublication.Observation?,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupPromotionSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupPromotionSnapshot {
+        let schema = expected.completion.activation.runtime.setup.source.actual.schemaVersion
+        try MachineUpdateRetainedSetupPromotionStorage.requireWriteFormats(candidate, sourceSchema: schema,
+            operation: retaining ? .retainPrepared : .changePhase)
+        guard (schema == RuntimeMaintenanceWindowStorage.schemaVersion) == (heldPair != nil) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try intent.requireSource(expected.completion, current: boundary, candidate: candidate)
+        _ = try intent.encoded
+        try native.requireActive()
+        try requireRetainedSetupPromotionWriterAvailable()
+        let claims = try retainedSetupCompatibilityOwners(expected: expected.completion.activation.runtime.setup.source, candidate: candidate)
+        let owners = try claims.map { claim in
+            let owner: LocalAccountIdentity
+            do { owner = try LocalAccountDirectory.lookup(uid: claim.ownerUID) }
+            catch { throw RuntimeActivationCompatibilityError.ownerUnavailable(claim.ownerUID) }
+            do { try LocalAccountDirectory.validateOwnership(owner, uid: claim.ownerUID, directoryID: claim.directoryID) }
+            catch { throw RuntimeActivationCompatibilityError.ownerIdentityChanged(claim.ownerUID) }
+            return owner
+        }
+        var committed = false
+        do {
+            return try admission.withMachineAdmission { scope in
+                let authorization = RetainedSetupPromotionAuthorization(writer: self, expected: expected, candidate: candidate,
+                    directory: directory, admission: scope, owners: owners, retaining: retaining)
+                try requireRetainedSetupPromotionWriterAvailable()
+                retainedSetupPromotionAuthorization = authorization
+                defer { retainedSetupPromotionAuthorization = nil }
+                func verify(_ stage: CompletionIntentStorageStage, _ actual: MachineUpdateRetainedSetupPromotionSnapshot) throws {
+                    let loan = RetainedSetupPromotionFrameLoan { approved in
+                        try authorization.capture(in: self).completion.requireSame(as: approved)
+                    }
+                    defer { loan.expire() }
+                    try native.withWriterFrame(loan) {
+                        let completion = actual.completion
+                        guard let initial = completion.activation.runtime.setup.account?.initialization else { throw RuntimeActivationError.incomplete }
+                        let paths = try MachineUpdateRetainedSetupPromotionNativeSupport.Paths(accountID: initial.accountID,
+                            journalPath: initial.journalPath, continuityPath: initial.continuityPath)
+                        func verifyPair(_ read: () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+                            current: () throws -> Void) throws {
+                            try MachineUpdateRetainedSetupPromotionSourceValidation.withPinnedPair(completion: completion,
+                                readPolicyBoundary: read, verifyCurrent: current) { pair, kind, pinned in
+                                    guard pair == boundary, kind == .recorded else { throw PreparationStoreError.staleRevision }
+                                    try verifyScoped(stage, actual)
+                                    try pinned()
+                                    try intent.requireSource(completion, current: pair, candidate: candidate)
+                                    if heldPair != nil || intent.phase == .filesPublished {
+                                        guard let observation else { throw RuntimeActivationError.incomplete }
+                                        let checked = RuntimeRetainedSetupCompletionPublication.Observation(verify: {
+                                            try pinned(); try observation.verify(); try pinned()
+                                        }, read: { artifact in
+                                            try pinned(); let bytes = try observation.read(artifact); try pinned(); return bytes
+                                        })
+                                        let expectedProgress: RuntimeRetainedSetupCompletionPublication.Progress =
+                                            intent.phase == .filesPublished ? .selected : .source
+                                        guard try intent.publication().progress(observation: checked) == expectedProgress else {
+                                            throw RuntimeActivationError.incomplete
+                                        }
+                                    }
+                                    try pinned()
+                                }
+                        }
+                        if let heldPair {
+                            try native.verify(completion)
+                            try verifyPair({ try heldPair.read(accountID: initial.accountID, native: native) },
+                                current: native.requireActive)
+                            return
+                        }
+                        try MachineUpdateRetainedSetupPromotionNativeSupport.withReadOnlyPair(initial: initial,
+                            verifyCurrent: { try native.verify(completion) }, openStorage: {
+                                try MachineUpdateRetainedSetupPromotionNativeSupport.openExistingStorage(initial: initial,
+                                    openJournalLease: { try ProtectedJournalLease.acquire(directoryPath: paths.journalDirectory) },
+                                    openContinuityLease: { try ProtectedContinuityLease.acquire(directoryPath: paths.continuityDirectory,
+                                        excludingDirectory: $0) })
+                            }) { journal, current in
+                                try verifyPair({ try journal.captureRetainedSetupPolicyBoundary(expected: initial) }, current: current)
+                            }
+                    }
+                }
+                let before = try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verify(.beforeTransaction, actual); _ = try authorization.capture(in: self); return actual
+                }
+                if before.intent == intent { return before }
+                try transaction(write: true, activationWrite: true, retainedSetupPromotion: authorization) {
+                    let actual = try authorization.capture(in: self)
+                    try verify(.inTransaction, actual); _ = try authorization.capture(in: self)
+                    guard retaining ? actual.intent == nil : actual.intent != nil else { throw PreparationStoreError.staleRevision }
+                    try writeRetainedSetupPromotionRow(intent, replacing: actual.intent)
+                    try authorization.adopt(intent, in: self)
+                    try verify(.afterMutation, authorization.capture(in: self)); _ = try authorization.capture(in: self)
+                }
+                committed = true
+                return try transaction(write: false) {
+                    let actual = try authorization.capture(in: self)
+                    try verify(.afterCommit, actual); _ = try authorization.capture(in: self)
+                    guard actual.intent == intent else { throw PreparationStoreError.staleRevision }; return actual
+                }
+            }
+        } catch { if committed { unavailable = true; shutdown() }; throw error }
+    }
+    // Only the native driver and the owned DEBUG fixture call this primitive. It grants no custody proof.
+    private func writeRetainedSetupPromotionRow(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
+        replacing previous: MachineUpdateRetainedSetupPromotionIntentRecord?) throws {
+        let accountID = try intent.publication().configuration.archive.binding.startupBinding.accountID
+        let encoded = try intent.encoded, schema = try scalar("PRAGMA user_version")
+        guard (27...RuntimeMaintenanceWindowStorage.schemaVersion).contains(schema)
+                || schema == 26 && previous == nil else {
+            throw PreparationStoreError.invalidTransition
+        }
+        try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+            if previous == nil {
+                guard intent.phase == .prepared else { throw PreparationStoreError.invalidTransition }
+                if schema == 26 { try exec(MachineUpdateRetainedSetupPromotionStorage.createSQL) }
+                guard try scalar("SELECT COUNT(*) FROM retained_setup_promotion_intents_v1") < 64 else { throw PreparationStoreError.capacity }
+                try statement("SELECT COUNT(*) FROM retained_setup_promotion_intents_v1 WHERE id=?") { row in
+                    try bind(bytes(intent.id), column: 1, row: row)
+                    guard try step(row) == SQLITE_ROW, sqlite3_column_int64(row, 0) == 0 else { throw PreparationStoreError.staleRevision }
+                }
+                try statement("INSERT INTO retained_setup_promotion_intents_v1 VALUES(?,?,?,?)") { row in
+                    try bind(accountID, column: 1, row: row)
+                    try bind(bytes(intent.id), column: 2, row: row); try bind(bytes(intent.revision), column: 3, row: row)
+                    try bind(encoded, column: 4, row: row)
+                    guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+                if schema == 26 { try exec("PRAGMA user_version=27") }
+            } else {
+                guard let previous else { throw PreparationStoreError.staleRevision }
+                try intent.requireTransition(from: previous)
+                try statement("UPDATE retained_setup_promotion_intents_v1 SET revision=?,record=? WHERE account=? AND id=? AND revision=? AND record=?") { row in
+                    try bind(bytes(intent.revision), column: 1, row: row); try bind(encoded, column: 2, row: row)
+                    try bind(accountID, column: 3, row: row)
+                    try bind(bytes(previous.id), column: 4, row: row)
+                    try bind(bytes(previous.revision), column: 5, row: row)
+                    try bind(try previous.encoded, column: 6, row: row)
+                    guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+            }
+        }
+    }
+
+    #if DEBUG
+    /// Runs only the private SQL primitive on an ordinary owned lease. It never supplies native custody proof.
+    final class OwnedRetainedSetupPromotionSQLFixture {
+        private weak var owner: PreparationIntentStore?
+        private let process = getpid(), thread = pthread_self()
+        fileprivate init(_ owner: PreparationIntentStore) { self.owner = owner }
+        fileprivate func expire() { owner = nil }
+        private func current() throws -> PreparationIntentStore {
+            guard getpid() == process, pthread_equal(pthread_self(), thread) != 0, getuid() != 0,
+                  let owner, owner.active else { throw JournalLeaseError.invalidated }
+            try owner.lease.validate(); return owner
+        }
+        func write(_ intent: MachineUpdateRetainedSetupPromotionIntentRecord,
+            replacing previous: MachineUpdateRetainedSetupPromotionIntentRecord? = nil) throws {
+            try current().writeRetainedSetupPromotionRow(intent, replacing: previous)
+        }
+        func replaceSyntheticBytesForBoundsTest(_ bytes: Data, accountID: Data) throws {
+            let owner = try current()
+            try owner.withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+                try owner.statement("UPDATE retained_setup_promotion_intents_v1 SET record=? WHERE account=?") { row in
+                    try owner.bind(bytes, column: 1, row: row); try owner.bind(accountID, column: 2, row: row)
+                    guard try owner.step(row) == SQLITE_DONE, sqlite3_changes(owner.db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+            }
+        }
+        func limit() throws -> Int32 { sqlite3_limit(try current().db, SQLITE_LIMIT_LENGTH, -1) }
+        func read(accountID: Data) throws -> MachineUpdateRetainedSetupPromotionIntentRecord? {
+            let owner = try current()
+            return try owner.withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+                try owner.statement("SELECT record FROM retained_setup_promotion_intents_v1 WHERE account=?") { row in
+                    try owner.bind(accountID, column: 1, row: row)
+                    if try owner.step(row) == SQLITE_DONE { return nil }
+                    return try .decode(owner.blob(row, column: 0, maximum: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes))
+                }
+            }
+        }
+    }
+    private enum RetainedSetupPromotionFixtureRollback: Error { case done }
+    /// Always rolls back. Root cannot use this fixture entry, including with an existing native connection.
+    /// Catch expected corruptRecord and JournalLeaseError refusals inside the body with XCTAssertThrowsError.
+    /// If either error escapes, the transaction quarantines this store.
+    func withOwnedRetainedSetupPromotionSQLFixture<Value>(_ body: (OwnedRetainedSetupPromotionSQLFixture) throws -> Value) throws -> Value {
+        guard getuid() != 0 else { throw JournalLeaseError.unsafeMetadata }
+        try requireRetainedSetupPromotionWriterAvailable()
+        try lease.validate()
+        var output: Value?
+        do {
+            try transaction(write: false) {
+                let fixture = OwnedRetainedSetupPromotionSQLFixture(self)
+                defer { fixture.expire() }
+                output = try body(fixture)
+                throw RetainedSetupPromotionFixtureRollback.done
+            }
+        } catch RetainedSetupPromotionFixtureRollback.done {}
+        guard let output else { throw PreparationStoreError.invalidTransition }; return output
+    }
+    #endif
+
+    private func retainedSetupPromotionProtectedDigest(excluding accountID: Data, candidate: SignedReleaseEvidence) throws -> Data {
+        guard accountID.count == 16 else { throw PreparationStoreError.corruptRecord }
+        let tables: [String] = try statement("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") { row in
+            var values: [String] = []
+            while try step(row) == SQLITE_ROW {
+                guard values.count < 128, let name = sqlite3_column_text(row, 0) else { throw PreparationStoreError.corruptRecord }
+                values.append(String(cString: name))
+            }
+            return values
+        }
+        var hash = SHA256(); hash.update(data: Data("Remozio/RetainedSetupPromotionProtectedRows/v1\0".utf8)); hash.update(data: accountID)
+        for table in tables where table != MachineUpdateRetainedSetupPromotionStorage.tableName {
+            hash.update(data: try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+                try machineTableDigest(table, maximumCellBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes)
+            })
+        }
+        hash.update(data: Data("Remozio/RetainedSetupPromotionOtherIntents/v1\0".utf8))
+        if try scalar("PRAGMA user_version") >= 27 {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            for value in frame.promotionIntents where try value.publication().configuration.archive.binding.startupBinding.accountID != accountID {
+                let bytes = try value.encoded
+                hash.update(data: candidateGeneration(UInt64(bytes.count))); hash.update(data: bytes)
+            }
+        }
+        return Data(hash.finalize())
+    }
+
+    fileprivate enum RetainedSetupActivationMutation { case retainPlan, enrollInventory, registerJobs, registerAndPrepare }
+
+    /// The native entry lends the verified Setup context, target pair and existing machine admission.
+    fileprivate func writeRetainedSetupActivationNative(_ plan: RuntimeRetainedSetupActivationPlan,
+        mutation: RetainedSetupActivationMutation, expected: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        return try writeRetainedSetupActivation(plan, mutation: mutation, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+
+    /// Exercises the same transaction from a normal-user fixture without admitting native Setup work.
+    func retainRetainedSetupActivationOwned(_ plan: RuntimeRetainedSetupActivationPlan,
+        expected: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try writeRetainedSetupActivation(plan, mutation: .retainPlan, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+
+    /// Owned coverage uses the real compare-and-swap. It cannot publish files or register jobs.
+    func enrollRetainedSetupInventoryOwned(_ plan: RuntimeRetainedSetupActivationPlan,
+        expected: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        beforeCommit: () throws -> Void = {},
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try writeRetainedSetupActivation(plan, mutation: .enrollInventory, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, beforeCommit: beforeCommit, verifyScoped: verifyScoped)
+    }
+
+    /// Uses the production marker transaction in an ordinary-owner fixture.
+    func registerRetainedSetupJobsOwned(_ plan: RuntimeRetainedSetupActivationPlan,
+        expected: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try writeRetainedSetupActivation(plan, mutation: .registerJobs, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, verifyScoped: verifyScoped)
+    }
+
+    #if DEBUG
+    func registerAndPrepareRetainedSetupOwned(_ plan: RuntimeRetainedSetupActivationPlan,
+        expected: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readBoundary: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        beforeCommit: () throws -> Void = {},
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void = { _, _ in }) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        try RuntimeMaintenanceOwnedControl.require()
+        return try writeRetainedSetupActivation(plan, mutation: .registerAndPrepare, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, beforeCommit: beforeCommit,
+            readCompletionSource: readBoundary, verifyScoped: verifyScoped)
+    }
+    #endif
+
+    fileprivate func registerAndPrepareRetainedSetupNative(expected: MachineUpdateRetainedSetupActivationSnapshot,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease, readBoundary: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary,
+        verify: () throws -> Void) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
+        guard let plan = expected.state.plan else { throw RuntimeActivationError.incomplete }
+        return try writeRetainedSetupActivation(plan, mutation: .registerAndPrepare, expected: expected, inputs: inputs,
+            candidate: candidate, directory: directory, admission: admission, readCompletionSource: readBoundary,
+            verifyScoped: { _, _ in try verify() })
+    }
+
+    private func writeRetainedSetupActivation(_ plan: RuntimeRetainedSetupActivationPlan,
+        mutation: RetainedSetupActivationMutation, expected: MachineUpdateRetainedSetupActivationSnapshot,
+        inputs: MachineUpdateRetainedSetupRuntimeInputs, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease, beforeCommit: () throws -> Void = {},
+        readCompletionSource: (() throws -> AuthorityJournal.MachineUpdatePolicyBoundary)? = nil,
+        verifyScoped: (CompletionIntentStorageStage, MachineUpdateRetainedSetupActivationSnapshot) throws -> Void) throws
+        -> MachineUpdateRetainedSetupActivationSnapshot {
+        guard (mutation == .registerAndPrepare) == (readCompletionSource != nil) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        let runtime = expected.runtime, source = runtime.setup.source
+        let schema = RuntimeMaintenanceWindowStorage.schemaVersion
+        guard source.actual.schemaVersion == schema else { throw PreparationStoreError.incompatibleStore }
+        try MachineUpdateRetainedSetupPolicyStorage.requireMaintenanceWriteFormats(schema, candidate: candidate)
+        try RuntimeRetainedSetupActivationPlan.requireFormats(candidate)
+        let inventory = source.actual.inventory
+        if mutation == .enrollInventory {
+            for role in [AuthorityCodeRole.authority, .setupController] {
+                guard let format = candidate.manifest.components.first(where: { $0.role == role })?
+                    .formats.first(where: { $0.name == "authority.installation-inventory" }),
+                      format.readers.contains(inventory.formatVersion),
+                      role != .setupController || format.writers.contains(inventory.formatVersion) else {
+                    throw PreparationStoreError.incompatibleStore
+                }
+            }
+        }
+        try expected.requirePlan(plan, candidate: candidate)
+        try inputs.requireSource(runtime)
+        guard let account = runtime.setup.account, !expected.state.jobsRegistered,
+              inputs.intent == nil || inputs.intent?.phase == .runtimePublished else { throw RuntimeActivationError.incomplete }
+        switch mutation {
+        case .retainPlan:
+            guard !account.inInventory else { throw RuntimeActivationError.incomplete }
+        case .enrollInventory:
+            try expected.requireInventoryEnrollmentSource(plan)
+        case .registerJobs, .registerAndPrepare:
+            try expected.requireExactInventoryEnrollment(plan)
+            if mutation == .registerAndPrepare {
+                try MachineUpdateRetainedSetupCompletionStorage.requireWriterFormats(candidate, schema: schema)
+            }
+        }
+        try requireRetainedSetupPromotionWriterAvailable()
+        let accountID = runtime.preparation.accountID
+        var commitAttempted = false
+        do {
+            return try admission.withMachineAdmission { loan in
+                var approved = expected
+                var prepared: MachineUpdateRetainedSetupCompletionIntentRecord?
+                var protectedRows: Data?
+                func capture() throws -> MachineUpdateRetainedSetupActivationSnapshot {
+                    try requireUpdateAdmissionDirectory(directory); try identity(macID)
+                    try loan.validateMachineBoundary(directory: directory, expected: source.actual.admission.machine)
+                    guard try scalar("PRAGMA user_version") == schema else { throw PreparationStoreError.incompatibleStore }
+                    let actual = try loadRetainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                    try actual.requireSame(as: approved)
+                    if let readCompletionSource {
+                        try actual.requirePair(readCompletionSource())
+                        let row = try loadStableMachineUpdateFrame(candidate: candidate).completionIntents
+                            .first { $0.binding.accountID == accountID }
+                        guard row == prepared else { throw PreparationStoreError.staleRevision }
+                    }
+                    guard try !loadRuntimeMaintenanceWindows().contains(where: {
+                        $0.phase != .restored && ($0.scope.authority.accountID == accountID || $0.scope.target.accountID == accountID)
+                    }) else { throw RuntimeActivationError.maintenancePending }
+
+                    let sharedImport = try sharedImportCompatibilitySnapshot(installationID: inventory.installationID)
+                    let record = sharedImport?.records.first { $0.accountID == accountID }
+                    guard (sharedImport != nil) == inputs.journalPresent else { throw SharedSetupImportError.staleRevision }
+                    if let intent = inputs.intent {
+                        let intentDigest = MachineUpdateActivationRecord.digest(try intent.bytes)
+                        guard let record, record.operationID == intent.operationID, record.revision == intent.revision,
+                              record.phase == intent.phase.rawValue, record.digest == intentDigest,
+                              record.relay == inputs.relay?.snapshot else { throw SharedSetupImportError.staleRevision }
+                    } else if record != nil { throw SharedSetupImportError.staleRevision }
+
+                    let maximum = max(RuntimeReleaseBackendPlan.maximumBytes, MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes)
+                    let footprint = try withRetainedSetupRecordLimit(maximumBytes: maximum) {
+                        if mutation == .registerAndPrepare {
+                            return try stableRuntimePreparationProtectedDigest(excluding: nil,
+                                registrationRows: .activationAndPrepared(account: accountID))
+                        }
+                        return try stableRuntimePreparationProtectedDigest(excluding: nil,
+                            activationAccount: mutation == .enrollInventory ? nil : accountID, excludingInventory: mutation == .enrollInventory)
+                    }
+                    var hash = SHA256()
+                    hash.update(data: footprint)
+                    hash.update(data: try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport))
+                    let current = Data(hash.finalize())
+                    if let protectedRows {
+                        guard current == protectedRows else { throw PreparationStoreError.staleRevision }
+                    } else { protectedRows = current }
+                    try loan.validate()
+                    return actual
+                }
+
+                func verify(_ stage: CompletionIntentStorageStage) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+                    let actual = try capture()
+                    try verifyScoped(stage, actual)
+                    return try capture()
+                }
+
+                let before = try transaction(write: false) { try verify(.beforeTransaction) }
+                switch mutation {
+                case .retainPlan:
+                    if before.state.plan != nil { return before }
+                case .enrollInventory:
+                    if before.runtime.setup.account?.inInventory == true { return before }
+                case .registerJobs, .registerAndPrepare:
+                    break
+                }
+                let authorization = RetainedSetupActivationAuthorization(writer: self, mutation: mutation) { _ = try capture() }
+                retainedSetupActivationAuthorization = authorization
+                defer { retainedSetupActivationAuthorization = nil }
+
+                try transaction(write: true, activationWrite: true, retainedSetupActivation: authorization,
+                    beforeCommit: beforeCommit, willCommit: { commitAttempted = true }) {
+                    _ = try verify(.inTransaction)
+                    switch mutation {
+                    case .retainPlan:
+                        try insertRetainedSetupActivationPlan(plan, authorization: authorization)
+                    case .enrollInventory:
+                        try replaceRetainedSetupInventory(plan, expected: inventory, authorization: authorization)
+                    case .registerJobs, .registerAndPrepare:
+                        try updateRetainedSetupRegistrationMarker(plan, authorization: authorization)
+                    }
+                    let marked = try loadRetainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                    switch mutation {
+                    case .retainPlan: try marked.requireRetention(plan, from: before)
+                    case .enrollInventory: try marked.requireInventoryEnrollment(plan, from: before)
+                    case .registerJobs, .registerAndPrepare: try marked.requireRegistrationMarker(plan, from: before)
+                    }
+                    approved = marked
+                    if let readCompletionSource {
+                        let next = try MachineUpdateRetainedSetupCompletionIntentRecord.prepareV2(snapshot: marked,
+                            source: readCompletionSource(), candidate: candidate)
+                        try authorization.capture(in: self)
+                        try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupCompletionIntentRecord.maximumBytes) {
+                            try insertRetainedSetupCompletionRow(next, payload: next.encoded)
+                        }
+                        let actual = try loadRetainedSetupCompletionSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                        try actual.activation.requireRegistrationMarker(plan, from: before)
+                        guard actual.intent == next else { throw PreparationStoreError.staleRevision }
+                        prepared = next
+                        approved = actual.activation
+                    }
+                    _ = try verify(.afterMutation)
+                }
+                return try transaction(write: false, retainedSetupActivation: authorization) { try verify(.afterCommit) }
+            }
+        } catch {
+            if commitAttempted { unavailable = true; shutdown() }
+            throw error
+        }
+    }
+
+    private func insertRetainedSetupActivationPlan(_ plan: RuntimeRetainedSetupActivationPlan,
+        authorization: RetainedSetupActivationAuthorization) throws {
+        guard transactionWrites, retainedSetupActivationAuthorization === authorization, authorization.mutation == .retainPlan else {
+            throw JournalLeaseError.invalidated
+        }
+        guard try scalar("SELECT COUNT(*) FROM runtime_activation_v1") < 64 else { throw RuntimeActivationError.exhausted }
+        let encoded = try plan.encoded
+        let digest = MachineUpdateActivationRecord.digest(encoded)
+        try withRetainedSetupRecordLimit(maximumBytes: RuntimeRetainedSetupActivationPlan.maximumBytes) {
+            try statement("INSERT OR IGNORE INTO runtime_activation_v1(account,material,digest,registered,record) VALUES(?,?,?,0,?)") { row in
+                try bind(plan.accountID, column: 1, row: row); try bind(plan.reference.materialID, column: 2, row: row)
+                try bind(digest, column: 3, row: row); try bind(encoded, column: 4, row: row)
+                guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw RuntimeActivationError.conflictingPlan }
+            }
+        }
+    }
+
+    private func replaceRetainedSetupInventory(_ plan: RuntimeRetainedSetupActivationPlan, expected: InstallationInventory,
+        authorization: RetainedSetupActivationAuthorization) throws {
+        guard transactionWrites, retainedSetupActivationAuthorization === authorization, authorization.mutation == .enrollInventory else {
+            throw JournalLeaseError.invalidated
+        }
+        var revision = bytes(UUID())
+        while revision == expected.revision { revision = bytes(UUID()) }
+        let next = try plan.enrolledInventory(expected, revision: revision)
+        try statement("UPDATE installation_inventory_v1 SET revision=?,record=? WHERE id=1 AND installation=? AND revision=? AND record=?") { row in
+            try bind(next.revision, column: 1, row: row)
+            try bind(next.canonicalBytes, column: 2, row: row)
+            try bind(expected.installationID, column: 3, row: row)
+            try bind(expected.revision, column: 4, row: row)
+            try bind(expected.canonicalBytes, column: 5, row: row)
+            guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+        }
+    }
+
+    private func updateRetainedSetupRegistrationMarker(_ plan: RuntimeRetainedSetupActivationPlan,
+        authorization: RetainedSetupActivationAuthorization) throws {
+        guard transactionWrites, retainedSetupActivationAuthorization === authorization,
+              authorization.mutation == .registerJobs || authorization.mutation == .registerAndPrepare else {
+            throw JournalLeaseError.invalidated
+        }
+        let bytes = try plan.encoded
+        try withRetainedSetupRecordLimit(maximumBytes: RuntimeRetainedSetupActivationPlan.maximumBytes) {
+            try statement("UPDATE runtime_activation_v1 SET registered=1 WHERE account=? AND material=? AND digest=? AND record=? AND registered=0") { row in
+                try bind(plan.accountID, column: 1, row: row)
+                try bind(plan.reference.materialID, column: 2, row: row)
+                try bind(MachineUpdateActivationRecord.digest(bytes), column: 3, row: row)
+                try bind(bytes, column: 4, row: row)
+                guard try step(row) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw RuntimeActivationError.conflictingPlan }
+            }
+        }
+    }
+
+    private func loadRetainedSetupActivation(accountID: Data) throws -> RuntimeRetainedSetupActivationState {
+        try withRetainedSetupRecordLimit(maximumBytes: RuntimeRetainedSetupActivationPlan.maximumBytes) {
+            try statement("SELECT material,digest,registered,record FROM runtime_activation_v1 WHERE account=?") { row in
+                try bind(accountID, column: 1, row: row)
+                if try step(row) == SQLITE_DONE { return try .init(plan: nil, jobsRegistered: false) }
+                let data = try blob(row, column: 3, maximum: RuntimeRetainedSetupActivationPlan.maximumBytes)
+                let plan: RuntimeRetainedSetupActivationPlan
+                do { plan = try .decode(data) } catch { throw PreparationStoreError.corruptRecord }
+                guard plan.accountID == accountID, plan.reference.services.macID == macID,
+                      try blob(row, column: 0, maximum: 16) == plan.reference.materialID,
+                      try blob(row, column: 1, maximum: 32) == MachineUpdateActivationRecord.digest(data),
+                      sqlite3_column_type(row, 2) == SQLITE_INTEGER,
+                      [0, 1].contains(sqlite3_column_int64(row, 2)) else { throw PreparationStoreError.corruptRecord }
+                let registered = sqlite3_column_int64(row, 2) == 1
+                guard try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+                return try .init(plan: plan, jobsRegistered: registered)
+            }
+        }
+    }
+
+    /// Reads a durable intent for the exact owner and machine state. The paired journal still needs its own observation.
+    func retainedSetupPolicyIntent(owner: LocalAccountIdentity, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPolicyIntentRecord? {
+        try transaction(write: false) {
+            let material = try loadRetainedSetupPolicyMaterial(owner: owner, candidate: candidate)
+            let stable = material.runtime.setup.source.actual
+            guard stable.schemaVersion >= MachineUpdateRetainedSetupPolicyStorage.schemaVersion else { return nil }
+            let records = try loadRetainedSetupPolicyIntents(installationID: stable.inventory.installationID)
+            guard let record = records.first(where: { $0.accountID == material.runtime.preparation.accountID }) else { return nil }
+            try record.requireMaterial(material, candidate: candidate)
+            try loadRetainedSetupPolicyMaterial(owner: owner, candidate: candidate).requireSame(as: material)
+            return record
+        }
+    }
+
+    private func loadRetainedSetupPolicyIntents(installationID: Data) throws -> [MachineUpdateRetainedSetupPolicyIntentRecord] {
+        observeStoreRead?(.policyScan)
+        return try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPolicyIntentRecord.maximumBytes) {
+            try statement("SELECT account,id,revision,record FROM retained_setup_policy_intents_v1 ORDER BY account LIMIT 65") { row in
+                var records: [MachineUpdateRetainedSetupPolicyIntentRecord] = []
+                var accounts = Set<Data>()
+                while try step(row) == SQLITE_ROW {
+                    guard records.count < 64 else { throw PreparationStoreError.corruptRecord }
+                    let record = try MachineUpdateRetainedSetupPolicyIntentRecord.decode(blob(row, column: 3,
+                        maximum: MachineUpdateRetainedSetupPolicyIntentRecord.maximumBytes))
+                    guard try blob(row, column: 0, maximum: 16) == record.accountID,
+                          try blob(row, column: 1, maximum: 16) == bytes(record.id),
+                          try blob(row, column: 2, maximum: 16) == bytes(record.revision),
+                          record.macID == macID, record.installationID == installationID,
+                          accounts.insert(record.accountID).inserted else { throw PreparationStoreError.corruptRecord }
+                    records.append(record)
+                }
+                return records
+            }
+        }
+    }
+
+    private func withRetainedSetupRecordLimit<Value>(maximumBytes: Int, _ body: () throws -> Value) throws -> Value {
+        guard let db else { throw PreparationStoreError.closed }
+        let previous = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1)
+        let required = Int32(maximumBytes + 4096)
+        guard previous < required else { return try body() }
+        _ = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, required)
+        defer { _ = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, previous) }
+        return try body()
+    }
+
+    /// Reads archived completion metadata. The live activation plan and journal need separate validation.
+    func retainedSetupCompletionIntent(accountID: Data, ownerUID: UInt32, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupCompletionIntentRecord? {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            guard let record = frame.completionIntents.first(where: { $0.binding.accountID == accountID }) else { return nil }
+            guard record.binding.ownerUID == ownerUID else { throw PreparationStoreError.staleRevision }
+            return record
+        }
+    }
+
+    private func loadRetainedSetupCompletionIntents(installationID: Data, policies: [MachineUpdateRetainedSetupPolicyIntentRecord])
+        throws -> [MachineUpdateRetainedSetupCompletionIntentRecord] {
+        let startup = Dictionary(uniqueKeysWithValues: policies.map { ($0.accountID, $0) })
+        return try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupCompletionIntentRecord.maximumBytes) {
+            try statement("SELECT account,id,revision,record FROM retained_setup_completion_intents_v1 ORDER BY account LIMIT 65") { row in
+                var records: [MachineUpdateRetainedSetupCompletionIntentRecord] = []
+                var accounts = Set<Data>()
+                while try step(row) == SQLITE_ROW {
+                    guard records.count < 64 else { throw PreparationStoreError.corruptRecord }
+                    let record = try MachineUpdateRetainedSetupCompletionIntentRecord.decode(blob(row, column: 3,
+                        maximum: MachineUpdateRetainedSetupCompletionIntentRecord.maximumBytes))
+                    let account = record.binding.accountID
+                    guard try blob(row, column: 0, maximum: 16) == account,
+                          try blob(row, column: 1, maximum: 16) == bytes(record.id),
+                          try blob(row, column: 2, maximum: 16) == bytes(record.revision),
+                          record.binding.macID == macID, record.binding.installationID == installationID,
+                          accounts.insert(account).inserted, startup[account] == record.startupIntent else {
+                        throw PreparationStoreError.corruptRecord
+                    }
+                    records.append(record)
+                }
+                return records
+            }
+        }
+    }
+
+    /// Reads archived promotion metadata. It grants no file, startup, or writer authority.
+    func retainedSetupPromotionIntent(accountID: Data, ownerUID: UInt32, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPromotionIntentRecord? {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            for record in frame.promotionIntents {
+                let binding = try record.publication().configuration.archive.binding.startupBinding
+                if binding.accountID == accountID {
+                    guard binding.ownerUID == ownerUID else { throw PreparationStoreError.staleRevision }
+                    return record
+                }
+            }
+            return nil
+        }
+    }
+
+    private func loadRetainedSetupPromotionIntents(installationID: Data,
+        completion: [MachineUpdateRetainedSetupCompletionIntentRecord]) throws -> [MachineUpdateRetainedSetupPromotionIntentRecord] {
+        let completions = Dictionary(uniqueKeysWithValues: completion.map { ($0.binding.accountID, $0) })
+        return try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+            try statement("SELECT account,id,revision,record FROM retained_setup_promotion_intents_v1 ORDER BY account LIMIT 65") { row in
+                var records: [MachineUpdateRetainedSetupPromotionIntentRecord] = []
+                var accounts = Set<Data>(), ids = Set<UUID>()
+                while try step(row) == SQLITE_ROW {
+                    guard records.count < 64 else { throw PreparationStoreError.corruptRecord }
+                    let record = try MachineUpdateRetainedSetupPromotionIntentRecord.decode(blob(row, column: 3,
+                        maximum: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes), caches: epochCaches)
+                    let archive = try record.publication().configuration.archive
+                    let binding = archive.binding.startupBinding
+                    guard try blob(row, column: 0, maximum: 16) == binding.accountID,
+                          try blob(row, column: 1, maximum: 16) == bytes(record.id),
+                          try blob(row, column: 2, maximum: 16) == bytes(record.revision),
+                          binding.macID == macID, binding.installationID == installationID,
+                          accounts.insert(binding.accountID).inserted, ids.insert(record.id).inserted,
+                          let actual = completions[binding.accountID],
+                          try actual.encoded == archive.completionIntentBytes else {
+                        throw PreparationStoreError.corruptRecord
+                    }
+                    records.append(record)
+                }
+                return records
+            }
+        }
+    }
+
+    /// Reads signed historical metadata only. It grants no live readiness, startup, or writer authority.
+    func retainedSetupPromotionReady(accountID: Data, ownerUID: UInt32, candidate: SignedReleaseEvidence)
+        throws -> MachineUpdateRetainedSetupPromotionReadyRecord? {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            for record in frame.readyRecords {
+                let binding = try MachineUpdateRetainedSetupHealthEvidence.decodeRequestedRequirement(record.request).binding
+                if binding.accountID == accountID {
+                    guard binding.ownerUID == ownerUID else { throw PreparationStoreError.staleRevision }
+                    return record
+                }
+            }
+            return nil
+        }
+    }
+
+    private func loadRetainedSetupPromotionReadyRecords(installationID: Data,
+        promotions: [MachineUpdateRetainedSetupPromotionIntentRecord]) throws -> [MachineUpdateRetainedSetupPromotionReadyRecord] {
+        try statement("SELECT account,id,revision,record FROM retained_setup_promotion_ready_v1 ORDER BY account LIMIT 65") { row in
+            var records: [MachineUpdateRetainedSetupPromotionReadyRecord] = []
+            var accounts = Set<Data>(), ids = Set<UUID>()
+            while try step(row) == SQLITE_ROW {
+                guard records.count < 64 else { throw PreparationStoreError.corruptRecord }
+                let record = try MachineUpdateRetainedSetupPromotionReadyRecord.decode(blob(row, column: 3,
+                    maximum: MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes))
+                let binding = try MachineUpdateRetainedSetupHealthEvidence.decodeRequestedRequirement(record.request).binding
+                guard try blob(row, column: 0, maximum: 16) == binding.accountID,
+                      try blob(row, column: 1, maximum: 16) == bytes(record.id),
+                      try blob(row, column: 2, maximum: 16) == bytes(record.revision),
+                      binding.macID == macID, binding.installationID == installationID,
+                      accounts.insert(binding.accountID).inserted, ids.insert(record.id).inserted,
+                      let published = promotions.first(where: { $0.id == record.promotionID }) else {
+                    throw PreparationStoreError.corruptRecord
+                }
+                try record.requirePublishedIntent(published)
+                let selected = try published.publication().configuration.archive.binding.startupBinding
+                guard selected.accountID == binding.accountID, selected.ownerUID == binding.ownerUID else {
+                    throw PreparationStoreError.corruptRecord
+                }
+                records.append(record)
+            }
+            return records
+        }
+    }
+
+    private func loadStableReleaseRecord() throws -> MachineUpdateStableReleaseRecord {
+        try statement("SELECT id,epoch,revision,record FROM stable_release_state_v1 ORDER BY id") { row in
+            guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_INTEGER,
+                  sqlite3_column_int64(row, 0) == 1 else { throw PreparationStoreError.corruptRecord }
+            let seal = try MachineUpdateStableReleaseRecord.decode(blob(row, column: 3, maximum: MachineUpdateStableReleaseRecord.maximumBytes))
+            guard try blob(row, column: 1, maximum: 16) == bytes(seal.id),
+                  try blob(row, column: 2, maximum: 16) == bytes(seal.revision),
+                  try step(row) == SQLITE_DONE else { throw PreparationStoreError.corruptRecord }
+            return seal
+        }
+    }
+
+    private func loadStableMachineUpdate(candidate: SignedReleaseEvidence) throws -> MachineUpdateStableReleaseSnapshot {
+        try loadStableMachineUpdateFrame(candidate: candidate).snapshot
+    }
+
+    private typealias StableMachineUpdateFrame = (snapshot: MachineUpdateStableReleaseSnapshot,
+        completionIntents: [MachineUpdateRetainedSetupCompletionIntentRecord],
+        promotionIntents: [MachineUpdateRetainedSetupPromotionIntentRecord], readyRecords: [MachineUpdateRetainedSetupPromotionReadyRecord],
+        maintenanceWindows: [RuntimeMaintenanceWindowRecord])
+
+    /// Returns the frame already loaded in this read transaction, or nil.
+    ///
+    /// Invariant: a read transaction holds a SHARED lock under journal_mode=DELETE (or pins one snapshot under WAL), so no
+    /// other connection's commit can appear inside it. Only this connection can change what the frame reads, and every such
+    /// write moves `sqlite3_total_changes64`. A hit therefore requires: a read transaction (`write: false`), the connection
+    /// still inside it (`sqlite3_get_autocommit == 0`) and holding only a read lock (`sqlite3_txn_state == SQLITE_TXN_READ`,
+    /// so a statement that upgraded the transaction to a write is never a hit), the same transaction serial, unchanged
+    /// `total_changes64`, and the exact candidate key. Every condition is checked again on each hit, and the same checks
+    /// gate storing a frame. Errors are never stored.
+    ///
+    /// The lock does not cover the shared-import journal and relay directory, which the frame's `currentRowsDigest` pins
+    /// through `machineEpochSourceDigest`. So every hit reruns the same `sharedImportCompatibilitySnapshot(installationID:)`
+    /// (lease validation or the read borrow, then a fresh capture) and compares the external digest. A different digest
+    /// is a miss; an error propagates and is never a hit.
+    private func cachedStableMachineUpdateFrame(candidateKey: Data?) throws -> StableMachineUpdateFrame? {
+        guard let candidateKey, let cached = stableFrameCache, active, !transactionWrites, let db,
+              sqlite3_get_autocommit(db) == 0, sqlite3_txn_state(db, nil) == SQLITE_TXN_READ, cached.serial == transactionSerial,
+              cached.changes == sqlite3_total_changes64(db), cached.candidate == candidateKey else { return nil }
+        do {
+            for capture in cached.external {
+                let sharedImport = try sharedImportCompatibilitySnapshot(installationID: capture.installationID)
+                guard try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport) == capture.digest else {
+                    stableFrameCache = nil; return nil
+                }
+            }
+        } catch { stableFrameCache = nil; throw error }
+        return cached.frame
+    }
+
+    private func loadStableMachineUpdateFrame(candidate release: SignedReleaseEvidence) throws -> StableMachineUpdateFrame {
+        let key = try? PreparationEpochDecodeCaches.candidateKey(release)
+        if let cached = try cachedStableMachineUpdateFrame(candidateKey: key) {
+            observeStableFrameCache?(.hit)
+            return cached
+        }
+        // Read-count hook: counts only real loads. A cache hit returns above without calling it.
+        // To count hits too, move this line back above the cache check (and restore `.frame == 6` / `12` in the tests).
+        observeStoreRead?(.frame)
+        observeStableFrameCache?(.miss)
+        // A load nested inside another uncached load records into its own list. On return, its captures are added to the
+        // outer list too, because the outer frame depends on everything the inner load read, so an outer hit must
+        // recapture them as well.
+        let outer = stableFrameExternalRecorder
+        stableFrameExternalRecorder = []
+        defer { stableFrameExternalRecorder = outer.map { $0 + (stableFrameExternalRecorder ?? []) } }
+        let frame = try loadUncachedStableMachineUpdateFrame(candidate: release)
+        let external = stableFrameExternalRecorder ?? []
+        if let key, !external.isEmpty, active, !transactionWrites, let db, sqlite3_get_autocommit(db) == 0,
+           sqlite3_txn_state(db, nil) == SQLITE_TXN_READ {
+            stableFrameCache = (transactionSerial, sqlite3_total_changes64(db), key, frame, external)
+        }
+        return frame
+    }
+
+    private func loadUncachedStableMachineUpdateFrame(candidate release: SignedReleaseEvidence) throws -> StableMachineUpdateFrame {
+        try identity(macID)
+        let schema = try scalar("PRAGMA user_version")
+        guard (24...RuntimeMaintenanceWindowStorage.schemaVersion).contains(schema) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        let hasRetainedPolicy = schema >= MachineUpdateRetainedSetupPolicyStorage.schemaVersion
+        let hasRetainedCompletion = schema >= MachineUpdateRetainedSetupCompletionStorage.schemaVersion
+        let hasRetainedPromotion = schema >= MachineUpdateRetainedSetupPromotionStorage.schemaVersion
+        let hasRetainedReady = schema >= MachineUpdateRetainedSetupPromotionReadyStorage.schemaVersion
+        try MachineUpdateStableReleaseRecord.requireFormats(release)
+        if hasRetainedPolicy { try MachineUpdateRetainedSetupPolicyStorage.requireReaderFormats(release) }
+        if hasRetainedCompletion { try MachineUpdateRetainedSetupCompletionStorage.requireReaderFormats(release) }
+        if hasRetainedPromotion { try MachineUpdateRetainedSetupPromotionStorage.requireReaderFormats(release) }
+        if hasRetainedReady { try MachineUpdateRetainedSetupPromotionReadyStorage.requireReaderFormats(release) }
+        if schema >= 29 { try RuntimeMaintenanceWindowStorage.requireReaderFormats(release) }
+        guard let inventory = try loadInventoryRecord(), let candidate = try loadUpdateCandidate(),
+              let activation = try loadMachineUpdateActivationRecord(), let admission = try loadUpdateAdmissionRegistration(),
+              try loadAll().first(where: { $0.id == candidate.preparation.id }) == candidate.preparation else {
+            throw PreparationStoreError.corruptRecord
+        }
+        for table in Self.completionRetirementTables {
+            guard try scalar("SELECT COUNT(*) FROM \(table)") == 0 else { throw PreparationStoreError.corruptRecord }
+        }
+        let seal = try loadStableReleaseRecord()
+        guard activation == seal.completed else { throw PreparationStoreError.corruptRecord }
+        let (header, rows) = try loadInstalledReleaseRows()
+        let installed = try MachineUpdateInstalledReleaseEpoch.Archive.decode(record: header.encoded, artifacts: rows, candidate: release, caches: epochCaches)
+        let archived = try installed.inventory()
+        try requireFinishingActivation(seal.finishing, inventory: archived, candidate: candidate, admission: admission, schema: schema)
+        guard schema >= 29 || inventory == archived else { throw PreparationStoreError.corruptRecord }
+        if inventory == archived { try seal.requireCurrentInventory(inventory, epoch: installed, candidate: release) }
+        let policies = hasRetainedPolicy ? try loadRetainedSetupPolicyIntents(installationID: inventory.installationID) : []
+        if inventory != archived {
+            try requireRetainedInventoryAdditions(inventory, from: archived, seal: seal, installed: installed,
+                policies: policies, candidate: release)
+        }
+        let completion = hasRetainedCompletion
+            ? try loadRetainedSetupCompletionIntents(installationID: inventory.installationID, policies: policies) : []
+        try MachineUpdateRetainedSetupCompletionStorage.requireCarriedFormats(release, schema: schema,
+            recordVersions: Set(completion.map(\.formatVersion)))
+        let promotions = hasRetainedPromotion
+            ? try loadRetainedSetupPromotionIntents(installationID: inventory.installationID, completion: completion) : []
+        let ready = hasRetainedReady
+            ? try loadRetainedSetupPromotionReadyRecords(installationID: inventory.installationID, promotions: promotions) : []
+        let current = try installedCurrentSourceProjection(inventory: inventory, installed: installed, schema: schema)
+        let snapshot = MachineUpdateStableReleaseSnapshot(schemaVersion: schema, inventory: inventory, activation: activation,
+            admission: admission, candidate: candidate, installed: installed, seal: seal, currentRowsDigest: current.digest)
+        let windows = schema >= 29 ? try loadRuntimeMaintenanceWindows() : []
+        if schema >= 29 { try RuntimeMaintenanceWindowStorage.requireReaderFormats(release, recordVersions: Set(windows.map(\.formatVersion))) }
+        return (snapshot, completion, promotions, ready, windows)
+    }
+
+    private func requireRetainedInventoryAdditions(_ inventory: InstallationInventory, from archived: InstallationInventory,
+        seal: MachineUpdateStableReleaseRecord, installed: MachineUpdateInstalledReleaseEpoch.Archive,
+        policies: [MachineUpdateRetainedSetupPolicyIntentRecord], candidate: SignedReleaseEvidence) throws {
+        let originalAccounts = try installed.completionIntent().record.accounts
+        let configuredAccounts = try installed.configuration().record.accounts
+        let sealDigest = try MachineUpdateActivationRecord.digest(seal.encoded)
+        try Self.requireRetainedInventoryChain(inventory, from: archived) { account in
+            let id = account.accountID, owner = account.ownerUID
+            let state = try loadRetainedSetupActivation(accountID: id)
+            let material = try loadRuntimePreparation(accountID: id)
+            let services = try loadServiceAccountPlan(accountID: id)
+            guard let plan = state.plan, material.configurationPublished, let reference = material.reference,
+                  services.complete, let servicePlan = services.plan, servicePlan == reference.services,
+                  let preparation = try loadAccountPreparation(ownerUID: owner), preparation.accountID == id,
+                  let initial = try loadInitialization(accountID: id),
+                  let original = originalAccounts.first(where: { $0.accountID == id && $0.ownerUID == owner }),
+                  !original.inInventory, original.policyRecordID == nil, original.policyRecordDigest == nil,
+                  configuredAccounts.contains(where: {
+                      $0.accountID == id && $0.ownerUID == owner && $0.sourceDigest == original.sourceDigest && !$0.configurationPublished
+                  }),
+                  let intent = policies.first(where: { $0.accountID == id && $0.ownerUID == owner && $0.phase == .recorded }),
+                  let committedPolicy = intent.committedPolicy, let committedCheckpoint = intent.committedCheckpoint else {
+                throw PreparationStoreError.corruptRecord
+            }
+            let before = plan.retainedSetupInventory, binding = plan.retainedSetupBinding
+            try RuntimeRetainedSetupActivationPlan.requireFormats(candidate)
+            try plan.requireConfigurationScope(account: preparation, initialization: initial, inventory: before)
+            try plan.host.validateRelease(candidate, bundlePath: inventory.bundlePath)
+            try intent.requireCandidate(candidate)
+            let startup = try committedPolicy.snapshot(), sourcePolicy = try intent.sourcePolicy.snapshot()
+            let checkpoint = try ContinuityCheckpoint.decode(intent.sourceCheckpoint)
+            guard sourcePolicy.policy == (try preparation.initialAuthority.codePolicy), checkpoint == initial.checkpoint,
+                  intent.installedReleaseDigest == before.releaseDigest else { throw PreparationStoreError.corruptRecord }
+            let policy = try MachineUpdatePolicyPlan(source: sourcePolicy, candidate: candidate)
+            let digest = try MachineUpdateRetainedSetupActivationSource.scopeDigest(inventory: before, seal: seal,
+                original: original, preparation: preparation, initialization: initial, services: servicePlan,
+                reference: reference, policy: policy, checkpoint: checkpoint)
+            func hash(_ bytes: Data) -> Data { MachineUpdateActivationRecord.digest(bytes) }
+            guard plan.reference == reference, binding.retainedSourceDigest == digest, intent.sourceDigest == digest,
+                  binding.stableSealDigest == sealDigest, binding.installedEpochDigest == seal.installedRecordDigest,
+                  binding.sealedInventoryDigest == seal.initialInventoryDigest, binding.sourceAccountDigest == original.sourceDigest,
+                  binding.activationAttempt == seal.finishing.attemptID, binding.updateID == seal.finishing.updateID,
+                  binding.candidateDigest == seal.finishing.candidateDigest, binding.admissionDigest == seal.finishing.admissionDigest,
+                  binding.initializationDigest == intent.initializationDigest, try binding.policyIntentDigest == hash(intent.encoded),
+                  try binding.sourcePolicyDigest == hash(policy.source.storedBytes), binding.sourceCheckpointDigest == hash(intent.sourceCheckpoint),
+                  binding.startupPolicyDigest == hash(intent.startupPolicy), try binding.startupPolicySnapshotDigest == hash(startup.storedBytes),
+                  binding.startupCheckpointDigest == hash(committedCheckpoint), binding.completionPolicyDigest == hash(intent.completionPolicy) else {
+                throw PreparationStoreError.corruptRecord
+            }
+            return (before, try plan.enrolledInventory(before))
+        }
+        try seal.requireCurrentInventory(inventory, epoch: installed, candidate: candidate)
+    }
+
+    /// Each step proves one complete enrollment. Pending plans outside the added accounts do not participate.
+    /// The revision is an opaque compare-and-swap token. Each enrollment requires a token different from its predecessor.
+    static func requireRetainedInventoryChain(_ inventory: InstallationInventory, from archived: InstallationInventory,
+        loadStep: (InstallationAccount) throws -> (before: InstallationInventory, after: InstallationInventory)) throws {
+        if inventory == archived { return }
+        let originalIDs = Set(archived.accounts.map(\.accountID))
+        let additions = inventory.accounts.filter { !originalIDs.contains($0.accountID) }
+        guard !additions.isEmpty, archived.accounts.count + additions.count == inventory.accounts.count else {
+            throw PreparationStoreError.corruptRecord
+        }
+        var steps: [Int: (before: InstallationInventory, after: InstallationInventory)] = [:]
+        for account in additions {
+            let step: (before: InstallationInventory, after: InstallationInventory)
+            do { step = try loadStep(account) }
+            catch PreparationStoreError.storage(let result) { throw PreparationStoreError.storage(result) }
+            catch { throw PreparationStoreError.corruptRecord }
+            guard step.after.accounts.count == step.before.accounts.count + 1,
+                  !step.before.accounts.contains(account), step.after.accounts.contains(account),
+                  steps.updateValue(step, forKey: step.before.accounts.count) == nil else {
+                throw PreparationStoreError.corruptRecord
+            }
+        }
+        var current = inventory
+        for count in (archived.accounts.count..<inventory.accounts.count).reversed() {
+            guard let step = steps[count], step.before.revision != current.revision,
+                  step.after.macID == current.macID, step.after.installationID == current.installationID,
+                  step.after.formatVersion == current.formatVersion, step.after.bundlePath == current.bundlePath,
+                  step.after.releaseDigest == current.releaseDigest,
+                  step.after.accounts == current.accounts, step.after.services == current.services else {
+                throw PreparationStoreError.corruptRecord
+            }
+            current = step.before
+        }
+        guard current == archived else { throw PreparationStoreError.corruptRecord }
+    }
+
+    /// Issued only after the real window writer confirms its commit and every unrelated row.
+    struct RuntimeMaintenanceTransition {
+        fileprivate enum Kind {
+            case ordinary, unboundIntent(RuntimeMaintenanceWindowRecord), unboundCompletion, unboundStartupDiscard
+        }
+        private let receiptID = UUID()
+        private let kind: Kind
+        let record: RuntimeMaintenanceWindowRecord
+        private let previous: RuntimeMaintenanceWindowRecord?
+        private let before: MachineUpdateStableReleaseSnapshot, after: MachineUpdateStableReleaseSnapshot
+        fileprivate init(record: RuntimeMaintenanceWindowRecord, previous: RuntimeMaintenanceWindowRecord?,
+            before: MachineUpdateStableReleaseSnapshot, after: MachineUpdateStableReleaseSnapshot, kind: Kind = .ordinary) {
+            self.record = record; self.previous = previous; self.before = before; self.after = after
+            self.kind = kind
+        }
+        func requireReplacement(_ next: RuntimeMaintenanceWindowRecord, replacing previous: RuntimeMaintenanceWindowRecord) throws {
+            guard record == next, self.previous == previous else { throw PreparationStoreError.staleRevision }
+            switch kind {
+            case .ordinary: try record.requireReplacing(previous)
+            case .unboundIntent(let authorized): try record.requireUnboundIntentReplacing(previous, authorized: authorized)
+            case .unboundCompletion: try record.requireUnboundCompletionReplacing(previous)
+            case .unboundStartupDiscard: try record.requireUnboundStartupDiscardReplacing(previous)
+            }
+        }
+        func requireUnboundAuthorizedRecoveryOrigin() throws -> RuntimeMaintenanceWindowRecord {
+            guard case .ordinary = kind, let previous, previous.phase == .authorized,
+                  record.phase == .needsOwnerRecovery, record.purpose == .retainedRuntime,
+                  record.operation == .notStarted, record.service == .notStopped,
+                  previous.shutdownBinding == nil, record.shutdownBinding == nil,
+                  previous.unboundRelease == nil, record.unboundRelease == nil else {
+                throw RuntimePreparationError.changedScope
+            }
+            try record.requireReplacing(previous)
+            return previous
+        }
+        /// The real writer, not a decoded recovery row, proves an automatic-M09d reconnectable origin.
+        func requireSavedTargetReconnectOrigin(_ expected: RuntimeMaintenanceWindowRecord) throws {
+            guard case .ordinary = kind, record == expected, expected.phase == .needsOwnerRecovery, expected.operation == .notStarted,
+                  expected.service == .notStopped, let previous, previous.phase == .draining,
+                  previous.operation == .notStarted, previous.service == .notStopped,
+                  let binding = previous.shutdownBinding, expected.shutdownBinding == binding else {
+                throw RuntimePreparationError.changedScope
+            }
+            try expected.requireReplacing(previous)
+        }
+        static func requireChain(_ values: [Self], from before: MachineUpdateStableReleaseSnapshot,
+            to after: MachineUpdateStableReleaseSnapshot, binding: Self? = nil) throws -> RuntimeMaintenanceWindowRecord {
+            if let binding {
+                guard binding.record.shutdownBinding != nil, values.contains(where: { $0.receiptID == binding.receiptID }) else {
+                    throw PreparationStoreError.invalidTransition
+                }
+            }
+            guard !values.isEmpty, values.count <= 16, let first = values.first,
+                  first.record.phase == .authorized, first.previous == nil || first.previous?.phase == .restored else {
+                throw PreparationStoreError.invalidTransition
+            }
+            var cursor = before, previous = first.previous
+            for value in values {
+                guard case .ordinary = value.kind else { throw PreparationStoreError.invalidTransition }
+                try value.before.requireSame(as: cursor)
+                guard value.previous == previous else { throw PreparationStoreError.staleRevision }
+                try value.record.requireReplacing(previous); try value.record.requireSameScope(as: first.record)
+                cursor = value.after; previous = value.record
+            }
+            try cursor.requireSame(as: after)
+            guard let last = values.last?.record, last.phase == .executing, last.operation == .unknown,
+                  last.service == .stopped, last.shutdownBinding != nil else { throw PreparationStoreError.invalidTransition }
+            return last
+        }
+    }
+    /// Setup metadata only. Native grants, digest semantics and lifecycle proof remain M07/M15 obligations.
+    func writeRuntimeMaintenanceWindow(_ next: RuntimeMaintenanceWindowRecord, replacing previous: RuntimeMaintenanceWindowRecord?,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease, accountDrain: UpdateDrainToken? = nil,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceWindowRecord {
+        try writeRuntimeMaintenanceTransition(next, replacing: previous, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: accountDrain, verifyScoped: verifyScoped).record
+    }
+    /// The receipt records this exact write. It grants no native admission, capture or execution authority.
+    func writeRuntimeMaintenanceTransition(_ next: RuntimeMaintenanceWindowRecord, replacing previous: RuntimeMaintenanceWindowRecord?,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease, accountDrain: UpdateDrainToken? = nil,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceTransition {
+        try writeRuntimeMaintenanceTransitionChecked(next, replacing: previous, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: accountDrain, verifyScoped: verifyScoped, mode: .ordinary)
+    }
+    /// A certain refusal before the writer enters any transaction. Only this writer can classify it.
+    struct RuntimeMaintenancePretransactionRefusal: Error {
+        let underlying: any Error
+        fileprivate init(_ underlying: any Error) { self.underlying = underlying }
+    }
+    private enum RuntimeMaintenanceWriteMode {
+        case ordinary
+        case unboundIntent(SetupRetainedOrphanClaim.Joined, RuntimeMaintenanceWindowRecord)
+        case unboundCompletion(SetupRetainedOrphanClaim.Joined, VerifiedUnboundGateObservation)
+        case unboundStartupDiscard(RuntimeMaintenanceStartupRecovery.UnboundStartupDiscardAuthorization)
+    }
+    private func writeRuntimeMaintenanceTransitionChecked(_ next: RuntimeMaintenanceWindowRecord,
+        replacing previous: RuntimeMaintenanceWindowRecord?, expected: MachineUpdateStableReleaseSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        accountDrain: UpdateDrainToken?, verifyScoped: (CompletionIntentStorageStage) throws -> Void,
+        mode: RuntimeMaintenanceWriteMode) throws -> RuntimeMaintenanceTransition {
+        func requireTransition() throws -> RuntimeMaintenanceTransition.Kind {
+            switch mode {
+            case .ordinary:
+                try next.requireReplacing(previous); return .ordinary
+            case .unboundIntent(let joined, let authorized):
+                guard let previous, try joined.requireUnboundAuthorizedOriginInMemory(previous) == authorized else {
+                    throw RuntimePreparationError.changedScope
+                }
+                try next.requireUnboundIntentReplacing(previous, authorized: authorized)
+                return .unboundIntent(authorized)
+            case .unboundCompletion(let joined, let observation):
+                guard let previous, let gate = expected.admission.accounts.first(where: {
+                    $0.accountID == previous.scope.authority.accountID
+                }) else { throw RuntimePreparationError.changedScope }
+                try joined.requireUnboundIntentInMemory(previous)
+                try observation.requireCurrent(joined: joined, row: previous, gate: gate.identity)
+                guard try next.gate == observation.completedGateReadback() else { throw RuntimePreparationError.changedScope }
+                try next.requireUnboundCompletionReplacing(previous); return .unboundCompletion
+            case .unboundStartupDiscard(let authorization):
+                guard let previous else { throw PreparationStoreError.invalidTransition }
+                try authorization.requireCurrentInMemory(previous, expected: expected)
+                try next.requireUnboundStartupDiscardReplacing(previous); return .unboundStartupDiscard
+            }
+        }
+        try RuntimeMaintenanceWindowStorage.requireWriteFormats(candidate, sourceSchema: expected.schemaVersion, recordVersion: next.formatVersion)
+        _ = try RuntimeMaintenanceWindowRecord.decode(next.encoded)
+        let transitionKind = try requireTransition()
+        do {
+            switch mode {
+            case .ordinary: break
+            case .unboundIntent(let joined, _), .unboundCompletion(let joined, _):
+                try joined.requireCurrentAuthorization()
+            case .unboundStartupDiscard(let authorization): try authorization.requireExternalAuthorization()
+            }
+        } catch { throw RuntimeMaintenancePretransactionRefusal(error) }
+        try requireRetainedSetupPromotionWriterAvailable()
+        var commitAttempted = false
+        do { return try admission.withMachineAdmission { scope in
+            func boundary() throws {
+                _ = try requireTransition()
+                try requireUpdateAdmissionDirectory(directory)
+                try scope.validateMachineBoundary(directory: directory, expected: expected.admission.machine)
+                if next.phase == .draining {
+                    guard let accountDrain, let gate = expected.admission.accounts.first(where: {
+                        $0.accountID == next.scope.authority.accountID
+                    }) else { throw MachineUpdateActivationError.wrongBoundary }
+                    try accountDrain.validateAccountBoundary(directory: directory,
+                        accountID: gate.accountID, expected: gate.identity)
+                }
+            }
+            func footprint() throws -> Data {
+                try withRetainedSetupRecordLimit(maximumBytes: max(RuntimeReleaseBackendPlan.maximumBytes, MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes)) {
+                    try stableRuntimePreparationProtectedDigest(excluding: nil, maintenanceAccount: next.scope.authority.accountID)
+                }
+            }
+            try boundary()
+            let protectedRows = try transaction(write: false) {
+                try loadStableMachineUpdate(candidate: candidate).requireSame(as: expected)
+                let source = try loadStableRuntimeSource(candidate: candidate)
+                guard next.scope.macID == macID, next.scope.installationID == expected.inventory.installationID,
+                      next.scope.releaseDigest == expected.inventory.releaseDigest,
+                      expected.inventory.accounts.contains(where: { $0.accountID == next.scope.authority.accountID }) else { throw RuntimePreparationError.changedScope }
+                for account in [next.scope.authority, next.scope.target] {
+                    guard let prepared = source.preparations.first(where: { $0.accountID == account.accountID }),
+                          prepared.ownerUID == account.ownerUID, bytes(prepared.directoryID) == account.directoryID else { throw RuntimePreparationError.changedScope }
+                }
+                _ = try RuntimeMaintenanceAdmissionProjection(record: next, macID: macID,
+                    installationID: expected.inventory.installationID, account: next.scope.authority, registration: expected.admission)
+                let current = expected.schemaVersion == 29 ? try loadRuntimeMaintenanceWindows().first { $0.scope.authority.accountID == next.scope.authority.accountID } : nil
+                guard current == previous else { throw PreparationStoreError.staleRevision }
+                try verifyScoped(.beforeTransaction); try loadStableMachineUpdate(candidate: candidate).requireSame(as: expected)
+                return try footprint()
+            }
+            var row = previous, schema = expected.schemaVersion
+            let owner = RuntimeMaintenanceAuthorization(writer: self) {
+                try boundary(); try self.identity(self.macID)
+                let current = schema == 29 ? try self.loadRuntimeMaintenanceWindows().first { $0.scope.authority.accountID == next.scope.authority.accountID } : nil
+                guard try self.scalar("PRAGMA user_version") == schema, current == row,
+                      try footprint() == protectedRows else { throw PreparationStoreError.staleRevision }
+            }
+            runtimeMaintenanceAuthorization = owner; defer { runtimeMaintenanceAuthorization = nil }
+            try transaction(write: true, activationWrite: true, runtimeMaintenance: owner, willCommit: { commitAttempted = true }) {
+                try verifyScoped(.inTransaction); try owner.capture(in: self)
+                if schema == 28 { try exec(RuntimeMaintenanceWindowStorage.createSQL); try exec("PRAGMA user_version=29") }
+                if let previous {
+                    try statement("DELETE FROM runtime_maintenance_windows_v1 WHERE account=? AND attempt=? AND revision=?") { statement in
+                        try bind(next.scope.authority.accountID, column: 1, row: statement); try bind(previous.id, column: 2, row: statement)
+                        try bind(previous.revision, column: 3, row: statement)
+                        guard try step(statement) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                    }
+                }
+                guard try scalar("SELECT COUNT(*) FROM runtime_maintenance_windows_v1") < 64 else { throw PreparationStoreError.capacity }
+                try statement("INSERT OR IGNORE INTO runtime_maintenance_windows_v1 VALUES(?,?,?,?,?)") { statement in
+                    try bind(next.scope.authority.accountID, column: 1, row: statement); try bind(next.id, column: 2, row: statement)
+                    try bind(next.revision, column: 3, row: statement); try bind(Int64(next.phase.rawValue), column: 4, row: statement)
+                    try bind(next.encoded, column: 5, row: statement)
+                    guard try step(statement) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw PreparationStoreError.staleRevision }
+                }
+                row = next; schema = 29; try owner.capture(in: self)
+                try verifyScoped(.afterMutation); try owner.capture(in: self)
+            }
+            return try transaction(write: false, runtimeMaintenance: owner) {
+                try verifyScoped(.afterCommit); try owner.capture(in: self)
+                let actual = try loadStableMachineUpdate(candidate: candidate); try owner.capture(in: self)
+                return .init(record: next, previous: previous, before: expected, after: actual, kind: transitionKind)
+            }
+        } } catch { if commitAttempted { unavailable = true; shutdown() }; throw error }
+    }
+
+    func writeRuntimeMaintenanceUnboundIntent(replacing previous: RuntimeMaintenanceWindowRecord,
+        joined: SetupRetainedOrphanClaim.Joined, expected: MachineUpdateStableReleaseSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        pendingRevision: Data = AccountPreparationIntent.randomID(), intentID: Data = AccountPreparationIntent.randomID()) throws -> RuntimeMaintenanceTransition {
+        let authorized = try joined.requireUnboundAuthorizedOriginInMemory(previous)
+        let descriptor = try RuntimeMaintenanceUnboundRelease(authorized: authorized, previous: previous,
+            pendingRevision: pendingRevision, intentID: intentID)
+        let next = try RuntimeMaintenanceWindowRecord(id: previous.id, revision: pendingRevision, purpose: .retainedRuntime,
+            scope: previous.scope, phase: .reopenPending, unboundRelease: descriptor)
+        try AuthorityMaintenanceUnboundRequest.requireFormats(candidate)
+        return try writeRuntimeMaintenanceTransitionChecked(next, replacing: previous, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: nil, verifyScoped: { _ in }, mode: .unboundIntent(joined, authorized))
+    }
+    func writeRuntimeMaintenanceUnboundCompletion(replacing previous: RuntimeMaintenanceWindowRecord,
+        joined: SetupRetainedOrphanClaim.Joined, observation: VerifiedUnboundGateObservation,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceTransition {
+        try AuthorityMaintenanceUnboundRequest.requireFormats(candidate)
+        let next = try RuntimeMaintenanceWindowRecord(id: previous.id, revision: AccountPreparationIntent.randomID(),
+            purpose: .retainedRuntime, scope: previous.scope, phase: .restored, gate: observation.completedGateReadback())
+        return try writeRuntimeMaintenanceTransitionChecked(next, replacing: previous, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: nil, verifyScoped: verifyScoped, mode: .unboundCompletion(joined, observation))
+    }
+    func writeRuntimeMaintenanceUnboundStartupDiscard(replacing previous: RuntimeMaintenanceWindowRecord,
+        authorization: RuntimeMaintenanceStartupRecovery.UnboundStartupDiscardAuthorization,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceTransition {
+        let next = try RuntimeMaintenanceWindowRecord(id: previous.id, revision: AccountPreparationIntent.randomID(),
+            purpose: .retainedRuntime, scope: previous.scope, phase: .needsOwnerRecovery, failure: .repairRequired)
+        return try writeRuntimeMaintenanceTransitionChecked(next, replacing: previous, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: nil, verifyScoped: verifyScoped, mode: .unboundStartupDiscard(authorization))
+    }
+
+    /// Both reads around the Authority mutation must use this exact context. No lease crosses an RPC await.
+    func runtimeMaintenanceUnboundCommandRecord(_ request: AuthorityMaintenanceUnboundRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data,
+        candidate: SignedReleaseEvidence) throws -> RuntimeMaintenanceWindowRecord {
+        try AuthorityMaintenanceUnboundRequest.requireFormats(candidate)
+        try RuntimeMaintenanceWindowStorage.requireReaderFormats(candidate, recordVersions: [1, 3])
+        return try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate), current = frame.snapshot
+            guard current.schemaVersion == 29, request.authorityIncarnation == incarnation,
+                  request.accountID == account.accountID, incarnation.count == 16,
+                  current.inventory.installationID == request.installationID,
+                  current.admission.installationID == request.installationID,
+                  current.inventory.accounts.contains(where: { $0.accountID == account.accountID && $0.ownerUID == account.ownerUID }),
+                  let prepared = try loadAccountPreparation(ownerUID: account.ownerUID), prepared.storagePrepared,
+                  prepared.accountID == account.accountID, prepared.installationID == request.installationID,
+                  let gate = current.admission.accounts.first(where: { $0.accountID == account.accountID }),
+                  let row = frame.maintenanceWindows.first(where: { $0.scope.authority.accountID == account.accountID }),
+                  row.scope.authority == account, row.scope.macID == macID,
+                  row.scope.releaseDigest == current.inventory.releaseDigest else { throw RuntimePreparationError.changedScope }
+            var directory = prepared.directoryID.uuid
+            guard withUnsafeBytes(of: &directory, { Data($0) }) == account.directoryID else { throw RuntimePreparationError.changedScope }
+            try request.requireWindow(row, gateIdentity: gate.identity)
+            return row
+        }
+    }
+
+    /// The existing writer confirms the committed record. The caller closes this store before sending arm.
+    func persistRuntimeMaintenanceBinding(_ binding: AuthorityMaintenanceBinding, window: RuntimeMaintenanceWindowRecord,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease, accountDrain: UpdateDrainToken,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceWindowRecord {
+        try persistRuntimeMaintenanceBindingTransition(binding, window: window, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: accountDrain, verifyScoped: verifyScoped).record
+    }
+    /// The capture retains this real binding commit as one link in the pre-body chain.
+    func persistRuntimeMaintenanceBindingTransition(_ binding: AuthorityMaintenanceBinding, window: RuntimeMaintenanceWindowRecord,
+        expected: MachineUpdateStableReleaseSnapshot, candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease,
+        admission: UpdateOrdinaryAdmissionLease, accountDrain: UpdateDrainToken,
+        verifyScoped: (CompletionIntentStorageStage) throws -> Void = { _ in }) throws -> RuntimeMaintenanceTransition {
+        let next = try window.retainingShutdownBinding(binding)
+        return try writeRuntimeMaintenanceTransition(next, replacing: window, expected: expected, candidate: candidate,
+            directory: directory, admission: admission, accountDrain: accountDrain, verifyScoped: verifyScoped)
+    }
+    /// A negative bootstrap guard only. No phase grants restoration or native custody.
+    func requireRuntimeMaintenanceBootstrap(_ job: InstalledAccountJobManifest, installationID: Data) throws {
+        _ = try runtimeMaintenanceBootstrapAccount(job, installationID: installationID)
+    }
+    func runtimeMaintenanceBootstrapAccount(_ job: InstalledAccountJobManifest,
+        installationID: Data) throws -> UpdateAdmissionRegistrationRecord.Account? {
+        guard job.declaration.role == .authority else { return nil }
+        return try transaction(write: false) {
+            try identity(macID)
+            guard let accountID = job.declaration.accountID, let inventory = try loadInventoryRecord(),
+                  inventory.macID == macID, inventory.installationID == installationID,
+                  inventory.bundlePath == job.bundlePath, inventory.services.contains(job.declaration) else {
+                throw RuntimePreparationError.changedScope
+            }
+            let schema = try scalar("PRAGMA user_version")
+            let registration = schema >= 16 ? try loadUpdateAdmissionRegistration() : nil
+            if let registration {
+                guard registration.macID == macID, registration.installationID == installationID else {
+                    throw RuntimePreparationError.changedScope
+                }
+            }
+            let gate = registration?.accounts.first { $0.accountID == accountID }
+            guard schema >= RuntimeMaintenanceWindowStorage.schemaVersion else { return gate }
+            guard let record = try loadRuntimeMaintenanceWindows().first(where: { $0.scope.authority.accountID == accountID }) else { return gate }
+            guard record.scope.macID == macID, record.scope.installationID == installationID,
+                  record.scope.releaseDigest == inventory.releaseDigest,
+                  let account = try loadAccountPreparation(ownerUID: record.scope.authority.ownerUID),
+                  account.accountID == accountID, account.storagePrepared, account.installationID == installationID,
+                  let registration else { throw RuntimePreparationError.changedScope }
+            var directory = account.directoryID.uuid
+            let current = try RuntimeMaintenanceWindowRecord.Account(accountID: accountID, ownerUID: account.ownerUID,
+                directoryID: withUnsafeBytes(of: &directory) { Data($0) })
+            let projection = try RuntimeMaintenanceAdmissionProjection(record: record, macID: macID,
+                installationID: installationID, account: current, registration: registration)
+            guard !projection.requiresLocalHold else { throw RuntimeActivationError.maintenancePending }
+            return gate
+        }
+    }
+
+    /// Captures bounded recovery rows in one protected read. It opens no account journal and grants no recovery authority.
+    func runtimeMaintenanceStartupWindows(candidate: SignedReleaseEvidence) throws -> [RuntimeMaintenanceWindowRecord] {
+        try transaction(write: false) {
+            try identity(macID)
+            let schema = try scalar("PRAGMA user_version")
+            if schema < RuntimeMaintenanceWindowStorage.schemaVersion {
+                guard schema >= 2, let inventory = try loadInventoryRecord() else { throw PreparationStoreError.corruptRecord }
+                try inventory.compareRelease(candidate)
+                return []
+            }
+            return try loadStableMachineUpdateFrame(candidate: candidate).maintenanceWindows
+        }
+    }
+
+    /// Reads current protected metadata in one transaction. This value grants no startup custody.
+    func runtimeMaintenanceStartupFrame(accountID: Data, candidate: SignedReleaseEvidence)
+        throws -> RuntimeMaintenanceStartupFrame {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            let source = try loadStableRuntimeSource(candidate: candidate)
+            try source.actual.requireSame(as: frame.snapshot)
+            let window = frame.maintenanceWindows.first { $0.scope.authority.accountID == accountID }
+            return .init(source: source, window: window)
+        }
+    }
+    /// Exact readback only. A decoded window grants no recovery ownership or native permission.
+    func requireRuntimeMaintenanceObservationWindow(_ expected: RuntimeMaintenanceWindowRecord, candidate: SignedReleaseEvidence) throws {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate)
+            guard frame.snapshot.schemaVersion == 29,
+                  frame.maintenanceWindows.first(where: { $0.scope.authority.accountID == expected.scope.authority.accountID }) == expected else {
+                throw RuntimePreparationError.changedScope
+            }
+        }
+    }
+    /// Reads startup restrictions only. The host must apply the local hold before it admits requests.
+    func runtimeMaintenanceStartupProjection(account: RuntimeMaintenanceWindowRecord.Account,
+        candidate: SignedReleaseEvidence) -> RuntimeMaintenanceAdmissionProjection {
+        RuntimeMaintenanceAdmissionProjection.startup {
+            try transaction(write: false) {
+                try identity(macID)
+                if try scalar("PRAGMA user_version") < RuntimeMaintenanceWindowStorage.schemaVersion {
+                    guard let inventory = try loadInventoryRecord(), let registration = try loadUpdateAdmissionRegistration(),
+                          inventory.accounts.contains(where: { $0.accountID == account.accountID && $0.ownerUID == account.ownerUID }) else {
+                        throw RuntimePreparationError.changedScope
+                    }
+                    return try .init(record: nil, macID: macID, installationID: inventory.installationID,
+                        account: account, registration: registration)
+                }
+                let frame = try loadStableMachineUpdateFrame(candidate: candidate), current = frame.snapshot
+                return try .init(record: frame.maintenanceWindows.first {
+                    $0.scope.authority.accountID == account.accountID
+                }, macID: macID, installationID: current.inventory.installationID,
+                    account: account, registration: current.admission)
+            }
+        }
+    }
+    /// Reads and binds one authenticated command in one protected transaction. It grants no native hold or stop authority.
+    func runtimeMaintenanceCommandRecord(_ request: AuthorityMaintenanceChannelRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data,
+        armedBinding: AuthorityMaintenanceBinding? = nil, candidate: SignedReleaseEvidence) throws -> RuntimeMaintenanceWindowRecord {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate), current = frame.snapshot
+            guard current.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
+                  incarnation.count == 16, request.accountID == account.accountID,
+                  current.inventory.installationID == request.installationID,
+                  current.admission.installationID == request.installationID,
+                  current.admission.accounts.first(where: { $0.accountID == account.accountID })?.identity == request.gate,
+                  current.inventory.accounts.contains(where: { $0.accountID == account.accountID && $0.ownerUID == account.ownerUID }),
+                  let installed = try loadAccountPreparation(ownerUID: account.ownerUID),
+                  installed.accountID == account.accountID, installed.storagePrepared, installed.installationID == request.installationID,
+                  installed.ownerUID == account.ownerUID,
+                  let record = frame.maintenanceWindows.first(where: { $0.scope.authority.accountID == account.accountID }),
+                  record.scope.authority == account, record.scope.macID == macID,
+                  record.scope.installationID == request.installationID,
+                  record.scope.releaseDigest == current.inventory.releaseDigest,
+                  record.id == request.attemptID,
+                  record.phase == (request.action == .reopen ? .reopenPending : .draining),
+                  request.binding == nil || request.binding?.incarnation == incarnation else { throw RuntimePreparationError.changedScope }
+            var directory = installed.directoryID.uuid
+            guard withUnsafeBytes(of: &directory, { Data($0) }) == account.directoryID else { throw RuntimePreparationError.changedScope }
+            if let binding = request.binding {
+                guard record.shutdownBinding == binding else { throw RuntimePreparationError.changedScope }
+            } else {
+                guard record.revision == request.revision else { throw RuntimePreparationError.changedScope }
+            }
+            if request.action == .reopen {
+                guard record.service == .notStopped, record.operation == .notStarted,
+                      let armedBinding, request.binding == armedBinding else { throw RuntimePreparationError.changedScope }
+            }
+            if let gate = record.gate {
+                guard gate.identity == request.gate, gate.authorityIncarnation == incarnation,
+                      gate.requestRevision == (record.shutdownBinding?.revision ?? (request.action == .reopen ? armedBinding?.revision : request.revision)) else {
+                    throw RuntimePreparationError.changedScope
+                }
+            }
+            return record
+        }
+    }
+    /// A separate healthy branch. The ordinary command reader keeps its original binding and revision rules.
+    func runtimeMaintenanceHealthyRecord(_ request: AuthorityMaintenanceChannelRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, incarnation: Data,
+        restoring: RuntimeMaintenanceWindowRecord? = nil, candidate: SignedReleaseEvidence) throws -> RuntimeMaintenanceWindowRecord? {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate), current = frame.snapshot
+            guard current.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
+                  incarnation.count == 16, request.accountID == account.accountID,
+                  current.inventory.installationID == request.installationID,
+                  current.admission.installationID == request.installationID,
+                  current.admission.accounts.first(where: { $0.accountID == account.accountID })?.identity == request.gate,
+                  current.inventory.accounts.contains(where: { $0.accountID == account.accountID && $0.ownerUID == account.ownerUID }),
+                  let installed = try loadAccountPreparation(ownerUID: account.ownerUID), installed.storagePrepared,
+                  installed.accountID == account.accountID, installed.installationID == request.installationID,
+                  let row = frame.maintenanceWindows.first(where: { $0.scope.authority.accountID == account.accountID }),
+                  row.scope.authority == account, row.scope.macID == macID,
+                  row.scope.installationID == request.installationID, row.scope.releaseDigest == current.inventory.releaseDigest,
+                  row.id == request.attemptID else { throw RuntimePreparationError.changedScope }
+            var directory = installed.directoryID.uuid
+            guard withUnsafeBytes(of: &directory, { Data($0) }) == account.directoryID else { throw RuntimePreparationError.changedScope }
+            if request.action == .open, row.phase == .draining, restoring == nil { return nil }
+            guard row.purpose == .retainedRuntime, row.revision == request.revision, let stopped = row.shutdownBinding,
+                  stopped.incarnation != incarnation else { throw RuntimePreparationError.changedScope }
+            if let restoring {
+                guard request.action == .reopen, row.phase == .reopenPending, row.service == .healthy,
+                      row.operation == restoring.operation, let binding = request.binding,
+                      binding.incarnation == incarnation, binding.revision == restoring.revision,
+                      binding.accountID == row.scope.authority.accountID, binding.attemptID == row.id else {
+                    throw RuntimePreparationError.changedScope
+                }
+                try row.requireReplacing(restoring)
+            } else {
+                guard request.action == .open, request.binding == nil, row.phase == .restoring else {
+                    throw RuntimePreparationError.changedScope
+                }
+            }
+            return row
+        }
+    }
+    /// Exact protected observation scope only. No gate, release or restoration authority comes from this row.
+    func runtimeMaintenanceGateRecord(_ request: AuthorityMaintenanceGateRequest,
+        account: RuntimeMaintenanceWindowRecord.Account, candidate: SignedReleaseEvidence) throws -> RuntimeMaintenanceWindowRecord {
+        try transaction(write: false) {
+            let frame = try loadStableMachineUpdateFrame(candidate: candidate), current = frame.snapshot
+            guard current.schemaVersion == RuntimeMaintenanceWindowStorage.schemaVersion,
+                  request.accountID == account.accountID, request.installationID == current.inventory.installationID,
+                  current.admission.accounts.first(where: { $0.accountID == account.accountID })?.identity == request.gate,
+                  current.inventory.accounts.contains(where: { $0.accountID == account.accountID && $0.ownerUID == account.ownerUID }),
+                  let installed = try loadAccountPreparation(ownerUID: account.ownerUID), installed.storagePrepared,
+                  installed.accountID == account.accountID, installed.installationID == request.installationID,
+                  let record = frame.maintenanceWindows.first(where: { $0.scope.authority.accountID == account.accountID }),
+                  record.scope.authority == account, record.scope.macID == macID,
+                  record.scope.installationID == request.installationID, record.scope.releaseDigest == current.inventory.releaseDigest,
+                  record.id == request.attemptID, record.revision == request.revision, record.phase == .reopenPending,
+                  record.shutdownBinding == request.target else { throw RuntimePreparationError.changedScope }
+            var directory = installed.directoryID.uuid
+            guard withUnsafeBytes(of: &directory, { Data($0) }) == account.directoryID else { throw RuntimePreparationError.changedScope }
+            return record
+        }
+    }
+    private func loadRuntimeMaintenanceWindows() throws -> [RuntimeMaintenanceWindowRecord] {
+        try statement("SELECT account,attempt,revision,phase,record FROM runtime_maintenance_windows_v1 ORDER BY account LIMIT 65") { row in
+            var values: [RuntimeMaintenanceWindowRecord] = []
+            while try step(row) == SQLITE_ROW {
+                guard values.count < 64, sqlite3_column_type(row, 3) == SQLITE_INTEGER,
+                      (1...10).contains(sqlite3_column_int64(row, 3)) else { throw PreparationStoreError.corruptRecord }
+                values.append(try RuntimeMaintenanceWindowStorage.decode(accountID: blob(row, column: 0, maximum: 16),
+                    attemptID: blob(row, column: 1, maximum: 16), revision: blob(row, column: 2, maximum: 16),
+                    phase: UInt64(sqlite3_column_int64(row, 3)), bytes: blob(row, column: 4, maximum: 4096)))
+            }
+            return values
+        }
+    }
+
+    private func loadMachineUpdateFinalization(candidate release: SignedReleaseEvidence) throws -> MachineUpdateFinalizationSnapshot {
+        try identity(macID)
+        let schema = try scalar("PRAGMA user_version")
+        guard schema < 24 else { throw PreparationStoreError.invalidTransition }
+        try requireInstalledReleaseFormats(release)
+        guard schema == 23, let inventory = try loadInventoryRecord(),
+              let candidate = try loadUpdateCandidate(), let activation = try loadMachineUpdateActivation(),
+              let admission = try loadUpdateAdmissionRegistration(), activation.phase == .finishing,
+              try loadAll().first(where: { $0.id == candidate.preparation.id }) == candidate.preparation else {
+            throw PreparationStoreError.staleRevision
+        }
+        for table in Self.completionRetirementTables {
+            guard try scalar("SELECT COUNT(*) FROM \(table)") == 0 else { throw PreparationStoreError.corruptRecord }
+        }
+        let (header, rows) = try loadInstalledReleaseRows()
+        let archive = try MachineUpdateInstalledReleaseEpoch.Archive.decode(record: header.encoded, artifacts: rows, candidate: release, caches: epochCaches)
+        guard try archive.inventory() == inventory else { throw PreparationStoreError.staleRevision }
+        let intent = try archive.completionIntent()
+        var preparations: [AccountPreparationIntent] = []
+        for account in intent.record.accounts {
+            if let preparation = try loadAccountPreparation(ownerUID: account.ownerUID) {
+                guard preparation.accountID == account.accountID, preparation.macID == macID,
+                      preparation.installationID == inventory.installationID else { throw PreparationStoreError.staleRevision }
+                preparations.append(preparation)
+            }
+        }
+        var initializations: [AuthorityInitializationIntent] = []
+        for policy in intent.policies {
+            guard let initial = try loadInitialization(accountID: policy.binding.accountID), initial.complete,
+                  initial.installationID == inventory.installationID,
+                  let preparation = preparations.first(where: { $0.accountID == initial.accountID }),
+                  initial.releaseDigest == preparation.releaseDigest, initial.initializationBytes == preparation.initializationBytes,
+                  let account = intent.record.accounts.first(where: { $0.accountID == initial.accountID }),
+                  account.inInventory == inventory.accounts.contains(where: { $0.accountID == initial.accountID }),
+                  !account.inInventory || inventory.accounts.contains(where: { $0.accountID == initial.accountID && $0.ownerUID == account.ownerUID }) else {
+                throw PreparationStoreError.staleRevision
+            }
+            initializations.append(initial)
+        }
+        return .init(schemaVersion: 23, inventory: inventory, candidate: candidate, activation: activation,
+            admission: admission, installed: archive, preparations: preparations, initializations: initializations)
+    }
+
+    /// Lends one exact publication frame. This loan grants no native file writer or metadata retirement authority.
+    final class CompletionPublicationScope: @unchecked Sendable {
+        private let lock = NSRecursiveLock()
+        private let processID = getpid()
+        private let thread = pthread_self()
+        private let snapshot: MachineUpdateCompletionPublicationSnapshot
+        private var verifyCurrent: (() throws -> Void)?
+        private var active = true
+        fileprivate init(snapshot: MachineUpdateCompletionPublicationSnapshot, verifyCurrent: @escaping () throws -> Void) {
+            self.snapshot = snapshot; self.verifyCurrent = verifyCurrent
+        }
+        func read() throws -> MachineUpdateCompletionPublicationSnapshot {
+            guard getpid() == processID, pthread_equal(pthread_self(), thread) != 0 else { throw JournalLeaseError.invalidated }
+            return try lock.withLock {
+                guard active, let verifyCurrent else { throw JournalLeaseError.invalidated }
+                do { try verifyCurrent(); guard active else { throw JournalLeaseError.invalidated }; return snapshot }
+                catch { expire(); throw error }
+            }
+        }
+        fileprivate func expire() { lock.withLock { active = false; verifyCurrent = nil } }
+    }
+    enum CompletionPublicationOperation {
+        case prepare(Data, MachineUpdateCompletionPublicationPlan.File)
+        case complete(Data, MachineUpdateCompletionPublicationPlan.File)
+    }
+    func machineUpdateCompletionPublication() throws -> MachineUpdateCompletionPublicationRecord? {
+        try transaction(write: false) {
+            try identity(macID)
+            guard try scalar("PRAGMA user_version") == 22 else { return nil }
+            return try loadCompletionPublication()
+        }
+    }
+    func withCurrentMachineUpdateCompletionPublication<Value>(expected: MachineUpdateCompletionIntentArchive,
+        publication: MachineUpdateCompletionPublicationRecord?, plan: MachineUpdateCompletionPublicationPlan,
+        restartSnapshot: MachineUpdateRestartSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        _ body: (CompletionPublicationScope) throws -> Value) throws -> Value {
+        try restart.withClosedAdmission {
+            try transaction(write: false) {
+                try withCompletionPublicationScope(expected: expected, publication: publication, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart, body)
+            }
+        }
+    }
+    private func completionPublicationSnapshot(expected: MachineUpdateCompletionIntentArchive,
+        publication: MachineUpdateCompletionPublicationRecord?, plan: MachineUpdateCompletionPublicationPlan,
+        restartSnapshot: MachineUpdateRestartSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease) throws -> MachineUpdateCompletionPublicationSnapshot {
+        try requireCompletionPublicationFormats(candidate)
+        try restart.validate()
+        let completion = try loadCompletionRecoverySnapshot(candidate: candidate, directory: directory, allowPublication: true)
+        try completion.requireSame(as: .init(restart: restartSnapshot, intent: expected))
+        try restart.validateMachineBoundary(directory: directory, expected: restartSnapshot.source.replacement.admission.machine)
+        guard expected.policyMarkersRecorded else { throw PreparationStoreError.invalidTransition }
+        let version = try scalar("PRAGMA user_version")
+        if let publication {
+            guard version == 22, try loadCompletionPublication() == publication else { throw PreparationStoreError.staleRevision }
+            try publication.requirePlan(plan)
+        } else {
+            guard version == 21 else { throw PreparationStoreError.staleRevision }
+            let retainedPlan = try MachineUpdateCompletionPublicationPlan(retainedConfiguration: completion.restart.configuration,
+                retainedBackend: completion.restart.backend, intent: completion.intent, candidate: candidate)
+            guard try retainedPlan.fingerprint == plan.fingerprint else { throw PreparationStoreError.staleRevision }
+        }
+        return try .init(completion: completion, publication: publication, candidate: candidate)
+    }
+    private func withCompletionPublicationScope<Value>(expected: MachineUpdateCompletionIntentArchive,
+        publication: MachineUpdateCompletionPublicationRecord?, plan: MachineUpdateCompletionPublicationPlan,
+        restartSnapshot: MachineUpdateRestartSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        _ body: (CompletionPublicationScope) throws -> Value) throws -> Value {
+        let value = try completionPublicationSnapshot(expected: expected, publication: publication, plan: plan,
+            restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart)
+        let scope = CompletionPublicationScope(snapshot: value, verifyCurrent: { [weak self] in
+            guard let self, self.active else { throw JournalLeaseError.invalidated }
+            try self.completionPublicationSnapshot(expected: expected, publication: publication, plan: plan,
+                restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart).requireSame(as: value)
+        })
+        defer { scope.expire() }
+        _ = try scope.read(); let result = try body(scope); _ = try scope.read(); return result
+    }
+    /// Retains the first publication intent in one explicit schema transition. It changes no policy or external file.
+    func retainMachineUpdateCompletionPublication(_ publication: MachineUpdateCompletionPublicationRecord,
+        plan: MachineUpdateCompletionPublicationPlan, expected: MachineUpdateCompletionIntentArchive,
+        restartSnapshot: MachineUpdateRestartSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, CompletionPublicationScope) throws -> Void) throws -> MachineUpdateCompletionPublicationRecord {
+        try publication.requirePlan(plan)
+        guard publication.inventoryState == .pending, publication.entries.allSatisfy({ $0.state == .pending }) else {
+            throw PreparationStoreError.invalidTransition
+        }
+        return try restart.withClosedAdmission {
+            let previous: MachineUpdateCompletionPublicationRecord? = try transaction(write: false) {
+                let version = try scalar("PRAGMA user_version")
+                let retained = try version == 22 ? loadCompletionPublication() : nil
+                guard retained == nil || retained == publication else { throw PreparationStoreError.staleRevision }
+                try withCompletionPublicationScope(expected: expected, publication: retained, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.beforeTransaction, $0)
+                }
+                return retained
+            }
+            let result = try transaction(write: previous == nil, activationWrite: true) {
+                try withCompletionPublicationScope(expected: expected, publication: previous, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.inTransaction, $0)
+                }
+                if previous != nil { return publication }
+                try exec("CREATE TABLE machine_update_completion_publication_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1),id BLOB NOT NULL CHECK(length(id)=16),revision BLOB NOT NULL CHECK(length(revision)=16),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 524288)) STRICT")
+                try exec("PRAGMA user_version=22"); try identity(macID)
+                try writeCompletionPublication(publication, replacing: nil)
+                try withCompletionPublicationScope(expected: expected, publication: publication, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.afterMutation, $0)
+                }
+                return publication
+            }
+            return try finishCompletionPublication(result, plan: plan, expected: expected, restartSnapshot: restartSnapshot,
+                candidate: candidate, directory: directory, restart: restart, verifyScoped: verifyScoped)
+        }
+    }
+    func advanceMachineUpdateCompletionPublication(_ publication: MachineUpdateCompletionPublicationRecord,
+        operation: CompletionPublicationOperation, plan: MachineUpdateCompletionPublicationPlan,
+        expected: MachineUpdateCompletionIntentArchive, restartSnapshot: MachineUpdateRestartSnapshot,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, CompletionPublicationScope) throws -> Void) throws -> MachineUpdateCompletionPublicationRecord {
+        let next: MachineUpdateCompletionPublicationRecord
+        switch operation {
+        case .prepare(let account, let file): next = try publication.advancing(accountID: account, file: file, to: .writing)
+        case .complete(let account, let file): next = try publication.advancing(accountID: account, file: file, to: .published)
+        }
+        try next.requirePlan(plan)
+        return try restart.withClosedAdmission {
+            try transaction(write: false) {
+                try withCompletionPublicationScope(expected: expected, publication: publication, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.beforeTransaction, $0)
+                }
+            }
+            let result = try transaction(write: true, activationWrite: true) {
+                try withCompletionPublicationScope(expected: expected, publication: publication, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.inTransaction, $0)
+                }
+                try writeCompletionPublication(next, replacing: publication)
+                try withCompletionPublicationScope(expected: expected, publication: next, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.afterMutation, $0)
+                }
+                return next
+            }
+            return try finishCompletionPublication(result, plan: plan, expected: expected, restartSnapshot: restartSnapshot,
+                candidate: candidate, directory: directory, restart: restart, verifyScoped: verifyScoped)
+        }
+    }
+    private func finishCompletionPublication(_ publication: MachineUpdateCompletionPublicationRecord,
+        plan: MachineUpdateCompletionPublicationPlan, expected: MachineUpdateCompletionIntentArchive,
+        restartSnapshot: MachineUpdateRestartSnapshot, candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease, restart: UpdateRestartAdmissionLease,
+        verifyScoped: (CompletionIntentStorageStage, CompletionPublicationScope) throws -> Void) throws -> MachineUpdateCompletionPublicationRecord {
+        do {
+            return try transaction(write: false) {
+                try withCompletionPublicationScope(expected: expected, publication: publication, plan: plan,
+                    restartSnapshot: restartSnapshot, candidate: candidate, directory: directory, restart: restart) {
+                    try verifyScoped(.afterCommit, $0)
+                }
+                return publication
+            }
+        } catch { unavailable = true; shutdown(); throw error }
+    }
+    /// Reads the publication frame without claiming file publication or admission authority.
+    func machineUpdateCompletionPublicationRecoverySnapshot(candidate: SignedReleaseEvidence,
+        directory: ReleaseDestinationLease) throws -> MachineUpdateCompletionPublicationSnapshot {
+        try transaction(write: false) {
+            try requireCompletionPublicationFormats(candidate)
+            guard try scalar("PRAGMA user_version") == 22 else { throw PreparationStoreError.invalidTransition }
+            let completion = try loadCompletionRecoverySnapshot(candidate: candidate, directory: directory, allowPublication: true)
+            return try .init(completion: completion, publication: loadCompletionPublication(), candidate: candidate)
+        }
+    }
+
+    private func requireCompletionPublicationFormats(_ candidate: SignedReleaseEvidence) throws {
+        try requireCompletionIntentFormats(candidate)
+        for requirement in try MachineUpdateCompletionPublicationRecord.requirements {
+            guard let format = candidate.manifest.components.first(where: { $0.role == requirement.role })?.formats.first(where: { $0.name == requirement.name }),
+                  requirement.readVersions.isSubset(of: format.readers), requirement.writeVersions.isSubset(of: format.writers) else {
+                throw RuntimePreparationError.changedScope
+            }
+        }
+    }
+    private func writeCompletionPublication(_ publication: MachineUpdateCompletionPublicationRecord,
+        replacing previous: MachineUpdateCompletionPublicationRecord?) throws {
+        if let previous { guard try loadCompletionPublication() == previous else { throw PreparationStoreError.staleRevision } }
+        let sql = previous == nil ? "INSERT INTO machine_update_completion_publication_v1 VALUES(1,?,?,?)" :
+            "UPDATE machine_update_completion_publication_v1 SET id=?,revision=?,record=? WHERE singleton=1"
+        try withCompletionPublicationRecordLimit {
+            try statement(sql) { row in
+                try bind(bytes(publication.id), column: 1, row: row); try bind(bytes(publication.revision), column: 2, row: row)
+                try bind(publication.encoded, column: 3, row: row)
+                guard try step(row) == SQLITE_DONE, let db, sqlite3_changes(db) == 1 else { throw PreparationStoreError.corruptRecord }
+            }
+        }
+        guard try loadCompletionPublication() == publication else { throw PreparationStoreError.staleRevision }
+    }
+    private func loadCompletionPublication() throws -> MachineUpdateCompletionPublicationRecord {
+        let value: MachineUpdateCompletionPublicationRecord = try withCompletionPublicationRecordLimit {
+            try statement("SELECT singleton,id,revision,record FROM machine_update_completion_publication_v1 ORDER BY singleton") { row in
+                guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_INTEGER,
+                      sqlite3_column_int64(row, 0) == 1 else { throw PreparationStoreError.corruptRecord }
+                let id = try blob(row, column: 1, maximum: 16), revision = try blob(row, column: 2, maximum: 16)
+                let record = try blob(row, column: 3, maximum: MachineUpdateCompletionPublicationRecord.maximumBytes)
+                let value = try MachineUpdateCompletionPublicationRecord.decode(record)
+                guard id == bytes(value.id), revision == bytes(value.revision), try step(row) == SQLITE_DONE else {
+                    throw PreparationStoreError.corruptRecord
+                }
+                return value
+            }
+        }
+        let intent = try loadMachineUpdateCompletionIntent()
+        let activation = try MachineUpdateActivationRecord.decode(intent.record.activation)
+        guard intent.policyMarkersRecorded, try value.intentDigest == MachineUpdateActivationRecord.digest(intent.record.encoded),
+              value.sourceInventoryDigest == activation.inventoryDigest,
+              value.targetInventoryDigest == MachineUpdateActivationRecord.digest(intent.record.targetInventory) else {
+            throw PreparationStoreError.corruptRecord
+        }
+        return value
+    }
+    private func withCompletionPublicationRecordLimit<Value>(_ body: () throws -> Value) throws -> Value {
+        guard let db else { throw PreparationStoreError.closed }
+        let previous = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, Int32(MachineUpdateCompletionPublicationRecord.maximumBytes + 4096))
+        defer { _ = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, previous) }
+        return try body()
     }
 
     /// A synchronous loan of one verified completion read. The loan expires before a later machine write can start.
@@ -3027,9 +7707,10 @@ public final class PreparationIntentStore {
     }
 
     private func loadCompletionRecoverySnapshot(candidate: SignedReleaseEvidence,
-        directory: ReleaseDestinationLease) throws -> MachineUpdateCompletionSnapshot {
+        directory: ReleaseDestinationLease, allowPublication: Bool = false) throws -> MachineUpdateCompletionSnapshot {
         try identity(macID); try requireUpdateAdmissionDirectory(directory)
-        guard try scalar("PRAGMA user_version") == 21,
+        let schema = try scalar("PRAGMA user_version")
+        guard schema == 21 || (allowPublication && schema == 22),
               let activation = try loadMachineUpdateActivation(), activation.phase == .restartChecking,
               let configuration = try loadMachineUpdateConfigurationEpoch(), configuration.record.publication?.complete == true,
               let backend = try loadMachineUpdateBackendEpoch(epoch: configuration),
@@ -3039,7 +7720,7 @@ public final class PreparationIntentStore {
         try requireCompletionIntentFormats(candidate)
         let current = try requireCurrentConfigurationEpoch(configuration.record, directory: directory, allowCompletionSchema: true)
         let actual = current.replacement
-        guard actual.runtime.schemaVersion == 21, actual.runtime.completionIntent != nil else {
+        guard actual.runtime.schemaVersion == schema, actual.runtime.completionIntent != nil else {
             throw PreparationStoreError.staleRevision
         }
         let historical = MachineUpdateReplacementContext(activation: actual.activation, inventory: actual.inventory,
@@ -3267,7 +7948,7 @@ public final class PreparationIntentStore {
                 throw PreparationStoreError.corruptRecord
             }
             let archive = MachineUpdateBackendEpoch.Archive(record: header,
-                artifacts: rows.dropFirst().map { .init(kind: $0.0, accountID: $0.1, bytes: $0.4) })
+                artifacts: rows.dropFirst().map { .init(kind: $0.0, accountID: $0.1, bytes: $0.4) }, caches: epochCaches)
             try archive.validate(epoch: epoch)
             return archive
         }
@@ -3284,10 +7965,16 @@ public final class PreparationIntentStore {
         try identity(macID)
         let schema = try scalar("PRAGMA user_version")
         let digestSchema = normalizedSchema ?? schema
-        guard [Int64(19), 20, 21].contains(schema), [Int64(19), 20].contains(digestSchema),
+        guard [Int64(19), 20, 21, 22].contains(schema), [Int64(19), 20].contains(digestSchema),
               digestSchema <= schema else {
             throw PreparationStoreError.incompatibleStore
         }
+        return try machineEpochSourceDigest(schema: schema, digestSchema: digestSchema,
+            installationID: loadInventoryRecord()?.installationID)
+    }
+
+    private func machineEpochSourceDigest(schema: Int64, digestSchema: Int64, installationID: Data?,
+        historicalTables: [String: Data] = [:]) throws -> Data {
         let tables: [String] = try statement("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name") { row in
             var values: [String] = []
             while try step(row) == SQLITE_ROW {
@@ -3298,23 +7985,59 @@ public final class PreparationIntentStore {
         }
         var hash = SHA256(); hash.update(data: Data("Remozio/MachineEpochSource/v1\0".utf8))
         hash.update(data: candidateGeneration(UInt64(digestSchema)))
-        let inventory = try loadInventoryRecord()
-        let sharedImport = try lease.sharedImportCompatibilitySnapshot(macID: macID, installationID: inventory?.installationID)
-        hash.update(data: try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport))
+        let sharedImport = try sharedImportCompatibilitySnapshot(installationID: installationID)
+        let external = try RuntimeReleaseCompatibilitySnapshot.externalSourceDigest(sharedImport: sharedImport)
+        stableFrameExternalRecorder?.append(.init(installationID: installationID, digest: external))
+        hash.update(data: external)
         for table in tables where table != "machine_update_configuration_epoch_v1" &&
             table != "machine_update_activation_v1" && table != "machine_update_backend_epoch_v1" &&
-            table != "machine_update_completion_intent_v1" {
-            hash.update(data: try machineTableDigest(table))
+            table != "machine_update_completion_intent_v1" && table != "machine_update_completion_publication_v1" &&
+            table != "installed_release_state_v1" && table != "stable_release_state_v1" {
+            if table == MachineUpdateRetainedSetupPolicyStorage.tableName {
+                hash.update(data: try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPolicyIntentRecord.maximumBytes) {
+                    try machineTableDigest(table)
+                })
+            } else if table == MachineUpdateRetainedSetupCompletionStorage.tableName {
+                hash.update(data: try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupCompletionIntentRecord.maximumBytes) {
+                    try machineTableDigest(table)
+                })
+            } else if table == MachineUpdateRetainedSetupPromotionStorage.tableName {
+                hash.update(data: try withRetainedSetupRecordLimit(maximumBytes: MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes) {
+                    try machineTableDigest(table)
+                })
+            } else {
+                hash.update(data: try historicalTables[table] ?? machineTableDigest(table))
+            }
         }
         return Data(hash.finalize())
     }
 
-    private func machineTableDigest(_ table: String) throws -> Data {
+    private enum MachineEpochCatalogScope: Equatable { case retainedPolicyMetadata, maintenanceMetadata }
+    private func machineTableDigest(_ table: String, excludingOwnerUID: UInt32? = nil, excludingAccount: Data? = nil,
+        maximumCellBytes: Int? = nil, catalogScope: MachineEpochCatalogScope? = nil) throws -> Data {
+        guard catalogScope == nil || (table == "sqlite_schema" && excludingOwnerUID == nil && excludingAccount == nil) else {
+            throw PreparationStoreError.corruptRecord
+        }
+        guard excludingAccount == nil || ["authority_initialization_v1", "service_accounts_v1", "runtime_preparation_v1",
+            "runtime_activation_v1", RuntimeMaintenanceWindowStorage.tableName,
+            MachineUpdateRetainedSetupCompletionStorage.tableName].contains(table) && excludingAccount?.count == 16
+            && excludingOwnerUID == nil else { throw PreparationStoreError.corruptRecord }
+        guard excludingOwnerUID == nil || table == "account_preparation_v1" && excludingOwnerUID! > 0
+            && excludingOwnerUID! < UInt32.max else { throw PreparationStoreError.corruptRecord }
         guard !table.isEmpty, table.utf8.allSatisfy({ ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 95 }) else {
             throw PreparationStoreError.corruptRecord
         }
-        let cellLimit = 278528
-        let rows: [Data] = try statement("SELECT * FROM \(table)") { row in
+        let cellLimit = maximumCellBytes ?? (table == MachineUpdateRetainedSetupPromotionReadyStorage.tableName
+            ? MachineUpdateRetainedSetupPromotionReadyRecord.maximumBytes
+            : table == MachineUpdateRetainedSetupPromotionStorage.tableName
+                ? MachineUpdateRetainedSetupPromotionIntentRecord.maximumBytes : 278528)
+        let selection = catalogScope == .maintenanceMetadata
+            ? " WHERE name NOT IN ('runtime_maintenance_windows_v1','sqlite_autoindex_runtime_maintenance_windows_v1_1','sqlite_autoindex_runtime_maintenance_windows_v1_2','sqlite_autoindex_runtime_maintenance_windows_v1_3')"
+            : catalogScope == .retainedPolicyMetadata ? " WHERE name NOT IN ('retained_setup_policy_intents_v1','sqlite_autoindex_retained_setup_policy_intents_v1_1')"
+            : excludingAccount != nil ? " WHERE account<>?" : excludingOwnerUID == nil ? "" : " WHERE owner<>?"
+        let rows: [Data] = try statement("SELECT * FROM \(table)\(selection)") { row in
+            if let excludingOwnerUID { try bind(Int64(excludingOwnerUID), column: 1, row: row) }
+            if let excludingAccount { try bind(excludingAccount, column: 1, row: row) }
             var rows: [Data] = []
             while try step(row) == SQLITE_ROW {
                 guard rows.count < 1_048_576 else { throw PreparationStoreError.capacity }
@@ -3340,6 +8063,10 @@ public final class PreparationIntentStore {
             }
             return rows.sorted { $0.lexicographicallyPrecedes($1) }
         }
+        return machineEpochTableDigest(table, rows: rows)
+    }
+
+    private func machineEpochTableDigest(_ table: String, rows: [Data]) -> Data {
         var hash = SHA256(); hash.update(data: Data("Remozio/MachineEpochTable/v1\0".utf8))
         hash.update(data: candidateGeneration(UInt64(table.utf8.count))); hash.update(data: Data(table.utf8))
         hash.update(data: candidateGeneration(UInt64(rows.count)))
@@ -3520,7 +8247,7 @@ public final class PreparationIntentStore {
         let context = try loadMachineUpdateReplacementContext(activation)
         guard context.replacement != nil else { throw MachineUpdateReplacementError.changedBinding }
         let accounts = try loadMachineUpdateAccounts(context)
-        guard try [Int64(17), 18, 19, 20, 21].contains(scalar("PRAGMA user_version")) else { throw PreparationStoreError.incompatibleStore }
+        guard try [Int64(17), 18, 19, 20, 21, 22].contains(scalar("PRAGMA user_version")) else { throw PreparationStoreError.incompatibleStore }
         let history: MachineUpdateProvisioningHistory? = nil
         return .init(replacement: context, accounts: accounts, provisioningHistory: history)
     }
@@ -3548,6 +8275,22 @@ public final class PreparationIntentStore {
         if version >= 19 { expected.append("machine_update_configuration_epoch_v1") }
         if version >= 20 { expected.append("machine_update_backend_epoch_v1") }
         if version >= 21 { expected.append("machine_update_completion_intent_v1") }
+        if version >= 22 { expected.append("machine_update_completion_publication_v1") }
+        if version >= 23 { expected.append("installed_release_state_v1") }
+        if version >= 24 { expected.append("stable_release_state_v1") }
+        if version >= MachineUpdateRetainedSetupPolicyStorage.schemaVersion {
+            expected.append(MachineUpdateRetainedSetupPolicyStorage.tableName)
+        }
+        if version >= MachineUpdateRetainedSetupCompletionStorage.schemaVersion {
+            expected.append(MachineUpdateRetainedSetupCompletionStorage.tableName)
+        }
+        if version >= MachineUpdateRetainedSetupPromotionStorage.schemaVersion {
+            expected.append(MachineUpdateRetainedSetupPromotionStorage.tableName)
+        }
+        if version >= MachineUpdateRetainedSetupPromotionReadyStorage.schemaVersion {
+            expected.append(MachineUpdateRetainedSetupPromotionReadyStorage.tableName)
+        }
+        if version >= 29 { expected.append(RuntimeMaintenanceWindowStorage.tableName) }
         expected.sort()
         guard try scalar("PRAGMA application_id") == Self.applicationID, Self.supportedSchemaVersions.contains(version),
               try scalar("SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'") == Int64(expected.count) else {
@@ -3564,6 +8307,29 @@ public final class PreparationIntentStore {
             return names
         }
         guard names == expected else { throw PreparationStoreError.incompatibleStore }
+        if version >= MachineUpdateRetainedSetupPromotionStorage.schemaVersion {
+            try statement("SELECT sql FROM sqlite_schema WHERE name='retained_setup_promotion_intents_v1' AND type='table'") { row in
+                guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let sql = sqlite3_column_text(row, 0),
+                      String(cString: sql) == MachineUpdateRetainedSetupPromotionStorage.createSQL,
+                      try step(row) == SQLITE_DONE else { throw PreparationStoreError.incompatibleStore }
+            }
+        }
+        if version >= MachineUpdateRetainedSetupPromotionReadyStorage.schemaVersion {
+            try statement("SELECT sql FROM sqlite_schema WHERE name='retained_setup_promotion_ready_v1' AND type='table'") { row in
+                guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let sql = sqlite3_column_text(row, 0),
+                      String(cString: sql) == MachineUpdateRetainedSetupPromotionReadyStorage.createSQL,
+                      try step(row) == SQLITE_DONE else { throw PreparationStoreError.incompatibleStore }
+            }
+        }
+        if version >= 29 {
+            try statement("SELECT sql FROM sqlite_schema WHERE name='runtime_maintenance_windows_v1' AND type='table'") { row in
+                guard try step(row) == SQLITE_ROW, sqlite3_column_type(row, 0) == SQLITE_TEXT,
+                      let sql = sqlite3_column_text(row, 0), String(cString: sql) == RuntimeMaintenanceWindowStorage.createSQL,
+                      try step(row) == SQLITE_DONE else { throw PreparationStoreError.incompatibleStore }
+            }
+        }
         try statement("SELECT id,mac FROM installation_identity_v1") { row in
             guard try step(row) == SQLITE_ROW, sqlite3_column_int64(row, 0) == 1 else { throw PreparationStoreError.incompatibleStore }
             guard try blob(row, column: 1, maximum: 16) == macID else { throw PreparationStoreError.wrongMac }
@@ -3585,25 +8351,150 @@ public final class PreparationIntentStore {
             return result
         }
     }
-    private func transaction<T>(write: Bool, activationWrite: Bool = false, _ body: () throws -> T) throws -> T {
+    private func transaction<T>(write: Bool, activationWrite: Bool = false,
+        retainedSetupActivation: RetainedSetupActivationAuthorization? = nil,
+        runtimeMaintenance: RuntimeMaintenanceAuthorization? = nil,
+        retainedSetupPromotion: RetainedSetupPromotionAuthorization? = nil,
+        retainedSetupCompletion: RetainedSetupCompletionAuthorization? = nil,
+        stableReservation: StableAccountReservationAuthorization? = nil,
+        stableAccountStorage: StableAccountStorageAuthorization? = nil,
+        retainedSetupPolicy: RetainedSetupPolicyAuthorization? = nil,
+        retainedMaterial: RetainedMaterialAuthorization? = nil,
+        retainedPublication: RetainedPublicationAuthorization? = nil,
+        stableRuntimePreparation: StableRuntimePreparationAuthorization? = nil,
+        stableServiceAccount: StableServiceAccountAuthorization? = nil, retainedImport: RetainedImportAuthorization? = nil,
+        beforeCommit: () throws -> Void = {}, willCommit: () -> Void = {},
+        _ body: () throws -> T) throws -> T {
         guard !unavailable else { throw PreparationStoreError.unavailable }
         guard db != nil else { throw PreparationStoreError.closed }
         guard !active else { throw PreparationStoreError.transactionActive }
+        guard retainedSetupActivationAuthorization == nil || retainedSetupActivationAuthorization === retainedSetupActivation,
+              retainedImportAuthorization == nil || retainedImportAuthorization === retainedImport,
+              runtimeMaintenanceAuthorization == nil || runtimeMaintenanceAuthorization === runtimeMaintenance else { throw PreparationStoreError.transactionActive }
+        guard retainedSetupCompletionAuthorization === retainedSetupCompletion else { throw PreparationStoreError.transactionActive }
+        if retainedSetupCompletion != nil {
+            guard retainedSetupActivation == nil, runtimeMaintenance == nil, retainedSetupPromotion == nil,
+                  stableReservation == nil, stableAccountStorage == nil, retainedSetupPolicy == nil,
+                  retainedMaterial == nil, retainedPublication == nil, stableRuntimePreparation == nil,
+                  stableServiceAccount == nil, retainedImport == nil else { throw PreparationStoreError.transactionActive }
+        }
+        guard !write || opening == .mutable else { throw PreparationStoreError.invalidTransition }
+        guard !write || retainedPublicationAuthorization == nil || retainedPublicationAuthorization === retainedPublication else {
+            throw PreparationStoreError.transactionActive
+        }
         do { try lease.validate() } catch { unavailable = true; shutdown(); throw error }
         do { try exec(write ? "BEGIN IMMEDIATE" : "BEGIN") }
         catch {
             if Self.isSQLiteCorruption(error) { unavailable = true; shutdown() }
             throw error
         }
-        active = true; defer { active = false }
+        transactionSerial &+= 1; transactionWrites = write; stableFrameCache = nil
+        // Clears the frame cache after COMMIT, ROLLBACK or a thrown error.
+        active = true; defer { active = false; stableFrameCache = nil }
+        observeStoreRead?(write ? .writeTransaction : .readTransaction)
         do {
+            // Stable startup and retained setup use separate owners. Ordinary callers cannot change the settled rows.
+            if let retainedSetupActivation {
+                guard retainedSetupActivationAuthorization === retainedSetupActivation, !write || activationWrite,
+                      runtimeMaintenance == nil, retainedSetupPromotion == nil, retainedPublication == nil,
+                      retainedSetupPolicy == nil, retainedMaterial == nil, stableRuntimePreparation == nil,
+                      stableServiceAccount == nil, stableAccountStorage == nil, stableReservation == nil, retainedImport == nil,
+                      try scalar("PRAGMA user_version") == RuntimeMaintenanceWindowStorage.schemaVersion else {
+                    throw PreparationStoreError.invalidTransition
+                }
+                try retainedSetupActivation.capture(in: self)
+            } else if let runtimeMaintenance {
+                guard runtimeMaintenanceAuthorization === runtimeMaintenance, !write || activationWrite,
+                      retainedPublication == nil, retainedSetupPolicy == nil, retainedMaterial == nil,
+                      stableRuntimePreparation == nil, stableServiceAccount == nil, stableAccountStorage == nil,
+                      stableReservation == nil, retainedSetupPromotion == nil, retainedImport == nil else { throw PreparationStoreError.invalidTransition }
+                try runtimeMaintenance.capture(in: self)
+            } else if let retainedPublication {
+                guard retainedSetupPolicy == nil, retainedMaterial == nil, stableRuntimePreparation == nil,
+                      stableServiceAccount == nil, stableAccountStorage == nil, stableReservation == nil,
+                      retainedSetupPromotion == nil, write, activationWrite,
+                      retainedPublicationAuthorization === retainedPublication,
+                      MachineUpdateRetainedSetupPolicyStorage.policySchemaVersions.contains(try scalar("PRAGMA user_version")) else {
+                    throw PreparationStoreError.invalidTransition
+                }
+                _ = try retainedPublication.capture(in: self)
+            } else if let retainedSetupPolicy {
+                guard retainedMaterial == nil, stableRuntimePreparation == nil, stableServiceAccount == nil,
+                      stableAccountStorage == nil, stableReservation == nil, retainedSetupPromotion == nil,
+                      write, activationWrite, retainedSetupPolicyAuthorization === retainedSetupPolicy,
+                      MachineUpdateRetainedSetupPolicyStorage.stableSchemaVersions.contains(try scalar("PRAGMA user_version")) else {
+                    throw PreparationStoreError.invalidTransition
+                }
+                _ = try retainedSetupPolicy.capture(in: self)
+            } else if let retainedMaterial {
+                guard stableRuntimePreparation == nil, stableServiceAccount == nil, stableAccountStorage == nil,
+                      stableReservation == nil, retainedSetupPromotion == nil, write, activationWrite,
+                      retainedMaterialAuthorization === retainedMaterial,
+                      MachineUpdateRetainedSetupPolicyStorage.stableSchemaVersions.contains(try scalar("PRAGMA user_version")) else { throw PreparationStoreError.invalidTransition }
+                _ = try retainedMaterial.capture(in: self)
+            } else if let stableRuntimePreparation {
+                guard stableServiceAccount == nil, stableAccountStorage == nil, stableReservation == nil,
+                      retainedSetupPromotion == nil, write, activationWrite,
+                      stableRuntimePreparationAuthorization === stableRuntimePreparation,
+                      (24...28).contains(try scalar("PRAGMA user_version")) else { throw PreparationStoreError.invalidTransition }
+                _ = try stableRuntimePreparation.capture(in: self)
+            } else if let stableServiceAccount {
+                guard stableAccountStorage == nil, stableReservation == nil, retainedSetupPromotion == nil, write, activationWrite,
+                      stableServiceAccountAuthorization === stableServiceAccount,
+                      (24...28).contains(try scalar("PRAGMA user_version")) else { throw PreparationStoreError.invalidTransition }
+                _ = try stableServiceAccount.capture(in: self)
+            } else if let stableAccountStorage {
+                guard stableReservation == nil, retainedSetupPromotion == nil, write, activationWrite,
+                      stableAccountStorageAuthorization === stableAccountStorage,
+                      (24...28).contains(try scalar("PRAGMA user_version")) else { throw PreparationStoreError.invalidTransition }
+                _ = try stableAccountStorage.capture(in: self)
+            } else if let stableReservation {
+                guard retainedSetupPromotion == nil, write, activationWrite,
+                      stableAccountReservationAuthorization === stableReservation,
+                      (24...28).contains(try scalar("PRAGMA user_version")) else {
+                    throw PreparationStoreError.invalidTransition
+                }
+                _ = try stableReservation.capture(in: self)
+            } else if let retainedSetupPromotion {
+                guard write, activationWrite, retainedSetupPromotionAuthorization === retainedSetupPromotion,
+                      (26...RuntimeMaintenanceWindowStorage.schemaVersion).contains(try scalar("PRAGMA user_version")) else {
+                    throw PreparationStoreError.invalidTransition
+                }
+                _ = try retainedSetupPromotion.capture(in: self)
+            } else if let retainedSetupCompletion {
+                guard !write || activationWrite else { throw PreparationStoreError.invalidTransition }
+                try retainedSetupCompletion.capture(in: self)
+            } else if write, try scalar("PRAGMA user_version") >= 24 { throw PreparationStoreError.invalidTransition }
             if write && !activationWrite, try scalar("PRAGMA user_version") >= 17,
                try loadMachineUpdateActivation()?.phase.blocksMachineWrites == true {
                 throw PreparationStoreError.invalidTransition
             }
             let value = try body()
+            if let retainedSetupCompletion { try retainedSetupCompletion.capture(in: self) }
+            if let retainedSetupActivation { try retainedSetupActivation.capture(in: self) }
+            if let runtimeMaintenance { try runtimeMaintenance.capture(in: self) }
+            if let retainedSetupPromotion { _ = try retainedSetupPromotion.capture(in: self) }
+            if let stableReservation { _ = try stableReservation.capture(in: self) }
+            if let stableAccountStorage { _ = try stableAccountStorage.capture(in: self) }
+            if let stableServiceAccount { _ = try stableServiceAccount.capture(in: self) }
+            if let retainedPublication { _ = try retainedPublication.capture(in: self) }
+            if let retainedSetupPolicy { _ = try retainedSetupPolicy.capture(in: self) }; if let retainedMaterial { _ = try retainedMaterial.capture(in: self) }; if let stableRuntimePreparation { _ = try stableRuntimePreparation.capture(in: self) }
             try lease.validate()
-            do { try exec("COMMIT"); if write { try didCommit?() } } catch { unavailable = true; throw error }
+            if write { try beforeCommit() }
+            do {
+                if write { willCommit() }
+                if let retainedSetupCompletion { try retainedSetupCompletion.capture(in: self) }
+                if let retainedSetupActivation { try retainedSetupActivation.capture(in: self) }
+                if let runtimeMaintenance { try runtimeMaintenance.capture(in: self) }
+                if let retainedSetupPromotion { _ = try retainedSetupPromotion.capture(in: self) }
+                if let stableReservation { _ = try stableReservation.capture(in: self) }
+                if let stableAccountStorage { _ = try stableAccountStorage.capture(in: self) }
+                if let stableServiceAccount { _ = try stableServiceAccount.capture(in: self) }
+                if let retainedPublication { _ = try retainedPublication.capture(in: self) }
+                if let retainedSetupPolicy { _ = try retainedSetupPolicy.capture(in: self) }; if let retainedMaterial { _ = try retainedMaterial.capture(in: self) }; if let stableRuntimePreparation { _ = try stableRuntimePreparation.capture(in: self) }
+                try exec("COMMIT")
+                if write { try didCommit?() }
+            } catch { unavailable = true; throw error }
             try lease.validate()
             return value
         } catch {
@@ -3617,6 +8508,22 @@ public final class PreparationIntentStore {
             throw error
         }
     }
+    #if DEBUG
+    func withOwnedRegistrationAndCompletionAuthorizations(_ body: () throws -> Void) throws {
+        try RuntimeMaintenanceOwnedControl.require()
+        guard !active, retainedSetupActivationAuthorization == nil, retainedSetupCompletionAuthorization == nil else {
+            throw PreparationStoreError.transactionActive
+        }
+        let registration = RetainedSetupActivationAuthorization(writer: self, mutation: .registerAndPrepare) {}
+        let completion = RetainedSetupCompletionAuthorization(owner: self) {}
+        retainedSetupActivationAuthorization = registration
+        retainedSetupCompletionAuthorization = completion
+        defer { retainedSetupActivationAuthorization = nil; retainedSetupCompletionAuthorization = nil }
+        try transaction(write: true, activationWrite: true, retainedSetupActivation: registration,
+            retainedSetupCompletion: completion, body)
+    }
+    #endif
+
     private static func isSQLiteCorruption(_ error: any Error) -> Bool {
         guard case PreparationStoreError.storage(let code) = error else { return false }
         let primary = code & 0xff
@@ -3669,7 +8576,91 @@ public final class PreparationIntentStore {
         return try body(row)
     }
     private func shutdown() {
+        stableFrameCache = nil
         if let db { _ = sqlite3_close_v2(db) }
         db = nil; lease.close()
+    }
+}
+
+extension MachineUpdateRetainedSetupActivationCapture {
+    /// The future Setup sequence can retain the exact proposal under the same native custody.
+    /// This entry publishes no activation files and enrolls or registers no job.
+    static func retain(context: Native.NativeContext, authority: Authority.HeldScope,
+        expected: Frame, candidate: SignedReleaseEvidence, retention: MachineUpdateRetainedSetupActivationSnapshot,
+        verifyInvocation: @escaping () throws -> Void = {}) throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        try verifyInvocation()
+        let plan = try capture(context: context, authority: authority, expected: expected, candidate: candidate, retention: retention)
+        let runtime = expected.entry.runtime
+        return try context.withResources { directory, admission in
+            func verify() throws {
+                try verifyInvocation()
+                try context.verification.verifyFrame(expected)
+                try admission.validateMachineBoundary(directory: directory,
+                    expected: runtime.setup.source.actual.admission.machine)
+            }
+            return try Authority.withTargetPair(scope: authority, expected: expected.entry) { readBoundary in
+                let material = try Files.readMaterial(runtime: runtime, verifyCurrent: verify)
+                guard let activity = material.serviceActivity else { throw RuntimePreparationError.incomplete }
+                return try context.withMachine(expected: expected.entry, opening: .mutable) { machine in
+                    let snapshot = try machine.retainedSetupActivationSnapshot(owner: runtime.setup.owner, candidate: candidate)
+                    try snapshot.requireSame(as: retention)
+                    return try machine.writeRetainedSetupActivationNative(plan, mutation: .retainPlan, expected: snapshot, inputs: expected.inputs,
+                        candidate: candidate, directory: directory, admission: admission) { _, actual in
+                            try Files.verifyActivity(activity, runtime: actual.runtime, verifyCurrent: verify)
+                            try actual.validateRuntime(plan: plan, material: material, readPolicyBoundary: readBoundary,
+                                candidate: candidate, verifyCurrent: verify, read: RuntimePublishedArtifactValidation.nativeRead)
+                        }
+                }
+            }
+        }
+    }
+
+    /// Enrolls or reconciles the checked v6 snapshot under the real Setup and target-pair custody.
+    static func enroll(activation: MachineUpdateRetainedSetupActivationSnapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, currentAuthorityAccountID: Data, verifyInvocation: @escaping () throws -> Void = {})
+        throws -> MachineUpdateRetainedSetupActivationSnapshot {
+        try verifyInvocation()
+        guard let plan = activation.state.plan else { throw RuntimeActivationError.incomplete }
+        let runtime = activation.runtime
+        return try Authority.withInventoryEnrollmentScope(activation: activation, inputs: inputs, candidate: candidate,
+            currentAuthorityAccountID: currentAuthorityAccountID) { authority, custody in
+                try custody.withResources { directory, admission in
+                    func verify() throws {
+                        try verifyInvocation()
+                        try authority.verifyRelease(runtime: runtime, candidate: candidate)
+                        try authority.verifyCode()
+                        try admission.validateMachineBoundary(directory: directory, expected: runtime.setup.source.actual.admission.machine)
+                    }
+                    return try Authority.withTargetPair(scope: authority, runtime: runtime, intent: activation.intent) { readBoundary in
+                        let material = try Files.readMaterial(runtime: runtime, verifyCurrent: verify)
+                        guard let activity = material.serviceActivity else { throw RuntimePreparationError.incomplete }
+                        return try Native.withOpenedMachine(open: {
+                            try verify()
+                            return try Native.openNativeMachine(macID: runtime.preparation.macID, opening: .mutable)
+                        }) { machine in
+                            try machine.writeRetainedSetupActivationNative(plan, mutation: .enrollInventory, expected: activation,
+                                inputs: inputs, candidate: candidate, directory: directory, admission: admission) { _, actual in
+                                    try Files.verifyActivity(activity, runtime: actual.runtime, verifyCurrent: verify)
+                                    try actual.validateRuntime(plan: plan, material: material, readPolicyBoundary: readBoundary,
+                                        candidate: candidate, verifyCurrent: verify, read: RuntimePublishedArtifactValidation.nativeRead)
+                                }
+                        }
+                    }
+                }
+            }
+    }
+}
+
+extension MachineUpdateRetainedSetupJobRegistration {
+    static func writeNativeMarker(expected: Snapshot, inputs: MachineUpdateRetainedSetupRuntimeInputs,
+        candidate: SignedReleaseEvidence, directory: ReleaseDestinationLease, admission: UpdateOrdinaryAdmissionLease,
+        readPair: @escaping () throws -> AuthorityJournal.MachineUpdatePolicyBoundary, verify: Verify) throws -> Snapshot {
+        try Native.withOpenedMachine(open: {
+            try verify()
+            return try Native.openNativeMachine(macID: expected.runtime.preparation.macID, opening: .mutable)
+        }) { machine in
+            try machine.registerAndPrepareRetainedSetupNative(expected: expected, inputs: inputs,
+                candidate: candidate, directory: directory, admission: admission, readBoundary: readPair, verify: verify)
+        }
     }
 }

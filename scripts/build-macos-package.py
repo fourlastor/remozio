@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an initial-install package without installing or activating it."""
+"""Build an initial-install or recovery package without installing it."""
 import argparse
 import gzip
 import hashlib
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = '/Library/Application Support/Remozio/Applications/Remozio.app'
 PARENT = str(Path(BUNDLE).parent)
 IDENTIFIERS = {'payload': 'dev.sebastiano.remozio.macos.pkg.application', 'bootstrap': 'dev.sebastiano.remozio.macos.pkg.bootstrap'}
+RECOVERY_IDENTIFIER = 'dev.sebastiano.remozio.macos.pkg.uninstall-recovery'
 
 
 def signing_reader():
@@ -58,6 +59,8 @@ helper="$script_dir/RemozioSetup"
 '''
     if mode == 'payload':
         return header + 'exec "$helper" --prepare-package ' + shlex.quote(pins) + '\n'
+    if mode == 'recovery':
+        return header + 'exec "$helper" --recover-uninstall-package ' + shlex.quote(pins) + '\n'
     if mode != 'bootstrap':
         raise ValueError('Unknown package script mode')
     return header + 'plan=$("$helper" --inspect-package ' + shlex.quote(pins) + ''')
@@ -69,9 +72,9 @@ esac
 exec "$helper" --ensure-app-entry ''' + shlex.quote(pins) + '\n'
 
 
-def distribution(version):
+def distribution(version, *, uninstall_recovery=False):
     xml = ET.Element('installer-gui-script', {'minSpecVersion': '2'})
-    ET.SubElement(xml, 'title').text = 'Remozio developer preview'
+    ET.SubElement(xml, 'title').text = 'Remozio Uninstall Recovery' if uninstall_recovery else 'Remozio developer preview'
     ET.SubElement(xml, 'welcome', {'file': 'welcome.txt', 'mime-type': 'text/plain'})
     ET.SubElement(xml, 'conclusion', {'file': 'conclusion.txt', 'mime-type': 'text/plain'})
     ET.SubElement(xml, 'options', {'customize': 'never', 'require-scripts': 'false',
@@ -80,16 +83,19 @@ def distribution(version):
     check = ET.SubElement(xml, 'volume-check', {'script': 'startupVolume()'})
     versions = ET.SubElement(check, 'allowed-os-versions')
     ET.SubElement(versions, 'os-version', {'min': '26.0'})
-    ET.SubElement(xml, 'script').text = '''function startupVolume() {
+    script = '''function startupVolume() {
     if (my.target.mountpoint == "/") return true;
     my.result.type = "Fatal";
     my.result.message = "Remozio requires the current startup volume.";
     return false;
 }
-function needsPayload() { return !system.files.fileExistsAtPath(''' + json.dumps(BUNDLE) + '''); }
 '''
+    if not uninstall_recovery:
+        script += 'function needsPayload() { return !system.files.fileExistsAtPath(' + json.dumps(BUNDLE) + '); }\n'
+    ET.SubElement(xml, 'script').text = script
     outline = ET.SubElement(xml, 'choices-outline')
-    for role, identity in IDENTIFIERS.items():
+    roles = {'recovery': RECOVERY_IDENTIFIER} if uninstall_recovery else IDENTIFIERS
+    for role, identity in roles.items():
         ET.SubElement(outline, 'line', {'choice': role})
         choice = ET.SubElement(xml, 'choice', {'id': role, 'title': 'Remozio', 'visible': 'false', 'enabled': 'false',
             'selected': 'needsPayload()' if role == 'payload' else 'true'})
@@ -200,11 +206,13 @@ def publish_package(candidate, output):
         os.link(temporary.name, output)
 
 
-def build(app, output, team, *, installer_identity=None, unsigned_developer=False):
+def build(app, output, team, *, installer_identity=None, unsigned_developer=False, uninstall_recovery=False):
     if not re.fullmatch(r'[A-Z0-9]{10}', team):
         raise ValueError('An independently trusted Team ID is required')
     if bool(installer_identity) == bool(unsigned_developer):
         raise ValueError('Choose an explicit installer identity or unsigned developer mode')
+    if uninstall_recovery and not installer_identity:
+        raise ValueError('Uninstall recovery requires a Developer ID Installer identity')
     output = output.absolute()
     if output.suffix != '.pkg' or output.exists() or output.is_symlink():
         raise ValueError('Use a new .pkg output path')
@@ -230,10 +238,11 @@ def build(app, output, team, *, installer_identity=None, unsigned_developer=Fals
         components.write_bytes(plistlib.dumps([{'RootRelativeBundlePath': 'Remozio.app',
             'BundleIsRelocatable': False, 'BundleIsVersionChecked': False, 'BundleHasStrictIdentifier': True,
             'BundleOverwriteAction': 'upgrade'}]))
-        for role, identity in IDENTIFIERS.items():
+        roles = {'recovery': RECOVERY_IDENTIFIER} if uninstall_recovery else IDENTIFIERS
+        for role, identity in roles.items():
             scripts = staging / (role + '-scripts'); scripts.mkdir()
             shutil.copy2(copy / 'Contents/Library/LaunchServices/RemozioSetup', scripts / 'RemozioSetup')
-            script = scripts / ('preinstall' if role == 'payload' else 'postinstall')
+            script = scripts / ('postinstall' if role == 'bootstrap' else 'preinstall')
             script.write_text(package_script(role, pins)); script.chmod(0o755)
             arguments = ['/usr/bin/pkgbuild', '--identifier', identity, '--version', version, '--scripts', scripts]
             if role == 'payload':
@@ -243,22 +252,31 @@ def build(app, output, team, *, installer_identity=None, unsigned_developer=Fals
                 arguments += ['--nopayload']
             run([*arguments, staging / (role + '.pkg')])
         resources = staging / 'resources'; resources.mkdir()
-        (resources / 'welcome.txt').write_text('This developer preview installs Remozio and prepares its machine files.\nIt does not enable command approvals or register services.\nAn existing installation must match this exact build.\n')
-        (resources / 'conclusion.txt').write_text('File preparation has completed.\nThe Remozio app is available in Applications.\nAccount enrollment and service activation remain separate.\n')
-        definition = staging / 'Distribution.xml'; definition.write_bytes(distribution(version))
-        candidate = staging / 'Remozio.pkg'
+        if uninstall_recovery:
+            (resources / 'welcome.txt').write_text('This package completes a previously authorized Remozio uninstall.\nIt removes only verified entries in uninstall custody.\n')
+            (resources / 'conclusion.txt').write_text('Uninstall recovery has completed.\nStart the ordinary Remozio installer separately to reinstall.\n')
+        else:
+            (resources / 'welcome.txt').write_text('This developer preview installs Remozio and prepares its machine files.\nIt does not enable command approvals or register services.\nAn existing installation must match this exact build.\n')
+            (resources / 'conclusion.txt').write_text('File preparation has completed.\nThe Remozio app is available in Applications.\nAccount enrollment and service activation remain separate.\n')
+        definition = staging / 'Distribution.xml'; definition.write_bytes(distribution(version, uninstall_recovery=uninstall_recovery))
+        candidate = staging / ('Remozio Uninstall Recovery.pkg' if uninstall_recovery else 'Remozio.pkg')
         arguments = ['/usr/bin/productbuild', '--distribution', definition, '--package-path', staging, '--resources', resources]
         if installer_identity:
             arguments += ['--sign', installer_identity, '--timestamp']
         run([*arguments, candidate])
         expanded = staging / 'expanded'
         run(['/usr/sbin/pkgutil', '--expand', candidate, expanded])
-        count = verify_payload(expanded / 'payload.pkg/Payload', copy)
-        # Both package scripts must contain the exact verified setup helper.
+        if uninstall_recovery:
+            if (expanded / 'recovery.pkg/Payload').exists() or any((expanded / (role + '.pkg')).exists() for role in IDENTIFIERS):
+                raise RuntimeError('The recovery archive must contain no installation payload or component')
+            count = 0
+        else:
+            count = verify_payload(expanded / 'payload.pkg/Payload', copy)
+        # Every selected script must contain the exact verified setup helper.
         helper_digest = hashlib.sha256((copy / 'Contents/Library/LaunchServices/RemozioSetup').read_bytes()).hexdigest()
-        for role in IDENTIFIERS:
+        for role in roles:
             scripts = expanded / (role + '.pkg/Scripts')
-            name = 'preinstall' if role == 'payload' else 'postinstall'
+            name = 'postinstall' if role == 'bootstrap' else 'preinstall'
             if (scripts / name).read_bytes() != package_script(role, pins).encode():
                 raise RuntimeError('The archived package script changed')
             if hashlib.sha256((scripts / 'RemozioSetup').read_bytes()).hexdigest() != helper_digest:
@@ -267,6 +285,7 @@ def build(app, output, team, *, installer_identity=None, unsigned_developer=Fals
             raise RuntimeError('The verified app changed during packaging')
         publish_package(candidate, output)
         return {'schemaVersion': 1, 'packageSHA256': hashlib.sha256(output.read_bytes()).hexdigest(),
+            'uninstallRecoveryPackage': uninstall_recovery,
             'appFingerprint': original, 'trustedTeamID': team, 'packageProfile': pins, 'payloadEntries': count,
             'packageSigned': bool(installer_identity), 'unsignedDeveloperPackage': unsigned_developer,
             'notarizationTested': False, 'installed': False, 'rootExecutionTested': False,
@@ -283,11 +302,13 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--installer-identity', help='Explicit Developer ID Installer identity')
     group.add_argument('--unsigned-developer', action='store_true', help='Local archive experiment only; not a trusted distribution')
+    parser.add_argument('--uninstall-recovery', action='store_true', help='Build the dedicated recovery package without an app payload')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64' or os.geteuid() == 0:
         parser.error('Run without elevation on an Apple Silicon Mac')
     print(json.dumps(build(args.app.absolute(), args.output, args.trusted_team,
-        installer_identity=args.installer_identity, unsigned_developer=args.unsigned_developer), indent=2, sort_keys=True))
+        installer_identity=args.installer_identity, unsigned_developer=args.unsigned_developer,
+        uninstall_recovery=args.uninstall_recovery), indent=2, sort_keys=True))
 
 
 if __name__ == '__main__':

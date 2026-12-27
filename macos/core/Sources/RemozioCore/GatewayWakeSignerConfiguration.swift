@@ -32,7 +32,7 @@ public struct GatewayWakeSignerConfiguration: Sendable, CustomStringConvertible,
                 publicKey: Data, timeoutMilliseconds: UInt64 = 5000) throws {
         guard credentialID.count == 16, [transportUID, ownerUID, gatewayUID].allSatisfy({ $0 > 0 && $0 < UInt32.max }),
               Set([transportUID, ownerUID, gatewayUID]).count == 3,
-              GatewayWakeEndpointConfiguration.validServiceName(serviceName),
+              MacServiceNamespace.validServiceName(serviceName),
               Self.validPath(keyRecordPath), (1...60_000).contains(timeoutMilliseconds),
               publicKey.count == 65, publicKey.first == 4,
               (try? P256.Signing.PublicKey(x963Representation: publicKey)) != nil else {

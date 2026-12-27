@@ -28,7 +28,7 @@ Both messages contain this exact CBOR map. All fields are byte strings.
 | 0 | Owner ID | 16 |
 | 1 | Mac ID | 16 |
 | 2 | Account ID | 16 |
-| 3 | Gateway ID | 16 |
+| 3 | Relay sender ID | 16 |
 | 4 | Gateway lifecycle epoch | 16 |
 | 5 | Phone ID | 16 |
 | 6 | Phone enrollment epoch | 16 |
@@ -37,6 +37,7 @@ Both messages contain this exact CBOR map. All fields are byte strings.
 | 9 | Provider challenge | 32 |
 | 10 | Enrollment tag | 32 |
 
+The relay sender ID is a random value that Setup creates once for each installation. It identifies the Mac that sends through the push relay.
 The token digest is SHA-256 of the exact UTF-8 registration token. The gateway must check it against the submitted token before sending.
 The raw token is excluded from these payloads. The challenge must be unpredictable and unique to the retained candidate.
 The enrollment tag identifies the intended enrollment without exposing approval content to the provider.

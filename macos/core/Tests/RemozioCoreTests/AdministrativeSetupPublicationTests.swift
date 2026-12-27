@@ -120,6 +120,22 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
         }
     }
 
+    func testFailedRuntimeBoundaryCheckLeavesNoFile() throws {
+        struct Refused: Error {}
+        try fixture { f in
+            XCTAssertThrowsError(try AdministrativeSetupPublication.publishRuntimeFile(Data([1]),
+                file: .commandConfiguration, directory: f.directory, owner: getuid(), verifyCurrent: {},
+                verifyBoundary: {
+                    let entries = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+                    XCTAssertEqual(entries.count, 1)
+                    XCTAssertTrue(entries.allSatisfy { $0.hasPrefix(".remozio-setup-") })
+                    throw Refused()
+                })) { XCTAssertTrue($0 is Refused) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [])
+        }
+    }
+
+
     func testLostPublicationAcknowledgmentCanReadTheRetainedIdenticalFile() throws {
         struct LostAcknowledgment: Error {}
         try fixture { f in
@@ -164,6 +180,24 @@ final class AdministrativeSetupPublicationTests: XCTestCase {
                 }))
             XCTAssertFalse(FileManager.default.fileExists(atPath: f.file.path))
         } }
+    }
+
+    func testRetainedActivationMetadataRejectsStagedFlagsBeforeRename() throws {
+        try fixture { f in
+            let file = AdministrativeSetupPublication.File.commandHost
+            let bytes = Data([1, 2, 3])
+            var changed = false
+            XCTAssertThrowsError(try AdministrativeSetupPublication.publish(bytes, file: file, directory: f.directory,
+                owner: getuid(), retainedActivation: .init(group: getegid()), didStage: { stage in
+                    guard case .staged = stage else { return }
+                    let names = try FileManager.default.contentsOfDirectory(atPath: f.directory.path)
+                    let staged = try XCTUnwrap(names.first)
+                    XCTAssertEqual(chflags(f.directory.path + "/" + staged, UInt32(UF_NODUMP)), 0)
+                    changed = true
+                })) { XCTAssertEqual($0 as? JournalLeaseError, .unsafeMetadata) }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), [])
+        }
     }
 
     func testPublicPublisherRejectsOrdinaryUserBeforeReadingOrWritingProtectedPaths() throws {

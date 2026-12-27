@@ -18,14 +18,15 @@ import androidx.compose.ui.unit.Density
 import androidx.lifecycle.lifecycleScope
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
-import dev.sebastiano.remozio.android.RemozioTheme
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.requests.*
 import dev.remozio.protocol.*
+import java.io.IOException
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import dev.sebastiano.remozio.android.ui.RemozioTheme
 
 /** Disposable software signatures and in-memory wires only. No enrollment, Android keys or host connection. */
 open class CombinedInboxPreviewActivity : ComponentActivity() {
@@ -60,7 +61,11 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
             }
         }
     }
-    private fun peer(n: Int, mac: Int, account: Int, label: String): StoredCommandOwner {
+    /**
+     * [waiting]: the Mac sends one request, [lateMillis] after the connection opened. [reachable]: the Mac answers at all.
+     * [finished]: the phone already holds a request that ended. [endsAfterMillis]: the waiting request ends that long after it arrived. */
+    internal fun peer(n: Int, mac: Int, account: Int, label: String, waiting: Boolean = true, reachable: Boolean = true, lateMillis: Long = 0,
+        finished: Boolean = false, endsAfterMillis: Long? = null): StoredCommandOwner {
         val bounds = CborLimits(32768, 32, 4096)
         fun id(value: Int, length: Int = 16) = ByteArray(length) { value.toByte() }
         fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
@@ -78,22 +83,41 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
                 initSign(authority.private); update(SigningInput.make(1u, type, purpose, bytes, bounds, bounds)); sign()
             })
         val connection = CommandConnection(StoredPhoneEnrollment(enrollment, EnrollmentPhase.ACTIVE), RequestLimits(bounds, bounds, bounds, bounds), { _, requests ->
+            if (!reachable) throw IOException("This preview Mac never answers")
             val actions = listOf(CapturedAction(ActionChoice.DECLINE, ActionScope.CurrentRequest), CapturedAction(ActionChoice.EXECUTE, ActionScope.CurrentRequest))
-            val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(mac), id(account), id(7), id(8, 32), emptySet(),
-                1u, 60001u, resources.openRawResource(R.raw.sample_command).use { it.readBytes() }, actions, bounds, bounds)
-            val body = request.encode(bounds)
-            val session = requests.accept(body, sign(body, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
-            val status = RequestStatusPayload(id(mac), id(account), id(7), request.requestDigest(bounds, bounds), request.challenge, 1u,
-                RequestPhase.PRESENTED, RequestStatusReason.NONE, id(20), 1000u, 59000u, null, false, null, null).encode(bounds)
-            session.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS), RequestElapsedClock.now())
+            fun deliver(requestID: Int = 7, ended: Boolean = false): (Boolean) -> Unit {
+                val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(mac), id(account), id(requestID), id(8, 32), emptySet(),
+                    1u, 60001u, resources.openRawResource(R.raw.sample_command).use { it.readBytes() }, actions, bounds, bounds)
+                val body = request.encode(bounds)
+                val session = requests.accept(body, sign(body, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
+                var revision = 0uL
+                val report = { over: Boolean ->
+                    val age = 1000uL + revision * 1000uL
+                    val status = RequestStatusPayload(id(mac), id(account), id(requestID), request.requestDigest(bounds, bounds), request.challenge, ++revision,
+                        if (over) RequestPhase.CANCELLED else RequestPhase.PRESENTED,
+                        if (over) RequestStatusReason.USER_CANCELLED else RequestStatusReason.NONE,
+                        id(20), age, if (over) null else 60000u - age, null, false, if (over) age else null, null).encode(bounds)
+                    session.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS),
+                        RequestElapsedClock.now(), RequestElapsedClock::now)
+                    Unit
+                }
+                report(ended)
+                return report
+            }
+            if (finished) deliver(requestID = 9, ended = true)
+            var end = if (waiting && lateMillis == 0L) deliver() else null
             object : CommandConnectionWire {
-                override suspend fun receive() { awaitCancellation() }
+                override suspend fun receive() {
+                    if (waiting && lateMillis > 0) { delay(lateMillis); end = deliver() }
+                    if (endsAfterMillis != null) { delay(endsAfterMillis); end?.invoke(true) }
+                    awaitCancellation()
+                }
                 override suspend fun send(bytes: ByteArray) { error("Display fixture cannot deliver a decision") }
                 override fun close() = Unit
             }
         }, RequestElapsedClock::now)
         connections += connection
-        lifecycleScope.launch { connection.run() }
+        lifecycleScope.launch { try { connection.run() } catch (_: IOException) { } }
         return StoredCommandOwner(enrollment.recordID, enrollment.macID, enrollment.accountID, label, connection)
     }
     override fun onDestroy() {

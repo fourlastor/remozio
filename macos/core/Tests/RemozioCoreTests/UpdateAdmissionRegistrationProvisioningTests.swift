@@ -48,7 +48,7 @@ final class UpdateAdmissionRegistrationProvisioningTests: XCTestCase {
         XCTAssertNil(first.designatedOwner); XCTAssertEqual(first.accounts.map(\.accountID), [f.machine.account])
         for (scope, identity) in [(UpdateAdmissionScope.machine, first.machine), (.account(f.machine.account), first.accounts[0].identity)] {
             var info = stat(); XCTAssertEqual(lstat(try f.path(scope), &info), 0)
-            XCTAssertEqual(info.st_ino, identity.inode); XCTAssertEqual(UInt32(bitPattern: info.st_dev), identity.device)
+            XCTAssertEqual(info.st_ino, identity.fileID); XCTAssertTrue(identity.isValid)
         }
         try f.machine.reopen()
         XCTAssertEqual(try f.prepare(replacing: first), first)
@@ -157,7 +157,7 @@ final class UpdateAdmissionRegistrationProvisioningTests: XCTestCase {
         try f.machine.reopen(hook: { try f.replace(f.path(.machine)) })
         XCTAssertThrowsError(try f.prepare()); XCTAssertThrowsError(try f.machine.store.updateAdmissionRegistration())
         try f.machine.reopen(); let durable = try XCTUnwrap(f.machine.store.updateAdmissionRegistration())
-        var old = stat(); XCTAssertEqual(lstat(try f.path(.machine) + ".old", &old), 0); XCTAssertEqual(old.st_ino, durable.machine.inode)
+        var old = stat(); XCTAssertEqual(lstat(try f.path(.machine) + ".old", &old), 0); XCTAssertEqual(old.st_ino, durable.machine.fileID)
         XCTAssertThrowsError(try f.prepare(replacing: durable))
     }
     func testFileValidationCannotReenterOrCloseTheWriterIncludingAfterCommit() throws {
