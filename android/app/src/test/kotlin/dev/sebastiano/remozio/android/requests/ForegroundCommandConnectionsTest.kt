@@ -66,12 +66,14 @@ class ForegroundCommandConnectionsTest {
     @Test fun failedPeerReconnectsByItselfAndOffersRetryOnlyAfterFiveSeconds() = runBlocking<Unit> {
         var attempts = 0; var fail = true; var now = 0L
         val first = owner(1) { attempts++; now += 2_000; if (fail) error("Synthetic network failure"); Wire() }
-        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }) { listOf(first) }
+        val runtime = ForegroundCommandConnections(clock = { now }, reconnectDelayMillis = { 1L }, wallClock = { 1_000_000 + now }) { listOf(first) }
         val running = launch { runtime.runForeground() }
         try {
             runtime.ready()
             waitUntil { attempts >= 2 }
             waitUntil { first.recordID in runtime.manualRetry.value }
+            val shown = runtime.manualRetry.value.getValue(first.recordID)
+            waitUntil { runtime.manualRetry.value.getValue(first.recordID) > shown }
             assertTrue(attempts >= 4, "retry is offered only after 5 s of failed automatic attempts")
             fail = false
             waitUntil { first.connection!!.connectionState.value == CommandConnectionState.CONNECTED }

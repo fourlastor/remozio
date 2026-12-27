@@ -1,8 +1,12 @@
 package dev.sebastiano.remozio.android.requests
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
@@ -24,8 +28,11 @@ internal enum class MacLink(val headline: InboxHeadline, val line: Int) {
     val broken get() = this == NEEDS_PAIRING || this == SETUP
 }
 
-/** The label and the action that can end [link]. Null when nothing is wrong, or when the phone already tries. */
-internal class MacRepair(val label: Int, val run: () -> Unit)
+/**
+ * The label and the action that can end [link]. Null when nothing is wrong, or when the phone already tries.
+ * [failedAt]: when the last attempt failed.
+ */
+internal class MacRepair(val label: Int, val failedAt: Long? = null, val run: () -> Unit)
 
 internal class MacStatus(val link: MacLink, val repair: MacRepair? = null)
 
@@ -54,11 +61,11 @@ internal fun macLink(owner: StoredCommandOwner, offerRetry: Boolean, asks: Boole
 }
 
 internal fun macRepair(link: MacLink, connection: CommandConnection?, onRetry: () -> Unit, onReconnect: (CommandConnection) -> Unit,
-    onRepair: (() -> Unit)?): MacRepair? = when (link) {
+    onRepair: (() -> Unit)?, failedAt: Long? = null): MacRepair? = when (link) {
     MacLink.CONNECTED, MacLink.CONNECTING, MacLink.SETUP -> null
-    MacLink.NEEDS_PAIRING -> onRepair?.let { MacRepair(R.string.commands_pair_again, it) }
+    MacLink.NEEDS_PAIRING -> onRepair?.let { MacRepair(R.string.commands_pair_again, run = it) }
     MacLink.INCOMPLETE, MacLink.UNREACHABLE, MacLink.UNAVAILABLE ->
-        if (connection == null) MacRepair(R.string.macs_retry, onRetry) else MacRepair(R.string.commands_reconnect) { onReconnect(connection) }
+        if (connection == null) MacRepair(R.string.macs_retry, run = onRetry) else MacRepair(R.string.commands_reconnect, failedAt) { onReconnect(connection) }
 }
 
 /** The state of one stored Mac, from the same connection that Requests uses. */
@@ -75,5 +82,14 @@ internal fun rememberMacStatus(recordID: CborValue.Bytes, onRepair: (CborValue.B
     // Requests also counts a Mac as connected when one of its requests already waits. That can differ from this only for the
     // two seconds in which the connection settles.
     val link = if (owner == null) MacLink.UNAVAILABLE else macLink(owner, recordID in manualRetry)
-    return MacStatus(link, macRepair(link, owner?.connection, runtime::refresh, runtime::reconnect) { onRepair(recordID) })
+    return MacStatus(link, macRepair(link, owner?.connection, runtime::refresh, runtime::reconnect, { onRepair(recordID) }, manualRetry[recordID]))
+}
+
+/** It proves that the phone tried. No live region: the time changes with each automatic attempt. */
+@Composable
+internal fun LastAttempt(repair: MacRepair, modifier: Modifier = Modifier) {
+    val failedAt = repair.failedAt ?: return
+    val time = requestTimeText(failedAt, LocalContext.current).replace('\n', ' ')
+    Text(stringResource(R.string.commands_last_attempt, time), modifier, style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
