@@ -657,6 +657,9 @@
     <string name="approval_refused">Your Mac refused this answer because the request changed.</string>
     <string name="pairing_setup_unreadable">Remozio can\'t read this text. Copy the pairing text on your Mac again.</string>
     <plurals name="commands_waiting"><item quantity="one">%1$d request is waiting</item><item quantity="other">%1$d requests are waiting</item></plurals>
+    <plurals name="tile_waiting"><item quantity="one">%1$d waiting</item><item quantity="other">%1$d waiting</item></plurals>
+    <string name="tile_unnamed">Needs approval</string>
+    <string name="tile_open">Open requests</string>
     <plurals name="macs_count"><item quantity="one">%1$d Mac</item><item quantity="other">%1$d Macs</item></plurals>
     <string name="approval_started_by_unknown">Started by: not known</string>
     <plurals name="band_some_to_phones"><item quantity="one">%1$d of %2$d Macs sends requests to your phones</item><item quantity="other">%1$d of %2$d Macs send requests to your phones</item></plurals>
