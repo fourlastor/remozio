@@ -322,17 +322,25 @@ internal fun ApprovalReview(
     // The caller controls the names, so a long one must not take the room of the answers.
     val headerScrolls = height < 480.dp || approvalHeaderScrolls(requester.name, capture.target.observedName, macName)
     val controlsScroll = approvalAnswersScroll(height.value, density.fontScale)
+    val timing = approvalTimingNotice(status, initialAge)
+    // The command reports its end only when the sheet has risen. A command that fits needs no other step, so Approve does not change its look then.
+    var opening by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) { delay(700); opening = false }
+    val fits by remember { derivedStateOf { list.layoutInfo.totalItemsCount > 0 && !list.canScrollForward } }
     presentControls { controls ->
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        CompositionLocalProvider(LocalApprovalOpening provides (opening && fits)) { Column {
             if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
             LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (headerScrolls) ApprovalHeader(capture, requester, status, macName, Modifier.bleed(Side))
+                        // Nothing separates the notice from the header above it.
+                        Column {
+                            if (headerScrolls) ApprovalHeader(capture, requester, status, macName, Modifier.bleed(Side))
+                            if (timing != null) ApprovalTimingNotice(timing, Modifier.bleed(Side))
+                        }
                         ApprovalRequesterWarnings(requester)
-                        ApprovalTimingNotices(status, initialAge)
                         if (command.hasUnusualCharacters) {
                             Text(stringResource(R.string.approval_unusual_command), color = MaterialTheme.colorScheme.error)
                         }
@@ -361,12 +369,15 @@ internal fun ApprovalReview(
                 TextButton(onClick = {
                     // Part of the last page stays visible, so the user does not lose the place.
                     scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
-                }, modifier = Modifier.fillMaxWidth().padding(horizontal = Side)) { Text(stringResource(R.string.approval_show_more)) }
+                }, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) { Text(stringResource(R.string.approval_show_more)) }
             }
-            if (!controlsScroll) Box(Modifier.padding(horizontal = Side)) { controls() }
-        }
+            if (!controlsScroll) Box(Modifier.padding(start = Side, end = Side, top = 8.dp)) { controls() }
+        } }
     }
 }
+
+/** True while the sheet opens with a command that is whole on it. Approve looks as it will look, but it still waits for the command. */
+internal val LocalApprovalOpening = compositionLocalOf { false }
 
 /** The outermost program comes first. Details has all of them. */
 @Composable
@@ -545,13 +556,23 @@ internal fun spokenDuration(seconds: Long): String {
         .formatMeasures(*parts.toTypedArray())
 }
 
+/**
+ * The age counts when the sheet opens. A notice that came later would move the command under the reader.
+ * An unusable phone clock is the exception: its notice also comes when the sheet is already open.
+ */
+internal fun approvalTimingNotice(status: TrackedRequestStatus, initialAgeMs: Long): Int? = when {
+    status.timing.clockUncertain -> R.string.approval_check_time
+    status.status.lateObservation -> R.string.approval_observed_late
+    initialAgeMs >= 20_000 -> R.string.approval_age_warning
+    else -> null
+}
+
+/** Its own strip, so nobody takes it for a part of the command. It is not red, because nothing is known to be wrong. */
 @Composable
-private fun ApprovalTimingNotices(status: TrackedRequestStatus, initialAgeMs: Long) {
-    when {
-        status.timing.clockUncertain -> ApprovalAnnouncement(R.string.approval_check_time)
-        status.status.lateObservation -> ApprovalAnnouncement(R.string.approval_observed_late)
-        initialAgeMs >= 20_000 -> Text(stringResource(R.string.approval_age_warning))
-    }
+private fun ApprovalTimingNotice(label: Int, modifier: Modifier) = Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.primaryContainer)) {
+    Text(stringResource(label), Modifier.padding(horizontal = Side, vertical = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+    BandLine(1.dp)
 }
 
 /** The vibration for a new result. The Mac's signed expiry only confirms what the phone's own clock already announced. */
@@ -631,15 +652,17 @@ internal fun ApprovalMessageContent(label: Int, onClose: () -> Unit, onRetry: ((
     ApprovalCloseButton(onClose)
 }
 
+/** [approveReady]: nothing stops Approve, except perhaps [approveNeedsReading]. */
 @Composable
 internal fun ApprovalDecisionButtons(
-    showDeny: Boolean, denyEnabled: Boolean, approveLabel: Int?, approveEnabled: Boolean,
+    showDeny: Boolean, denyEnabled: Boolean, approveLabel: Int?, approveReady: Boolean,
     onDeny: () -> Unit, onApprove: () -> Unit, approveNeedsReading: Boolean = false,
 ) {
     Answers(
         no = if (showDeny) Answer(stringResource(R.string.approval_deny), denyEnabled, onClick = onDeny) else null,
         yes = approveLabel?.let {
-            Answer(stringResource(it), approveEnabled, if (approveNeedsReading) stringResource(R.string.approval_read_first) else null, onApprove)
+            Answer(stringResource(it), approveReady && !approveNeedsReading, if (approveNeedsReading) stringResource(R.string.approval_read_first) else null,
+                opening = approveReady && approveNeedsReading && LocalApprovalOpening.current, onClick = onApprove)
         },
     )
 }

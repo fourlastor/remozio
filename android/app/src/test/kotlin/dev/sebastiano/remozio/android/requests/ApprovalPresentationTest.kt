@@ -57,6 +57,12 @@ class ApprovalPresentationTest {
             decisionMayHaveReachedMac = true))
     }
 
+    @Test fun onlyTheAgeAtTheOpeningOfTheSheetGivesTheWarning() {
+        val waiting = status(RequestPhase.PRESENTED, remaining = 30_000u)
+        assertNull(approvalTimingNotice(waiting, initialAgeMs = 19_999))
+        assertEquals(dev.sebastiano.remozio.android.R.string.approval_age_warning, approvalTimingNotice(waiting, initialAgeMs = 20_000))
+    }
+
     @Test fun aHiddenCharacterInTheAlternateNameShowsTheWarning() {
         fun bytes(value: String) = CborValue.Bytes(value.encodeToByteArray())
         val command = ApprovalCommandText(bytes("/usr/bin/id"), listOf(bytes("id\u202e"), bytes("-u")))

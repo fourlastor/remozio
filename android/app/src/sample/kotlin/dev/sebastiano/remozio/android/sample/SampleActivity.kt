@@ -72,12 +72,16 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         if (controls) SampleControls(model, Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 4.dp))
         Box(Modifier.weight(1f).then(if (controls) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier)) {
-            RemozioNavigation(destination, { destination = it }) {
+            val owners = remember(model.mac, model.silentMac) { listOfNotNull(model.mac?.owner, model.silentMac?.owner) }
+            val state = remember(owners) { ForegroundCommandState.Ready(owners) }
+            var waiting by remember { mutableIntStateOf(0) }
+            WaitingCount(state, emptySet()) { waiting = it }
+            RemozioNavigation(destination, { destination = it }, waiting) {
                 when (destination) {
                     1 -> SampleMacs(model)
                     2 -> SampleHistory()
                     3 -> SampleSettings(alertsOff = model.situation == SampleSituation.OFFLINE)
-                    else -> SampleInbox(model) { destination = 2 }
+                    else -> SampleInbox(model, state)
                 }
             }
         }
@@ -88,14 +92,14 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
 }
 
 @Composable
-private fun SampleInbox(model: SampleModel, onHistory: () -> Unit) {
-    val owners = remember(model.mac, model.silentMac) { listOfNotNull(model.mac?.owner, model.silentMac?.owner) }
+private fun SampleInbox(model: SampleModel, state: ForegroundCommandState.Ready) {
+    // The real app also shows a new attempt as connecting, until it gives up again.
+    var attempt by remember(model.mac) { mutableIntStateOf(0) }
     var gaveUp by remember(model.mac) { mutableStateOf(false) }
-    LaunchedEffect(model.mac) { delay(2_000); gaveUp = true }
-    CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), model::openPairing, model::reconnect, model.navigation,
-        onReconnect = { model.reconnect() }, onRepair = { model.openPairing() },
-        manualRetry = if (gaveUp) owners.map { it.recordID }.toSet() else emptySet(),
-        onHistory = onHistory,
+    LaunchedEffect(model.mac, attempt) { gaveUp = false; delay(2_000); gaveUp = true }
+    CombinedCommandInboxSurface(state, model::openPairing, model::reconnect, model.navigation,
+        onReconnect = { attempt++; model.reconnect() }, onRepair = { model.openPairing() },
+        manualRetry = if (gaveUp) state.owners.map { it.recordID }.toSet() else emptySet(),
         routing = { id -> sampleRouting(model, id.copyBytes()[0] - 1) })
 }
 

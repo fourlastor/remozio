@@ -465,7 +465,7 @@ internal fun CommandApprovalControls(
                         }
                         val offersDeny = context.denials != null && availability.decline
                         ApprovalDecisionButtons(offersDeny, mayChoose && offersDeny,
-                            approve, mayChoose && connected && !lockout && !requiresReview && availability.execute,
+                            approve, mayChoose && connected && !lockout && availability.execute,
                             onDeny = ::deny,
                             onApprove = ::approve, approveNeedsReading = requiresReview)
                     }

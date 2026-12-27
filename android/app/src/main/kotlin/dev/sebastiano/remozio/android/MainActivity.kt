@@ -30,7 +30,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -111,34 +121,47 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     }
     // Back goes to the requests first. A screen inside a tab handles Back before this one.
     BackHandler(enabled = destination != 0) { destination = 0 }
-    RemozioNavigation(destination, { destination = it }) {
+    val app = LocalContext.current.applicationContext as RemozioApplication
+    val commands by app.foregroundCommands.state.collectAsStateWithLifecycle()
+    val denying by app.denials.pending.collectAsStateWithLifecycle()
+    var waiting by remember { mutableIntStateOf(0) }
+    WaitingCount(commands, denying) { waiting = it }
+    RemozioNavigation(destination, { destination = it }, waiting) {
         when (destination) {
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()
             3 -> SettingsScreen()
-            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery, onHistory = { destination = 2 })
+            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery)
         }
     }
     PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 })
 }
 
-/** The same adaptive navigation shell is used by the app and its debug display fixtures. */
+/** The same adaptive navigation shell is used by the app and its debug display fixtures. [waiting]: requests that need an answer. */
 @Composable
-internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, content: @Composable () -> Unit) {
+internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, waiting: Int = 0, content: @Composable () -> Unit) {
     val labels = listOf(R.string.nav_requests, R.string.nav_macs, R.string.nav_audit, R.string.nav_settings)
     val icons = listOf(R.drawable.ic_requests, R.drawable.ic_macs, R.drawable.ic_audit, R.drawable.ic_settings)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val expanded = maxWidth >= 600.dp
         val texts = labels.map { stringResource(it) }
         val weights = navigationItemWeights(texts, maxWidth)
+        val waits = if (waiting > 0) pluralStringResource(R.plurals.commands_waiting, waiting, waiting) else null
+        // Material hides the semantics of an icon that has a label, so the item itself says the count.
+        fun Modifier.count(index: Int) = if (index == 0 && waits != null) semantics { stateDescription = waits } else this
+        val icon: @Composable (Int) -> Unit = { index ->
+            BadgedBox(badge = {
+                if (index == 0 && waiting > 0) Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) { Text("$waiting") }
+            }) { Icon(painterResource(icons[index]), contentDescription = null) }
+        }
         // The band draws behind the status bar.
         Scaffold(contentWindowInsets = ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.statusBars), bottomBar = {
             if (!expanded) NavigationBar {
                 labels.indices.forEach { index -> NavigationBarItem(
                     selected = destination == index, onClick = { onDestination(index) },
-                    icon = { Icon(painterResource(icons[index]), contentDescription = null) },
+                    icon = { icon(index) },
                     label = { Text(texts[index]) },
-                    modifier = Modifier.weight(weights[index]),
+                    modifier = Modifier.weight(weights[index]).count(index),
                 ) }
             }
         }) { insets ->
@@ -146,12 +169,18 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, c
                 if (expanded) NavigationRail(Modifier.verticalScroll(rememberScrollState())) {
                     labels.indices.forEach { index -> NavigationRailItem(
                         selected = destination == index, onClick = { onDestination(index) },
-                        icon = { Icon(painterResource(icons[index]), contentDescription = null) },
+                        icon = { icon(index) },
                         label = { Text(stringResource(labels[index])) },
+                        modifier = Modifier.count(index),
                     ) }
                 }
                 Box(Modifier.weight(1f)) {
                     content()
+                    // On Requests the band announces it.
+                    if (destination != 0) Spacer(Modifier.size(1.dp).semantics {
+                        liveRegion = LiveRegionMode.Polite
+                        contentDescription = waits.orEmpty()
+                    })
                 }
             }
         }

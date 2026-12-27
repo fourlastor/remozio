@@ -1,7 +1,10 @@
 package dev.sebastiano.remozio.android.sample
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import dev.remozio.phone.audit.AuditSyncPhase
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.protocol.AuditEventKind
@@ -34,6 +37,9 @@ internal fun SampleHistory() {
 
 /** The real rows with invented values. They change nothing on the phone. */
 @Composable
-internal fun SampleSettings(alertsOff: Boolean) = SettingsRows(if (alertsOff) NotificationAccess.PERMISSION_REQUIRED else NotificationAccess.ALLOWED,
-    networkAllowed = !alertsOff, version = "0.1", updateWaits = false, test = null as LocalNotificationResult?, problem = null,
-    onNotifications = {}, onAlertStyle = {}, onTest = {}, onNetwork = {}, onAdvanced = {}, onUpdates = {})
+internal fun SampleSettings(alertsOff: Boolean) {
+    var test by remember { mutableStateOf<LocalNotificationResult?>(null) }
+    SettingsRows(if (alertsOff) NotificationAccess.PERMISSION_REQUIRED else NotificationAccess.ALLOWED,
+    networkAllowed = !alertsOff, version = "0.1", updateWaits = false, test = test, problem = null,
+    onNotifications = {}, onAlertStyle = {}, onTest = { test = LocalNotificationResult.SUBMITTED }, onNetwork = {}, onAdvanced = {}, onUpdates = {})
+}

@@ -44,14 +44,14 @@ import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandInboxNavigation,
-    onRepair: (CborValue.Bytes) -> Unit, onHistory: () -> Unit) {
+    onRepair: (CborValue.Bytes) -> Unit) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val runtime = app.foregroundCommands
     val denying by app.denials.pending.collectAsStateWithLifecycle()
     val state by runtime.state.collectAsStateWithLifecycle()
     val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
     CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, onReconnect = runtime::reconnect,
-        onRepair = onRepair, manualRetry = manualRetry, denying = denying, onHistory = onHistory,
+        onRepair = onRepair, manualRetry = manualRetry, denying = denying,
         routing = { rememberRoutingDisplay(it) },
         notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
 }
@@ -62,20 +62,14 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() },
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
-    denying: Set<String> = emptySet(), onHistory: (() -> Unit)? = null,
+    denying: Set<String> = emptySet(),
     routing: @Composable (CborValue.Bytes) -> MacRoutingDisplay? = { null },
     notificationWarning: @Composable () -> Unit = {}) {
     val ready = state is ForegroundCommandState.Ready
     val owners = (state as? ForegroundCommandState.Ready)?.owners.orEmpty()
     val route by navigation.state.collectAsStateWithLifecycle()
-    val requestFlow = remember(owners) { observeCommandInbox(owners) }
-    // The first frame already has the requests that the phone holds, so it never claims that nothing waits.
-    val received = key(requestFlow) { requestFlow.collectAsStateWithLifecycle(remember { currentCommandInbox(owners) }).value }
-    val requests = received.filter { it.isCurrent(owners) }
-    val sections = rememberInboxSections(requests) { it.session.snapshot(RequestElapsedClock::now).status }
-    fun isDenying(request: ScopedCommandRequest) = CommandNotificationTarget.from(request).encode() in denying
-    val answerable = rememberAnswerable(sections.waiting, denying, ::isDenying)
-    val (open, others) = sections.waiting.partition { it.key in answerable }
+    val inbox = rememberInbox(owners, denying)
+    val (open, others) = inbox.waiting to inbox.others
     val links = owners.associateWith { owner -> key(owner.recordID) { macLink(owner, owner.recordID in manualRetry, open.any { it.owner.recordID == owner.recordID }) } }
     val unsettled = owners.filter { links.getValue(it) != MacLink.CONNECTED }
     val unchecked = others.any { it.session.snapshot(RequestElapsedClock::now).status == null }
@@ -94,13 +88,13 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     val onlyTask = unsettled.size == 1 && open.isEmpty()
     BandScreen(solid) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val twoPanes = maxWidth >= 840.dp && sections.finished.isNotEmpty()
-            fun LazyListScope.row(request: ScopedCommandRequest) = item(key = request.key) {
+            val twoPanes = maxWidth >= 840.dp && inbox.finished.isNotEmpty()
+            fun LazyListScope.row(request: ScopedCommandRequest, finished: Boolean = false) = item(key = request.key) {
                 val macName = commandMacLabel(request.owner, owners)
-                CommandRequestRow(request.session, macName, macName, request.connection.record.enrollment.phoneID,
+                CommandRequestRow(request, finished, macName, macName, request.connection.record.enrollment.phoneID,
                     onOpen = { navigation.show(request) },
                     accountName = commandReviewAccountSuffix(request.owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) },
-                    denying = isDenying(request))
+                    denying = isDenying(request, denying))
             }
             val waitingItems: LazyListScope.() -> Unit = {
                 open.forEach { row(it) }
@@ -119,11 +113,8 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 }
             }
             val finishedItems: LazyListScope.() -> Unit = {
-                if (sections.finished.isNotEmpty()) item(key = "finished") { RowsHeading(stringResource(R.string.commands_finished)) }
-                sections.finished.forEach { row(it) }
-                if (onHistory != null && owners.isNotEmpty()) item(key = "history") {
-                    TextButton(onHistory, Modifier.padding(horizontal = Side, vertical = 8.dp).alignLabelToStart()) { Text(stringResource(R.string.commands_all_history)) }
-                }
+                if (inbox.finished.isNotEmpty()) item(key = "finished") { RowsHeading(stringResource(R.string.commands_finished)) }
+                inbox.finished.forEach { row(it, finished = true) }
             }
             val end = PaddingValues(bottom = 16.dp)
             if (twoPanes) Column {
@@ -140,6 +131,29 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
             }
         }
     }
+}
+
+private class Inbox(val waiting: List<ScopedCommandRequest>, val others: List<ScopedCommandRequest>, val finished: List<ScopedCommandRequest>)
+
+private fun isDenying(request: ScopedCommandRequest, denying: Set<String>) = CommandNotificationTarget.from(request).encode() in denying
+
+/** [Inbox.waiting] has what the phone can still answer. [Inbox.others] has what did not finish but needs no answer. */
+@Composable
+private fun rememberInbox(owners: List<StoredCommandOwner>, denying: Set<String>): Inbox {
+    val requestFlow = remember(owners) { observeCommandInbox(owners) }
+    // The first frame already has the requests that the phone holds, so it never claims that nothing waits.
+    val received = key(requestFlow) { requestFlow.collectAsStateWithLifecycle(remember { currentCommandInbox(owners) }).value }
+    val sections = rememberInboxSections(received.filter { it.isCurrent(owners) }) { it.session.snapshot(RequestElapsedClock::now).status }
+    val answerable = rememberAnswerable(sections.waiting, denying) { isDenying(it, denying) }
+    val (open, others) = sections.waiting.partition { it.key in answerable }
+    return Inbox(open, others, sections.finished)
+}
+
+/** Reports the number that the band also shows, for the pages without the band. */
+@Composable
+internal fun WaitingCount(state: ForegroundCommandState, denying: Set<String>, onCount: (Int) -> Unit) {
+    val count = rememberInbox((state as? ForegroundCommandState.Ready)?.owners.orEmpty(), denying).waiting.size
+    SideEffect { onCount(count) }
 }
 
 /** The most urgent one is first. Only [solid] ones say what waits, as far as the phone can tell. */
