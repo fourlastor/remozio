@@ -107,6 +107,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
             screen = { owner -> when {
                 open.any { it.owner.recordID == owner.recordID } -> MacScreen.ASKS
                 links.getValue(owner).troubled -> MacScreen.OFF
+                links.getValue(owner) == MacLink.CONNECTING -> MacScreen.CHECKS
                 else -> MacScreen.ON
             } }, onOpen = { navigation.show(it) }, below = when {
                 state == ForegroundCommandState.Unavailable -> { { CardAction(R.string.macs_retry, onRetry) } }
@@ -279,7 +280,8 @@ private fun InboxCard(state: ForegroundCommandState, headline: InboxHeadline?, o
     // More than two computers do not fit next to the words, and only one next to large text. Those that ask come first.
     val room = if (LocalDensity.current.fontScale > 1.5f) 1 else 2
     val kinds = LocalMacKinds.current
-    val drawn = owners.map { kinds(it.recordID) to screen(it) }.sortedBy { (_, screen) -> screen != MacScreen.ASKS }.take(room).ifEmpty { listOf(null to MacScreen.OFF) }
+    val drawn = owners.map { kinds(it.recordID) to screen(it) }.sortedBy { (_, screen) -> screen != MacScreen.ASKS }.take(room)
+        .ifEmpty { listOf(null to if (headline == InboxHeadline.CHECKING) MacScreen.CHECKS else MacScreen.OFF) }
     StateCard(title, support, asks = open.isNotEmpty(), drawing = { drawn.forEachIndexed { index, (kind, screen) -> MacDrawing(kind, screen, if (index > 0) 40.dp else if (screen == MacScreen.ASKS) 72.dp else 56.dp) } },
         detail = only?.let { { TimeToAnswer(it, accountName(it.owner, owners)) } },
         below = when {

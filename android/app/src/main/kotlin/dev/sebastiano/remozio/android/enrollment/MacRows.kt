@@ -85,4 +85,8 @@ private fun MacRow(mac: StoredMac, status: MacStatus, model: MacRoutingDisplay, 
         end = status.repair?.takeIf { link.troubled }?.let { { FilledTonalButton(it.run, Modifier.focusRing()) { Text(stringResource(it.label)) } } })
 }
 
-internal fun macScreen(link: MacLink) = if (link.reaches || link == MacLink.CONNECTING) MacScreen.ON else MacScreen.OFF
+internal fun macScreen(link: MacLink) = when {
+    link.reaches -> MacScreen.ON
+    link == MacLink.CONNECTING -> MacScreen.CHECKS
+    else -> MacScreen.OFF
+}

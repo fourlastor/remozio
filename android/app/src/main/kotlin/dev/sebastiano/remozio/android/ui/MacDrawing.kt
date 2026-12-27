@@ -18,7 +18,11 @@ import androidx.compose.ui.unit.Dp
 import dev.remozio.protocol.CborValue
 
 /** The screen of a drawn computer. Words beside it always say the same, so it is not read aloud. */
-internal enum class MacScreen { ON, ASKS, OFF }
+internal enum class MacScreen {
+    ON, ASKS, OFF,
+    /** The phone is still finding out. The screen is on but empty, so the drawing makes no claim and does not flash. */
+    CHECKS,
+}
 
 /** Draws the right kind of Mac for an enrollment record. Null draws a plain screen. */
 internal val LocalMacKinds = staticCompositionLocalOf<(CborValue.Bytes) -> MacKind?> { { null } }
@@ -48,11 +52,11 @@ internal fun MacDrawing(kind: MacKind?, screen: MacScreen, height: Dp, modifier:
     val metal = if (dark) Color(0xFF8A9A9A) else Color(0xFF9DAEAD)
     val ink = if (dark) Color(0xFF05090A) else Color(0xFF14191B)
     val state = when (screen) {
-        MacScreen.ON -> if (dark) Color(0xFF2C7C83) else scheme.primary
+        MacScreen.ON, MacScreen.CHECKS -> if (dark) Color(0xFF2C7C83) else scheme.primary
         MacScreen.ASKS -> Color(0xFFFFB627)
         MacScreen.OFF -> if (dark) Color(0xFF39444A) else Color(0xFF59666A)
     }
-    val mark = when (screen) { MacScreen.ON -> Color.White.copy(alpha = .85f); MacScreen.ASKS -> ink; MacScreen.OFF -> null }
+    val mark = when (screen) { MacScreen.ON -> Color.White.copy(alpha = .85f); MacScreen.ASKS -> ink; MacScreen.OFF, MacScreen.CHECKS -> null }
     val frame = frame(kind)
     val tall = height * frame.scale
     Canvas(modifier.size(tall * (frame.width / frame.height), tall)) {

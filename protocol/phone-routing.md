@@ -52,6 +52,8 @@ An unsigned failure can only mark work unavailable. It cannot establish a mode, 
 
 `RoutingStatusResponse` uses keys 0 through 16, and key 17 when the Mac knows its model. No other key is allowed. It has at most 3072 bytes, depth 2 and 40 items.
 
+A phone app from before key 17 rejects a response that has it. It then shows that routing is not available, and it cannot change the routing. Approvals still work. Nobody uses Remozio yet, so the Mac does not check the phone version. Update the phone app before the Mac.
+
 | Key | Field |
 | --- | --- |
 | 0 | Schema 1 |
