@@ -8,8 +8,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +34,7 @@ import dev.sebastiano.remozio.android.routing.RoutingStatusContent
 import dev.sebastiano.remozio.android.routing.rememberRoutingControls
 import dev.sebastiano.remozio.android.ui.Band
 import dev.sebastiano.remozio.android.ui.BandScreen
+import dev.sebastiano.remozio.android.ui.Button
 import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.TextButton
@@ -46,12 +45,12 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun StoredMacList(onPair: () -> Unit) {
+internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int, checking: Boolean) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.macs
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var retry by remember { mutableIntStateOf(0) }
-    val state by produceState<MacInventoryState>(MacInventoryState.Loading, reader, lifecycle, retry) {
+    val state by produceState<MacInventoryState>(MacInventoryState.Loading, reader, lifecycle, retry, revision) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             value = MacInventoryState.Loading
             try {
@@ -69,20 +68,23 @@ internal fun StoredMacList(onPair: () -> Unit) {
             else -> app.pairing.remove(mac.recordID, mac.revision)
         }
     }, routing = { mac -> rememberRoutingControls(mac.recordID) }, update = { mac -> MacUpdateStatusContent(mac.recordID) },
-        receipt = { mac, receiptState -> PairingReceiptControl(mac, status = receiptState, onChecked = { retry++ }) })
+        onCheck = { onCheck(it.recordID) }, pairLabel = pairLabel, checking = checking)
 }
 
-/** The list and the page of one Mac, without their storage. The caller reads the Macs, removes them and gives their live status. */
+/**
+ * The list and the page of one Mac, without their storage. The caller reads the Macs, removes them and gives their live status.
+ * [checking]: the phone asks a Mac about an unfinished pairing, so that pairing cannot be discarded now.
+ */
 @Composable
 internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, onPair: () -> Unit,
     onRemove: suspend (StoredMac) -> Unit, routing: @Composable (StoredMac) -> MacRoutingControls, update: @Composable (StoredMac) -> Unit,
-    receipt: @Composable (StoredMac, MutableState<ReceiptCheckState>) -> Unit) {
+    onCheck: (StoredMac) -> Unit, pairLabel: Int = R.string.pairing_setup_title,
+    checking: Boolean = false) {
     val scope = rememberCoroutineScope()
     var opened by remember { mutableStateOf<CborValue.Bytes?>(null) }
     var removal by remember { mutableStateOf<StoredMac?>(null) }
     var removing by remember { mutableStateOf(false) }
     var removalError by remember { mutableStateOf<Int?>(null) }
-    val receiptStates = remember { mutableMapOf<CborValue.Bytes, MutableState<ReceiptCheckState>>() }
     removal?.let { mac ->
         val abandonRePair = mac.setupIncomplete && mac.rePair
         val discardSetup = mac.setupIncomplete && !mac.rePair
@@ -141,29 +143,25 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
             BandAction(R.string.macs_retry, onChanged)
         }
         is MacInventoryState.Ready -> {
-            SideEffect { receiptStates.keys.retainAll(state.macs.filter { it.setupIncomplete }.map { it.recordID }.toSet()) }
             val mac = state.macs.singleOrNull { it.recordID == opened }
             if (mac == null) {
-                MacRows(state.macs, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair,
+                MacRows(state.macs, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
                     notice = { if (removalError != null) androidx.compose.foundation.layout.Box(Modifier.padding(horizontal = Side, vertical = 16.dp)) { error() } })
                 return
-            }
-            val receiptState = remember(receiptStates, mac.recordID) {
-                receiptStates.getOrPut(mac.recordID) { mutableStateOf(ReceiptCheckState.IDLE) }
             }
             val controls = routing(mac)
             SubPage(mac.label, macLine(mac, controls.model), onBack = { removalError = null; opened = null }) {
                 error()
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
-                    receipt(mac, receiptState)
+                    Button(onClick = { onCheck(mac) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_check_again)) }
                 } else {
                     RoutingStatusContent(controls, mac.label)
                     HorizontalDivider()
                     update(mac)
                 }
                 HorizontalDivider()
-                TextButton(enabled = !mac.setupIncomplete || receiptState.value != ReceiptCheckState.CHECKING, onClick = { removal = mac },
+                TextButton(onClick = { removal = mac }, enabled = !(checking && mac.setupIncomplete),
                     modifier = Modifier.alignLabelToStart()) {
                     Text(stringResource(when {
                         !mac.setupIncomplete -> R.string.macs_remove_local

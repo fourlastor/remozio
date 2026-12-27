@@ -1002,6 +1002,16 @@ class StoredPairingHostTest {
         assertTrue(invalidated.isEmpty())
     }
 
+    @Test fun aMacThatNeverAnswersEndsTheRecoveryWithoutAnAnswer() = runTest {
+        val h = host(); val e = record(1); h.prepare(e, transcript(e), 0u, 1u)
+        val wire = RecoveryWire({ CompletableDeferred<ByteArray?>().await() })
+        assertEquals(PairingReceiptOutcome.INCONCLUSIVE,
+            PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler)).recover(e.recordID))
+        assertEquals(30_000, testScheduler.currentTime)
+        assertEquals(1, wire.joins)
+        open().use { assertEquals(EnrollmentPhase.PREPARED, it.snapshot().entries.single().phase) }
+    }
+
     @Test fun localRemovalDuringConnectionStopsRecoveryBeforeAnyQuery() = runBlocking<Unit> {
         val h = host(); val e = record(1); val t = transcript(e); h.prepare(e, t, 0u, 1u)
         val wire = RecoveryWire({ receipt(t).copyBytes() })
@@ -1023,6 +1033,10 @@ class StoredPairingHostTest {
         assertEquals(1, retry.joins)
     }
 
+    /** The app reads the stored pairing again after each check, also after a cancelled one. */
+    private suspend fun PairingReceiptRecovery.recoverThen(recordID: CborValue.Bytes, read: () -> Unit): PairingReceiptOutcome =
+        try { recover(recordID) } finally { read() }
+
     @Test fun receiptNetworkDeadlineCannotCancelAStartedActivation() = runTest {
         val h = host(); val e = record(1); val t = transcript(e); h.prepare(e, t, 0u, 1u)
         val wire = RecoveryWire({ receipt(t).copyBytes() })
@@ -1032,7 +1046,7 @@ class StoredPairingHostTest {
             testScheduler.runCurrent()
         }
         val recovery = PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-        assertEquals(PairingReceiptOutcome.RESOLVED, recovery.checkAndReconcile(e.recordID) {
+        assertEquals(PairingReceiptOutcome.RESOLVED, recovery.recoverThen(e.recordID) {
             open().use { observed = it.snapshot().entries.single().phase }
         })
         assertEquals(EnrollmentPhase.ACTIVE, observed)
@@ -1047,7 +1061,7 @@ class StoredPairingHostTest {
             val caller = checkNotNull(currentCoroutineContext()[Job])
             storage.beforeReplace = { caller.cancel() }
             PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-                .checkAndReconcile(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
+                .recoverThen(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
         }
         operation.join()
         assertTrue(operation.isCancelled)
@@ -1061,7 +1075,7 @@ class StoredPairingHostTest {
         val wire = RecoveryWire({ currentCoroutineContext().cancel(); receipt(t).copyBytes() })
         val operation = async {
             PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler))
-                .checkAndReconcile(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
+                .recoverThen(e.recordID) { open().use { observed = it.snapshot().entries.single().phase } }
         }
         operation.join()
         assertTrue(operation.isCancelled)

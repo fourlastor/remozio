@@ -21,9 +21,15 @@ class PairingWindowProtectionTest {
             assertTrue(phase.keepsSheetOpen)
         }
         assertTrue(PairingPhase.CONNECTING.keepsSheetOpen)
+        assertTrue(PairingPhase.CHECKING.keepsSheetOpen)
         for (phase in listOf(PairingPhase.INPUT, PairingPhase.COMPLETE, PairingPhase.FAILED, PairingPhase.EXPIRED)) {
             assertFalse(phase.keepsSheetOpen)
         }
+    }
+
+    @Test fun onlyStepsThatWaitForTheUserOrTheMacCanBeHidden() {
+        assertEquals(setOf(PairingPhase.CONNECTING, PairingPhase.COMPARING, PairingPhase.SUBMITTING, PairingPhase.CHECKING),
+            PairingPhase.entries.filter { it.canWaitHidden }.toSet())
     }
 
     @Test fun aSignerCannotLaunchAPromptBeforeWindowProtectionSucceeds() {

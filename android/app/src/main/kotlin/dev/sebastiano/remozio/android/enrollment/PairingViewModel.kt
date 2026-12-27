@@ -15,10 +15,13 @@ import dev.remozio.protocol.PairingTranscript
 import dev.remozio.protocol.RePairInvitation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal enum class RePairAvailability { ELIGIBLE, PENDING, UNAVAILABLE }
-internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
+internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, CHECKING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
 internal data class PairingScreenState(
     val phase: PairingPhase = PairingPhase.CLOSED,
     val phoneSuffix: String = "",
@@ -31,7 +34,39 @@ internal data class PairingScreenState(
     val recoveryRecordID: CborValue.Bytes? = null,
     /** The attempt failed because the phone has no strong biometric enrolled. */
     val biometricNotEnrolled: Boolean = false,
+    /** The saved pairing that the Mac can still confirm. */
+    val unconfirmedRecordID: CborValue.Bytes? = null,
 )
+
+/**
+ * What the sheet says after it asked the Mac about a saved pairing. [macs]: null when the phone cannot read them.
+ * Only what the phone stored decides, because a check can fail after it saved the answer of the Mac.
+ */
+internal fun checkedPairing(recordID: CborValue.Bytes, macs: List<StoredMac>?): PairingScreenState {
+    val stored = macs?.find { it.recordID == recordID }
+    return when {
+        stored?.setupIncomplete == false -> PairingScreenState(PairingPhase.COMPLETE)
+        // The phone removed this pairing, so another check cannot find it.
+        macs != null && stored == null -> PairingScreenState(PairingPhase.EXPIRED)
+        else -> PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true, unconfirmedRecordID = recordID)
+    }
+}
+
+/** The step that the user hid. Every change of the step ends this, so a later attempt does not start hidden. */
+internal class HiddenPairing(private val state: StateFlow<PairingScreenState>, scope: CoroutineScope) {
+    private val mutable = MutableStateFlow(false)
+    val value = mutable.asStateFlow()
+
+    init { scope.launch { state.map { it.phase }.distinctUntilChanged().collect { mutable.value = false } } }
+
+    fun hide() { if (state.value.phase.canWaitHidden) mutable.value = true }
+    fun show() { mutable.value = false }
+}
+
+/** A new attempt can follow at once. When the Mac may already have saved this phone, that pairing comes first. */
+internal val PairingScreenState.canStartAgain: Boolean
+    get() = phase == PairingPhase.EXPIRED ||
+        ((phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED) && !mayHaveSavedSetup)
 
 internal fun PairingScreenState.connectionFailed(
     failure: Exception,
@@ -55,15 +90,25 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
     private val scope = CoroutineScope(job + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(PairingScreenState())
     val state = mutable.asStateFlow()
+    private val visibility = HiddenPairing(state, scope)
+    /** The user hid the sheet, and the attempt goes on. The next step shows the sheet again, because it asks or tells something. */
+    val hidden = visibility.value
     private var attempt: AndroidPairingAttempt? = null
     private var operation: Job? = null
     private var foreground = false
     private var foregroundRevision = 0L
+    /** What follows [PairingPhase.CLOSING]. */
+    private var afterClosing = PairingScreenState()
 
+    fun hide() = visibility.hide()
+
+    /** Also shows a hidden attempt again. */
     fun open() {
+        visibility.show()
         if (mutable.value.phase == PairingPhase.CLOSED) mutable.value = PairingScreenState(PairingPhase.INPUT)
     }
     fun openRecovery(recordID: CborValue.Bytes) {
+        visibility.show()
         if (mutable.value.phase == PairingPhase.CLOSED) {
             mutable.value = PairingScreenState(PairingPhase.INPUT, recoveryRecordID = recordID)
         }
@@ -133,6 +178,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                     val deadline = owner.deadline
                     mutable.value = mutable.value.copy(phase = PairingPhase.COMPARING, transcript = transcript, comparisonCode = transcript.verificationCode(),
                         expiresElapsedMillis = deadline.expiresElapsedMillis, clockSkewAdvisory = deadline.clockSkewAdvisory)
+                    expireAt(owner, deadline.expiresElapsedMillis)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -193,11 +239,50 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                 if (attempt === owner) mutable.value = mutable.value.copy(phase = PairingPhase.COMPLETE)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                if (attempt === owner) {
-                    val phase = if (failure is PairingDeadlineExpired) PairingPhase.EXPIRED else PairingPhase.FAILED
-                    mutable.value = mutable.value.copy(phase = phase)
-                }
+                if (attempt !== owner) return@launch
+                if (failure is PairingDeadlineExpired) mutable.value = mutable.value.copy(phase = PairingPhase.EXPIRED)
+                else checkLostReply(owner)
             }
+        }
+    }
+
+    /** The Mac can have saved this phone although its reply never came. The attempt must end first, because it holds the saved pairing. */
+    private suspend fun checkLostReply(owner: AndroidPairingAttempt) {
+        mutable.value = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+        val ended = app.retirePairing(owner).await().isSuccess
+        if (attempt !== owner) return
+        if (ended) attempt = null
+        val recordID = owner.submittedRecordID
+        if (ended && recordID != null) check(recordID)
+        else mutable.value = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = !ended)
+    }
+
+    /** Asks the Mac whether it saved this pairing. It never sends a proof again. */
+    fun checkAgain(recordID: CborValue.Bytes) {
+        visibility.show()
+        val current = mutable.value
+        if (current.phase != PairingPhase.CLOSED && !(current.phase == PairingPhase.FAILED && current.unconfirmedRecordID == recordID)) return
+        if (operation?.isActive == true) return
+        operation = scope.launch { check(recordID) }
+    }
+
+    private suspend fun check(recordID: CborValue.Bytes) {
+        mutable.value = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true, unconfirmedRecordID = recordID)
+        try {
+            app.pairingReceipts.recover(recordID)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The stored list below tells how the check ended.
+        }
+        mutable.value = checkedPairing(recordID, (app.macs.read() as? MacInventoryState.Ready)?.macs)
+    }
+    /** A hidden sheet does not count the time. */
+    private fun expireAt(owner: AndroidPairingAttempt, elapsedMillis: Long) = scope.launch {
+        while (attempt === owner) {
+            val remaining = elapsedMillis - SystemClock.elapsedRealtime()
+            if (remaining <= 0) { expire(); return@launch }
+            delay(remaining)
         }
     }
     fun expire() {
@@ -207,7 +292,20 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
         }
     }
     fun close() {
-        if (mutable.value.phase == PairingPhase.CLOSED || mutable.value.phase == PairingPhase.CLOSING) return
+        if (mutable.value.phase == PairingPhase.CLOSED) return
+        afterClosing = PairingScreenState()
+        end()
+    }
+
+    /** Ends the failed attempt with the same cleanup as [close], then asks for an invitation again. */
+    fun startAgain() {
+        if (!mutable.value.canStartAgain) return
+        afterClosing = PairingScreenState(PairingPhase.INPUT, recoveryRecordID = mutable.value.recoveryRecordID)
+        end()
+    }
+
+    private fun end() {
+        if (mutable.value.phase == PairingPhase.CLOSING) return
         val owner = attempt
         attempt = null
         mutable.value.signer?.close()
@@ -219,7 +317,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
             operation?.join()
             if (result?.isFailure == true) attempt = owner
             mutable.value = if (result?.isFailure == true) mutable.value.copy(phase = PairingPhase.FAILED)
-                else PairingScreenState()
+                else afterClosing
         }
     }
     override fun onCleared() {

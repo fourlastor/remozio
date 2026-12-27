@@ -120,6 +120,8 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
 
     fun openPairing() { if (pairing.phase == PairingPhase.CLOSED) pairing = PairingScreenState(PairingPhase.INPUT) }
 
+    fun startPairingAgain() { closePairing(); openPairing() }
+
     fun ask(kind: SampleSystemPrompt, result: (Boolean) -> Unit) { prompt = kind; answer = result }
 
     fun answerPrompt(allowed: Boolean) {
@@ -154,7 +156,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
             pairing = pairing.copy(phase = PairingPhase.BIOMETRIC)
             ask(SampleSystemPrompt.FINGERPRINT) { confirmed ->
                 pairing = pairing.copy(phase = if (confirmed) PairingPhase.SUBMITTING else PairingPhase.FAILED,
-                    comparisonCode = if (confirmed) pairing.comparisonCode else null, expiresElapsedMillis = null)
+                    comparisonCode = pairing.comparisonCode.takeIf { confirmed }, expiresElapsedMillis = pairing.expiresElapsedMillis.takeIf { confirmed })
             }
         }
     }
@@ -166,11 +168,24 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
             delay(1_200)
             if (situation == SampleSituation.FAIL_REPLY) {
                 incomplete = true
-                pairing = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true)
+                pairing = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+                delay(3_000)
+                pairing = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true, unconfirmedRecordID = CborValue.Bytes(ByteArray(16) { 1 }))
             } else {
                 pair(SampleMac.Link.CONNECTED)
                 pairing = PairingScreenState(PairingPhase.COMPLETE)
             }
+        }
+    }
+
+    /** The first check, just after the lost reply, fails. The next one reaches the Mac. */
+    fun checkPairingAgain() {
+        pairing = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+        step = scope.launch {
+            delay(3_000)
+            incomplete = false
+            pair(SampleMac.Link.CONNECTED)
+            pairing = PairingScreenState(PairingPhase.COMPLETE)
         }
     }
 
