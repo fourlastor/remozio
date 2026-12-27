@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import dev.remozio.phone.audit.AuditSyncFailure
 import dev.remozio.phone.audit.AuditSyncPhase
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.protocol.AuditEventKind
@@ -16,7 +17,7 @@ import dev.sebastiano.remozio.android.push.NotificationAccess
 
 /** The real screen with invented events. */
 @Composable
-internal fun SampleHistory() {
+internal fun SampleHistory(unreachable: String? = null) {
     val scopes = remember {
         val now = System.currentTimeMillis()
         fun event(request: Int, kind: AuditEventKind, outcome: AuditOutcome, minutesAgo: Int) =
@@ -29,9 +30,10 @@ internal fun SampleHistory() {
             previewAuditScope("MacBook Pro", listOf(PreviewArchive(listOf(event(1, AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, 4_000)), missing = 0)), mac = 5))
     }
     val macs = scopes.map { AuditMacOption(it.scope.macID, it.label) }
-    val sync = remember(scopes) { AuditSyncDisplays.Ready(scopes.map { scope ->
+    val sync = remember(scopes, unreachable) { AuditSyncDisplays.Ready(scopes.map { scope ->
         AuditSyncDisplay(AuditSyncScope(scope.scope.macID, scope.scope.accountID, scope.archives.first().authorityPublicKey),
-            AuditSyncProgress.Observed(AuditSyncPhase.COMPLETE, null, ElapsedInstant(1, 3_480_000u), ElapsedInstant(1, 3_480_000u), null, null), working = false)
+            AuditSyncProgress.Observed(if (scope.label == unreachable) AuditSyncPhase.FAILED else AuditSyncPhase.COMPLETE,
+                if (scope.label == unreachable) AuditSyncFailure.TRANSPORT else null, ElapsedInstant(1, 3_480_000u), ElapsedInstant(1, 3_480_000u), null, null), working = false)
     }) }
     AuditContent(StoredAuditState.Ready(macs, scopes), macs, sync = sync, moment = ElapsedInstant(1, 3_600_000u))
 }

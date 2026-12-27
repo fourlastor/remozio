@@ -12,6 +12,7 @@ import java.security.spec.ECGenParameterSpec
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
 import org.junit.Test
 import kotlin.test.*
@@ -22,7 +23,8 @@ class ForegroundAuditConnectionsTest {
     private fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
     private fun key() = pair().public.encoded
     private inner class Peer(n: Int, dispatcher: CoroutineDispatcher, private val blockExchange: Boolean = false,
-                             private val cleanup: CompletableDeferred<Unit>? = null, budget: Int = 2) {
+                             private val cleanup: CompletableDeferred<Unit>? = null, budget: Int = 2,
+                             private var fallingHeads: Int = 0) {
         var exchanges = 0; var joins = 0; var cacheClosed = false
         val cleanupEntered = CompletableDeferred<Unit>()
         private fun local(role: EnrollmentKeyRole): EnrollmentKeyReference {
@@ -50,26 +52,38 @@ class ForegroundAuditConnectionsTest {
                 override suspend fun exchange(query: AuditQuery): PhoneAuditResult {
                     exchanges++
                     if (blockExchange) awaitCancellation()
+                    if (fallingHeads > 0) { fallingHeads--; answerWithAFallingHead(assertIs<AuditHistoryQuery>(query)) }
                     throw IOException("Synthetic transport failure")
                 }
                 override fun close() = Unit
                 override suspend fun closeAndJoin() { joins++; cleanupEntered.complete(Unit); cleanup?.await() }
             } }, withCurrent = { action -> action(record); true }, roundLimits = { AuditRoundLimits(budget, 1000) }, dispatcher = dispatcher)
-        fun pauseWithSignedHistory() {
-            fun fields(vararg values: Pair<ULong, CborValue>) = DeterministicCbor.encode(CborValue.Fields(mapOf(*values)), bound)
-            fun number(n: ULong) = CborValue.Unsigned(n)
-            session.start(); val query = assertIs<AuditHistoryQuery>(session.next())
+        private fun fields(vararg values: Pair<ULong, CborValue>) = DeterministicCbor.encode(CborValue.Fields(mapOf(*values)), bound)
+        private fun number(n: ULong) = CborValue.Unsigned(n)
+        private fun sign(input: ByteArray) = Signature.getInstance("SHA256withECDSAinP1363Format").run {
+            initSign(root.private); update(input); sign()
+        }
+        private fun acceptHistory(query: AuditHistoryQuery, head: ULong) {
             val descriptor = fields(0uL to number(1u), 1uL to e.macID, 2uL to e.accountID,
                 3uL to CborValue.Bytes(id(70)), 4uL to number(1u), 5uL to number(0u),
                 6uL to CborValue.Null, 7uL to CborValue.Null, 8uL to CborValue.Null)
             val body = fields(0uL to number(1u), 1uL to e.macID, 2uL to e.accountID,
                 3uL to CborValue.Bytes(query.queryNonce), 4uL to CborValue.Null, 5uL to CborValue.Null,
-                6uL to number(0u), 7uL to CborValue.Bytes(descriptor), 8uL to number(0u), 9uL to number(1u),
+                6uL to number(0u), 7uL to CborValue.Bytes(descriptor), 8uL to number(0u), 9uL to number(head),
                 10uL to CborValue.Null, 11uL to CborValue.Null, 12uL to CborValue.Null)
-            val signature = Signature.getInstance("SHA256withECDSAinP1363Format").run {
-                initSign(root.private); update(AuditHistoryStatusSigningInput.make(1u, body, bound, bound)); sign()
-            }
-            session.accept(query, body, signature)
+            session.accept(query, body, sign(AuditHistoryStatusSigningInput.make(1u, body, bound, bound)))
+        }
+        /** The Mac reports one event, and then a page whose journal ends before it. */
+        private fun answerWithAFallingHead(query: AuditHistoryQuery) {
+            acceptHistory(query, head = 1u)
+            val page = assertIs<AuditPageQuery>(session.next())
+            val body = fields(0uL to number(1u), 1uL to e.macID, 2uL to e.accountID, 3uL to CborValue.Bytes(id(70)), 4uL to number(1u),
+                5uL to number(page.requestedAfter), 6uL to number(0u), 7uL to number(0u), 8uL to CborValue.Bytes(page.queryNonce),
+                9uL to CborValue.ArrayValue(emptyList()))
+            session.accept(page, body, sign(AuditBatchSigningInput.make(1u, body, bound, bound)))
+        }
+        fun pauseWithSignedHistory() {
+            session.start(); acceptHistory(assertIs<AuditHistoryQuery>(session.next()), head = 1u)
             assertEquals(AuditSyncPhase.PAUSED, session.state.value.phase)
         }
     }
@@ -194,6 +208,61 @@ class ForegroundAuditConnectionsTest {
             cleanup.complete(Unit); runCurrent(); assertFalse(peer.working.value)
             assertTrue(peer.request(false)); runCurrent(); assertEquals(2, a.exchanges)
         } finally { cleanup.complete(Unit); run.cancelAndJoin(); a.connection.closeAndJoin() }
+    }
+
+    @Test fun requestChangesDuringARoundCauseOneMoreRoundForThatMacOnly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val cleanup = CompletableDeferred<Unit>()
+        val a = Peer(1, dispatcher, cleanup = cleanup); val b = Peer(2, dispatcher)
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record, b.record) }, { if (it == a.record.enrollment.recordID) a.connection else b.connection }, changes)
+        val run = launch { host.runForeground() }
+        try {
+            runCurrent(); assertEquals(1, a.exchanges)
+            repeat(5) { changes.emit(a.record.enrollment.recordID); runCurrent() }
+            assertEquals(1, a.exchanges)
+            cleanup.complete(Unit); runCurrent(); assertEquals(2, a.exchanges)
+            changes.emit(a.record.enrollment.recordID); runCurrent(); assertEquals(3, a.exchanges)
+            assertEquals(1, b.exchanges)
+        } finally { cleanup.complete(Unit); run.cancelAndJoin(); a.connection.closeAndJoin(); b.connection.closeAndJoin() }
+    }
+
+    @Test fun aRequestChangeWaitsUntilTheUserContinuesAPausedRound() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher, budget = 1); a.pauseWithSignedHistory()
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record) }, { a.connection }, changes)
+        val run = launch { host.runForeground() }
+        try {
+            runCurrent(); changes.emit(a.record.enrollment.recordID); runCurrent()
+            assertEquals(0, a.exchanges); assertEquals(AuditSyncPhase.PAUSED, a.connection.state.value.phase)
+            assertTrue(host.peers().single().request(true)); runCurrent(); assertEquals(2, a.exchanges)
+        } finally { run.cancelAndJoin(); a.connection.closeAndJoin() }
+    }
+
+    @Test fun aJournalThatFellDuringARoundIsReadAgainOnceAndNeverInALoop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val once = Peer(1, dispatcher, fallingHeads = 1); val always = Peer(2, dispatcher, fallingHeads = 9)
+        val host = ForegroundAuditConnections({ listOf(once.record, always.record) },
+            { if (it == once.record.enrollment.recordID) once.connection else always.connection })
+        val run = launch { host.runForeground() }
+        try {
+            runCurrent()
+            // The second answer decides what the history says.
+            assertEquals(AuditSyncFailure.HISTORY_CHANGED, always.connection.state.value.failure); assertEquals(2, always.exchanges)
+            assertEquals(AuditSyncFailure.TRANSPORT, once.connection.state.value.failure); assertEquals(2, once.exchanges)
+            assertTrue(host.peers()[1].request(false)); runCurrent(); assertEquals(4, always.exchanges)
+        } finally { run.cancelAndJoin(); once.connection.closeAndJoin(); always.connection.closeAndJoin() }
+    }
+
+    @Test fun leavingHistoryDropsTheWaitingRoundAndLaterChangesReadNothing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher, blockExchange = true)
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record) }, { a.connection }, changes)
+        val run = launch { host.runForeground() }
+        runCurrent(); assertEquals(1, changes.subscriptionCount.value)
+        changes.emit(a.record.enrollment.recordID); runCurrent()
+        run.cancelAndJoin(); changes.emit(a.record.enrollment.recordID); runCurrent()
+        assertEquals(1, a.exchanges); assertEquals(0, changes.subscriptionCount.value)
+        a.connection.closeAndJoin()
     }
 
     @Test fun displayProjectionsKeepRootIdentityAndRetainedEvidenceSeparateFromPresence() = runTest {

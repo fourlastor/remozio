@@ -8,13 +8,16 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.remozio.phone.requests.CommandRequestSession
+import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.CborValue
+import dev.remozio.protocol.RequestPhase
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 
@@ -51,6 +54,25 @@ internal fun observeCommandInbox(owners: List<StoredCommandOwner>): Flow<List<Sc
             combine(session.revisions, session.closed) { _, _ -> ScopedCommandRequest(owner, session) }
         }) { it.toList() }
     } }) { it.flatMap { requests -> requests } }
+}
+
+/**
+ * Names the enrollment of a Mac each time a request appears there or reaches a state that the Mac writes to its journal.
+ * The Mac commits that event before it sends the state. A repeated status and a request that was only shown change nothing.
+ * A request that leaves the list needs no report: an ended one leaves only when a new one of the same Mac takes its place.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun recordedRequestChanges(owners: Flow<List<StoredCommandOwner>>, clock: () -> ElapsedInstant): Flow<CborValue.Bytes> = flow {
+    var known: Map<String, RequestPhase?>? = null
+    owners.flatMapLatest(::observeCommandInbox).collect { rows ->
+        val before = known
+        val current = rows.filterNot { it.session.closed.value }.associateWith { row ->
+            row.session.snapshot(clock).status?.status?.phase?.takeUnless { it == RequestPhase.QUEUED || it == RequestPhase.PRESENTED }
+        }
+        known = current.mapKeys { it.key.key }
+        if (before != null) current.filter { (row, phase) -> row.key !in before || before[row.key] != phase }
+            .keys.map { it.owner.recordID }.distinct().forEach { emit(it) }
+    }
 }
 
 /** Equal labels gain identity suffixes. Prefix collisions expand until the distinct IDs are visible. */
