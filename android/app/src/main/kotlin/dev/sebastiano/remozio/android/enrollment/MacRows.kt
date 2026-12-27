@@ -44,8 +44,9 @@ internal fun MacRows(macs: List<StoredMac>, status: @Composable (StoredMac) -> M
     pairLabel: Int = R.string.pairing_setup_title, notice: (@Composable () -> Unit)? = null) {
     TabPage(stringResource(R.string.nav_macs), action = {
         val label = stringResource(pairLabel)
+        // Material hides the text of this button from a screen reader, so the icon has the name.
         // It stays above the list, so it never scrolls away. Without a Mac, the card has this action.
-        if (macs.isNotEmpty()) ExtendedFloatingActionButton({ Text(label) }, { Icon(painterResource(R.drawable.ic_add), null) }, onPair, Modifier.focusRing(),
+        if (macs.isNotEmpty()) ExtendedFloatingActionButton({ Text(label) }, { Icon(painterResource(R.drawable.ic_add), label) }, onPair, Modifier.focusRing(),
             containerColor = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer)
     }) { insets ->
         // The last row can scroll out from under the button.
