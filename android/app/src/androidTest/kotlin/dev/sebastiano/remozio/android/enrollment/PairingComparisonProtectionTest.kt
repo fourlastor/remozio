@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.espresso.Espresso.pressBack
 import dev.sebastiano.remozio.android.MainActivity
 import dev.sebastiano.remozio.android.R
 import org.junit.Assert.*
@@ -29,6 +30,7 @@ class PairingComparisonProtectionTest {
     private var compared = 0
     private var closed = 0
     private var restarted = 0
+    private var hidden = 0
     private val canHideOverlays get() =
         ui.activity.checkSelfPermission(Manifest.permission.HIDE_OVERLAY_WINDOWS) == PackageManager.PERMISSION_GRANTED
 
@@ -61,6 +63,23 @@ class PairingComparisonProtectionTest {
         assertEquals(0, closed)
     }
 
+    @Test fun backHidesAPairingThatGoesOn() {
+        assumeTrue("This build cannot hide overlays", canHideOverlays)
+        show()
+        pressBack()
+        ui.waitUntil(5_000) { hidden + closed > 0 }
+        assertEquals(1, hidden)
+        assertEquals(0, closed)
+    }
+
+    @Test fun backClosesAnExpiredPairing() {
+        show(PairingPhase.EXPIRED)
+        pressBack()
+        ui.waitUntil(5_000) { hidden + closed > 0 }
+        assertEquals(1, closed)
+        assertEquals(0, hidden)
+    }
+
     @Test fun aPairingThatTheMacMayHaveSavedDoesNotStartAgain() {
         show(PairingPhase.FAILED, mayHaveSavedSetup = true)
         ui.onNodeWithText(text(R.string.pairing_setup_incomplete)).assertIsDisplayed()
@@ -88,7 +107,7 @@ class PairingComparisonProtectionTest {
             ui.activity.setContent {
                 RemozioTheme {
                     PairingSetupSurface(state, onConnect = { false }, onCompare = { compared++ }, onExpire = {}, onClose = { closed++ },
-                        onStartAgain = { restarted++ })
+                        onStartAgain = { restarted++ }, onHide = { hidden++ })
                 }
             }
         }

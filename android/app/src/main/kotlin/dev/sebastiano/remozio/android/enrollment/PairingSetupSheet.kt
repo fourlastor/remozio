@@ -521,7 +521,12 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         }
         if (state.phase != PairingPhase.COMPARING) TextButton(onClick = onClose, modifier = Modifier.alignLabelToStart(),
             enabled = state.phase != PairingPhase.CLOSING) {
-            Text(stringResource(if (state.phase == PairingPhase.COMPLETE) R.string.pairing_setup_done else R.string.pairing_biometric_cancel))
+            Text(stringResource(when (state.phase) {
+                PairingPhase.COMPLETE -> R.string.pairing_setup_done
+                // Nothing is left to cancel. An unfinished pairing stays on the phone.
+                PairingPhase.CHECKING, PairingPhase.FAILED, PairingPhase.EXPIRED -> R.string.approval_close
+                else -> R.string.pairing_biometric_cancel
+            }))
         }
         standIns?.note()
     }
