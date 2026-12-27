@@ -132,7 +132,8 @@ private fun SamplePairing(model: SampleModel, onOpenMacs: () -> Unit) {
         )
     }
     PairingSetupSurface(model.pairing, onConnect = { model.connect() }, onCompare = model::codesMatch, onExpire = model::expirePairing,
-        onClose = model::closePairing, preview = true, onConnectV2 = { false }, standIns = standIns, onOpenMacs = onOpenMacs)
+        onClose = model::closePairing, preview = true, onConnectV2 = { false }, standIns = standIns, onOpenMacs = onOpenMacs,
+        onStartAgain = model::startPairingAgain)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

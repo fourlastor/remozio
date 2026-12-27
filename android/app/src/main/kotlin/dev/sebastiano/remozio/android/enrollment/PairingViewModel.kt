@@ -33,6 +33,11 @@ internal data class PairingScreenState(
     val biometricNotEnrolled: Boolean = false,
 )
 
+/** A new attempt can follow at once. When the Mac may already have saved this phone, that pairing comes first. */
+internal val PairingScreenState.canStartAgain: Boolean
+    get() = phase == PairingPhase.EXPIRED ||
+        ((phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED) && !mayHaveSavedSetup)
+
 internal fun PairingScreenState.connectionFailed(
     failure: Exception,
     isRePair: Boolean,
@@ -59,6 +64,8 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
     private var operation: Job? = null
     private var foreground = false
     private var foregroundRevision = 0L
+    /** What follows [PairingPhase.CLOSING]. */
+    private var afterClosing = PairingScreenState()
 
     fun open() {
         if (mutable.value.phase == PairingPhase.CLOSED) mutable.value = PairingScreenState(PairingPhase.INPUT)
@@ -207,7 +214,20 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
         }
     }
     fun close() {
-        if (mutable.value.phase == PairingPhase.CLOSED || mutable.value.phase == PairingPhase.CLOSING) return
+        if (mutable.value.phase == PairingPhase.CLOSED) return
+        afterClosing = PairingScreenState()
+        end()
+    }
+
+    /** Ends the failed attempt with the same cleanup as [close], then asks for an invitation again. */
+    fun startAgain() {
+        if (!mutable.value.canStartAgain) return
+        afterClosing = PairingScreenState(PairingPhase.INPUT, recoveryRecordID = mutable.value.recoveryRecordID)
+        end()
+    }
+
+    private fun end() {
+        if (mutable.value.phase == PairingPhase.CLOSING) return
         val owner = attempt
         attempt = null
         mutable.value.signer?.close()
@@ -219,7 +239,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
             operation?.join()
             if (result?.isFailure == true) attempt = owner
             mutable.value = if (result?.isFailure == true) mutable.value.copy(phase = PairingPhase.FAILED)
-                else PairingScreenState()
+                else afterClosing
         }
     }
     override fun onCleared() {

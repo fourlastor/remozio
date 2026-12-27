@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -52,6 +51,7 @@ import dev.sebastiano.remozio.android.biometrics.AndroidPairingBiometrics
 import dev.sebastiano.remozio.android.biometrics.PairingBiometricPrompt
 import dev.sebastiano.remozio.android.biometrics.PairingBiometricResult
 import kotlinx.coroutines.delay
+import dev.sebastiano.remozio.android.requests.spokenDuration
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
 import dev.sebastiano.remozio.android.ui.EscapeCloses
@@ -82,7 +82,7 @@ internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActiv
         inspectRePair = model::inspectRePair, onConnectV2 = { model.connectV2(it, offerDecisionProof = !testV2) },
         inspectRePairV2 = model::inspectRePairV2, legacyInputEnabled = !testV2,
         biometrics = PairingBiometricHost(activity, model::biometricResult),
-        isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs)
+        isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs, onStartAgain = model::startAgain)
 }
 
 internal class PairingBiometricHost(
@@ -111,6 +111,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     standIns: PairingStandIns? = null,
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)? = null,
     onOpenMacs: (() -> Unit)? = null,
+    onStartAgain: (() -> Unit)? = null,
 ) {
     require(standIns == null || preview) { "Only a preview can use stand-ins" }
     var seconds by remember(state.transcript) { mutableLongStateOf(0) }
@@ -147,7 +148,8 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                         if (preview || protection?.canMatch(state.phase, hasCode) == true) onCompare()
                     }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier, wide = wide,
                         inspectRePair = inspectRePair, onConnectV2 = onConnectV2, inspectRePairV2 = inspectRePairV2,
-                        legacyInputEnabled = legacyInputEnabled, standIns = standIns, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs)
+                        legacyInputEnabled = legacyInputEnabled, standIns = standIns, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs,
+                        onStartAgain = onStartAgain)
                     if (protection != null && biometrics != null && state.phase == PairingPhase.BIOMETRIC) {
                         PairingBiometricEffect(state, protection, biometrics)
                     }
@@ -231,6 +233,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     standIns: PairingStandIns?,
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)?,
     onOpenMacs: (() -> Unit)?,
+    onStartAgain: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     var invitation by remember { mutableStateOf("") }
@@ -325,12 +328,28 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         scanned = false
         if (scanStep == ScannedCodeStep.CONNECT) requestConnection()
     }
+    LaunchedEffect(lifecycleState, denied) {
+        // The user can come back from the settings with the access allowed. The invitation then connects without another press.
+        if (denied && standIns == null && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
+            denied = false
+            scanned = hasInvitation
+        }
+    }
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (preview && standIns == null) Text(stringResource(R.string.pairing_setup_preview), color = MaterialTheme.colorScheme.error)
-        Text(stringResource(if (state.phase == PairingPhase.COMPARING) R.string.pairing_setup_question else R.string.pairing_setup_title),
+        Text(stringResource(when (state.phase) {
+            PairingPhase.COMPARING -> R.string.pairing_setup_question
+            PairingPhase.SUBMITTING -> R.string.pairing_setup_type_title
+            else -> R.string.pairing_setup_title
+        }),
             style = MaterialTheme.typography.headlineMedium,
             modifier = Modifier.semantics { heading() })
-        if (state.phase == PairingPhase.INPUT) {
+        if (state.phase == PairingPhase.INPUT && biometric == PairingBiometricReadiness.NOT_ENROLLED) {
+            BiometricEnrollmentHint()
+        } else if (state.phase == PairingPhase.INPUT && denied) {
+            NetworkAccessHint()
+        } else if (state.phase == PairingPhase.INPUT) {
             Text(stringResource(if (recovery) R.string.pairing_certificate_recovery_intro else R.string.pairing_setup_intro))
             val scan = {
                 scannerBusy = true; scannerFailed = false; scanned = false; wrongInvitationVersion = false
@@ -367,6 +386,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             }
             // One filled button at a time. Connect takes that place when there is an invitation.
             val showsInput = pasting || hasInvitation || invitation.isNotEmpty() || wrongInvitationVersion
+            // A scanned invitation has nothing to type or to read.
+            val showsEditor = pasting || wrongInvitationVersion
             val canScan = (!preview || standIns != null) && !scannerBusy
             if (showsInput) OutlinedButton(onClick = { scan() }, enabled = canScan, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
             else Button(onClick = { scan() }, enabled = canScan, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_scan)) }
@@ -377,6 +398,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             }
             if (!showsInput) {
                 TextButton(onClick = { pasting = true }, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.pairing_setup_paste)) }
+            } else if (!showsEditor) {
+                if (alreadyPaired != true) Text(stringResource(R.string.pairing_setup_invitation_ready))
             } else if (onConnectV2 != null) {
                 val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
                 val hintColor = invitationHintColor(MaterialTheme.colorScheme).toArgb()
@@ -409,15 +432,6 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 }, label = { Text(stringResource(R.string.pairing_setup_invitation)) },
                     modifier = Modifier.fillMaxWidth(), maxLines = 5)
             }
-            if (biometric == PairingBiometricReadiness.NOT_ENROLLED) BiometricEnrollmentHint()
-            if (denied) {
-                Text(stringResource(R.string.pairing_setup_lan_denied), color = MaterialTheme.colorScheme.error)
-                // Android asks only a limited number of times. After that, only its settings can allow this.
-                TextButton(onClick = { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    android.net.Uri.fromParts("package", context.packageName, null))) }, modifier = Modifier.alignLabelToStart()) {
-                    Text(stringResource(R.string.lan_system_settings))
-                }
-            }
             when (availability) {
                 RePairAvailability.PENDING -> Text(stringResource(R.string.pairing_repair_pending))
                 RePairAvailability.UNAVAILABLE -> Text(stringResource(R.string.pairing_repair_unavailable))
@@ -448,12 +462,16 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             // The check of an unfinished pairing is in Your Macs.
-            if (status == R.string.pairing_setup_incomplete && onOpenMacs != null) Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) {
+            if ((status == R.string.pairing_setup_incomplete || state.phase == PairingPhase.RECOVERY_PENDING) && onOpenMacs != null) Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.pairing_setup_open_macs))
             }
             if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
                 Text(stringResource(R.string.pairing_repair_new_pairing_guidance))
+            }
+            val needsBiometric = state.biometricNotEnrolled && biometric == PairingBiometricReadiness.NOT_ENROLLED
+            if (state.canStartAgain && !needsBiometric && onStartAgain != null) Button(onClick = onStartAgain, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.pairing_setup_start_again))
             }
             if (state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CLOSING)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -464,8 +482,11 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             state.comparisonCode?.let { code ->
                 if (state.phase.displaysComparison) {
                     if (state.clockSkewAdvisory) Text(stringResource(R.string.pairing_setup_clock_advisory))
-                    PairingCode(code, bleed = if (wide) 24.dp else Side)
-                    Text(pluralStringResource(R.plurals.pairing_setup_remaining, seconds.toInt(), seconds))
+                    PairingCode(code, bleed = if (wide) 24.dp else Side, onlyLastGroup = state.phase == PairingPhase.SUBMITTING)
+                    val spoken = spokenDuration(seconds)
+                    val left = stringResource(R.string.approval_time_left, spoken)
+                    Text(stringResource(R.string.approval_time_left, "%d:%02d".format(java.util.Locale.ROOT, seconds / 60, seconds % 60)),
+                        Modifier.semantics { contentDescription = left })
                 }
             }
             if (state.phase == PairingPhase.COMPARING) {
@@ -481,23 +502,28 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     }
 }
 
-/** The Mac shows the first three groups. The last group is only on the phone, so it stands apart. */
+/**
+ * The Mac shows the first three groups. The last group is only on the phone, so it stands apart.
+ * [onlyLastGroup]: the comparison is done, and the Mac waits for the last group.
+ */
 @Composable
-private fun PairingCode(code: String, bleed: Dp) {
+private fun PairingCode(code: String, bleed: Dp, onlyLastGroup: Boolean) {
     val groups = code.split(' ')
     val style = commandStyle(25, FontWeight.Bold)
     // TalkBack reads each character, because the user compares them one by one.
     fun spelled(group: String) = Modifier.semantics { contentDescription = group.toList().joinToString(" ") }
     Column(Modifier.bleed(bleed)) {
         HorizontalDivider()
-        FlowRow(Modifier.padding(horizontal = bleed, vertical = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            groups.dropLast(1).forEach { Text(it, spelled(it), style = style) }
+        if (!onlyLastGroup) {
+            FlowRow(Modifier.padding(horizontal = bleed, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                groups.dropLast(1).forEach { Text(it, spelled(it), style = style) }
+            }
+            HorizontalDivider()
         }
-        HorizontalDivider()
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = bleed, vertical = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
             itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.pairing_setup_last_group))
+            if (!onlyLastGroup) Text(stringResource(R.string.pairing_setup_last_group))
             Text(groups.last(), spelled(groups.last()), style = style, color = MaterialTheme.colorScheme.primary)
         }
         HorizontalDivider()
@@ -516,15 +542,25 @@ private fun AlreadyPairedHint(onOpenMacs: (() -> Unit)?) {
 @Composable
 private fun BiometricEnrollmentHint() {
     val context = LocalContext.current
-    Text(stringResource(R.string.pairing_setup_biometric_missing), color = MaterialTheme.colorScheme.error,
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    OutlinedButton(onClick = {
+    Text(stringResource(R.string.pairing_setup_biometric_missing), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    Button(onClick = {
         try { context.startActivity(biometricEnrollmentIntent()) }
         catch (_: android.content.ActivityNotFoundException) {
             try { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
             catch (_: android.content.ActivityNotFoundException) { }
         }
     }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_biometric_settings)) }
+}
+
+/** Android asks only a limited number of times. After that, only its settings can allow this. */
+@Composable
+private fun NetworkAccessHint() {
+    val context = LocalContext.current
+    Text(stringResource(R.string.pairing_setup_lan_denied), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    Button(onClick = { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        android.net.Uri.fromParts("package", context.packageName, null))) }, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.lan_system_settings))
+    }
 }
 
 /** The last pairing step asks for the notification permission in context, once, while it is missing. */

@@ -79,6 +79,13 @@ class PairingConnectionFailureTest {
         assertTrue(incomplete.mayHaveSavedSetup)
     }
 
+    @Test fun onlyAnAttemptThatLeftNothingOnTheMacCanStartAgain() {
+        val clean = listOf(PairingPhase.FAILED, PairingPhase.RE_PAIR_FAILED, PairingPhase.EXPIRED)
+        assertEquals(clean, PairingPhase.entries.filter { PairingScreenState(it).canStartAgain })
+        // The deadline ends an attempt only before it sends its proof.
+        assertEquals(listOf(PairingPhase.EXPIRED), PairingPhase.entries.filter { PairingScreenState(it, mayHaveSavedSetup = true).canStartAgain })
+    }
+
     @Test fun pendingAndExpiredRePairKeepTheirOwnStates() {
         val pending = connecting.connectionFailed(RePairAlreadyPending(), isRePair = true, cleanupSucceeded = true)
         assertEquals(PairingPhase.RECOVERY_PENDING, pending.phase)

@@ -537,7 +537,7 @@ internal fun RequestTimeLeft(status: TrackedRequestStatus, words: Boolean = fals
         modifier = Modifier.semantics { contentDescription = left })
 }
 
-private fun spokenDuration(seconds: Long): String {
+internal fun spokenDuration(seconds: Long): String {
     val parts = listOfNotNull(
         android.icu.util.Measure(seconds / 60, android.icu.util.MeasureUnit.MINUTE).takeIf { seconds >= 60 },
         android.icu.util.Measure(seconds % 60, android.icu.util.MeasureUnit.SECOND).takeIf { seconds < 60 || seconds % 60 != 0L })

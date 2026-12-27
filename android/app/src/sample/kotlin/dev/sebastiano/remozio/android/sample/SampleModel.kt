@@ -120,6 +120,8 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
 
     fun openPairing() { if (pairing.phase == PairingPhase.CLOSED) pairing = PairingScreenState(PairingPhase.INPUT) }
 
+    fun startPairingAgain() { closePairing(); openPairing() }
+
     fun ask(kind: SampleSystemPrompt, result: (Boolean) -> Unit) { prompt = kind; answer = result }
 
     fun answerPrompt(allowed: Boolean) {
@@ -154,7 +156,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
             pairing = pairing.copy(phase = PairingPhase.BIOMETRIC)
             ask(SampleSystemPrompt.FINGERPRINT) { confirmed ->
                 pairing = pairing.copy(phase = if (confirmed) PairingPhase.SUBMITTING else PairingPhase.FAILED,
-                    comparisonCode = if (confirmed) pairing.comparisonCode else null, expiresElapsedMillis = null)
+                    comparisonCode = pairing.comparisonCode.takeIf { confirmed }, expiresElapsedMillis = pairing.expiresElapsedMillis.takeIf { confirmed })
             }
         }
     }
