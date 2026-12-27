@@ -68,7 +68,7 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
 internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: () -> Unit, onRetry: () -> Unit,
     navigation: CommandInboxNavigation = remember { CommandInboxNavigation() },
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
-    onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
+    onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Map<CborValue.Bytes, Long> = emptyMap(),
     denying: Set<String> = emptySet(),
     unfinished: StoredMac? = null, onCheck: (CborValue.Bytes) -> Unit = {}, pairLabel: Int = R.string.pairing_setup_title,
     routing: @Composable (CborValue.Bytes) -> MacRoutingDisplay? = { null },
@@ -120,7 +120,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                     else BandAction(pairLabel, onPair)
                 }
                 items(unsettled, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
-                    CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, links.getValue(owner), onlyTask)
+                    CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, links.getValue(owner), onlyTask, manualRetry[owner.recordID])
                 }
             }
             val finishedItems: LazyListScope.() -> Unit = {
@@ -247,8 +247,8 @@ internal fun BandAction(label: Int, onClick: () -> Unit) =
 /** [onlyTask]: the band already names this Mac and its state, so only the action follows. */
 @Composable
 private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredCommandOwner>, onRetry: () -> Unit,
-    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, onlyTask: Boolean) {
-    val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } })
+    onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, onlyTask: Boolean, failedAt: Long?) {
+    val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } }, failedAt)
     val detail = when (link) {
         MacLink.INCOMPLETE -> R.string.commands_capacity
         MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable
@@ -256,7 +256,10 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
     }
     if (onlyTask) {
         if (link == MacLink.INCOMPLETE || link == MacLink.UNAVAILABLE) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
-        if (action != null) BandAction(action.label, action.run)
+        if (action != null) {
+            BandAction(action.label, action.run)
+            LastAttempt(action, Modifier.padding(horizontal = Side))
+        }
         return
     }
     val account = commandReviewAccountSuffix(owner, owners)?.let { stringResource(R.string.commands_account_suffix, it) }

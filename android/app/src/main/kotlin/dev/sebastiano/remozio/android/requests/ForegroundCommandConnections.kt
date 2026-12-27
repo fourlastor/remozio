@@ -48,6 +48,7 @@ internal suspend fun runWhileNeeded(visible: Flow<Boolean>, denying: Flow<Boolea
 internal class ForegroundCommandConnections(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val reconnectDelayMillis: (Int) -> Long = ::commandReconnectDelayMillis,
+    private val wallClock: () -> Long = System::currentTimeMillis,
     private val acquireActive: suspend () -> List<StoredCommandOwner>,
 ) {
     private class Running(val connection: CommandConnection, val job: Job)
@@ -56,13 +57,13 @@ internal class ForegroundCommandConnections(
     private val reconnects = mutableSetOf<CommandConnection>()
     private val mutableState = MutableStateFlow<ForegroundCommandState>(ForegroundCommandState.Stopped)
     val state = mutableState.asStateFlow()
-    private val mutableManualRetry = MutableStateFlow<Set<CborValue.Bytes>>(emptySet())
-    /** Peers whose automatic attempts have failed for [COMMAND_MANUAL_RETRY_AFTER_MILLIS] or more. */
+    private val mutableManualRetry = MutableStateFlow<Map<CborValue.Bytes, Long>>(emptyMap())
+    /** Peers whose automatic attempts have failed for [COMMAND_MANUAL_RETRY_AFTER_MILLIS] or more, with the time of the last failure. */
     val manualRetry = mutableManualRetry.asStateFlow()
-    private fun manualRetry(recordID: CborValue.Bytes, offered: Boolean) {
+    private fun manualRetry(recordID: CborValue.Bytes, failedAt: Long?) {
         synchronized(mutableManualRetry) {
             val current = mutableManualRetry.value
-            mutableManualRetry.value = if (offered) current + recordID else current - recordID
+            mutableManualRetry.value = if (failedAt != null) current + (recordID to failedAt) else current - recordID
         }
     }
 
@@ -116,7 +117,7 @@ internal class ForegroundCommandConnections(
                         if (retained?.job?.isCompleted == false) return@forEach
                         peers[owner.recordID] = Running(connection, launch {
                             try { runWithReconnects(owner.recordID, connection) }
-                            finally { manualRetry(owner.recordID, false) }
+                            finally { manualRetry(owner.recordID, null) }
                         })
                     }
                     currentCoroutineContext().ensureActive()
@@ -124,7 +125,7 @@ internal class ForegroundCommandConnections(
                 }
             } finally {
                 withContext(NonCancellable) { retire(peers.values.toList()) }
-                mutableManualRetry.value = emptySet()
+                mutableManualRetry.value = emptyMap()
                 mutableState.value = ForegroundCommandState.Stopped
             }
         }
@@ -141,7 +142,7 @@ internal class ForegroundCommandConnections(
             supervisorScope {
                 val watcher = launch {
                     connection.connectionState.collect {
-                        if (it == CommandConnectionState.CONNECTED) { connected = true; manualRetry(recordID, false) }
+                        if (it == CommandConnectionState.CONNECTED) { connected = true; manualRetry(recordID, null) }
                     }
                 }
                 try { connection.run() }
@@ -156,7 +157,7 @@ internal class ForegroundCommandConnections(
             if (connected) { failures = 0; failingSince = null }
             val now = clock()
             val since = failingSince ?: now.also { failingSince = it }
-            if (now - since >= COMMAND_MANUAL_RETRY_AFTER_MILLIS) manualRetry(recordID, true)
+            if (now - since >= COMMAND_MANUAL_RETRY_AFTER_MILLIS) manualRetry(recordID, wallClock())
             failures++
             val arrived = withTimeoutOrNull(reconnectDelayMillis(failures)) { networks.first { it != network } }
             if (arrived != null) failures = 0

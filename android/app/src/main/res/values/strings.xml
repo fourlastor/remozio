@@ -387,6 +387,7 @@
     <string name="commands_connected">Connected</string>
     <string name="commands_disconnected">Can\'t reach this Mac</string>
     <string name="commands_reconnect">Reconnect</string>
+    <string name="commands_last_attempt">Last tried at %1$s</string>
     <string name="commands_certificate_recovery">Needs a new pairing. The old one expired.</string>
     <string name="command_biometric_legacy_recovery">Pair again to approve requests. This pairing uses an approval key from before the biometric security update.</string>
     <string name="commands_pair_again">Pair again</string>

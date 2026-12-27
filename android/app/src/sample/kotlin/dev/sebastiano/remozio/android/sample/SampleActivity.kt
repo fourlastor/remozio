@@ -100,7 +100,7 @@ private fun SampleInbox(model: SampleModel, state: ForegroundCommandState.Ready)
     CombinedCommandInboxSurface(state, model::openPairing, model::reconnect, model.navigation,
         unfinished = model.macs.firstOrNull { it.setupIncomplete }, onCheck = { model.checkPairingAgain() },
         onReconnect = { attempt++; model.reconnect() }, onRepair = { model.openPairing() },
-        manualRetry = if (gaveUp) state.owners.map { it.recordID }.toSet() else emptySet(),
+        manualRetry = if (gaveUp) state.owners.associate { it.recordID to System.currentTimeMillis() } else emptyMap(),
         routing = { id -> sampleRouting(model, id.copyBytes()[0] - 1) })
 }
 
@@ -117,7 +117,7 @@ private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.
 private fun sampleStatus(model: SampleModel, mac: StoredMac): MacStatus {
     val owner = listOfNotNull(model.mac?.owner, model.silentMac?.owner).find { it.recordID == mac.recordID }
     val link = if (owner == null) MacLink.UNREACHABLE else macLink(owner, offerRetry = true)
-    return MacStatus(link, macRepair(link, owner?.connection, model::reconnect, { model.reconnect() }) { model.openPairing() })
+    return MacStatus(link, macRepair(link, owner?.connection, model::reconnect, { model.reconnect() }, { model.openPairing() }, System.currentTimeMillis()))
 }
 
 private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {

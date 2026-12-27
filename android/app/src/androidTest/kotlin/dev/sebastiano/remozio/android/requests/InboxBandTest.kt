@@ -93,10 +93,13 @@ class InboxBandTest {
 
     @Test fun anUnreachableMacIsNamed() {
         val silent = mac(2, "MacBook Pro", reachable = false)
-        show(listOf(mac(1, "Studio Mac"), silent), manualRetry = setOf(silent.recordID))
+        val failedAt = System.currentTimeMillis()
+        show(listOf(mac(1, "Studio Mac"), silent), manualRetry = mapOf(silent.recordID to failedAt))
         waitFor(text(R.string.band_unreachable, "MacBook Pro"))
         neverSaysThatNothingWaits()
         rule.onNodeWithText(text(R.string.commands_reconnect)).assertIsDisplayed()
+        // The other Mac needs a moment to settle. Then this one has the whole screen.
+        waitFor(text(R.string.commands_last_attempt, requestTimeText(failedAt, rule.activity)))
     }
 
     @Test fun aMacWithoutReadableSetupIsNamed() {
@@ -107,7 +110,7 @@ class InboxBandTest {
 
     @Test fun aWaitingRequestDoesNotHideTheUnreachableMac() {
         val silent = mac(2, "MacBook Pro", reachable = false)
-        show(listOf(mac(1, "Studio Mac", waiting = true), silent), manualRetry = setOf(silent.recordID))
+        show(listOf(mac(1, "Studio Mac", waiting = true), silent), manualRetry = mapOf(silent.recordID to System.currentTimeMillis()))
         waitFor(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1))
         rule.onNodeWithText("MacBook Pro").assertIsDisplayed()
         rule.onNodeWithText(text(R.string.commands_disconnected)).assertIsDisplayed()
@@ -133,7 +136,7 @@ class InboxBandTest {
         rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis, finished, endsAfterMillis) }
         return checkNotNull(owner)
     }
-    private fun show(owners: List<StoredCommandOwner>, manualRetry: Set<CborValue.Bytes> = emptySet()) = rule.runOnUiThread {
+    private fun show(owners: List<StoredCommandOwner>, manualRetry: Map<CborValue.Bytes, Long> = emptyMap()) = rule.runOnUiThread {
         rule.activity.setContent { RemozioTheme { CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), {}, {}, manualRetry = manualRetry) } }
     }
     private fun text(id: Int, vararg values: Any) = rule.activity.getString(id, *values)

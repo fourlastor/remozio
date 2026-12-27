@@ -31,6 +31,7 @@ import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.requests.BandAction
+import dev.sebastiano.remozio.android.requests.LastAttempt
 import dev.sebastiano.remozio.android.requests.MacLink
 import dev.sebastiano.remozio.android.requests.MacRepair
 import dev.sebastiano.remozio.android.requests.MacStatus
@@ -173,7 +174,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
                 } else if (current.link == MacLink.INCOMPLETE) Text(stringResource(R.string.commands_capacity))
-                current.repair?.let { Button(onClick = it.run, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) } }
+                current.repair?.let { Button(onClick = it.run, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
                 // An expired pairing gets no requests, so where they went does not matter.
                 if (!current.link.broken) {
                     RoutingStatusContent(controls, mac.label, reachable = current.link.reaches)
