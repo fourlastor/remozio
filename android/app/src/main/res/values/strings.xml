@@ -665,6 +665,8 @@
     <string name="commands_asking">%1$s is asking</string>
     <string name="settings_app">App</string>
     <plurals name="commands_waiting"><item quantity="one">%1$d request is waiting</item><item quantity="other">%1$d requests are waiting</item></plurals>
+    <string name="widget_description">Your Macs, and whether a request waits</string>
+    <string name="widget_more_macs">+%1$d</string>
     <plurals name="tile_waiting"><item quantity="one">%1$d waiting</item><item quantity="other">%1$d waiting</item></plurals>
     <string name="tile_unnamed">Needs approval</string>
     <string name="tile_open">Open requests</string>

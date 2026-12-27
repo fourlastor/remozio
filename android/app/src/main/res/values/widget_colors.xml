@@ -1,0 +1,12 @@
+<!-- The home screen draws the widget, so it cannot take the colors of ui/Theme.kt. RequestsWidgetTest compares them. -->
+<resources>
+    <color name="widget_surface">#FFFFFF</color>
+    <color name="widget_waiting">#FFDEA6</color>
+    <color name="widget_title">#14191B</color>
+    <color name="widget_text">#535E62</color>
+    <color name="widget_title_waiting">#271900</color>
+    <color name="widget_text_waiting">#271900</color>
+    <color name="widget_line">#6F7B7E</color>
+    <color name="widget_action">#0F4A50</color>
+    <color name="widget_on_action">#FFFFFF</color>
+</resources>
