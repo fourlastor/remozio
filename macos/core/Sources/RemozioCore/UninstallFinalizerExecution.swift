@@ -33,6 +33,7 @@ struct UninstallFinalizerExecution {
     let verifyJobsAbsent: () throws -> Void
     let inspectRetirement: () throws -> Retirement
     let retire: () throws -> Void
+    var enter: (UninstallFinalizerEntry.Step) -> Void = { _ in }
 
     /// Only call with a new result received from this attempt's authenticated app channel.
     func complete(_ unregister: UnregisterResult) throws {
@@ -45,6 +46,7 @@ struct UninstallFinalizerExecution {
         try journal.advance(to: .retirementIntent, plan: plan, binding: binding, verify: verifyQuiet)
         if try inspectRetirement() == .exact {
             try verifyQuiet()
+            enter(.moveFiles)
             try retire()
         }
         try verifyLive()
@@ -63,5 +65,6 @@ struct UninstallFinalizerExecution {
         try verifyLive()
         try verifyJobsAbsent()
         try verifyLive()
+        enter(.recordProgress)
     }
 }

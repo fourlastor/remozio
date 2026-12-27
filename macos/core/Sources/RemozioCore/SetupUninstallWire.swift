@@ -180,13 +180,26 @@ struct SetupUninstallDiagnostics {
         Self.logger.error("uninstall_lane_refused operation=\(operation.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) reply=\(reply.rawValue, privacy: .public) total_ms=\(total, privacy: .public)")
     }
 
+    static func finalizerFailure(_ step: UninstallFinalizerEntry.Step, _ error: any Error) -> String {
+        "uninstall_finalizer_failed step=\(step.rawValue) \(errorFields(error))"
+    }
+
+    static func recordFinalizerFailure(_ message: String) {
+        logger.error("\(message, privacy: .public)")
+    }
+
     static func errorFields(_ error: any Error) -> String {
         let type = String(describing: Swift.type(of: error))
         let safeType = !type.isEmpty && type.utf8.count <= 80 && type.utf8.allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
         }
         let fields = "error_type=\(safeType ? type : "unknown")"
-        if case UninstallDrainError.wrongInstallation = error { return fields + " error_case=wrong_installation" }
+        // These errors have no associated values, so a case name cannot carry private data.
+        if error is UninstallDrainError || error is UninstallPreviewError || error is RuntimeActivationError
+            || error is UninstallFinalizerExecution.Failure {
+            let name = String(describing: error).map { $0.isUppercase ? "_" + $0.lowercased() : String($0) }.joined()
+            return fields + " error_case=" + name
+        }
         if case AdministrativeSetupChannelError.timedOut = error { return fields + " error_case=timed_out" }
         if case AdministrativeSetupChannelError.closed = error { return fields + " error_case=closed" }
         if case AdministrativeSetupChannelError.invalidMessage = error { return fields + " error_case=invalid_message" }

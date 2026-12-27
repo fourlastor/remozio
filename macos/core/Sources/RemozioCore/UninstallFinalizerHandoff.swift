@@ -132,12 +132,14 @@ struct UninstallFinalizerHandoff {
 
         func finish(verifyJobsAbsent: @escaping () throws -> Void,
                     inspectRetirement: @escaping () throws -> UninstallFinalizerExecution.Retirement,
-                    retire: @escaping () throws -> Void) throws {
+                    retire: @escaping () throws -> Void,
+                    enter: @escaping (UninstallFinalizerEntry.Step) -> Void) throws {
             let deadline = started + UninstallFinalizerExecution.maximumLifetime
             let execution = UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
                 session: session, started: started, now: { .now }, verifyOwnership: custody.validate,
-                verifyJobsAbsent: verifyJobsAbsent, inspectRetirement: inspectRetirement, retire: retire)
+                verifyJobsAbsent: verifyJobsAbsent, inspectRetirement: inspectRetirement, retire: retire, enter: enter)
             try execution.verifyLive()
+            enter(.awaitUnregistration)
             try channel.send(.ready(attempt: binding.attempt, pid: session.pid), until: deadline)
             guard case .serviceManagementCleared(let attempt) = try channel.receive(until: deadline) else {
                 throw UninstallFinalizerExecution.Failure.registrationUnverified
@@ -145,7 +147,8 @@ struct UninstallFinalizerHandoff {
             try execution.complete(.init(attempt: attempt, registration: .notRegistered))
         }
 
-        func finishNatively() throws {
+        func finishNatively(enter: @escaping (UninstallFinalizerEntry.Step) -> Void) throws {
+            enter(.checkFiles)
             let root = URL(fileURLWithPath: plan.preview.protectedRootPath)
             let parent = try ProtectedSetupDirectory(anchor: "/",
                 relativePath: String(root.deletingLastPathComponent().path.dropFirst()),
@@ -159,8 +162,11 @@ struct UninstallFinalizerHandoff {
             let deadline = started + UninstallFinalizerExecution.maximumLifetime
             var fullDiskAccessReset = false
             try finish(verifyJobsAbsent: {
+                enter(.checkSetupExit)
                 try Self.requireDaemonAbsent(binding.daemonPID)
+                enter(.checkJobs)
                 try UninstallFinalizerJobAbsence.verify(plan: plan)
+                enter(.checkShortcut)
                 try custody.shortcut.verifyRetired(plan, verifying: custody.validate)
             }, inspectRetirement: retirement.inspect, retire: {
                 try retirement.retire(beforeMove: {
@@ -176,7 +182,8 @@ struct UninstallFinalizerHandoff {
                         throw UninstallDrainError.wrongInstallation
                     }
                 })
-            })
+            }, enter: enter)
+            enter(.deleteFiles)
             try UninstallPackageRecovery.completeFromFinalizer(plan: plan, profile: profile, authority: authority,
                 custody: custody, binding: binding, deadline: deadline) {
                     try channel.send(.completed(attempt: binding.attempt, fullDiskAccessReset: fullDiskAccessReset), until: deadline)
