@@ -14,6 +14,7 @@
         </provider>
         <receiver android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver" tools:node="remove" />
         <service android:name=".push.RemozioMessagingService" tools:node="remove" />
+        <service android:name=".push.RequestsTileService" tools:node="remove" />
         <receiver android:name=".updates.UpdateStatusReceiver" tools:node="remove" />
         <activity android:name=".updates.UpdateConfirmationActivity" tools:node="remove" />
         <activity android:name=".requests.ApprovalActivity" tools:node="remove" />

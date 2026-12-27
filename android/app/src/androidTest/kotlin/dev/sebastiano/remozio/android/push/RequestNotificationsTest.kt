@@ -204,6 +204,21 @@ class RequestNotificationsTest {
         await("the other request stays") { all -> all.count { it.tag.contains(".request.") } == 1 }
     }
 
+    @Test fun theTileCountsRequestsAndNeverSaysThatNothingWaits() {
+        fun text() = tileText(context, publisher.waiting())
+        assertEquals(WaitingAlerts(0, false), publisher.waiting()); assertEquals("Open requests", text())
+        assertEquals(WakeNotificationResult.POSTED, publisher.postGeneric(record, alert = true))
+        await("generic") { it.size == 1 }
+        assertEquals(WaitingAlerts(0, true), publisher.waiting()); assertEquals("Needs approval", text())
+        post(notice(7)); post(notice(8))
+        await("requests and summary") { it.size == 3 }
+        assertEquals(WaitingAlerts(2, false), publisher.waiting()); assertEquals("2 waiting", text())
+        // A missed request does not wait any more.
+        publisher.cancelRecord(record); await("empty") { it.isEmpty() }
+        publisher.postMissed(missed(7), "Studio", expired = true); await("missed") { it.size == 1 }
+        assertEquals(WaitingAlerts(0, false), publisher.waiting())
+    }
+
     @Test fun aClearedHintLeavesTheRequestOfTheSameMac() {
         post(notice(7)); publisher.postGeneric(record, true); await("both") { it.size == 2 }
         publisher.clearHints(record)

@@ -134,6 +134,15 @@ class AndroidWakeNotifications(context: Context) {
             .mapNotNull { CommandNotificationTarget.decode(it.tag.removePrefix(prefix)) }
     } catch (_: RuntimeException) { emptyList() }
 
+    /** What the notifications say about waiting requests. An alert without a request says only that something waits. */
+    internal fun waiting(): WaitingAlerts = try {
+        val shown = manager.activeNotifications.filter {
+            it.id == NOTIFICATION_ID && it.notification.channelId == RequestNotificationChannel.ID && it.tag != SUMMARY_TAG
+        }
+        val requests = shown.count { it.tag?.contains(".request.") == true }
+        WaitingAlerts(requests, unnamed = shown.size > requests)
+    } catch (_: RuntimeException) { WaitingAlerts(0, unnamed = false) }
+
     /** An unknown state counts as removed, so a dismissed notification never comes back. */
     internal fun isMissedShown(target: CommandNotificationTarget): Boolean = try {
         manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == missedTag(target) }
@@ -278,6 +287,9 @@ class AndroidWakeNotifications(context: Context) {
         const val SUMMARY_TAG = "remozio.wake.requests"
     }
 }
+
+/** [unnamed] is true while an alert waits whose request the phone does not know yet. */
+internal data class WaitingAlerts(val requests: Int, val unnamed: Boolean)
 
 /** Own alongside the same process-local router and scheduler, within an admitted Android work window. */
 class AndroidPushWakeReceiver(
