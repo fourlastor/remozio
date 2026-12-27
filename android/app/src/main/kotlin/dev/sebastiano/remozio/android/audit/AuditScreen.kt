@@ -37,6 +37,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import dev.sebastiano.remozio.android.requests.RequestRecord
+import dev.sebastiano.remozio.android.requests.RequestRecordSheet
 import dev.sebastiano.remozio.android.requests.RowTime
 import dev.sebastiano.remozio.android.requests.requestTimeText
 import dev.sebastiano.remozio.android.ui.Edge
@@ -52,7 +54,14 @@ import dev.sebastiano.remozio.android.ui.commandStyle
 import dev.sebastiano.remozio.android.ui.focusRing
 
 internal class AuditSelection(val scope: CachedAuditScope, val archive: CachedAuditArchive,
-                             val loaded: CachedAuditContent.Loaded, val event: AuditEventMetadata)
+                             val loaded: CachedAuditContent.Loaded, val event: AuditEventMetadata) {
+    /** Null for an event that is not the end of a request. */
+    fun record(): RequestRecord? {
+        val chain = AuditHistory.timeline(loaded.snapshot, event.requestID ?: return null).chains
+            .firstOrNull { chain -> chain.epochs.any { epoch -> epoch.records.any { it.eventID.contentEquals(event.eventID) } } } ?: return null
+        return auditRecord(chain.epochs.flatMap { it.records }, archive.phoneIDs)
+    }
+}
 
 @Composable
 internal fun AuditScreen() {
@@ -151,7 +160,15 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
             }
         }
     }
-    selection?.let { selected -> AuditDetails(selected) { selection = null } }
+    selection?.let { selected ->
+        var technical by remember(selected) { mutableStateOf(false) }
+        // The outer null means that the phone still reads the events.
+        val read by produceState<Result<RequestRecord?>?>(null, selected) { value = Result.success(withContext(Dispatchers.Default) { selected.record() }) }
+        read?.getOrNull().let { record ->
+            if (technical || read != null && record == null) AuditDetails(selected) { selection = null }
+            else if (record != null) RequestRecordSheet(record, selected.scope.label, onDismiss = { selection = null }, onTechnical = { technical = true })
+        }
+    }
 }
 
 @Composable
@@ -279,7 +296,7 @@ private fun AuditEventRow(event: AuditEventMetadata, place: Place, onOpen: () ->
     ListRow(stringResource(result?.word ?: auditLabel(event.kind)), place = place,
         support = (if (result != null) listOf(result.detail ?: auditLabel(event.category)) else listOf(auditLabel(event.category), auditLabel(event.outcome)))
             .map { stringResource(it) }.joinToString(" · "),
-        onClick = onOpen, clickLabel = stringResource(R.string.audit_event_details),
+        onClick = onOpen, clickLabel = stringResource(if (result != null) R.string.record_open else R.string.audit_event_details),
         mark = { MarkDisc(result?.mark ?: auditMark(event.outcome)) }, end = time?.let { { RowTime(it) } })
 }
 

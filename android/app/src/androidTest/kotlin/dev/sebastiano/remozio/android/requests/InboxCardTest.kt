@@ -14,9 +14,18 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import dev.remozio.protocol.AuditEventKind
+import dev.remozio.protocol.AuditOutcome
+import dev.remozio.protocol.AuditReason
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
+import dev.sebastiano.remozio.android.audit.AuditContent
+import dev.sebastiano.remozio.android.audit.AuditMacOption
+import dev.sebastiano.remozio.android.audit.PreviewArchive
+import dev.sebastiano.remozio.android.audit.PreviewEvent
+import dev.sebastiano.remozio.android.audit.StoredAuditState
+import dev.sebastiano.remozio.android.audit.previewAuditScope
 import dev.sebastiano.remozio.android.enrollment.StoredMac
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 import org.junit.Assert.assertEquals
@@ -150,6 +159,28 @@ class InboxCardTest {
         rule.onNode(item).assertDoesNotExist()
         rule.runOnUiThread { retry = mapOf(silent.recordID to 1L) }
         rule.waitUntil(5_000) { rule.onAllNodes(item).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun aFinishedRequestOpensTheSameRecordFromRequestsAndFromHistory() {
+        fun opensTheRecord(row: String, history: Boolean) {
+            waitFor(row)
+            rule.onNodeWithText(row).performClick()
+            waitFor(text(R.string.record_no_command))
+            for (fact in listOf(R.string.result_not_run, R.string.record_nobody)) rule.onNodeWithText(text(fact)).assertExists()
+            rule.onNodeWithText(text(R.string.record_technical)).run { if (history) assertExists() else assertDoesNotExist() }
+            rule.onNodeWithText(text(R.string.audit_close)).performClick()
+            rule.waitUntil(5_000) { rule.onAllNodesWithText(text(R.string.record_no_command)).fetchSemanticsNodes().isEmpty() }
+        }
+        show(listOf(mac(1, "Studio Mac", waiting = false, finished = true)))
+        opensTheRecord(text(R.string.result_cancelled), history = false)
+
+        val scope = previewAuditScope("Studio Mac", listOf(PreviewArchive(listOf(
+            PreviewEvent(AuditEventKind.REQUEST_CREATED, AuditOutcome.PENDING, 1_000_000u, request = 1),
+            PreviewEvent(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, 1_060_000u, AuditReason.USER_CANCELLED, request = 1)), missing = 0)))
+        rule.runOnUiThread { rule.activity.setContent { RemozioTheme {
+            AuditContent(StoredAuditState.Ready(listOf(AuditMacOption(scope.scope.macID, scope.label)), listOf(scope)), emptyList())
+        } } }
+        opensTheRecord(text(R.string.result_cancelled), history = true)
     }
 
     @Test fun anUnfinishedPairingIsNamedAndCanBeChecked() {

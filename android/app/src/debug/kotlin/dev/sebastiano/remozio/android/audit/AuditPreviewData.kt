@@ -8,7 +8,7 @@ import java.security.spec.ECGenParameterSpec
 
 /** Events with the same [request] belong to one request. Without it, each event has its own. */
 internal class PreviewEvent(val kind: AuditEventKind, val outcome: AuditOutcome, val timeMillis: ULong, val reason: AuditReason = AuditReason.NONE,
-    val request: Int? = null)
+    val request: Int? = null, val answeredHere: Boolean = false)
 
 /** Newest event last, as in the journal of a Mac. */
 /** [missing] is how many newer events the Mac still holds. */
@@ -23,7 +23,7 @@ internal fun previewAuditScope(label: String, archives: List<PreviewArchive>, ma
         val key = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val publicKey = key.public.encoded.takeLast(65).toByteArray()
         val events = archive.events.mapIndexed { index, event -> AuditEventMetadata(id(index + 31), id(mac), id(2), id(3), (index + 1).toULong(),
-            id(60 + (event.request ?: index)), event.timeMillis, null, event.kind, AuditCategory.COMMAND, null, null, AuditAuthentication.SYSTEM, event.outcome,
+            id(60 + (event.request ?: index)), event.timeMillis, null, event.kind, AuditCategory.COMMAND, null, id(90).takeIf { event.answeredHere }, AuditAuthentication.SYSTEM, event.outcome,
             event.reason, null, null).encode(bound) }
         val body = DeterministicCbor.encode(CborValue.Fields(mapOf(
             0uL to CborValue.Unsigned(1u), 1uL to CborValue.Bytes(id(mac)), 2uL to CborValue.Bytes(id(2)),
@@ -38,6 +38,6 @@ internal fun previewAuditScope(label: String, archives: List<PreviewArchive>, ma
             AuditEvidenceLimits(20, 100_000, 20, 10))
         store.importEvidence(AuditEvidenceKind.PAGE, body, signature)
         val snapshot = store.snapshot()
-        CachedAuditArchive(CborValue.Bytes(publicKey), archive.retired, archive.content(snapshot, AuditHistory.list(listOf(snapshot)).single()))
+        CachedAuditArchive(CborValue.Bytes(publicKey), archive.retired, archive.content(snapshot, AuditHistory.list(listOf(snapshot)).single()), setOf(CborValue.Bytes(id(90))))
     })
 }
