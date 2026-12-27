@@ -50,6 +50,7 @@ import dev.sebastiano.remozio.android.requests.ForegroundCommandConnections
 import dev.sebastiano.remozio.android.requests.StoredCommandConnections
 import dev.sebastiano.remozio.android.requests.androidCommandConnection
 import dev.sebastiano.remozio.android.requests.commandRequestLimits
+import dev.sebastiano.remozio.android.requests.recordedRequestChanges
 import dev.remozio.phone.requests.CommandMemoryBudget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +59,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 
 class RemozioApplication : Application() {
@@ -295,7 +297,8 @@ class RemozioApplication : Application() {
     }
     internal val auditWorkSettings by lazy { AuditWorkSettings(this) }
     internal val auditConnections by lazy { androidAuditConnections(this, scope, enrollmentAccess, auditWorkSettings::read) }
-    internal val foregroundAudits by lazy { ForegroundAuditConnections(auditConnections::activeRecords, auditConnections::acquire) }
+    internal val foregroundAudits by lazy { ForegroundAuditConnections(auditConnections::activeRecords, auditConnections::acquire,
+        recordedRequestChanges(foregroundCommands.state.mapNotNull { (it as? ForegroundCommandState.Ready)?.owners }, RequestElapsedClock::now)) }
     internal val audits by lazy { androidStoredAuditReader(this, enrollmentAccess, auditConnections::readSnapshot) }
     internal val updates by lazy { androidUpdateHost(this, scope) }
 }

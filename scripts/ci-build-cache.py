@@ -147,6 +147,23 @@ LINUX_ONLY_INPUT_MODES = {
     'scripts/run-linux-tpm-tls-experiment.py': 0o755,
 }
 
+# The phone sources: Kotlin, resources and Gradle files. No cached Mac package, project or build script reads them, so
+# adding or removing one cannot change what a Mac build discovers. tests/test_ci_build_cache.py fails when one starts to.
+# They stay in the content key and the manifest, and only ordinary files qualify: a symlink or another mode stays
+# conservative, and a package manifest or Xcode project here still partitions the compatibility identity.
+PHONE_ONLY_ROOTS = ('android', 'phone')
+
+# On main, a push whose Mac sources differ from the restored entry replaces that entry; otherwise every later run
+# compiles the same change again. Only the `mac` scope: both generations exist until cache-cleanup deletes the old one,
+# and the budget has room for one extra scope. These are the packages that the `mac` output roots compile.
+REFRESH_ROOTS = ('macos/app', 'macos/core', 'host/shared-core', 'protocol/swift')
+# A push that changes these also saves new Gradle downloads (2.3 GB) next to the old ones, so the Mac entry must wait.
+# The same files are in the Gradle cache keys of .github/workflows/checks.yml.
+GRADLE_KEY_FILES = ('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'gradle.properties')
+# Measured in December 2026: 7.6 GB of `mac` outputs compress to 2.09 GB, and main's other entries hold 5.3 GB. At
+# this limit an old and a new entry of 2.34 GB each still fit in 10 GB.
+REFRESH_MAX_OUTPUT_BYTES = 8_500_000_000
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -200,15 +217,20 @@ def linux_only_input(name, entry):
             and entry['mode'] == LINUX_ONLY_INPUT_MODES[name])
 
 
+def phone_only_input(name, entry):
+    return (PurePosixPath(name).parts[0] in PHONE_ONLY_ROOTS and len(PurePosixPath(name).parts) > 1
+            and entry['kind'] == 'file' and entry['mode'] == 0o644)
+
+
 def discovery_paths(inputs):
     # Top-level documentation Markdown is not discovered by the cached native
     # builds. Keep it in the full inventory/key and every other validation; only
-    # adding/removing these ordinary files and the exact audited Linux-only
-    # inputs is exempt from graph invalidation.
+    # adding/removing these ordinary files, the phone sources and the exact
+    # audited Linux-only inputs is exempt from graph invalidation.
     # Classify old and new inventories separately so type/mode transitions stay
     # conservative. Markdown in package resources is still a build input.
     return {name for name, entry in inputs.items()
-            if not linux_only_input(name, entry)
+            if not linux_only_input(name, entry) and not phone_only_input(name, entry)
             and not (PurePosixPath(name).parts[0] == 'docs' and name.endswith('.md')
                     and entry['kind'] == 'file' and entry['mode'] & 0o7111 == 0)}
 
@@ -261,6 +283,25 @@ def restore_inputs(root, inputs):
             os.utime(path, ns=(path.stat().st_atime_ns, old['mtime_ns']), follow_symlinks=False)
             counts['restored'] += 1
     return counts
+
+
+def changed_names(old, new):
+    old, new = content_inventory(old), content_inventory(new)
+    return {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+
+
+def refresh_decision(scope, event, changed, output_bytes):
+    """Whether a run that restored a usable entry replaces it, and why. `changed` is None when that is unknown."""
+    if scope != 'mac' or event != 'push' or changed is None or not any(
+            name.startswith(tuple(f'{root}/' for root in REFRESH_ROOTS)) and not name.endswith('.md') for name in changed):
+        return False, 'compatible-entry-restored'
+    # The comparison is with the restored entry, not with the previous push: main's concurrency group can replace a
+    # waiting run, so one run can carry the changes of several pushes.
+    if any(name in GRADLE_KEY_FILES or name.endswith('.gradle.kts') for name in changed):
+        return False, 'gradle-inputs-changed'
+    if output_bytes > REFRESH_MAX_OUTPUT_BYTES:
+        return False, 'outputs-over-refresh-limit'
+    return True, 'mac-inputs-changed'
 
 
 def xcode_phase_input(name, entry):
@@ -396,8 +437,10 @@ def run(args, root=ROOT):
                 if manifest['version'] != VERSION or manifest['identity'] != context['identity']:
                     raise ValueError('incompatible cache manifest')
                 counts = restore_inputs(root, manifest['inputs'])
+                changed = sorted(changed_names(manifest['inputs'], context['inputs']))
                 report.update(counts)
                 report['result'] = 'cold-input-change' if counts['requires_clean_build'] else 'restored'
+                context['changed_since_entry'] = changed
                 if counts['requires_clean_build']:
                     clear_outputs(root, scope)
             except (OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -411,20 +454,24 @@ def run(args, root=ROOT):
             stable = content_inventory(inputs) == content_inventory(context['inputs'])
             if stable:
                 write_json(manifest_path, {'version': VERSION, 'identity': context['identity'], 'inputs': inputs})
+            output_bytes = sum(path.stat().st_size for name in CACHE_PATHS[scope]
+                for path in (root / name).rglob('*') if path.is_file() and not path.is_symlink())
             # The content half of the key hashes every tracked file, so it changes on every commit. Saving each one
             # put a 4.3 GB Mac generation next to the old one and overflowed the 10 GB budget. The workflow's
             # cache-prepare job deletes the old generation when the settings identity changes. A restored entry of
             # the same compatibility identity already serves later runs (its manifest backdates only unchanged
-            # inputs), so save only when no usable entry was restored: a new identity, a miss, an invalid manifest,
-            # or a file-set change that forced a cold build.
-            refresh = context.get('restore_result') != 'restored'
-            save = stable and refresh
+            # inputs), so save only when no usable entry was restored (a new identity, a miss, an invalid manifest,
+            # or a file-set change that forced a cold build), or when refresh_decision replaces a stale `mac` entry.
+            if context.get('restore_result') != 'restored':
+                save, reason = True, 'new-generation'
+            else:
+                save, reason = refresh_decision(scope, os.environ.get('GITHUB_EVENT_NAME'),
+                                                context.get('changed_since_entry'), output_bytes)
+            if not stable:
+                save, reason = False, 'inputs-changed-during-checks'
             outputs(args.github_output, {'save': str(save).lower()})
             report = {'operation': 'save', 'scope': scope, 'saved_manifest': stable, 'save_entry': save,
-                      'reason': ('inputs-changed-during-checks' if not stable else
-                                 'new-generation' if refresh else 'compatible-entry-restored')}
-            report['output_bytes'] = sum(path.stat().st_size for name in CACHE_PATHS[scope]
-                for path in (root / name).rglob('*') if path.is_file() and not path.is_symlink())
+                      'reason': reason, 'output_bytes': output_bytes}
     report['seconds'] = round(time.monotonic() - started, 3)
     print(json.dumps(report, sort_keys=True), flush=True)
     if os.environ.get('GITHUB_STEP_SUMMARY'):

@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.remozio.phone.audit.AuditSyncFailure
 import dev.remozio.phone.audit.AuditSyncPhase
 import dev.remozio.phone.audit.PhoneAuditSyncConnection
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
@@ -7,8 +8,10 @@ import dev.remozio.protocol.CborValue
 import java.util.Collections
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -25,20 +28,34 @@ internal class ForegroundAuditPeer(val record: StoredPhoneEnrollment) {
     private val monitor = Any()
     private val requests = Channel<Boolean>(1)
     private var accepting = false
+    private var paused = false
+    // The Mac recorded a request change that no round has read yet. Any number of changes needs one round.
+    private var changed = false
     private val mutableWorking = MutableStateFlow(true)
     val working = mutableWorking.asStateFlow()
     /** One explicit round at a time. Busy clicks never queue behind an active round. */
     fun request(resume: Boolean): Boolean = synchronized(monitor) {
         if (!accepting || mutableWorking.value) return@synchronized false
         mutableWorking.value = true
+        // A fresh round reads every change so far. A resumed one ends at the head that it saw before the pause.
+        if (!resume) changed = false
         if (!requests.trySend(resume).isSuccess) {
             mutableWorking.value = false
             return@synchronized false
         }
         true
     }
-    internal fun enableRequests() = synchronized(monitor) { accepting = true; mutableWorking.value = false }
-    internal fun roundFinished() = synchronized(monitor) { mutableWorking.value = false }
+    /** Starts a round now, or after the current one. A paused round first waits for the user to continue it. */
+    internal fun requestChanged() = synchronized(monitor) { changed = true; readChanges() }
+    private fun readChanges() { if (changed && !paused) request(resume = false) }
+    /** The first round starts here. It reads every change that arrived while the cache was loading. */
+    internal fun firstRound() = synchronized(monitor) { changed = false }
+    internal fun enableRequests(paused: Boolean = false) = synchronized(monitor) { accepting = true; roundFinished(paused) }
+    internal fun roundFinished(paused: Boolean = false) = synchronized(monitor) {
+        this.paused = paused
+        mutableWorking.value = false
+        readChanges()
+    }
     internal suspend fun nextRequest(): Boolean? = requests.receiveCatching().getOrNull()
     internal fun retire() = synchronized(monitor) { accepting = false; requests.close() }
     internal fun publish(value: ForegroundAuditPeerState) { mutableState.value = value }
@@ -54,10 +71,14 @@ internal sealed interface ForegroundAuditState {
     }
 }
 
-/** One bounded round per active enrollment when history enters the foreground. No polling or automatic resume. */
+/**
+ * One bounded round per active enrollment when history enters the foreground, and one more for a Mac whose requests change
+ * while it stays there. No polling or automatic resume. Leaving history drops a round that waits.
+ */
 internal class ForegroundAuditConnections(
     private val activeRecords: suspend () -> List<StoredPhoneEnrollment>,
     private val acquire: suspend (CborValue.Bytes) -> PhoneAuditSyncConnection,
+    private val requestChanges: Flow<CborValue.Bytes> = emptyFlow(),
 ) {
     private class Running(val peer: ForegroundAuditPeer, val job: Job)
     private val running = Mutex()
@@ -68,6 +89,12 @@ internal class ForegroundAuditConnections(
     /** Reconcile enrollment changes; retain healthy peers and their bounded round. */
     fun enrollmentsChanged() { changes.trySend(Unit) }
 
+    /** A journal that fell during the round, for example on a restored Mac, needs a fresh one. It gets one, never a loop. */
+    private suspend fun round(owner: PhoneAuditSyncConnection, resume: Boolean) {
+        if (resume) owner.resume() else owner.refresh()
+        if (owner.state.value.failure == AuditSyncFailure.HISTORY_CHANGED) owner.refresh()
+    }
+
     /** The history host owns this call. A replacement waits for the previous host's joined stream cleanup. */
     suspend fun runForeground() = running.withLock {
         supervisorScope {
@@ -77,6 +104,11 @@ internal class ForegroundAuditConnections(
                 selected.map { it.job }.joinAll()
             }
             mutableState.value = ForegroundAuditState.Loading
+            val requests = launch(start = CoroutineStart.UNDISPATCHED) {
+                requestChanges.collect { id ->
+                    (state.value as? ForegroundAuditState.Ready)?.peers?.firstOrNull { it.record.enrollment.recordID == id }?.requestChanged()
+                }
+            }
             changes.trySend(Unit)
             try {
                 for (signal in changes) {
@@ -104,17 +136,17 @@ internal class ForegroundAuditConnections(
                                 currentCoroutineContext().ensureActive()
                                 peer.publish(ForegroundAuditPeerState.Ready(owner))
                                 // A response-budget pause requires an explicit user continuation.
-                                if (owner.state.value.phase != AuditSyncPhase.PAUSED) owner.refresh()
+                                if (owner.state.value.phase != AuditSyncPhase.PAUSED) { peer.firstRound(); round(owner, resume = false) }
                                 check(owner.state.value.phase != AuditSyncPhase.CLOSED &&
-                                    owner.state.value.failure != dev.remozio.phone.audit.AuditSyncFailure.STORAGE)
-                                peer.enableRequests()
+                                    owner.state.value.failure != AuditSyncFailure.STORAGE)
+                                peer.enableRequests(owner.state.value.phase == AuditSyncPhase.PAUSED)
                                 while (true) {
                                     val resume = peer.nextRequest() ?: break
                                     currentCoroutineContext().ensureActive()
-                                    try { if (resume) owner.resume() else owner.refresh() }
-                                    finally { peer.roundFinished() }
+                                    try { round(owner, resume) }
+                                    finally { peer.roundFinished(owner.state.value.phase == AuditSyncPhase.PAUSED) }
                                     check(owner.state.value.phase != AuditSyncPhase.CLOSED &&
-                                        owner.state.value.failure != dev.remozio.phone.audit.AuditSyncFailure.STORAGE)
+                                        owner.state.value.failure != AuditSyncFailure.STORAGE)
                                 }
                             } catch (cancelled: CancellationException) { throw cancelled }
                             catch (_: Exception) { peer.publish(ForegroundAuditPeerState.Unavailable) }
@@ -125,6 +157,7 @@ internal class ForegroundAuditConnections(
                     mutableState.value = ForegroundAuditState.Ready(rows.map { peers.getValue(it.enrollment.recordID).peer })
                 }
             } finally {
+                requests.cancel()
                 withContext(NonCancellable) { retire(peers.values.toList()) }
                 mutableState.value = ForegroundAuditState.Stopped
             }

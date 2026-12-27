@@ -9,7 +9,9 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Test
 import kotlin.test.*
 
@@ -239,6 +241,23 @@ class CombinedCommandInboxTest {
             assertTrue(selected.isCurrent(owners)); assertEquals(1, a.opens); assertEquals(1, b.opens)
             assertEquals("ScopedCommandRequest(redacted)", selected.toString())
         } finally { a.close(); b.close(); jobs.forEach { it.cancelAndJoin() } }
+    }
+
+    @Test fun onlyNewRequestsAndRecordedStatesReportTheirMacToTheHistory() = runBlocking<Unit> {
+        val a = Peer(1, 20, 100); val b = Peer(2, 21, 100)
+        val jobs = listOf(a, b).map { launch(start = CoroutineStart.UNDISPATCHED) { it.connection.run() } }
+        val changed = Channel<CborValue.Bytes>(Channel.UNLIMITED)
+        val known = a.issue(7)
+        val collecting = launch(Dispatchers.Unconfined) {
+            recordedRequestChanges(flowOf(listOf(a.owner, b.owner))) { ElapsedInstant(0, 100u) }.collect { changed.send(it) }
+        }
+        try {
+            suspend fun settled(): List<CborValue.Bytes> { delay(100); return generateSequence { changed.tryReceive().getOrNull() }.toList() }
+            assertEquals(emptyList(), settled())
+            b.issue(8); assertEquals(listOf(b.owner.recordID), settled())
+            a.status(known, revision = 1u); a.status(known, revision = 2u); assertEquals(emptyList(), settled())
+            a.status(known, revision = 3u, remaining = null); assertEquals(listOf(a.owner.recordID), settled())
+        } finally { collecting.cancelAndJoin(); a.close(); b.close(); jobs.joinAll() }
     }
 
     @Test fun selectionCannotCrossEnrollmentReplacementOrSurviveRemoval() = runBlocking<Unit> {

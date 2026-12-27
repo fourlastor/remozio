@@ -558,16 +558,10 @@
     <string name="audit_archive_key">Mac key fingerprint</string>
     <string name="audit_preview_notice">Disposable audit preview. No saved history or live connection.</string>
     <string name="audit_sync_retired">From an earlier pairing. Nothing new arrives here.</string>
-    <string name="audit_sync_opening">Opening history sync…</string>
-    <string name="audit_sync_unavailable">History sync could not start. Saved evidence remains available.</string>
-    <string name="audit_sync_running">Syncing history…</string>
+    <string name="audit_sync_failed">Can\'t load new history from %1$s</string>
     <string name="audit_sync_paused">Sync paused at the response limit. Continue to fetch the next bounded set.</string>
-    <string name="audit_sync_stopped">History sync stopped. Saved evidence remains available.</string>
     <string name="audit_sync_invalid">The history response could not be verified. Saved evidence remains available.</string>
-    <string name="audit_sync_storage">History could not be saved. Previously retained evidence remains available.</string>
     <string name="audit_sync_conflict">Conflicting history evidence was retained. Review the visible gaps and conflicts.</string>
-    <string name="audit_sync_changed">The Mac’s history changed during sync. Saved evidence remains available.</string>
-    <string name="audit_sync_transport">History sync failed. The Mac may be unreachable or may not support history sync.</string>
     <string name="audit_sync_no_active">No active enrollment is available for this archive.</string>
     <string name="audit_sync_last_complete">Updated %1$s</string>
     <string name="audit_sync_last_response">Last answer from the Mac: %1$s</string>

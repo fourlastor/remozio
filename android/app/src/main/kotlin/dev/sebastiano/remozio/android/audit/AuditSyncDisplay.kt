@@ -3,6 +3,7 @@ package dev.sebastiano.remozio.android.audit
 import dev.remozio.phone.audit.*
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.remozio.protocol.CborValue
+import dev.sebastiano.remozio.android.R
 import java.util.Collections
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -50,6 +51,22 @@ internal fun ForegroundAuditConnections.displays(): Flow<AuditSyncDisplays> = st
             }
             if (peers.isEmpty()) flowOf(AuditSyncDisplays.Ready(emptyList()))
             else combine(peers) { AuditSyncDisplays.Ready(it.toList()) }
+        }
+    }
+}
+
+/** The one line that a Mac needs in the history, or null. Opening, connecting and reading are not problems. */
+internal fun auditSyncProblem(progress: AuditSyncProgress): Int? = when (progress) {
+    AuditSyncProgress.Loading -> null
+    AuditSyncProgress.Unavailable -> R.string.audit_sync_failed
+    is AuditSyncProgress.Observed -> when (progress.phase) {
+        AuditSyncPhase.IDLE, AuditSyncPhase.SYNCING, AuditSyncPhase.COMPLETE, AuditSyncPhase.CANCELLED -> null
+        AuditSyncPhase.PAUSED -> R.string.audit_sync_paused
+        AuditSyncPhase.CLOSED -> R.string.audit_sync_failed
+        AuditSyncPhase.FAILED -> when (progress.failure) {
+            AuditSyncFailure.INVALID_RESPONSE -> R.string.audit_sync_invalid
+            AuditSyncFailure.CONFLICT -> R.string.audit_sync_conflict
+            else -> R.string.audit_sync_failed
         }
     }
 }
