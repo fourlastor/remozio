@@ -1836,3 +1836,5 @@ extension ApprovalRequestCoordinator {
         return frame
     }
 }
+
+private let cacheMeasurementStep = CacheMeasurement.step
