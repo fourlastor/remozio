@@ -4,6 +4,7 @@ import RemozioCore
 
 @main
 struct GatewayMain {
+    private static let serviceLog = ServiceLog(.gateway)
     static func main() async {
         guard CommandLine.arguments.count == 3,
               ["--configuration", "--journal-setup", "--settings-host"].contains(CommandLine.arguments[1]) else {
@@ -33,7 +34,7 @@ struct GatewayMain {
         do {
             try termination.checkCancellation()
             try service.start()
-            FileHandle.standardError.write(Data("Gateway is waiting for authenticated Root state.\n".utf8))
+            serviceLog.notice("Gateway is waiting for authenticated Root state.")
             while !service.isRetired {
                 try termination.checkCancellation()
                 try await Task.sleep(for: .milliseconds(250))
@@ -93,6 +94,6 @@ struct GatewayMain {
         exit(EX_OK)
     }
     private static func fail(_ message: String, code: Int32) -> Never {
-        FileHandle.standardError.write(Data((message + "\n").utf8)); exit(code)
+        serviceLog.exit(message, code: code)
     }
 }
