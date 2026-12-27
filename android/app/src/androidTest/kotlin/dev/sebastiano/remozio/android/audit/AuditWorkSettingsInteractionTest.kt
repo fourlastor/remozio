@@ -29,6 +29,7 @@ class AuditWorkSettingsInteractionTest {
             check(settings.save(AuditWorkPolicy()))
         }
         ui.onNodeWithText(text(R.string.nav_settings)).performClick()
+        ui.onNodeWithText(text(R.string.settings_advanced)).performScrollTo().performClick()
         ui.onNodeWithText(text(R.string.audit_settings_show)).performScrollTo().performClick()
 
         field(R.string.audit_settings_responses).performScrollTo().performTextReplacement("0")

@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import CryptoKit
 import Foundation
 import Observation
 @testable import RemozioCore
@@ -80,8 +81,11 @@ final class SampleModel {
     var prompt: Prompt?
     private(set) var phones: SamplePhones
     private(set) var command = Command.none
-    private(set) var presence = PresenceDisplay(headline: "Not configured",
-        detail: "Set up this Mac to control request delivery.", available: false)
+    private(set) var presence = PresenceDisplay(detail: "Set up command approvals on this Mac first.")
+    var menuBar = true
+    private(set) var login = LoginItemDisplay(state: .notRegistered)
+    private(set) var relay = PushRelayDisplay(notSetUp: true)
+    var relayAddress = ""
     @ObservationIgnored private var jobs: [Task<Void, Never>] = []
     @ObservationIgnored private var promptAnswer: ((Bool) -> Void)?
     @ObservationIgnored private let pace: Double
@@ -127,7 +131,8 @@ final class SampleModel {
         pairing = PairingPresentation(); pairingWorking = false; phoneShowsCode = false
         command = .none
         phones = SamplePhones()
-        presence = .init(headline: "Not configured", detail: "Set up this Mac to control request delivery.", available: false)
+        presence = .init(detail: "Set up command approvals on this Mac first.")
+        login = .init(state: .notRegistered); relay = .init(notSetUp: true); relayAddress = ""
         switch next {
         case .fresh, .password: main = .needsSetup
         case .installation: main = .needsReinstallation
@@ -140,8 +145,9 @@ final class SampleModel {
         case .progress:
             approved = true; setupNotice = .unavailable; main = .needsSetup
         case .service:
-            finishSetup(); main = .services(.notLoaded(startFailed: false)); presence.available = false
-            presence.headline = "Mac service unavailable"; presence.detail = "Reconnect to read this Mac’s current state."
+            finishSetup(); main = .services(.notLoaded(startFailed: false))
+            presence = .init(detail: "Remozio is not running on this Mac.")
+            relay = .init(failed: true)
         case .network, .comparison, .expired, .reply, .connection: finishSetup()
         case .ready, .waiting:
             finishSetup(); phones.state.phones = [SamplePhones.first]; showPhones()
@@ -162,21 +168,40 @@ final class SampleModel {
         let usable = phones.state.phones.count
         if phones.state.fingerprintChanged { main = .needsNewPairing }
         else if usable == 0 { main = .noPhone }
-        else if presence.headline == "Present" { main = .readyOnThisMac }
+        else if presence.mode == .present { main = .readyOnThisMac }
         else { main = .ready(phones: usable, name: usable == 1 ? Self.phoneName : nil) }
     }
 
     private func finishSetup() {
         approved = true; setupStarted = true
         phases = Array(repeating: .done, count: 4); setupNotice = nil
-        presence = .init(headline: "Automatic", detail: "New requests go to your phones.", available: true)
+        presence = .init(mode: .automatic, detail: "New requests go to your phones.")
+        relay = .init(reply: Self.relayReply(.notConfigured))
         main = .noPhone
     }
 
     func setMode(_ mode: RoutingMode) async {
-        presence.headline = switch mode { case .automatic: "Automatic"; case .present: "Present"; case .away: "Away" }
+        presence.mode = mode
         presence.detail = mode == .present ? "New requests stay on this Mac." : "New requests go to your phones."
         showPhones()
+    }
+
+    func setLogin(_ enabled: Bool) async { login.state = enabled ? .requiresApproval : .notRegistered }
+    func allowLogin() { login.state = .enabled }
+
+    static func relayReply(_ status: PushRelayControlReply.Status, endpoint: String? = nil) -> PushRelayControlReply {
+        .init(status: status, endpoint: endpoint, projectID: nil, packageName: nil,
+            allowance: try! .init(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation))
+    }
+
+    /// The first save shows the command that allows this Mac. The next check is ready.
+    func sendRelay(_ request: PushRelayControlRequest) {
+        switch request {
+        case .set(let address): relay.reply = Self.relayReply(.macNotAllowed, endpoint: address)
+        case .check: relay.reply = Self.relayReply(.ready, endpoint: relay.endpoint)
+        case .clear: relay.reply = Self.relayReply(.notConfigured); relayAddress = ""
+        case .read: break
+        }
     }
 
     // MARK: Setup

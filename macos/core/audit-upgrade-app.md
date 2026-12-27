@@ -78,14 +78,14 @@ Account identifiers stay in an expandable details section.
 
 ## Settings
 
-Settings shows a "Setup waits" section with a read wait and a result wait.
+The app has no fields for the read wait and the result wait.
 See [setup wait settings](audit-upgrade-settings.md).
 The driver captures both values for each new connection.
 
 ## Synthetic previews
 
 `SetupPreviewSnapshots` accepts an optional `--audit-only` argument.
-With it, the tool renders inert panel states, two sizing cases and the settings section.
+With it, the tool renders inert panel states and two sizing cases.
 These previews use synthetic progress and an owned preferences domain.
 They open no service connection.
 

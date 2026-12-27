@@ -7,6 +7,7 @@ import dev.remozio.protocol.RequestPhase
 import dev.remozio.protocol.RequestStatusPayload
 import dev.remozio.protocol.RequestStatusReason
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.ui.Mark
 import java.text.SimpleDateFormat
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -98,18 +99,20 @@ class RequestStatusPresentationTest {
         val zone = ZoneId.of("Europe/Rome")
         fun format(pattern: String) = SimpleDateFormat(pattern, Locale.ROOT).apply { timeZone = TimeZone.getTimeZone(zone) }
         fun millis(text: String) = LocalDateTime.parse(text).atZone(zone).toInstant().toEpochMilli()
-        fun text(at: String) = requestTimeText(millis(at), millis("2026-12-26T00:30"), zone, format("HH:mm"), format("yyyy-MM-dd"))
+        fun text(at: String) = requestTimeText(millis(at), millis("2026-12-26T00:30"), zone, format("HH:mm")) { withYear -> format(if (withYear) "yyyy-MM-dd" else "MM-dd") }
         assertEquals("00:10", text("2026-12-26T00:10"))
-        assertEquals("2026-12-25 23:50", text("2026-12-25T23:50"))
+        assertEquals("12-25\n23:50", text("2026-12-25T23:50"))
+        assertEquals("2025-12-26\n00:30", text("2025-12-26T00:30"))
     }
 
-    @Test fun detailsNameTheDecidingPhoneAndSayWhenNothingRan() {
+    @Test fun aFinishedRowNamesTheOtherPhoneAndSaysWhenNothingRan() {
         val mine = ByteArray(16) { 1 }; val other = ByteArray(16) { 2 }
-        fun notes(phase: RequestPhase, reason: RequestStatusReason, by: ByteArray?) = finishedRequestNotes(snapshot(phase, reason, decidedBy = by), mine)
-        assertEquals(listOf(R.string.status_phone_decided), notes(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, mine))
-        assertEquals(listOf(R.string.approval_other_phone, R.string.approval_denied), notes(RequestPhase.DECLINED, RequestStatusReason.DECLINED, other))
-        assertEquals(listOf(R.string.approval_expired_detail), notes(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED, null))
-        assertEquals(emptyList(), notes(RequestPhase.UNKNOWN, RequestStatusReason.OUTCOME_UNAVAILABLE, null))
+        fun result(phase: RequestPhase, reason: RequestStatusReason, by: ByteArray?) = finishedResult(snapshot(phase, reason, decidedBy = by), mine)
+            .let { Triple(it.mark, it.word, it.detail) }
+        assertEquals(Triple(Mark.CHECK, R.string.status_authorized, R.string.result_finished), result(RequestPhase.SUCCEEDED, RequestStatusReason.VERIFIED_RESULT, mine))
+        assertEquals(Triple(Mark.CROSS, R.string.status_declined, R.string.result_other_phone), result(RequestPhase.DECLINED, RequestStatusReason.DECLINED, other))
+        assertEquals(Triple(Mark.CLOCK, R.string.status_time_ran_out, R.string.result_not_run), result(RequestPhase.EXPIRED, RequestStatusReason.AUTHORIZATION_EXPIRED, null))
+        assertEquals(Triple(Mark.QUESTION, R.string.result_unknown, null), result(RequestPhase.UNKNOWN, RequestStatusReason.OUTCOME_UNAVAILABLE, null))
     }
 
     @Test fun roundsAgeDownAndRemainingTimeUpWithoutOverflow() {

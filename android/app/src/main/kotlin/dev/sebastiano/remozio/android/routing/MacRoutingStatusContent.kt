@@ -1,8 +1,8 @@
 package dev.sebastiano.remozio.android.routing
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -21,33 +21,42 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.remozio.protocol.CborValue
-import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import dev.sebastiano.remozio.android.ui.OutlinedButton
 import dev.sebastiano.remozio.android.ui.TextButton
+import dev.sebastiano.remozio.android.ui.alignLabelToStart
+
+/** What the phone knows now about where a Mac sends its requests, and the two things to do about it. */
+internal class MacRoutingControls(val model: MacRoutingDisplay, val working: Boolean = false, val refreshing: Boolean = false,
+    val incomplete: Boolean = false, val onSetAway: () -> Unit = {}, val onRefresh: () -> Unit = {})
+
+private fun noRouting(availability: MacRoutingAvailability) =
+    MacRoutingDisplay(availability, null, null, null, null, false, null, MacRoutingAction.IDLE, false)
+
+@Composable
+internal fun rememberRoutingDisplay(recordID: CborValue.Bytes): MacRoutingDisplay = rememberRoutingControls(recordID).model
 
 /** Observes the application owner. Navigation never starts another routing connection. */
 @Composable
-internal fun MacRoutingStatusContent(recordID: CborValue.Bytes) {
+internal fun rememberRoutingControls(recordID: CborValue.Bytes): MacRoutingControls {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val foreground by app.foregroundRouting.state.collectAsStateWithLifecycle()
     val owner = (foreground as? ForegroundRoutingState.Ready)?.owners?.singleOrNull { it.recordID == recordID }
-    val connection = owner?.let { selected -> selected.connection?.takeIf {
-        val e = it.record.enrollment
-        e.recordID == recordID && e.macID == selected.macID && e.accountID == selected.accountID
-    } }
-    if (connection == null) {
-        Text(stringResource(if (foreground is ForegroundRoutingState.Loading || foreground is ForegroundRoutingState.Stopped)
-            R.string.routing_checking else R.string.routing_unavailable), style = MaterialTheme.typography.bodyLarge)
-        Text(stringResource(R.string.routing_no_current_state))
-        TextButton(onClick = app.foregroundRouting::refresh) { Text(stringResource(R.string.routing_refresh)) }
-        return
+    val connection = owner?.connection?.takeIf {
+        val enrollment = it.record.enrollment
+        enrollment.recordID == recordID && enrollment.macID == owner.macID && enrollment.accountID == owner.accountID
     }
-    key(connection) {
+    if (connection == null) {
+        val checking = foreground is ForegroundRoutingState.Loading || foreground is ForegroundRoutingState.Stopped
+        return MacRoutingControls(noRouting(if (checking) MacRoutingAvailability.UNKNOWN else MacRoutingAvailability.CLOSED),
+            onRefresh = app.foregroundRouting::refresh)
+    }
+    return key(connection) {
         val published by connection.state.collectAsStateWithLifecycle()
         val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
         val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -64,7 +73,7 @@ internal fun MacRoutingStatusContent(recordID: CborValue.Bytes) {
         val model = remember(published, policy, tick) {
             routingDisplay(connection.snapshot(), policy.freshnessSeconds * 1000L, connection.canSetAway())
         }
-        RoutingStatusContent(model, working, refreshing, incomplete, onSetAway = {
+        MacRoutingControls(model, working, refreshing, incomplete, onSetAway = {
             if (!working && !refreshing && connection.canSetAway()) {
                 working = true; incomplete = false
                 // Application ownership lets an explicit operation finish after this screen leaves composition.
@@ -91,53 +100,65 @@ internal fun MacRoutingStatusContent(recordID: CborValue.Bytes) {
     }
 }
 
+/** The page of a Mac. Its band already says whether the phone reaches it. */
 @Composable
-internal fun RoutingStatusContent(model: MacRoutingDisplay, working: Boolean, refreshing: Boolean, incomplete: Boolean,
-                                  onSetAway: () -> Unit, onRefresh: () -> Unit) {
-    Text(stringResource(when (model.availability) {
-        MacRoutingAvailability.UNKNOWN -> R.string.routing_checking
-        MacRoutingAvailability.ONLINE -> R.string.routing_recently_reachable
-        MacRoutingAvailability.OFFLINE -> R.string.routing_offline
-        MacRoutingAvailability.INCOMPATIBLE -> R.string.routing_incompatible
-        MacRoutingAvailability.CLOSED -> R.string.routing_unavailable
-    }), style = MaterialTheme.typography.bodyLarge)
-    model.currentMode?.let { Text(stringResource(R.string.routing_current_mode, stringResource(modeLabel(it))),
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    model.lastKnownMode?.let { Text(stringResource(R.string.routing_last_known_mode, stringResource(modeLabel(it)))) }
-    model.destination?.let { Text(stringResource(if (it == RoutingStatusDestination.PHONES) R.string.routing_to_phones else R.string.routing_to_mac)) }
-    model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-    if (model.detectionLimited) Text(stringResource(R.string.routing_detection_limited))
-    model.sampleAgeMilliseconds?.let { age ->
-        val seconds = age / 1000 + if (age % 1000 == 0L) 0 else 1
-        Text(if (age < 1000) stringResource(R.string.routing_just_checked)
-            else pluralStringResource(R.plurals.routing_verified_age, seconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), seconds),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    if (model.currentMode == null) Text(stringResource(R.string.routing_no_current_state))
-    val action = when {
-        working || model.action == MacRoutingAction.SETTING_AWAY -> R.string.routing_setting_away
-        model.action == MacRoutingAction.UNCERTAIN -> R.string.routing_away_unknown
-        model.action == MacRoutingAction.CONFLICT -> R.string.routing_away_conflict
-        model.action == MacRoutingAction.FAILED -> R.string.routing_away_failed
-        incomplete -> R.string.routing_away_incomplete
-        model.action == MacRoutingAction.ACKNOWLEDGED -> R.string.routing_away_acknowledged
-        else -> null
-    }
-    action?.let { Text(stringResource(it), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    FlowRow(Modifier.offset(x = (-12).dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextButton(enabled = model.canSetAway && !working && !refreshing, onClick = onSetAway) { Text(stringResource(R.string.routing_set_away)) }
-        TextButton(enabled = !working && !refreshing, onClick = onRefresh) {
-            Text(stringResource(if (refreshing) R.string.routing_checking else R.string.routing_refresh))
+internal fun RoutingStatusContent(controls: MacRoutingControls, macName: String) {
+    val model = controls.model
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.routing_send_to), style = MaterialTheme.typography.bodySmall, color = quiet)
+        val current = model.currentMode
+        val known = model.lastKnownMode
+        Text(when {
+            current != null -> modeName(current, macName)
+            known != null -> stringResource(R.string.routing_last_known, modeName(known, macName))
+            else -> stringResource(R.string.routing_no_current_state)
+        }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        model.reason?.let { Text(stringResource(reasonLabel(it)), style = MaterialTheme.typography.bodySmall, color = quiet) }
+        if (model.detectionLimited) Text(stringResource(R.string.routing_detection_limited), style = MaterialTheme.typography.bodySmall, color = quiet)
+        model.sampleAgeMilliseconds?.let { age ->
+            val seconds = age / 1000 + if (age % 1000 == 0L) 0 else 1
+            Text(if (age < 1000) stringResource(R.string.routing_just_checked)
+                else pluralStringResource(R.plurals.routing_verified_age, seconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), seconds),
+                style = MaterialTheme.typography.bodySmall, color = quiet)
         }
+    }
+    RoutingAwayAction(controls)
+    TextButton(enabled = !controls.working && !controls.refreshing, onClick = controls.onRefresh, modifier = Modifier.alignLabelToStart()) {
+        Text(stringResource(if (controls.refreshing) R.string.routing_checking else R.string.routing_refresh))
     }
 }
 
-private fun modeLabel(mode: RoutingStatusMode) = when (mode) {
+/** The phone can choose itself, but only the Mac can change that back. */
+@Composable
+internal fun RoutingAwayAction(controls: MacRoutingControls) {
+    val model = controls.model
+    val action = when {
+        controls.working || model.action == MacRoutingAction.SETTING_AWAY -> R.string.routing_setting_away
+        model.action == MacRoutingAction.UNCERTAIN -> R.string.routing_away_unknown
+        model.action == MacRoutingAction.CONFLICT -> R.string.routing_away_conflict
+        model.action == MacRoutingAction.FAILED -> R.string.routing_away_failed
+        controls.incomplete -> R.string.routing_away_incomplete
+        else -> null
+    }
+    action?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    if (model.canSetAway && !controls.working) Column {
+        OutlinedButton(controls.onSetAway, Modifier.padding(top = 8.dp), enabled = !controls.refreshing) { Text(stringResource(R.string.routing_set_away)) }
+        Text(stringResource(R.string.routing_set_away_hint), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    } else if (model.currentMode == RoutingStatusMode.AWAY) Text(stringResource(R.string.routing_set_away_hint),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun modeName(mode: RoutingStatusMode, macName: String) = if (mode == RoutingStatusMode.PRESENT) macName else stringResource(modeLabel(mode))
+
+internal fun modeLabel(mode: RoutingStatusMode) = when (mode) {
     RoutingStatusMode.AUTOMATIC -> R.string.routing_mode_automatic
     RoutingStatusMode.PRESENT -> R.string.routing_mode_present
     RoutingStatusMode.AWAY -> R.string.routing_mode_away
 }
-private fun reasonLabel(reason: RoutingStatusReason) = when (reason) {
+internal fun reasonLabel(reason: RoutingStatusReason) = when (reason) {
     RoutingStatusReason.MANUAL_PRESENT -> R.string.routing_reason_present
     RoutingStatusReason.MANUAL_AWAY -> R.string.routing_reason_away
     RoutingStatusReason.REMOTE_DESKTOP -> R.string.routing_reason_remote

@@ -5,10 +5,8 @@ The product app is separate from the disposable packaging experiment.
 
 The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. When the services of a completed setup do not work, the window says why. It offers **Start again…** only when macOS does not hold a service, because a start cannot fix the other causes. The start asks for an administrator and loads only the missing services. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
 
-Settings also define defaults for the command caller: I/O mode, disconnect behavior, readiness wait, connection backoff, control timeout, and retry intervals.
-The form reports invalid durations and contradictory backoff values.
-These preferences apply to new CLI invocations and carry no authority pins or installation identity.
-CLI integration is still in progress. These settings do not activate a command service or change approval expiry.
+Settings has no scrolling and no timing fields. It shows the menu bar entry, Open at login, where new requests go, the push relay, and Uninstall. The relay address and its setup steps are in a sheet.
+Settings no longer shows the command caller values and the audit maintenance waits. The code still reads values that were stored before. Their removal from the code is separate work (#1214).
 
 The app asks the user to set it up until protected metadata is available.
 With protected service metadata, the Pair a phone sheet connects the local pairing channels.
@@ -271,9 +269,9 @@ The gateway target does not activate push or register its service.
 
 ## Open at login
 
-Settings now controls `SMAppService.mainApp`. Turning on **Open Remozio at login** registers the current app for future logins. Turning it off unregisters the main app and leaves the current app running. No separate login helper is required.
+Settings now controls `SMAppService.mainApp`. Turning on **Open at login** registers the current app for future logins. Turning it off unregisters the main app and leaves the current app running. No separate login helper is required.
 
-The form reads macOS status when it appears, when its scene becomes active, after a change, and on explicit refresh. It distinguishes registration awaiting approval from an eligible login item. Pending approval exposes an explicit **Open Login Items settings** button. Registration does not automatically reopen settings or override revoked consent. Errors retain the measured system status; UserDefaults supplies no successful-registration claim.
+The form reads macOS status when it appears, when its scene becomes active, and after a change. It distinguishes registration awaiting approval from an eligible login item. Pending approval exposes an explicit **Open System Settings** button. Registration does not automatically reopen settings or override revoked consent. Errors retain the measured system status; UserDefaults supplies no successful-registration claim.
 
 This setting controls the GUI app only. Protected daemon installation and authenticated authority readiness remain separate. The eight controller tests use fake drivers. Builds and tests perform no actual login registration. Actual registration, Login Items approval/revocation, logout/restart and native accessibility remain interactive checks. See [controller ownership](../core/mac-login-item-controls.md).
 

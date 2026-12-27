@@ -22,6 +22,7 @@ class AuditSettingsAccessibilityTest {
         fun text(id: Int) = activity.getString(id)
         fun field(id: Int) = ui.onNode(hasSetTextAction() and hasText(text(id)))
         ui.onNodeWithText(text(R.string.nav_settings)).performClick()
+        ui.onNodeWithText(text(R.string.settings_advanced)).performScrollTo().performClick()
         ui.onNodeWithText(text(R.string.audit_settings_show)).performScrollTo().performClick()
         field(R.string.audit_settings_responses).performScrollTo().performTextReplacement("0")
         Espresso.closeSoftKeyboard()
@@ -38,9 +39,12 @@ class AuditSettingsAccessibilityTest {
                 saveNodes.any { it.role == "android.widget.Button" && (it.path == action.path || it.path.startsWith("${action.path}/")) }
         })
         assertEquals(original, AuditWorkSettings(activity).read())
-        // Back goes to the requests first. Only the next Back leaves the app.
+        // Back goes to Settings, then to the requests. Only the next Back leaves the app.
         Espresso.pressBackUnconditionally()
         ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.audit_settings_save)).fetchSemanticsNodes().isEmpty() }
+        ui.onNodeWithText(text(R.string.settings_version)).assertExists()
+        Espresso.pressBackUnconditionally()
+        ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.settings_version)).fetchSemanticsNodes().isEmpty() }
         assertEquals(Lifecycle.State.RESUMED, ui.activityRule.scenario.state)
         assertEquals(original, AuditWorkSettings(app).read())
         Espresso.pressBackUnconditionally()

@@ -31,12 +31,11 @@ class RequestListOrderTest {
         rule.waitUntil(5_000) { firstSilentMac().fetchSemanticsNodes().isNotEmpty() }
 
         rule.runOnUiThread { state = ForegroundCommandState.Ready(silent + rule.activity.peer(1, 20, 100, "Studio Mac")) }
-        val answer = rule.activity.getString(R.string.status_presented)
+        val answer = rule.activity.getString(R.string.commands_review_short)
         rule.waitUntil(5_000) { rule.onAllNodes(hasText(answer)).fetchSemanticsNodes().isNotEmpty() }
 
         rule.onNodeWithText(answer).assertIsDisplayed()
         val request = rule.onNodeWithText(answer).getUnclippedBoundsInRoot()
-        // The name is also on a filter above the list, so the last one is the row.
         val rows = firstSilentMac()
         val mac = rows[rows.fetchSemanticsNodes().lastIndex].getUnclippedBoundsInRoot()
         assertTrue("The request is at ${request.bottom} and the Mac at ${mac.top}", request.bottom <= mac.top)

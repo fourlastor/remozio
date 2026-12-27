@@ -332,7 +332,6 @@ class CombinedCommandInboxTest {
             nav.dismiss();nav.request(target);nav.expire(assertNotNull(nav.state.value.pending).serial)
             assertTrue(nav.state.value.unavailable);assertNull(nav.state.value.selected)
             nav.request(null);assertFalse(nav.state.value.unavailable);assertTrue(nav.state.value.inboxRequested)
-            assertTrue(nav.state.value.showAllScopes);nav.allScopesShown();assertFalse(nav.state.value.showAllScopes)
             nav.inboxShown();assertFalse(nav.state.value.inboxRequested)
         } finally { peer.close();job.cancelAndJoin() }
     }

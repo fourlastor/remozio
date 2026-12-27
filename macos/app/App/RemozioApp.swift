@@ -47,21 +47,18 @@ struct RemozioApp: App {
 
         Settings {
             Form {
-                Section {
-                    Toggle("Show Remozio in the menu bar", isOn: menuBarVisibility)
-                    Text("You can always open Remozio from the Dock or Applications.")
-                        .foregroundStyle(.secondary)
-                }
-                LoginItemSettingsSection(controls: login)
-                PresenceSettingsSection(controls: presence)
-                CommandCallerSettingsForm()
-                AuditUpgradeSettingsSection()
+                GeneralSettingsSection(showsMenuBarItem: menuBarVisibility, login: login.display,
+                    setLogin: login.setEnabled, openLoginItems: login.openSettings)
+                    .task { login.refresh() }
+                    .onAppActivation { login.refresh() }
+                PresenceSettingsSection(display: presence.display, setMode: presence.setMode)
+                    .task { presence.start() }
                 PushRelaySettingsSection()
                 UninstallSettingsSection(terminate: applicationDelegate.terminateAfterUninstall)
             }
-            .formStyle(.grouped)
-            .frame(minWidth: 440, idealWidth: 500, minHeight: 240)
+            .settingsWindow()
         }
+        .windowResizability(.contentSize)
     }
 }
 
@@ -100,118 +97,6 @@ final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
-    }
-}
-
-private struct CommandCallerSettingsForm: View {
-    private typealias Field = CommandFrontendCallerSettings.Field
-
-    @State private var installationDefaults: CommandFrontendCallerSettings?
-    @State private var saved: [String: Any] = [:]
-    @State private var edits: [Field: String] = [:]
-    @State private var problem: CommandFrontendCallerSettingsError?
-    @FocusState private var focused: Field?
-
-    var body: some View {
-        Section("Command caller") {
-            Group {
-                let mode = binding(.ioMode)
-                Picker(LocalizedStringKey(Field.ioMode.title), selection: mode) {
-                    if !["pty", "pipes"].contains(mode.wrappedValue) {
-                        Text("Choose a value").tag(mode.wrappedValue)
-                    }
-                    Text("Terminal (PTY)").tag("pty")
-                    Text("Pipes").tag("pipes")
-                }
-                .focused($focused, equals: .ioMode)
-                let disconnect = binding(.disconnectBehavior)
-                Picker(LocalizedStringKey(Field.disconnectBehavior.title), selection: disconnect) {
-                    if !["terminate", "continue"].contains(disconnect.wrappedValue) {
-                        Text("Choose a value").tag(disconnect.wrappedValue)
-                    }
-                    Text("Terminate the command").tag("terminate")
-                    Text("Let the command continue").tag("continue")
-                }
-                .focused($focused, equals: .disconnectBehavior)
-                ForEach(Array(Field.allCases.dropFirst(2)), id: \.self) { field in
-                    TextField(LocalizedStringKey(field.title), text: binding(field))
-                        .focused($focused, equals: field)
-                }
-            }
-            .disabled(installationDefaults == nil)
-            Text("These settings apply to new CLI invocations. They do not limit command runtime or change approval expiry.")
-                .foregroundStyle(.secondary)
-            if installationDefaults == nil {
-                Text("Command caller defaults are unavailable. Set up Remozio to apply changes.")
-                    .foregroundStyle(.secondary)
-            } else if let problem {
-                Label(problem.message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            HStack {
-                Button("Apply", action: apply)
-                    .disabled(installationDefaults == nil || edits.isEmpty)
-                Button("Cancel", action: reload)
-                    .disabled(edits.isEmpty)
-                Spacer()
-                Button("Reset Command Caller Settings", action: reset)
-                    .disabled(!Field.allCases.contains { saved[$0.rawValue] != nil })
-            }
-        }
-        .onAppear(perform: reload)
-        .onDisappear { edits.removeAll() }
-    }
-
-    private func binding(_ field: Field) -> Binding<String> {
-        Binding {
-            if let edit = edits[field] { return edit }
-            if let raw = saved[field.rawValue] { return raw as? String ?? "" }
-            return installationDefaults?.text(for: field) ?? ""
-        } set: { value in
-            edits[field] = value
-            problem = nil
-        }
-    }
-
-    private func reload() {
-        edits.removeAll()
-        focused = nil
-        problem = nil
-        if let domain = Bundle.main.bundleIdentifier {
-            saved = UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
-        }
-        installationDefaults = try? CommandFrontendCallerSettings.loadInstallationDefaults()
-        guard let installationDefaults else { return }
-        do {
-            _ = try installationDefaults.applying([:], to: saved)
-        } catch {
-            problem = error as? CommandFrontendCallerSettingsError ?? .invalidPreferences
-        }
-    }
-
-    private func apply() {
-        guard let domain = Bundle.main.bundleIdentifier else { return }
-        let defaults = UserDefaults.standard
-        installationDefaults = try? CommandFrontendCallerSettings.loadInstallationDefaults()
-        guard let installationDefaults else { return }
-        do {
-            let current = defaults.persistentDomain(forName: domain) ?? [:]
-            let validated = try installationDefaults.applying(edits, to: current)
-            defaults.setPersistentDomain(validated, forName: domain)
-            reload()
-        } catch {
-            let failure = error as? CommandFrontendCallerSettingsError ?? .invalidPreferences
-            problem = failure
-            focused = failure.field
-        }
-    }
-
-    private func reset() {
-        guard let domain = Bundle.main.bundleIdentifier else { return }
-        let defaults = UserDefaults.standard
-        let current = defaults.persistentDomain(forName: domain) ?? [:]
-        defaults.setPersistentDomain(CommandFrontendCallerSettings.resettingOverrides(in: current), forName: domain)
-        reload()
     }
 }
 
@@ -359,41 +244,6 @@ private struct MainWindow: View {
             throw AuthorityPairingChannelError.wrongAccount
         }
         return try await channel.pairedPhonesForManagement()
-    }
-}
-
-private struct LoginItemSettingsSection: View {
-    let controls: MacLoginItemControls
-    var body: some View {
-        Section("Start at login") {
-            Toggle("Open Remozio at login", isOn: Binding(
-                get: { controls.state.registered },
-                set: { enabled in Task { await controls.setEnabled(enabled) } }))
-                .disabled(controls.changing)
-            statusText.foregroundStyle(.secondary)
-            if controls.changing { ProgressView("Updating login setting…") }
-            if controls.state == .requiresApproval {
-                Button("Open Login Items settings") { controls.openSettings() }
-                    .disabled(controls.changing)
-            }
-            if controls.notice != nil {
-                Label("Could not change the login setting. Review its current status and try again.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-            }
-            Button("Refresh login status") { controls.refresh() }
-                .disabled(controls.changing)
-        }
-        .task { controls.refresh() }
-        .onAppActivation { controls.refresh() }
-    }
-    private var statusText: Text {
-        switch controls.state {
-        case .notRegistered: Text("Remozio will not open automatically at login.")
-        case .enabled: Text("macOS allows Remozio to open at login.")
-        case .requiresApproval: Text("Waiting for your approval in Login Items settings.")
-        case .notFound: Text("macOS could not find the login item.")
-        case .unknown: Text("Login status is unavailable. Refresh to try again.")
-        }
     }
 }
 

@@ -1,6 +1,6 @@
 # Setup wait settings
 
-Settings exposes two independent waits for audit maintenance requests.
+Audit maintenance requests have two independent waits. The app shows no fields for them.
 Each new connection captures the current values.
 A running connection keeps the values it started with.
 
@@ -13,8 +13,7 @@ The values are stored in the app's user defaults under
 `auditUpgradeReadTimeoutMilliseconds` and `auditUpgradeOperationTimeoutMilliseconds`.
 Values must be strings that contain whole decimal milliseconds.
 Wrong types, signs, spaces, fractions, overflow and out-of-range values fail before the app opens a service connection.
-In that case the panel tells the user to correct Settings. It does not suggest repeated reads.
-Reset restores both defaults.
+In that case the panel does not suggest repeated reads.
 
 These waits do not change approval expiry or command runtime.
 A result timeout does not undo work that the endpoint already performed.

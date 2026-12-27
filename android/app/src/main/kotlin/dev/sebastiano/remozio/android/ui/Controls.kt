@@ -1,5 +1,8 @@
 package dev.sebastiano.remozio.android.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.rememberUpdatedState
@@ -128,4 +131,10 @@ internal fun EscapeCloses(enabled: Boolean = true, onClose: () -> Unit) {
         view.addOnUnhandledKeyEventListener(listener)
         onDispose { view.removeOnUnhandledKeyEventListener(listener) }
     }
+}
+
+internal tailrec fun Context.activity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.activity()
+    else -> null
 }

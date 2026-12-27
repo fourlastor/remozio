@@ -14,7 +14,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -59,7 +58,7 @@ internal fun UpdateStatusCard() {
         openConfirmation = true
         host.install()
     }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed = true; host.onForeground() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed = true }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { resumed = false; openConfirmation = false }
     LaunchedEffect(openConfirmation, state.confirmationAvailable, state.record?.nonce, resumed) {
         if (openConfirmation && state.confirmationAvailable && resumed) {
