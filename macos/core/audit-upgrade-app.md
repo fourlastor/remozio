@@ -95,9 +95,8 @@ They open no service connection.
 This change was prepared as source only.
 No build, test run, snapshot render or app launch happened for it.
 The new test file is `MacAuditUpgradeControlsTests.swift`.
-They cover read-only inspection, scope changes before approval, peer changes during approval,
-rights disposal, cancellation before and after a possible send, busy controls, late results after close
-and invalid wait settings.
+Its tests cover read-only inspection, scope changes before approval, peer changes during approval,
+rights disposal, cancellation before and after a possible send, busy controls and late results after close.
 These tests use fake drivers, fake channels and fake rights.
 
 The tests do not qualify native administrator approval, real XPC, Root execution or installed recovery.
