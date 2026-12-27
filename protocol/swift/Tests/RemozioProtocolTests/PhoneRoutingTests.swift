@@ -28,7 +28,7 @@ final class PhoneRoutingTests: XCTestCase {
         try RoutingStatusSignature.verify(signature: signature, publicKey: key, wireVersion: 1, canonicalPayload: body, inputLimits: inputLimits)
     }
     func testSharedResponseBytesAndHistoricalReceiptRemainDistinctFromCurrentState() throws {
-        let rows = try vectors().responsesValid; XCTAssertEqual(rows.count, 17)
+        let rows = try vectors().responsesValid; XCTAssertEqual(rows.count, 19)
         for row in rows {
             let bytes = hex(row.hex), value = try RoutingStatusResponse.decode(bytes)
             XCTAssertEqual(try value.encode(), bytes, row.name)
@@ -37,6 +37,7 @@ final class PhoneRoutingTests: XCTestCase {
                 XCTAssertEqual(value.outcome, .applied); XCTAssertEqual(value.appliedRevision, 3)
                 XCTAssertEqual(value.state.mode, .present); XCTAssertEqual(value.state.revision, 5)
             }
+            XCTAssertEqual(value.macModel, ["mac-model": "Mac16,8", "mac-model-longest": String(repeating: "M", count: 32)][row.name])
             if row.name == "unsigned-max" { XCTAssertEqual(value.state.revision, .max); XCTAssertEqual(value.sampledAtMilliseconds, .max) }
         }
     }

@@ -55,9 +55,9 @@ The phone has them in `ui/Theme.kt`, `ui/Page.kt`, `ui/MacDrawing.kt`, `ui/Contr
 | Component | Rule |
 |---|---|
 | Answers | Deny on the left and Approve on the right, with the same size. They stay on the screen while the command scrolls. |
-| Main button | One filled button on a screen at most. |
+| Main button | One filled button on a screen at most. When several requests wait, each has its own Review button. |
 | Requester | The name of the program and a tile with its first letter. The real icon needs new data from the Mac. |
-| Drawn Mac | Its screen is petrol when it works, amber when it asks, and gray when the phone cannot reach it. Words next to it say the same. |
+| Drawn Mac | Its shape follows the model that the Mac sent. An unknown model gets a plain screen. Its screen or its light is petrol when it works, petrol without the app sign while the phone still checks, amber when it asks, and gray when the phone cannot reach it. Words next to it say the same. |
 | Menu bar mark | Solid when Remozio runs. Hollow when it does not. The menu says it in words. |
 
 ## Accessibility and window sizes

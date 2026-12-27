@@ -11,6 +11,8 @@ import androidx.compose.ui.res.painterResource
 import dev.sebastiano.remozio.android.requests.CardAction
 import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.LocalMacKinds
+import dev.sebastiano.remozio.android.ui.MacInRow
 import dev.sebastiano.remozio.android.ui.MacDrawing
 import dev.sebastiano.remozio.android.ui.MacScreen
 import dev.sebastiano.remozio.android.ui.Place
@@ -50,7 +52,7 @@ internal fun MacRows(macs: List<StoredMac>, status: @Composable (StoredMac) -> M
         Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState()).padding(start = Edge, end = Edge, top = 8.dp, bottom = 96.dp)) {
             if (notice != null) Box(Modifier.padding(bottom = 16.dp)) { notice() }
             if (macs.isEmpty()) StateCard(stringResource(R.string.no_macs_paired), stringResource(R.string.pairing_empty_description),
-                drawing = { MacDrawing(MacScreen.OFF, 56.dp) }, below = { CardAction(pairLabel, onPair) })
+                drawing = { MacDrawing(null, MacScreen.OFF, 56.dp) }, below = { CardAction(pairLabel, onPair) })
             macs.forEachIndexed { index, mac -> key(mac.recordID) { MacRow(mac, status(mac), routing(mac).model, Place(index, macs.size)) { onOpen(mac) } } }
         }
     }
@@ -79,8 +81,12 @@ private fun MacRow(mac: StoredMac, status: MacStatus, model: MacRoutingDisplay, 
     val link = status.link
     ListRow(mac.label, minHeight = 80.dp, place = place, support = macLine(link, model), onClick = onOpen, clickLabel = stringResource(R.string.macs_open),
         supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { MacDrawing(macScreen(link), 48.dp) },
+        mark = { MacInRow(LocalMacKinds.current(mac.recordID), macScreen(link), 48.dp) },
         end = status.repair?.takeIf { link.troubled }?.let { { FilledTonalButton(it.run, Modifier.focusRing()) { Text(stringResource(it.label)) } } })
 }
 
-internal fun macScreen(link: MacLink) = if (link.reaches || link == MacLink.CONNECTING) MacScreen.ON else MacScreen.OFF
+internal fun macScreen(link: MacLink) = when {
+    link.reaches -> MacScreen.ON
+    link == MacLink.CONNECTING -> MacScreen.CHECKS
+    else -> MacScreen.OFF
+}

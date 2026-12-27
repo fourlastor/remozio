@@ -775,6 +775,7 @@ extension RoutingJournalTests {
         let status = try verified(provider(owner, peer, .status(queryNonce: nonce(3)),
             { .init(epoch: epoch, milliseconds: 120) }), expectedNonce: nonce(3))
         XCTAssertEqual(status.state.mode, .away); XCTAssertEqual(status.outcome, .status)
+        XCTAssertEqual(status.macModel, MacModel.identifier); XCTAssertNotNil(status.macModel)
         let wrong = try AuthorityPeerBinding(scope: .init(macID: id(9), accountID: id(2), phoneID: id(5), enrollmentEpoch: id(4)),
             transportPublicKey: peer.transportPublicKey, revision: peer.revision)
         XCTAssertThrowsError(try provider(owner, wrong, .status(queryNonce: nonce(4)), { .init(epoch: epoch, milliseconds: 130) }))

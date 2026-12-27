@@ -1,5 +1,8 @@
 package dev.sebastiano.remozio.android.sample
 
+import androidx.compose.runtime.CompositionLocalProvider
+import dev.sebastiano.remozio.android.ui.LocalMacKinds
+import dev.sebastiano.remozio.android.ui.MacKind
 import androidx.activity.compose.BackHandler
 import android.app.Application
 import android.graphics.Color
@@ -79,14 +82,15 @@ private fun SampleScreen(model: SampleModel, controls: Boolean, tab: Int) {
             // The sample's silent Macs count as failed at once, like on its Macs page.
             var troubled by remember { mutableIntStateOf(0) }
             TroubledCount(state, owners.associate { it.recordID to 0L }, emptySet()) { troubled = it }
-            RemozioNavigation(destination, { destination = it }, waiting, troubled) {
+            // Invented models: the first Mac is a Mac Studio, the other a laptop.
+            CompositionLocalProvider(LocalMacKinds provides { if (it == model.silentMac?.owner?.recordID) MacKind.LAPTOP else MacKind.STUDIO }) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
                 when (destination) {
                     1 -> SampleMacs(model)
                     2 -> SampleHistory()
                     3 -> SampleSettings(alertsOff = model.situation == SampleSituation.OFFLINE)
                     else -> SampleInbox(model, state)
                 }
-            }
+            } }
         }
     }
     SamplePairing(model) { model.closePairing(); destination = 1 }

@@ -6,6 +6,7 @@ import androidx.compose.ui.Alignment
 import dev.sebastiano.remozio.android.requests.CardAction
 import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.LocalMacKinds
 import dev.sebastiano.remozio.android.ui.MacDrawing
 import dev.sebastiano.remozio.android.ui.MacScreen
 import dev.sebastiano.remozio.android.ui.Panel
@@ -162,7 +163,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         MacInventoryState.Unavailable -> TabPage(stringResource(R.string.nav_macs)) { insets ->
             Box(Modifier.padding(insets).padding(horizontal = Edge, vertical = 8.dp)) {
                 StateCard(stringResource(R.string.macs_unavailable), stringResource(R.string.macs_unavailable_description),
-                    drawing = { MacDrawing(MacScreen.OFF, 56.dp) }, below = { CardAction(R.string.macs_retry, onChanged) })
+                    drawing = { MacDrawing(null, MacScreen.OFF, 56.dp) }, below = { CardAction(R.string.macs_retry, onChanged) })
             }
         }
         is MacInventoryState.Ready -> {
@@ -179,7 +180,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
             var tried by remember(mac.recordID) { mutableStateOf(false) }
             SubPage(mac.label, macLine(current.link, controls.model), onBack = { removalError = null; opened = null }) {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    MacDrawing(macScreen(current.link), 112.dp)
+                    MacDrawing(LocalMacKinds.current(mac.recordID), macScreen(current.link), 112.dp)
                     Rule(4.dp)
                 }
                 error()

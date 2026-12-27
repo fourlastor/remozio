@@ -1,5 +1,9 @@
 package dev.sebastiano.remozio.android
 
+import androidx.compose.runtime.CompositionLocalProvider
+import dev.sebastiano.remozio.android.routing.MacModels
+import dev.sebastiano.remozio.android.ui.LocalMacKinds
+import dev.sebastiano.remozio.android.ui.macKind
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -139,7 +143,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     val reached by app.foregroundCommands.reached.collectAsStateWithLifecycle()
     var troubled by remember { mutableIntStateOf(0) }
     TroubledCount(commands, manualRetry, reached) { troubled = it }
-    RemozioNavigation(destination, { destination = it }, waiting, troubled) {
+    val models by app.macModels.state.collectAsStateWithLifecycle()
+    CompositionLocalProvider(LocalMacKinds provides { macKind(models[MacModels.key(it)]) }) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
         when (destination) {
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()
@@ -147,7 +152,7 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery,
                 onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen, pairLabel = pairLabel(hidden))
         }
-    }
+    } }
     PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 }, onHide = pairing::hide)
 }
 

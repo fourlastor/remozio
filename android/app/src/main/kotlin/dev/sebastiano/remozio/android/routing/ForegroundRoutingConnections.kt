@@ -27,6 +27,7 @@ internal sealed interface ForegroundRoutingState {
 
 /** Navigation shares these jobs. A replacement foreground host waits for the previous host's cleanup. */
 internal class ForegroundRoutingConnections(private val acquireActive: suspend () -> List<StoredRoutingOwner>,
+                                            private val models: MacModels? = null,
                                             private val refreshMillis: () -> Long) {
     private class Running(val connection: MacRoutingConnection, val job: Job)
     private val running = Mutex()
@@ -72,6 +73,7 @@ internal class ForegroundRoutingConnections(private val acquireActive: suspend (
                             try {
                                 while (isActive) {
                                     connection.refresh()
+                                    connection.state.value.observation?.response?.macModel?.let { models?.save(owner.recordID, it) }
                                     val interval = refreshMillis(); require(interval > 0)
                                     delay(interval)
                                 }
@@ -80,6 +82,7 @@ internal class ForegroundRoutingConnections(private val acquireActive: suspend (
                         })
                     }
                     currentCoroutineContext().ensureActive()
+                    models?.retain(owners.map { it.recordID })
                     mutableState.value = ForegroundRoutingState.Ready(owners)
                 }
             } finally {
