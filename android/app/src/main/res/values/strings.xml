@@ -322,7 +322,6 @@
     <string name="audit_missing">No cached history is available. This does not mean the Mac has no events.</string>
     <string name="audit_no_macs">No retained Mac setup is available for history.</string>
     <string name="audit_all_macs">All Macs</string>
-    <string name="audit_all_categories">All request types</string>
     <string name="audit_all_outcomes">All outcomes</string>
     <string name="audit_selected_mac_missing">The selected Mac is no longer in the saved setup.</string>
     <string name="audit_conflict">Conflicting signed evidence is retained. The events below do not resolve that conflict.</string>

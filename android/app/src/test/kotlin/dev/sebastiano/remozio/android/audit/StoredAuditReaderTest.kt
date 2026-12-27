@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.enrollment.MacInventoryState
 import dev.sebastiano.remozio.android.enrollment.StoredMacReader
 import kotlinx.coroutines.sync.Mutex
@@ -66,13 +67,15 @@ class StoredAuditReaderTest {
         var opens = 0
         var closes = 0
         var writes = 0
-        fun populate(conflict: Boolean = false, baseReason: AuditReason = AuditReason.NONE) {
+        fun populate(conflict: Boolean = false, baseReason: AuditReason = AuditReason.NONE,
+                     ends: List<Pair<AuditOutcome, AuditReason>>? = null) {
             fun proof(reason: AuditReason): CborValue.Fields {
-                val events = (1..2).map { sequence ->
+                val events = (1..(ends?.size ?: 2)).map { sequence ->
+                    val end = ends?.get(sequence - 1)
                     AuditEventMetadata(id(sequence + 30), record.macID.copyBytes(), record.accountID.copyBytes(), id(50),
-                        sequence.toULong(), id(60), (3000 - sequence * 1000).toULong(), null,
+                        sequence.toULong(), id(if (end == null) 60 else 60 + sequence), (3000 - sequence * 1000).toULong(), null,
                         AuditEventKind.REQUEST_CREATED, AuditCategory.COMMAND, null, null, AuditAuthentication.SYSTEM,
-                        AuditOutcome.PENDING, reason, null, null).encode(bound)
+                        end?.first ?: AuditOutcome.PENDING, end?.second ?: reason, null, null).encode(bound)
                 }
                 val body = DeterministicCbor.encode(CborValue.Fields(mapOf(
                     0uL to CborValue.Unsigned(1u), 1uL to record.macID, 2uL to record.accountID,
@@ -139,12 +142,24 @@ class StoredAuditReaderTest {
         assertEquals(2uL, epoch.gaps.single().after)
         assertEquals(4uL, epoch.gaps.single().through)
         val filtered = assertIs<CachedAuditContent.Loaded>(assertIs<StoredAuditState.Ready>(
-            reader.read(archive.record.macID, outcome = AuditOutcome.UNKNOWN)).scopes.single().archives.single().content)
+            reader.read(archive.record.macID, outcome = R.string.result_unknown)).scopes.single().archives.single().content)
         assertTrue(filtered.history.chains.single().epochs.single().records.isEmpty())
         assertEquals(1, filtered.history.conflictingProofCount)
         assertEquals(1, filtered.history.chains.single().epochs.single().gaps.size)
         assertEquals(listOf(1uL, 2uL), AuditHistory.timeline(filtered.snapshot, id(60)).chains.single().epochs.single().records.map { it.sequence })
         assertEquals(archive.opens, archive.closes)
+        f.enrollment.close()
+    }
+
+    @Test fun anOutcomeSelectsTheRequestsWhoseRowsShowIt() = runBlocking {
+        // The Mac records the first two with the same outcome.
+        val f = Fixture(); f.add(1).populate(ends = listOf(AuditOutcome.NO_DISPATCH to AuditReason.USER_DECLINED,
+            AuditOutcome.NO_DISPATCH to AuditReason.USER_CANCELLED, AuditOutcome.PENDING to AuditReason.NONE))
+        suspend fun listed(outcome: Int?) = assertIs<CachedAuditContent.Loaded>(assertIs<StoredAuditState.Ready>(f.reader().read(outcome = outcome))
+            .scopes.single().archives.single().content).history.chains.single().epochs.single().records.map { it.sequence }
+        assertEquals(listOf(3uL, 2uL, 1uL), listed(null))
+        assertEquals(listOf(1uL), listed(R.string.status_declined))
+        assertEquals(listOf(2uL), listed(R.string.result_cancelled))
         f.enrollment.close()
     }
 
@@ -364,7 +379,7 @@ class StoredAuditReaderTest {
                 val root = CborValue.Bytes(binding.authorityPublicKey)
                 AuditRetainedSnapshot(snapshots.getValue(root), AuditLocalSyncTimes(dates.getValue(root), dates.getValue(root)))
             })
-        val loaded = assertIs<StoredAuditState.Ready>(reader.read(outcome = AuditOutcome.ACCEPTED)).scopes.single().archives
+        val loaded = assertIs<StoredAuditState.Ready>(reader.read(outcome = R.string.status_authorized)).scopes.single().archives
         assertEquals(listOf(current.record.authorityPublicKey, former.record.authorityPublicKey), loaded.map { it.authorityPublicKey })
         loaded.forEach { archive ->
             val content = assertIs<CachedAuditContent.Loaded>(archive.content)

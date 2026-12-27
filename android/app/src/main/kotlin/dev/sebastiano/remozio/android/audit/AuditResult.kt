@@ -1,9 +1,13 @@
 package dev.sebastiano.remozio.android.audit
 
 import dev.remozio.protocol.*
+import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.requests.FinishedResult
 import dev.sebastiano.remozio.android.requests.StatusHeadline
 import dev.sebastiano.remozio.android.requests.finishedResult
+
+/** The words that the rows of requests show for a result, once each. The history filters by them. */
+internal val auditOutcomes: List<Int> = StatusHeadline.entries.map { finishedResult(it).word }.distinct().sortedBy { it == R.string.result_unknown }
 
 /** What happened to a request, from its latest event. Null for an event that has no request or no answer yet. */
 internal fun auditResult(event: AuditEventMetadata): FinishedResult? {

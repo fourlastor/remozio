@@ -8,20 +8,6 @@ data class AuditHistoryScope(val macID: CborValue.Bytes, val accountID: CborValu
     init { require(macID.size == 16 && accountID.size == 16) }
 }
 
-/** Null selects all values; an empty set selects none. Filters never change gap or conflict evidence. */
-class AuditHistoryFilter(
-    macIDs: Set<CborValue.Bytes>? = null,
-    categories: Set<AuditCategory>? = null,
-    outcomes: Set<AuditOutcome>? = null,
-) {
-    val macIDs = macIDs?.let { immutableSet(it) }
-    val categories = categories?.let { immutableSet(it) }
-    val outcomes = outcomes?.let { immutableSet(it) }
-    init { require(this.macIDs?.all { it.size == 16 } != false) }
-    internal fun includes(event: AuditEventMetadata) =
-        (categories == null || event.category in categories) && (outcomes == null || event.outcome in outcomes)
-}
-
 /** Records follow sequence order, never wall time. Gaps cover the whole epoch, including filtered records. */
 class AuditHistoryEpoch internal constructor(
     val epoch: CborValue.Bytes,
@@ -66,13 +52,13 @@ class AuditHistoryGroup internal constructor(
 object AuditHistory {
     /**
      * Mac/account groups and independent chains use stable identity order, not a global event chronology.
-     * A request appears once in each chain, at its latest event. The filter looks only at that event.
+     * A request appears once in each chain, at its latest event. [include] looks only at that event and never changes gap or conflict evidence.
      */
-    fun list(snapshots: List<AuditEvidenceSnapshot>, filter: AuditHistoryFilter = AuditHistoryFilter()): List<AuditHistoryGroup> {
+    fun list(snapshots: List<AuditEvidenceSnapshot>, include: (AuditEventMetadata) -> Boolean = { true }): List<AuditHistoryGroup> {
         require(snapshots.map { it.scope }.toSet().size == snapshots.size) { "Duplicate audit history scope" }
-        return immutableList(snapshots.filter { filter.macIDs == null || it.scope.macID in filter.macIDs }
+        return immutableList(snapshots
             .sortedWith(compareBy({ identity(it.scope.macID) }, { identity(it.scope.accountID) }))
-            .map { snapshot -> project(snapshot, newestFirst = true, ::latestOfEachRequest, filter::includes) })
+            .map { snapshot -> project(snapshot, newestFirst = true, ::latestOfEachRequest, include) })
     }
 
     /** A request detail ignores list filters and retains all its events, with explicit epoch boundaries. */
