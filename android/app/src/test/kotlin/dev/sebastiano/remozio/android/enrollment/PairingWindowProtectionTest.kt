@@ -21,6 +21,7 @@ class PairingWindowProtectionTest {
             assertTrue(phase.keepsSheetOpen)
         }
         assertTrue(PairingPhase.CONNECTING.keepsSheetOpen)
+        assertTrue(PairingPhase.CHECKING.keepsSheetOpen)
         for (phase in listOf(PairingPhase.INPUT, PairingPhase.COMPLETE, PairingPhase.FAILED, PairingPhase.EXPIRED)) {
             assertFalse(phase.keepsSheetOpen)
         }

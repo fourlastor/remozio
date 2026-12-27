@@ -12,6 +12,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModelProvider
 import dev.sebastiano.remozio.android.enrollment.PairingViewModel
+import dev.sebastiano.remozio.android.enrollment.rememberPairingCheck
 import dev.sebastiano.remozio.android.enrollment.PairingSetupSheet
 import dev.sebastiano.remozio.android.enrollment.PairingPhase
 import dev.sebastiano.remozio.android.audit.AuditScreen
@@ -131,7 +132,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()
             3 -> SettingsScreen()
-            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery)
+            else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery,
+                onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen)
         }
     }
     PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 })
@@ -217,5 +219,5 @@ private fun navigationItemWeights(texts: List<String>, width: Dp): List<Float> {
 @Composable
 private fun MacsScreen(pairing: PairingViewModel) {
     val setup by pairing.state.collectAsState()
-    androidx.compose.runtime.key(setup.phase == PairingPhase.CLOSED) { StoredMacList(onPair = pairing::open) }
+    StoredMacList(onPair = pairing::open, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED)
 }

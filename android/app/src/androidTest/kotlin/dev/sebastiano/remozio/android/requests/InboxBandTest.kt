@@ -11,9 +11,11 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioNavigation
+import dev.sebastiano.remozio.android.enrollment.StoredMac
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -109,6 +111,20 @@ class InboxBandTest {
         waitFor(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1))
         rule.onNodeWithText("MacBook Pro").assertIsDisplayed()
         rule.onNodeWithText(text(R.string.commands_disconnected)).assertIsDisplayed()
+    }
+
+    @Test fun anUnfinishedPairingIsNamedAndCanBeChecked() {
+        val id = CborValue.Bytes(ByteArray(16) { 9 })
+        var checked: CborValue.Bytes? = null
+        rule.runOnUiThread { rule.activity.setContent { RemozioTheme {
+            CombinedCommandInboxSurface(ForegroundCommandState.Ready(emptyList()), {}, {},
+                unfinished = StoredMac(id, "Studio Mac", setupIncomplete = true, revision = 1u, rePair = false), onCheck = { checked = it })
+        } } }
+        waitFor(text(R.string.band_unfinished, "Studio Mac"))
+        rule.onNodeWithText(text(R.string.no_macs_paired)).assertDoesNotExist()
+        rule.onNodeWithText(text(R.string.pairing_check_again)).performClick()
+        rule.waitForIdle()
+        assertEquals(id, checked)
     }
 
     private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true, lateMillis: Long = 0,

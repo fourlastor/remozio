@@ -138,9 +138,3 @@ internal class PairingReceiptRecovery(
 }
 
 internal enum class PairingReceiptOutcome { RESOLVED, INCONCLUSIVE, IN_PROGRESS }
-
-/** Re-read durable state even when cancellation or a failed result handoff hides a completed activation. */
-internal suspend fun PairingReceiptRecovery.checkAndReconcile(
-    recordID: CborValue.Bytes, refresh: () -> Unit,
-): PairingReceiptOutcome =
-    try { recover(recordID) } finally { refresh() }

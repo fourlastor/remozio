@@ -19,6 +19,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
+import dev.sebastiano.remozio.android.enrollment.MacInventoryState
+import dev.sebastiano.remozio.android.enrollment.StoredMac
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
 import dev.sebastiano.remozio.android.routing.rememberRoutingDisplay
 import dev.remozio.protocol.RoutingStatusDestination
@@ -44,13 +46,18 @@ import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandInboxNavigation,
-    onRepair: (CborValue.Bytes) -> Unit) {
+    onRepair: (CborValue.Bytes) -> Unit, onCheck: (CborValue.Bytes) -> Unit, pairingOpen: Boolean) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val runtime = app.foregroundCommands
     val denying by app.denials.pending.collectAsStateWithLifecycle()
     val state by runtime.state.collectAsStateWithLifecycle()
     val manualRetry by runtime.manualRetry.collectAsStateWithLifecycle()
-    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, onReconnect = runtime::reconnect,
+    // A pairing that the Mac did not confirm has no connection, so only the list of Macs knows it.
+    val unfinished by produceState<StoredMac?>(null, state, pairingOpen) {
+        val macs = if ((state as? ForegroundCommandState.Ready)?.owners?.isEmpty() == true) (app.macs.read() as? MacInventoryState.Ready)?.macs else null
+        value = macs?.firstOrNull { it.setupIncomplete }
+    }
+    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, unfinished = unfinished, onCheck = onCheck, onReconnect = runtime::reconnect,
         onRepair = onRepair, manualRetry = manualRetry, denying = denying,
         routing = { rememberRoutingDisplay(it) },
         notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
@@ -63,6 +70,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
     denying: Set<String> = emptySet(),
+    unfinished: StoredMac? = null, onCheck: (CborValue.Bytes) -> Unit = {},
     routing: @Composable (CborValue.Bytes) -> MacRoutingDisplay? = { null },
     notificationWarning: @Composable () -> Unit = {}) {
     val ready = state is ForegroundCommandState.Ready
@@ -77,12 +85,12 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     val headline = when {
         !ready -> null
         open.isNotEmpty() -> InboxHeadline.WAITING
-        owners.isEmpty() -> InboxHeadline.NO_MACS
+        owners.isEmpty() -> if (unfinished != null) InboxHeadline.UNFINISHED else InboxHeadline.NO_MACS
         else -> unsettled.minOfOrNull { links.getValue(it).headline } ?: if (unchecked) InboxHeadline.CONNECTING else InboxHeadline.NOTHING
     }
     val solid = headline?.solid == true
     val band: @Composable () -> Unit = {
-        InboxBand(state, headline, open.size, owners, unsettled.filter { links.getValue(it).headline == headline }, routes)
+        InboxBand(state, headline, open.size, owners, unsettled.filter { links.getValue(it).headline == headline }, routes, unfinished?.label)
     }
     // One Mac without a connection is what the band already says. Then only the way out follows.
     val onlyTask = unsettled.size == 1 && open.isEmpty()
@@ -107,7 +115,10 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 }
                 others.forEach { row(it) }
                 if (state == ForegroundCommandState.Unavailable) item(key = "retry") { BandAction(R.string.macs_retry, onRetry) }
-                if (ready && owners.isEmpty()) item(key = "pair") { BandAction(R.string.pairing_setup_title, onPair) }
+                if (ready && owners.isEmpty()) item(key = "pair") {
+                    if (unfinished != null) BandAction(R.string.pairing_check_again) { onCheck(unfinished.recordID) }
+                    else BandAction(R.string.pairing_setup_title, onPair)
+                }
                 items(unsettled, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
                     CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry, onlyTask)
                 }
@@ -158,7 +169,7 @@ internal fun WaitingCount(state: ForegroundCommandState, denying: Set<String>, o
 
 /** The most urgent one is first. Only [solid] ones say what waits, as far as the phone can tell. */
 internal enum class InboxHeadline(val solid: Boolean) {
-    WAITING(true), NEEDS_PAIRING(false), UNAVAILABLE(false), UNREACHABLE(false), INCOMPLETE(false), CONNECTING(false), NO_MACS(true), NOTHING(true),
+    WAITING(true), NEEDS_PAIRING(false), UNAVAILABLE(false), UNREACHABLE(false), INCOMPLETE(false), CONNECTING(false), UNFINISHED(false), NO_MACS(true), NOTHING(true),
 }
 
 internal enum class MacLink(val headline: InboxHeadline) {
@@ -201,7 +212,7 @@ private fun rememberAnswerable(waiting: List<ScopedCommandRequest>, denying: Set
 
 @Composable
 private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, waiting: Int, owners: List<StoredCommandOwner>,
-    affected: List<StoredCommandOwner>, routes: List<MacRoutingDisplay?>) {
+    affected: List<StoredCommandOwner>, routes: List<MacRoutingDisplay?>, unfinished: String?) {
     val name = affected.singleOrNull()?.let { commandMacLabel(it, owners) }
     val macs = pluralStringResource(R.plurals.macs_count, affected.size, affected.size)
     val title = when (headline) {
@@ -212,6 +223,7 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
         InboxHeadline.UNREACHABLE -> stringResource(R.string.band_unreachable, name ?: macs)
         InboxHeadline.INCOMPLETE -> stringResource(R.string.band_incomplete, name ?: macs)
         InboxHeadline.CONNECTING -> if (name != null) stringResource(R.string.band_connecting, name) else stringResource(R.string.commands_waiting_status)
+        InboxHeadline.UNFINISHED -> stringResource(R.string.band_unfinished, unfinished.orEmpty())
         InboxHeadline.NO_MACS -> stringResource(R.string.no_macs_paired)
         InboxHeadline.NOTHING -> stringResource(R.string.commands_empty)
     }
@@ -219,6 +231,7 @@ private fun InboxBand(state: ForegroundCommandState, headline: InboxHeadline?, w
         InboxHeadline.NEEDS_PAIRING -> stringResource(R.string.band_needs_pairing_detail)
         InboxHeadline.UNREACHABLE -> stringResource(if (affected.size == 1) R.string.band_unknown_there else R.string.band_unknown_elsewhere)
         InboxHeadline.UNAVAILABLE -> stringResource(R.string.band_unavailable_detail)
+        InboxHeadline.UNFINISHED -> stringResource(R.string.band_unfinished_detail)
         InboxHeadline.NO_MACS -> stringResource(R.string.pairing_empty_description)
         InboxHeadline.NOTHING -> {
             val only = owners.singleOrNull()

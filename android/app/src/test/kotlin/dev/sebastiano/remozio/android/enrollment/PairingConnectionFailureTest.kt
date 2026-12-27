@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import dev.remozio.protocol.CborValue
 import java.io.IOException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -84,6 +85,22 @@ class PairingConnectionFailureTest {
         assertEquals(clean, PairingPhase.entries.filter { PairingScreenState(it).canStartAgain })
         // The deadline ends an attempt only before it sends its proof.
         assertEquals(listOf(PairingPhase.EXPIRED), PairingPhase.entries.filter { PairingScreenState(it, mayHaveSavedSetup = true).canStartAgain })
+    }
+
+    @Test fun aCheckBelievesWhatThePhoneStored() {
+        val id = CborValue.Bytes(ByteArray(16) { 1 })
+        fun stored(incomplete: Boolean) = StoredMac(id, "Studio Mac", incomplete, 1u, rePair = false)
+        assertEquals(PairingPhase.COMPLETE, checkedPairing(id, PairingReceiptOutcome.RESOLVED, stored(incomplete = false)).phase)
+        assertEquals(PairingPhase.COMPLETE, checkedPairing(id, null, stored(incomplete = false)).phase)
+        // The Mac signed that a re-pair expired.
+        assertEquals(PairingPhase.EXPIRED, checkedPairing(id, PairingReceiptOutcome.RESOLVED, null).phase)
+        for (outcome in listOf(PairingReceiptOutcome.INCONCLUSIVE, PairingReceiptOutcome.IN_PROGRESS, null)) {
+            val state = checkedPairing(id, outcome, stored(incomplete = true))
+            assertEquals(PairingPhase.FAILED, state.phase)
+            assertEquals(id, state.unconfirmedRecordID)
+            assertTrue(state.mayHaveSavedSetup)
+            assertFalse(state.canStartAgain)
+        }
     }
 
     @Test fun pendingAndExpiredRePairKeepTheirOwnStates() {

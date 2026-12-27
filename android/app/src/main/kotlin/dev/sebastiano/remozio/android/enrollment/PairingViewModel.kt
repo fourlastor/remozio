@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal enum class RePairAvailability { ELIGIBLE, PENDING, UNAVAILABLE }
-internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
+internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, CHECKING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
 internal data class PairingScreenState(
     val phase: PairingPhase = PairingPhase.CLOSED,
     val phoneSuffix: String = "",
@@ -31,7 +31,20 @@ internal data class PairingScreenState(
     val recoveryRecordID: CborValue.Bytes? = null,
     /** The attempt failed because the phone has no strong biometric enrolled. */
     val biometricNotEnrolled: Boolean = false,
+    /** The saved pairing that the Mac can still confirm. */
+    val unconfirmedRecordID: CborValue.Bytes? = null,
 )
+
+/**
+ * What the sheet says after it asked the Mac about a saved pairing. [stored]: null when the phone no longer has it.
+ * What the phone stored decides, because a check can fail after it saved the answer of the Mac.
+ */
+internal fun checkedPairing(recordID: CborValue.Bytes, outcome: PairingReceiptOutcome?, stored: StoredMac?): PairingScreenState = when {
+    stored?.setupIncomplete == false -> PairingScreenState(PairingPhase.COMPLETE)
+    outcome != PairingReceiptOutcome.RESOLVED -> PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true, unconfirmedRecordID = recordID)
+    // The Mac signed that this pairing expired, so the phone removed it.
+    else -> PairingScreenState(PairingPhase.EXPIRED)
+}
 
 /** A new attempt can follow at once. When the Mac may already have saved this phone, that pairing comes first. */
 internal val PairingScreenState.canStartAgain: Boolean
@@ -200,12 +213,44 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                 if (attempt === owner) mutable.value = mutable.value.copy(phase = PairingPhase.COMPLETE)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                if (attempt === owner) {
-                    val phase = if (failure is PairingDeadlineExpired) PairingPhase.EXPIRED else PairingPhase.FAILED
-                    mutable.value = mutable.value.copy(phase = phase)
-                }
+                if (attempt !== owner) return@launch
+                if (failure is PairingDeadlineExpired) mutable.value = mutable.value.copy(phase = PairingPhase.EXPIRED)
+                else checkLostReply(owner)
             }
         }
+    }
+
+    /** The Mac can have saved this phone although its reply never came. The attempt must end first, because it holds the saved pairing. */
+    private suspend fun checkLostReply(owner: AndroidPairingAttempt) {
+        mutable.value = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+        val ended = app.retirePairing(owner).await().isSuccess
+        if (attempt !== owner) return
+        if (ended) attempt = null
+        val recordID = owner.submittedRecordID
+        if (ended && recordID != null) check(recordID)
+        else mutable.value = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = !ended)
+    }
+
+    /** Asks the Mac whether it saved this pairing. It never sends a proof again. */
+    fun checkAgain(recordID: CborValue.Bytes) {
+        val current = mutable.value
+        if (current.phase != PairingPhase.CLOSED && !(current.phase == PairingPhase.FAILED && current.unconfirmedRecordID == recordID)) return
+        if (operation?.isActive == true) return
+        operation = scope.launch { check(recordID) }
+    }
+
+    private suspend fun check(recordID: CborValue.Bytes) {
+        mutable.value = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true, unconfirmedRecordID = recordID)
+        val outcome = try {
+            app.pairingReceipts.recover(recordID)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val inventory = app.macs.read() as? MacInventoryState.Ready
+        // Without a readable list the phone cannot say how the check ended.
+        mutable.value = checkedPairing(recordID, outcome.takeIf { inventory != null }, inventory?.macs?.find { it.recordID == recordID })
     }
     fun expire() {
         if (mutable.value.phase == PairingPhase.COMPARING) {

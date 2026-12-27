@@ -98,6 +98,7 @@ private fun SampleInbox(model: SampleModel, state: ForegroundCommandState.Ready)
     var gaveUp by remember(model.mac) { mutableStateOf(false) }
     LaunchedEffect(model.mac, attempt) { gaveUp = false; delay(2_000); gaveUp = true }
     CombinedCommandInboxSurface(state, model::openPairing, model::reconnect, model.navigation,
+        unfinished = model.macs.firstOrNull { it.setupIncomplete }, onCheck = { model.checkPairingAgain() },
         onReconnect = { attempt++; model.reconnect() }, onRepair = { model.openPairing() },
         manualRetry = if (gaveUp) state.owners.map { it.recordID }.toSet() else emptySet(),
         routing = { id -> sampleRouting(model, id.copyBytes()[0] - 1) })
@@ -108,7 +109,7 @@ private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.
     routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {
         MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false, canDefer = false, canCancelDrain = false),
             checking = false, userRefreshing = false, working = false, incomplete = false, onRefresh = {}, onSchedule = {})
-    }, receipt = { _, _ -> })
+    }, onCheck = { model.checkPairingAgain() })
 
 private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {
     val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED || index > 0
@@ -137,7 +138,7 @@ private fun SamplePairing(model: SampleModel, onOpenMacs: () -> Unit) {
     }
     PairingSetupSurface(model.pairing, onConnect = { model.connect() }, onCompare = model::codesMatch, onExpire = model::expirePairing,
         onClose = model::closePairing, preview = true, onConnectV2 = { false }, standIns = standIns, onOpenMacs = onOpenMacs,
-        onStartAgain = model::startPairingAgain)
+        onStartAgain = model::startPairingAgain, onCheckAgain = { model.checkPairingAgain() })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

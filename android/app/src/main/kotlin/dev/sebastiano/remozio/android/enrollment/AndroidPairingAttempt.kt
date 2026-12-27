@@ -93,6 +93,8 @@ internal class AndroidPairingAttempt(
     private var preparedAccess: PreparedPairingAccess? = null
     private var biometric: AndroidPairingBiometrics? = null
     private var proofSubmitted = false
+    /** The pairing that the Mac may have saved. Read it only after [closeAndJoin]. */
+    val submittedRecordID: CborValue.Bytes? get() = if (proofSubmitted) enrollment?.recordID else null
     private var rePairRecordID: CborValue.Bytes? = null
     private var phoneID = randomID()
     private val epoch = randomID()

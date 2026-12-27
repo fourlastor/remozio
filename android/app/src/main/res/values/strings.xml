@@ -7,8 +7,8 @@
     <string name="macs_unavailable">Saved Macs unavailable</string>
     <string name="macs_unavailable_description">Remozio could not read its saved setup. Nothing has been reset.</string>
     <string name="macs_retry">Try again</string>
-    <string name="macs_setup_incomplete">Setup incomplete</string>
-    <string name="macs_setup_incomplete_description">This saved setup has not been activated.</string>
+    <string name="macs_setup_incomplete">Pairing not finished</string>
+    <string name="macs_setup_incomplete_description">Your Mac did not confirm the pairing yet. Make sure it is awake and on the same network. Then check again.</string>
     <string name="sample_command_notice">Static preview only. The times do not tick. This sample cannot run a command or approve a request.</string>
     <string name="show_exact_bytes">Show exact bytes</string>
     <string name="hide_exact_bytes">Hide exact bytes</string>
@@ -443,6 +443,8 @@
     <string name="pairing_setup_clock_advisory">Check that automatic date and time are on for your phone and Mac.</string>
     <string name="pairing_setup_question">Does your Mac show this code?</string>
     <string name="pairing_setup_type_title">Type this on your Mac</string>
+    <string name="pairing_check_again">Check again</string>
+    <string name="pairing_setup_checking">The reply from your Mac did not arrive. Asking your Mac again…</string>
     <string name="pairing_setup_start_again">Start again</string>
     <string name="pairing_setup_last_group">Then type this on your Mac</string>
     <string name="pairing_setup_match">They match</string>
@@ -450,7 +452,7 @@
     <string name="pairing_setup_preparing">Confirm pairing with your biometrics.</string>
     <string name="pairing_setup_submitting">Waiting for your Mac…</string>
     <string name="pairing_setup_complete">This Mac is paired.</string>
-    <string name="pairing_setup_incomplete">The pairing is not finished, because your Mac did not confirm it. Check it in Your Macs. Do not remove the entry there before you check it.</string>
+    <string name="pairing_setup_incomplete">Your Mac did not confirm the pairing yet. Make sure it is awake and on the same network. Then check again.</string>
     <string name="pairing_setup_biometric_missing">Pairing needs a fingerprint or face unlock on this phone. Set one up in Android settings, then come back here.</string>
     <string name="pairing_setup_biometric_ready">A fingerprint or face unlock is set up now.</string>
     <string name="pairing_setup_biometric_settings">Open biometric settings</string>
@@ -466,10 +468,7 @@
     <string name="pairing_setup_scan">Scan the code</string>
     <string name="pairing_setup_scan_failed">Could not read the code. Try again, or paste the invitation. Android may need to download the scanner first.</string>
     <string name="pairing_setup_preview">Synthetic preview. No keys, enrollment, or approval.</string>
-    <string name="pairing_receipt_check">Check pairing</string>
-    <string name="pairing_receipt_checking">Checking the saved pairing…</string>
     <string name="pairing_receipt_in_progress">A pairing check is already in progress.</string>
-    <string name="pairing_receipt_unavailable">Could not confirm pairing. Keep this setup and try again when the Mac is available and up to date.</string>
     <string name="fcm_settings_title">Push provider</string>
     <string name="fcm_settings_reason">Import the Android client file from your Firebase project. Use google-services.json, not a service account key. Your pairings stay unchanged.</string>
     <string name="fcm_client_package">Firebase Android package: %1$s</string>
@@ -661,6 +660,8 @@
     <string name="commands_review_short">Review</string>
     <string name="commands_finished">Finished</string>
     <string name="band_needs_pairing">Pair %1$s again</string>
+    <string name="band_unfinished">The pairing with %1$s is not finished</string>
+    <string name="band_unfinished_detail">Your Mac did not confirm it yet.</string>
     <string name="band_needs_pairing_detail">The old pairing expired. No requests can arrive until then.</string>
     <string name="band_unavailable">Can\'t check %1$s</string>
     <string name="band_unavailable_detail">The phone does not know what waits.</string>

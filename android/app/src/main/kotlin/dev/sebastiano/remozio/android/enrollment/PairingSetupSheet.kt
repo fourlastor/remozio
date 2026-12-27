@@ -39,6 +39,7 @@ import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
 import dev.remozio.protocol.RePairInvitation
@@ -82,7 +83,23 @@ internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActiv
         inspectRePair = model::inspectRePair, onConnectV2 = { model.connectV2(it, offerDecisionProof = !testV2) },
         inspectRePairV2 = model::inspectRePairV2, legacyInputEnabled = !testV2,
         biometrics = PairingBiometricHost(activity, model::biometricResult),
-        isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs, onStartAgain = model::startAgain)
+        isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs, onStartAgain = model::startAgain,
+        onCheckAgain = rememberPairingCheck(model::checkAgain))
+}
+
+/** The check looks for the Mac on the local network first. Without the permission it can still use another way. */
+@Composable
+internal fun rememberPairingCheck(check: (CborValue.Bytes) -> Unit): (CborValue.Bytes) -> Unit {
+    val context = LocalContext.current
+    var asked by remember { mutableStateOf<CborValue.Bytes?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        asked?.let(check)
+        asked = null
+    }
+    return { recordID ->
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) check(recordID)
+        else { asked = recordID; permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK) }
+    }
 }
 
 internal class PairingBiometricHost(
@@ -112,6 +129,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)? = null,
     onOpenMacs: (() -> Unit)? = null,
     onStartAgain: (() -> Unit)? = null,
+    onCheckAgain: ((CborValue.Bytes) -> Unit)? = null,
 ) {
     require(standIns == null || preview) { "Only a preview can use stand-ins" }
     var seconds by remember(state.transcript) { mutableLongStateOf(0) }
@@ -149,7 +167,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                     }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier, wide = wide,
                         inspectRePair = inspectRePair, onConnectV2 = onConnectV2, inspectRePairV2 = inspectRePairV2,
                         legacyInputEnabled = legacyInputEnabled, standIns = standIns, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs,
-                        onStartAgain = onStartAgain)
+                        onStartAgain = onStartAgain, onCheckAgain = onCheckAgain)
                     if (protection != null && biometrics != null && state.phase == PairingPhase.BIOMETRIC) {
                         PairingBiometricEffect(state, protection, biometrics)
                     }
@@ -234,6 +252,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     isAlreadyPaired: (suspend (PairingInvitation) -> Boolean)?,
     onOpenMacs: (() -> Unit)?,
     onStartAgain: (() -> Unit)?,
+    onCheckAgain: ((CborValue.Bytes) -> Unit)?,
 ) {
     val context = LocalContext.current
     var invitation by remember { mutableStateOf("") }
@@ -450,6 +469,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 PairingPhase.COMPARING -> R.string.pairing_setup_compare
                 PairingPhase.PREPARING, PairingPhase.BIOMETRIC -> R.string.pairing_setup_preparing
                 PairingPhase.SUBMITTING -> R.string.pairing_setup_submitting
+                PairingPhase.CHECKING -> R.string.pairing_setup_checking
                 PairingPhase.COMPLETE -> R.string.pairing_setup_complete
                 PairingPhase.RECOVERY_PENDING -> R.string.pairing_repair_pending
                 PairingPhase.EXPIRED -> R.string.pairing_setup_expired
@@ -461,9 +481,11 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             else if (state.biometricNotEnrolled) Text(stringResource(R.string.pairing_setup_biometric_ready),
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            // The check of an unfinished pairing is in Your Macs.
-            if ((status == R.string.pairing_setup_incomplete || state.phase == PairingPhase.RECOVERY_PENDING) && onOpenMacs != null) Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.pairing_setup_open_macs))
+            val unconfirmed = state.unconfirmedRecordID.takeIf { state.phase == PairingPhase.FAILED }
+            if (unconfirmed != null && onCheckAgain != null) {
+                Button(onClick = { onCheckAgain(unconfirmed) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_check_again)) }
+            } else if ((status == R.string.pairing_setup_incomplete || state.phase == PairingPhase.RECOVERY_PENDING) && onOpenMacs != null) {
+                Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_open_macs)) }
             }
             if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
@@ -473,7 +495,7 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             if (state.canStartAgain && !needsBiometric && onStartAgain != null) Button(onClick = onStartAgain, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.pairing_setup_start_again))
             }
-            if (state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CLOSING)) {
+            if (state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CHECKING, PairingPhase.CLOSING)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             if (state.phase == PairingPhase.CONNECTING) {

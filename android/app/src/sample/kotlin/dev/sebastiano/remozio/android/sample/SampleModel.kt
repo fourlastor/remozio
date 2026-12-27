@@ -168,11 +168,24 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
             delay(1_200)
             if (situation == SampleSituation.FAIL_REPLY) {
                 incomplete = true
-                pairing = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true)
+                pairing = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+                delay(3_000)
+                pairing = PairingScreenState(PairingPhase.FAILED, mayHaveSavedSetup = true, unconfirmedRecordID = CborValue.Bytes(ByteArray(16) { 1 }))
             } else {
                 pair(SampleMac.Link.CONNECTED)
                 pairing = PairingScreenState(PairingPhase.COMPLETE)
             }
+        }
+    }
+
+    /** The first check, just after the lost reply, fails. The next one reaches the Mac. */
+    fun checkPairingAgain() {
+        pairing = PairingScreenState(PairingPhase.CHECKING, mayHaveSavedSetup = true)
+        step = scope.launch {
+            delay(3_000)
+            incomplete = false
+            pair(SampleMac.Link.CONNECTED)
+            pairing = PairingScreenState(PairingPhase.COMPLETE)
         }
     }
 
