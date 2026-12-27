@@ -377,7 +377,7 @@ internal fun ApprovalReview(
 }
 
 /** True while the sheet opens with a command that is whole on it. Approve looks as it will look, but it still waits for the command. */
-private val LocalApprovalOpening = compositionLocalOf { false }
+internal val LocalApprovalOpening = compositionLocalOf { false }
 
 /** The outermost program comes first. Details has all of them. */
 @Composable
@@ -556,7 +556,10 @@ private fun spokenDuration(seconds: Long): String {
         .formatMeasures(*parts.toTypedArray())
 }
 
-/** The age counts when the sheet opens. A notice that came later would move the command under the reader. */
+/**
+ * The age counts when the sheet opens. A notice that came later would move the command under the reader.
+ * An unusable phone clock is the exception: its notice also comes when the sheet is already open.
+ */
 internal fun approvalTimingNotice(status: TrackedRequestStatus, initialAgeMs: Long): Int? = when {
     status.timing.clockUncertain -> R.string.approval_check_time
     status.status.lateObservation -> R.string.approval_observed_late
@@ -649,16 +652,17 @@ internal fun ApprovalMessageContent(label: Int, onClose: () -> Unit, onRetry: ((
     ApprovalCloseButton(onClose)
 }
 
+/** [approveReady]: nothing stops Approve, except perhaps [approveNeedsReading]. */
 @Composable
 internal fun ApprovalDecisionButtons(
-    showDeny: Boolean, denyEnabled: Boolean, approveLabel: Int?, approveEnabled: Boolean,
+    showDeny: Boolean, denyEnabled: Boolean, approveLabel: Int?, approveReady: Boolean,
     onDeny: () -> Unit, onApprove: () -> Unit, approveNeedsReading: Boolean = false,
 ) {
     Answers(
         no = if (showDeny) Answer(stringResource(R.string.approval_deny), denyEnabled, onClick = onDeny) else null,
         yes = approveLabel?.let {
-            Answer(stringResource(it), approveEnabled, if (approveNeedsReading) stringResource(R.string.approval_read_first) else null,
-                opening = LocalApprovalOpening.current, onClick = onApprove)
+            Answer(stringResource(it), approveReady && !approveNeedsReading, if (approveNeedsReading) stringResource(R.string.approval_read_first) else null,
+                opening = approveReady && approveNeedsReading && LocalApprovalOpening.current, onClick = onApprove)
         },
     )
 }
