@@ -12,7 +12,7 @@ class PhoneRoutingTest {
     private fun verify(signature: ByteArray, key: ByteArray, body: ByteArray) = RoutingStatusSignature.verify(signature, key, 1u, body, limits)
 
     @Test fun sharedResponseBytesAndHistoricalReceiptRemainDistinctFromCurrentState() {
-        val rows = vectors().getValue("responsesValid").jsonArray; assertEquals(17, rows.size)
+        val rows = vectors().getValue("responsesValid").jsonArray; assertEquals(19, rows.size)
         for (row in rows) {
             val f = row.jsonObject; val bytes = hex(f.text("hex")); val value = RoutingStatusResponse.decode(bytes)
             assertContentEquals(bytes, value.encode(), f.text("name")); assertContentEquals(ByteArray(32) { 20 }, value.queryNonce.copyBytes())
@@ -20,6 +20,7 @@ class PhoneRoutingTest {
                 assertEquals(RoutingStatusOutcome.APPLIED, value.outcome); assertEquals(3uL, value.appliedRevision)
                 assertEquals(RoutingStatusMode.PRESENT, value.state.mode); assertEquals(5uL, value.state.revision)
             }
+            assertEquals(mapOf("mac-model" to "Mac16,8", "mac-model-longest" to "M".repeat(32))[f.text("name")], value.macModel)
             if (f.text("name") == "unsigned-max") { assertEquals(ULong.MAX_VALUE, value.state.revision); assertEquals(ULong.MAX_VALUE, value.sampledAtMilliseconds) }
         }
     }

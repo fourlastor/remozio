@@ -207,7 +207,8 @@ class RemozioApplication : Application() {
                 timeoutMillis = { routingWorkSettings.read().operationSeconds * 1000L }) }, enrollmentAccess,
         )
     }
-    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive) { routingWorkSettings.read().refreshSeconds * 1000L } }
+    internal val macModels by lazy { dev.sebastiano.remozio.android.routing.MacModels(this) }
+    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels) { routingWorkSettings.read().refreshSeconds * 1000L } }
 
     /** The application owns explicit routing work across navigation and activity replacement. */
     internal fun setRoutingAway(connection: MacRoutingConnection): kotlinx.coroutines.Deferred<Boolean> =

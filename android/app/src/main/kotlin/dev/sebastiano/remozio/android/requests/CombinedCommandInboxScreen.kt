@@ -29,6 +29,8 @@ import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
 import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.LocalMacKinds
+import dev.sebastiano.remozio.android.ui.MacInRow
 import dev.sebastiano.remozio.android.ui.MacDrawing
 import dev.sebastiano.remozio.android.ui.MacScreen
 import dev.sebastiano.remozio.android.ui.Place
@@ -274,8 +276,9 @@ private fun InboxCard(state: ForegroundCommandState, headline: InboxHeadline?, o
         else -> null
     }
     // More than two computers do not fit next to the words. Those that ask come first.
-    val drawn = owners.map(screen).sortedBy { it != MacScreen.ASKS }.take(2).ifEmpty { listOf(MacScreen.OFF) }
-    StateCard(title, support, asks = open.isNotEmpty(), drawing = { drawn.forEachIndexed { index, it -> MacDrawing(it, if (index > 0) 40.dp else if (it == MacScreen.ASKS) 72.dp else 56.dp) } },
+    val kinds = LocalMacKinds.current
+    val drawn = owners.map { kinds(it.recordID) to screen(it) }.sortedBy { (_, screen) -> screen != MacScreen.ASKS }.take(2).ifEmpty { listOf(null to MacScreen.OFF) }
+    StateCard(title, support, asks = open.isNotEmpty(), drawing = { drawn.forEachIndexed { index, (kind, screen) -> MacDrawing(kind, screen, if (index > 0) 40.dp else if (screen == MacScreen.ASKS) 72.dp else 56.dp) } },
         detail = only?.let { { TimeToAnswer(it, accountName(it.owner, owners)) } },
         below = when {
             only != null -> { { CardAction(R.string.commands_review_short) { onOpen(only) } } }
@@ -339,6 +342,6 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
     ListRow(listOfNotNull(commandMacLabel(owner, owners), accountName(owner, owners)).joinToString(" · "), minHeight = 72.dp, place = place,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         support = stringResource(problemText(link, owner)), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { MacDrawing(if (link.reaches) MacScreen.ON else MacScreen.OFF, 36.dp) },
+        mark = { MacInRow(LocalMacKinds.current(owner.recordID), if (link.reaches) MacScreen.ON else MacScreen.OFF, 40.dp) },
         end = action?.let { { TextButton(it.run) { Text(stringResource(it.label)) } } })
 }

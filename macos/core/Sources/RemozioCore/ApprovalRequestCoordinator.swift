@@ -922,7 +922,7 @@ public final class ApprovalRequestCoordinator {
             let response = try RoutingStatusResponse(scope: binding.scope, queryNonce: frame.queryNonce, outcome: outcome,
                 clockEpoch: withUnsafeBytes(of: sampled.epoch.uuid) { Data($0) }, sampledAtMilliseconds: sampled.milliseconds,
                 state: RoutingWireProjection.make(state, routing: observed), canonicalChallenge: challenge,
-                controlDigest: digest, appliedRevision: appliedRevision)
+                controlDigest: digest, appliedRevision: appliedRevision, macModel: MacModel.identifier)
             let body = try response.encode()
             let input = try RoutingStatusSigningInput.make(wireVersion: 1, canonicalPayload: body, inputLimits: inputLimits)
             let signature = try signer(input)
