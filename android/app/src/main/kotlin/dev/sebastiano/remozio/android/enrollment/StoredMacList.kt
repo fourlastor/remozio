@@ -2,12 +2,14 @@ package dev.sebastiano.remozio.android.enrollment
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +31,10 @@ import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.requests.BandAction
+import dev.sebastiano.remozio.android.requests.MacLink
+import dev.sebastiano.remozio.android.requests.MacRepair
+import dev.sebastiano.remozio.android.requests.MacStatus
+import dev.sebastiano.remozio.android.requests.rememberMacStatus
 import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.RoutingStatusContent
 import dev.sebastiano.remozio.android.routing.rememberRoutingControls
@@ -45,7 +51,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int, checking: Boolean) {
+internal fun StoredMacList(onPair: () -> Unit, onRepair: (CborValue.Bytes) -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int, checking: Boolean) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.macs
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -67,7 +73,7 @@ internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Uni
             mac.setupIncomplete -> app.pairing.discardOrdinarySetup(mac.recordID, mac.revision)
             else -> app.pairing.remove(mac.recordID, mac.revision)
         }
-    }, routing = { mac -> rememberRoutingControls(mac.recordID) }, update = { mac -> MacUpdateStatusContent(mac.recordID) },
+    }, status = { mac -> rememberMacStatus(mac.recordID, onRepair) }, routing = { mac -> rememberRoutingControls(mac.recordID) }, update = { mac -> MacUpdateStatusContent(mac.recordID) },
         onCheck = { onCheck(it.recordID) }, pairLabel = pairLabel, checking = checking)
 }
 
@@ -77,9 +83,13 @@ internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Uni
  */
 @Composable
 internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, onPair: () -> Unit,
-    onRemove: suspend (StoredMac) -> Unit, routing: @Composable (StoredMac) -> MacRoutingControls, update: @Composable (StoredMac) -> Unit,
+    onRemove: suspend (StoredMac) -> Unit, status: @Composable (StoredMac) -> MacStatus, routing: @Composable (StoredMac) -> MacRoutingControls, update: @Composable (StoredMac) -> Unit,
     onCheck: (StoredMac) -> Unit, pairLabel: Int = R.string.pairing_setup_title,
     checking: Boolean = false) {
+    // A pairing that the Mac did not confirm has no connection.
+    val statusOf: @Composable (StoredMac) -> MacStatus = { mac ->
+        if (mac.setupIncomplete) MacStatus(MacLink.SETUP, MacRepair(R.string.pairing_check_again) { onCheck(mac) }) else status(mac)
+    }
     val scope = rememberCoroutineScope()
     var opened by remember { mutableStateOf<CborValue.Bytes?>(null) }
     var removal by remember { mutableStateOf<StoredMac?>(null) }
@@ -89,9 +99,14 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         val abandonRePair = mac.setupIncomplete && mac.rePair
         val discardSetup = mac.setupIncomplete && !mac.rePair
         val title = when {
-            abandonRePair -> R.string.macs_abandon_repair
-            discardSetup -> R.string.macs_discard_setup
-            else -> R.string.macs_remove_local
+            abandonRePair -> R.string.macs_abandon_repair_title
+            discardSetup -> R.string.macs_discard_setup_title
+            else -> R.string.macs_remove_local_title
+        }
+        val confirm = when {
+            abandonRePair -> R.string.macs_abandon_repair_confirm
+            discardSetup -> R.string.macs_discard_setup_confirm
+            else -> R.string.macs_remove_local_confirm
         }
         val description = when {
             abandonRePair -> R.string.macs_abandon_repair_description
@@ -100,8 +115,8 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         }
         AlertDialog(
             onDismissRequest = { if (!removing) removal = null },
-            title = { Text(stringResource(title)) },
-            text = { Text(stringResource(description, mac.label)) },
+            title = { Text(stringResource(title, mac.label)) },
+            text = { Text(stringResource(description)) },
             confirmButton = {
                 TextButton(enabled = !removing, onClick = {
                     removing = true
@@ -123,7 +138,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                             onChanged()
                         }
                     }
-                }) { Text(stringResource(title)) }
+                }) { Text(stringResource(confirm)) }
             },
             dismissButton = {
                 TextButton(enabled = !removing, onClick = { removal = null }) { Text(stringResource(android.R.string.cancel)) }
@@ -145,19 +160,23 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         is MacInventoryState.Ready -> {
             val mac = state.macs.singleOrNull { it.recordID == opened }
             if (mac == null) {
-                MacRows(state.macs, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
+                MacRows(state.macs, statusOf, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
                     notice = { if (removalError != null) androidx.compose.foundation.layout.Box(Modifier.padding(horizontal = Side, vertical = 16.dp)) { error() } })
                 return
             }
             val controls = routing(mac)
-            SubPage(mac.label, macLine(mac, controls.model), onBack = { removalError = null; opened = null }) {
+            val current = statusOf(mac)
+            // The page checks once when it opens. After that the connection keeps its own pace.
+            LaunchedEffect(mac.recordID) { if (!mac.setupIncomplete) controls.onRefresh() }
+            SubPage(mac.label, macLine(current.link, controls.model), solid = current.link == MacLink.CONNECTED, onBack = { removalError = null; opened = null }) {
                 error()
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
-                    Button(onClick = { onCheck(mac) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_check_again)) }
-                } else {
-                    RoutingStatusContent(controls, mac.label)
-                    HorizontalDivider()
+                } else if (current.link == MacLink.INCOMPLETE) Text(stringResource(R.string.commands_capacity))
+                current.repair?.let { Button(onClick = it.run, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) } }
+                // An expired pairing gets no requests, so where they went does not matter.
+                if (!current.link.broken) {
+                    RoutingStatusContent(controls, mac.label, reachable = current.link.reaches)
                     update(mac)
                 }
                 HorizontalDivider()

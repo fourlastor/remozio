@@ -74,10 +74,13 @@ internal fun BandScreen(solid: Boolean = true, content: @Composable ColumnScope.
 
 /** One sentence that is true now, and at most one more. */
 @Composable
-internal fun Band(title: String, support: String? = null, solid: Boolean = true, side: Dp = Side) {
+internal fun Band(title: String, support: String? = null, solid: Boolean = true, side: Dp = Side, onBack: (() -> Unit)? = null) {
     val colors = LocalBandColors.current
     Column(Modifier.fillMaxWidth().background(if (solid) colors.solid else colors.hollow)) {
-        Column(Modifier.padding(start = side, end = side, top = 12.dp, bottom = 16.dp).semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite },
+        if (onBack != null) TextButton(onBack, Modifier.padding(start = side).alignLabelToStart()) {
+            Text(stringResource(R.string.commands_back), color = if (solid) colors.onSolid else MaterialTheme.colorScheme.primary)
+        }
+        Column(Modifier.padding(start = side, end = side, top = if (onBack != null) 0.dp else 12.dp, bottom = 16.dp).semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, style = MaterialTheme.typography.headlineLarge,
                 color = if (solid) colors.onSolid else MaterialTheme.colorScheme.onSurface)
@@ -90,13 +93,12 @@ internal fun Band(title: String, support: String? = null, solid: Boolean = true,
 
 /** One subject of a tab, on its own page. Its band scrolls with it. */
 @Composable
-internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun SubPage(title: String, support: String? = null, solid: Boolean = true, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     BackHandler(onBack = onBack)
-    BandScreen {
+    BandScreen(solid) {
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-            Band(title, support)
-            Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = Side, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(onBack, Modifier.alignLabelToStart()) { Text(stringResource(R.string.commands_back)) }
+            Band(title, support, solid, onBack = onBack)
+            Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = Side, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 content()
             }
         }

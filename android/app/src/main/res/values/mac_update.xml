@@ -1,11 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mac_update_heading">Mac update</string>
-    <string name="mac_update_checking">Checking update status…</string>
-    <string name="mac_update_unavailable">Update status unavailable</string>
-    <string name="mac_update_try_again">Try again</string>
-    <string name="mac_update_refresh">Refresh update status</string>
-    <string name="mac_update_no_status">No update status yet. Refresh to check.</string>
     <string name="mac_update_last_known_phase">Last known: %1$s</string>
     <string name="mac_update_last_known_hint">This may be out of date. Refresh before making a change.</string>
     <string name="mac_update_security">Security update</string>

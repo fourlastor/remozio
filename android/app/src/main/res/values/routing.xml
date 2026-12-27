@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="routing_checking">Checking Mac status…</string>
-    <string name="routing_unavailable">Status unavailable</string>
     <string name="routing_incompatible">Routing update required</string>
     <string name="routing_no_current_state">Current Mac state is unknown.</string>
     <string name="routing_send_to">Send requests to</string>
@@ -28,12 +26,14 @@
     <string name="routing_reason_unavailable">The presence detector is unavailable.</string>
     <string name="routing_set_away">Always send to my phones</string>
     <string name="routing_set_away_hint">To change it back, use the Mac.</string>
-    <string name="routing_refresh">Refresh status</string>
+    <string name="routing_set_away_title">Always send to your phones?</string>
+    <string name="routing_set_away_description">Requests from %1$s will go to your phones, also while you use the Mac. Only the Mac can change this back.</string>
+    <string name="routing_set_away_confirm">Always send</string>
     <string name="routing_setting_away">Changing…</string>
     <string name="routing_away_unknown">The change outcome is unknown. It will not be retried automatically.</string>
     <string name="routing_away_conflict">The Mac state changed before this choice was applied. Check its latest status.</string>
     <string name="routing_away_failed">The change did not complete. Check the Mac status before another choice.</string>
-    <string name="routing_away_incomplete">The change did not complete. Refresh the status before another choice.</string>
+    <string name="routing_away_incomplete">The change did not complete. Check the Mac status before another choice.</string>
     <string name="routing_settings_title">Mac status timing</string>
     <string name="routing_settings_reason">These values apply to all paired Macs. Changes apply to later checks and operations.</string>
     <string name="routing_refresh_seconds">Status refresh (seconds)</string>

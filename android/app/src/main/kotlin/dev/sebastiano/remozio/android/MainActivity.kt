@@ -223,6 +223,6 @@ private fun navigationItemWeights(texts: List<String>, width: Dp): List<Float> {
 private fun MacsScreen(pairing: PairingViewModel) {
     val setup by pairing.state.collectAsState()
     val hidden by pairing.hidden.collectAsState()
-    StoredMacList(onPair = pairing::open, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED,
+    StoredMacList(onPair = pairing::open, onRepair = pairing::openRecovery, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED,
         pairLabel = pairLabel(hidden), checking = setup.phase == PairingPhase.CHECKING)
 }

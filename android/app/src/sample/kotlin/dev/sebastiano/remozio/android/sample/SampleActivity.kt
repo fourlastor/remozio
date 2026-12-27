@@ -106,10 +106,19 @@ private fun SampleInbox(model: SampleModel, state: ForegroundCommandState.Ready)
 
 @Composable
 private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.Ready(model.macs), onChanged = {}, onPair = model::openPairing, onRemove = { model.remove() },
+    status = { mac -> sampleStatus(model, mac) },
     routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {
         MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false, canDefer = false, canCancelDrain = false),
-            checking = false, userRefreshing = false, working = false, incomplete = false, onRefresh = {}, onSchedule = {})
+            checking = false, working = false, incomplete = false, onSchedule = {})
     }, onCheck = { model.checkPairingAgain() })
+
+/** A Mac that has no sample connection stays out of reach. */
+@Composable
+private fun sampleStatus(model: SampleModel, mac: StoredMac): MacStatus {
+    val owner = listOfNotNull(model.mac?.owner, model.silentMac?.owner).find { it.recordID == mac.recordID }
+    val link = if (owner == null) MacLink.UNREACHABLE else macLink(owner, offerRetry = true)
+    return MacStatus(link, macRepair(link, owner?.connection, model::reconnect, { model.reconnect() }) { model.openPairing() })
+}
 
 private fun sampleRouting(model: SampleModel, index: Int): MacRoutingDisplay {
     val offline = model.situation == SampleSituation.OFFLINE || model.situation == SampleSituation.REPLACED || index > 0

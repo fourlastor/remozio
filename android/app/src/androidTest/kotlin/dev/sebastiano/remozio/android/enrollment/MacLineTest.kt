@@ -10,6 +10,8 @@ import dev.remozio.protocol.RoutingStatusMode
 import dev.remozio.protocol.RoutingStatusReason
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.requests.InboxEmptyPreviewActivity
+import dev.sebastiano.remozio.android.requests.MacLink
+import dev.sebastiano.remozio.android.requests.MacStatus
 import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingControls
@@ -27,7 +29,7 @@ class MacLineTest {
         val here = mac(2, "MacBook Pro")
         val silent = mac(3, "Mac mini")
         rule.runOnUiThread { rule.activity.setContent { RemozioTheme {
-            MacRows(listOf(away, here, silent), { mac -> MacRoutingControls(when (mac) {
+            MacRows(listOf(away, here, silent), { mac -> MacStatus(if (mac === silent) MacLink.UNREACHABLE else MacLink.CONNECTED) }, { mac -> MacRoutingControls(when (mac) {
                 away -> online(RoutingStatusDestination.PHONES)
                 here -> online(RoutingStatusDestination.LOCAL_MAC)
                 else -> MacRoutingDisplay(MacRoutingAvailability.OFFLINE, null, RoutingStatusMode.AUTOMATIC, null, null, false, null, MacRoutingAction.IDLE, false)
