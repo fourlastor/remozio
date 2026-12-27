@@ -36,6 +36,8 @@ abstract class AuditDetailsInteractionChecks<A : ComponentActivity>(activityClas
         // The rows have no "Details" text. The screen reader gets it as the name of the action.
         val opens = SemanticsMatcher("opens the details") { it.config.getOrNull(SemanticsActions.OnClick)?.label == details }
         fun card() = ui.onAllNodes(opens).onFirst()
+        // The phone reads the event in the background.
+        fun waitForDetails() = ui.waitUntil(5_000) { ui.onAllNodesWithText(title).fetchSemanticsNodes().isNotEmpty() }
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(opens)
         NativeAccessibilityFrames.capture(ui.activity, "audit-before-keyboard")
         Espresso.onView(ViewMatchers.isRoot()).perform(ViewActions.pressKey(KeyEvent.KEYCODE_TAB))
@@ -43,6 +45,7 @@ abstract class AuditDetailsInteractionChecks<A : ComponentActivity>(activityClas
         NativeAccessibilityFrames.capture(ui.activity, "audit-after-keyboard")
         card().performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
         card().assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        waitForDetails()
         ui.onNodeWithText(title).assertIsDisplayed()
         val opened = NativeAccessibilityFrames.capture(ui.activity, "details-open")
         assertTrue(opened.any { title in it.labels && it.heading })
@@ -57,6 +60,7 @@ abstract class AuditDetailsInteractionChecks<A : ComponentActivity>(activityClas
         assertTrue(closed.none { title in it.labels })
 
         card().performKeyInput { pressKey(Key.Enter) }
+        waitForDetails()
         ui.onNodeWithText(title).assertIsDisplayed()
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         ui.onNodeWithText(title).assertDoesNotExist()

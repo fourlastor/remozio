@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.sebastiano.remozio.android.ui.DetailPane
 import androidx.annotation.StringRes
 import dev.sebastiano.remozio.android.ui.LocalSheetClose
 import dev.sebastiano.remozio.android.ui.sheetMargins
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -39,12 +41,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import dev.sebastiano.remozio.android.requests.RequestRecord
-import dev.sebastiano.remozio.android.requests.RequestRecordSheet
+import dev.sebastiano.remozio.android.requests.RequestRecordContent
 import dev.sebastiano.remozio.android.requests.RowTime
 import dev.sebastiano.remozio.android.requests.requestTimeText
 import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.Mark
+import dev.sebastiano.remozio.android.ui.Panes
 import dev.sebastiano.remozio.android.ui.RowsHeading
 import dev.sebastiano.remozio.android.ui.MarkDisc
 import dev.sebastiano.remozio.android.ui.Place
@@ -64,15 +67,31 @@ internal class AuditSelection(val scope: CachedAuditScope, val archive: CachedAu
     }
 }
 
+/** Names an open event in the saved state of the window. */
+private fun eventKey(archive: CachedAuditArchive, event: AuditEventMetadata) = archive.authorityPublicKey.copyBytes() + event.eventID
+
+/** The history can have newer events now, so the open one comes from the evidence and not from the list. */
+private fun StoredAuditState.selection(key: ByteArray?): AuditSelection? {
+    if (key == null || this !is StoredAuditState.Ready) return null
+    for (scope in scopes) for (archive in scope.archives) {
+        val loaded = archive.content as? CachedAuditContent.Loaded ?: continue
+        val event = loaded.snapshot.epochs.firstNotNullOfOrNull { epoch -> epoch.records.firstOrNull { eventKey(archive, it).contentEquals(key) } }
+        if (event != null) return AuditSelection(scope, archive, loaded, event)
+    }
+    return null
+}
+
 @Composable
 internal fun AuditScreen() {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.audits
     val foreground = app.foregroundAudits
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var mac by remember { mutableStateOf<CborValue.Bytes?>(null) }
-    var macLabel by remember { mutableStateOf<String?>(null) }
-    var outcome by remember { mutableStateOf<Int?>(null) }
+    // Saved, because a new window size starts the activity again.
+    var macID by rememberSaveable { mutableStateOf<ByteArray?>(null) }
+    val mac = remember(macID) { macID?.let { CborValue.Bytes(it) } }
+    var macLabel by rememberSaveable { mutableStateOf<String?>(null) }
+    var outcome by rememberSaveable { mutableStateOf<Int?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var options by remember { mutableStateOf(emptyList<AuditMacOption>()) }
     var sync by remember { mutableStateOf<AuditSyncDisplays>(AuditSyncDisplays.Loading) }
@@ -101,7 +120,7 @@ internal fun AuditScreen() {
         }
     }
     AuditContent(state, options, mac, macLabel, outcome,
-        onMac = { mac = it; macLabel = options.firstOrNull { option -> option.macID == it }?.label },
+        onMac = { macID = it?.copyBytes(); macLabel = options.firstOrNull { option -> option.macID == it }?.label },
         onOutcome = { outcome = it }, onRetry = { retry++; foreground.enrollmentsChanged() }, sync = sync, moment = moment)
 }
 
@@ -112,10 +131,12 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                           onMac: (CborValue.Bytes?) -> Unit = {}, onOutcome: (Int?) -> Unit = {}, onRetry: () -> Unit = {},
                           listState: LazyListState = rememberLazyListState(), sync: AuditSyncDisplays? = null,
                           moment: ElapsedInstant? = null) {
-    var selection by remember(mac, outcome) { mutableStateOf<AuditSelection?>(null) }
-    LaunchedEffect(state) { if (state !is StoredAuditState.Ready) selection = null }
-    TabPage(stringResource(R.string.nav_audit)) { insets ->
-        LazyColumn(Modifier.padding(insets).fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
+    var selectedKey by rememberSaveable(mac, outcome) { mutableStateOf<ByteArray?>(null) }
+    // It is here and not in the record, because the record has another place in each window size.
+    var technical by rememberSaveable(selectedKey) { mutableStateOf(false) }
+    val selection = remember(state, selectedKey) { state.selection(selectedKey) }
+    TabPage(stringResource(R.string.nav_audit)) { insets -> Panes(insets, list = {
+        LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Edge, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     // Only Macs with the same name need their ID to tell them apart.
@@ -150,21 +171,31 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                         when (val content = archive.content) {
                             CachedAuditContent.Missing -> item { AuditNotice(R.string.audit_missing) }
                             CachedAuditContent.Unavailable -> item { AuditNotice(R.string.audit_scope_unavailable, onRetry) }
-                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = outcome != null) { selection = AuditSelection(scope, archive, content, it) }
+                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = outcome != null, open = selection?.takeIf { it.archive === archive }?.event) { selectedKey = eventKey(archive, it) }
                         }
                     } }
                 }
             }
         }
+    }, detail = { pane ->
+        if (selection != null) key(selectedKey.contentHashCode()) { AuditOpened(selection, pane, technical, onTechnical = { technical = true }) { selectedKey = null } }
+        else if (pane && state is StoredAuditState.Ready) Quiet(stringResource(R.string.audit_select), Modifier.padding(Edge * 2))
+    }) }
+}
+
+/** The record of a request, or the details of an event that has none. */
+@Composable
+private fun AuditOpened(selected: AuditSelection, pane: Boolean, technical: Boolean, onTechnical: () -> Unit, onClose: () -> Unit) {
+    // The outer null means that the phone still reads the events.
+    val read by produceState<Result<RequestRecord?>?>(null, selected) { value = Result.success(withContext(Dispatchers.Default) { selected.record() }) }
+    val record = (read ?: return).getOrNull()
+    val content: @Composable (close: () -> Unit) -> Unit = { close ->
+        if (technical || record == null) AuditDetailsContent(selected, close)
+        else RequestRecordContent(record, selected.scope.label, close, onTechnical)
     }
-    selection?.let { selected ->
-        var technical by remember(selected) { mutableStateOf(false) }
-        // The outer null means that the phone still reads the events.
-        val read by produceState<Result<RequestRecord?>?>(null, selected) { value = Result.success(withContext(Dispatchers.Default) { selected.record() }) }
-        read?.getOrNull().let { record ->
-            if (technical || read != null && record == null) AuditDetails(selected) { selection = null }
-            else if (record != null) RequestRecordSheet(record, selected.scope.label, onDismiss = { selection = null }, onTechnical = { technical = true })
-        }
+    if (!pane) Sheet(onClose) { content(onClose) }
+    else DetailPane(stringResource(if (technical || record == null) R.string.audit_details else record.result.word), onClose) { close ->
+        Surface(Modifier.padding(start = Edge, end = Edge, bottom = 24.dp).widthIn(max = 560.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceBright) { content(close) }
     }
 }
 
@@ -253,7 +284,7 @@ private fun ChoiceLabel(label: String) = Column {
     if ('\n' in label) Text(label.substringAfter('\n'), style = commandStyle(12))
 }
 
-private fun LazyListScope.auditGroup(group: AuditHistoryGroup, filtered: Boolean, onEvent: (AuditEventMetadata) -> Unit) {
+private fun LazyListScope.auditGroup(group: AuditHistoryGroup, filtered: Boolean, open: AuditEventMetadata?, onEvent: (AuditEventMetadata) -> Unit) {
     if (group.conflictingProofCount > 0) item { AuditNotice(R.string.audit_conflict) }
     if (group.reports.any { it.status.disposition == AuditHistoryDisposition.UNAVAILABLE || it.status.disposition == AuditHistoryDisposition.CURSOR_AHEAD }) {
         item { AuditNotice(R.string.audit_report_discontinuity) }
@@ -277,20 +308,24 @@ private fun LazyListScope.auditGroup(group: AuditHistoryGroup, filtered: Boolean
                 Box(Modifier.padding(horizontal = Edge)) { when (row) {
                     is AuditRow.Gap -> ListRow(stringResource(R.string.audit_gap, row.value.after.toString(), row.value.through.toString()), place = Place(index, rows.size),
                         support = if (row.value.belowRetentionBoundary) stringResource(R.string.audit_retention_gap) else null, mark = { MarkDisc(Mark.QUESTION) })
-                    is AuditRow.Event -> AuditEventRow(row.value, Place(index, rows.size)) { onEvent(row.value) }
+                    is AuditRow.Event -> AuditEventRow(row.value, Place(index, rows.size), open = open != null && row.value.sameSubject(open)) { onEvent(row.value) }
                 } }
             }
         }
     }
 }
 
+/** The row of a request shows its latest event, which can be newer than the one that opened the record. */
+private fun AuditEventMetadata.sameSubject(other: AuditEventMetadata) =
+    eventID.contentEquals(other.eventID) || requestID != null && requestID.contentEquals(other.requestID)
+
 @Composable
-private fun AuditEventRow(event: AuditEventMetadata, place: Place, onOpen: () -> Unit) {
+private fun AuditEventRow(event: AuditEventMetadata, place: Place, open: Boolean, onOpen: () -> Unit) {
     val context = LocalContext.current
     // The Mac gives its requests only the time when it received them.
     val time = remember(event, context) { auditRowTime(event.eventTimeMs ?: event.authorityReceiptTimeMs, context) }
     val result = auditResult(event)
-    ListRow(stringResource(result?.word ?: auditLabel(event.kind)), place = place,
+    ListRow(stringResource(result?.word ?: auditLabel(event.kind)), place = place, open = open,
         support = (if (result != null) listOf(result.detail ?: auditLabel(event.category)) else listOf(auditLabel(event.category), auditLabel(event.outcome)))
             .map { stringResource(it) }.joinToString(" · "),
         onClick = onOpen, clickLabel = stringResource(if (result != null) R.string.record_open else R.string.audit_event_details),
@@ -348,51 +383,52 @@ private fun AuditField(label: Int, value: String?, exact: Boolean = false) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun AuditDetails(selection: AuditSelection, onDismiss: () -> Unit) {
+internal fun AuditDetails(selection: AuditSelection, onDismiss: () -> Unit) = Sheet(onDismiss) { AuditDetailsContent(selection, onDismiss) }
+
+@Composable
+private fun AuditDetailsContent(selection: AuditSelection, onDismiss: () -> Unit) {
     val timeline by produceState<AuditHistoryGroup?>(null, selection) {
         selection.event.requestID?.let { request -> value = withContext(Dispatchers.Default) { AuditHistory.timeline(selection.loaded.snapshot, request) } }
     }
-    Sheet(onDismiss) {
-        val closeSheet = LocalSheetClose.current
-        Column(Modifier.fillMaxWidth().sheetMargins()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(stringResource(R.string.audit_details), style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.weight(1f).semantics { heading() })
-                TextButton(onClick = { closeSheet(onDismiss) }) { Text(stringResource(R.string.audit_close)) }
+    val closeSheet = LocalSheetClose.current
+    Column(Modifier.fillMaxWidth().sheetMargins()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(stringResource(R.string.audit_details), style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.weight(1f).semantics { heading() })
+            TextButton(onClick = { closeSheet(onDismiss) }) { Text(stringResource(R.string.audit_close)) }
+        }
+        LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Text(selection.scope.label, style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(if (selection.archive.retired) R.string.audit_archive_previous else R.string.audit_archive_current))
+                AuditField(R.string.audit_archive_key, selection.archive.fingerprint, exact = true)
             }
-            LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item { Text(stringResource(R.string.audit_not_retained)) }
+            item { Text(stringResource(R.string.audit_time_notice)) }
+            item { Text(stringResource(R.string.audit_order_notice)) }
+            item {
+                val epoch = selection.loaded.snapshot.epochs.firstOrNull { selection.event in it.records }
+                AuditEventDetails(selection.event) { AuditEpochCauseField(epoch?.descriptor?.cause) }
+            }
+            timeline?.let { group ->
                 item {
-                    Text(selection.scope.label, style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(if (selection.archive.retired) R.string.audit_archive_previous else R.string.audit_archive_current))
-                    AuditField(R.string.audit_archive_key, selection.archive.fingerprint, exact = true)
+                    Text(stringResource(R.string.audit_timeline), style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.semantics { heading() })
+                    Text(stringResource(R.string.audit_timeline_order))
                 }
-                item { Text(stringResource(R.string.audit_not_retained)) }
-                item { Text(stringResource(R.string.audit_time_notice)) }
-                item { Text(stringResource(R.string.audit_order_notice)) }
-                item {
-                    val epoch = selection.loaded.history.chains.flatMap { it.epochs }.firstOrNull { selection.event in it.records }
-                    AuditEventDetails(selection.event) { AuditEpochCauseField(epoch?.descriptor?.cause) }
-                }
-                timeline?.let { group ->
-                    item {
-                        Text(stringResource(R.string.audit_timeline), style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.semantics { heading() })
-                        Text(stringResource(R.string.audit_timeline_order))
-                    }
-                    if (group.conflictingProofCount > 0) item { AuditNotice(R.string.audit_conflict) }
-                    group.chains.forEach { chain ->
-                        if (group.chains.size > 1) item { AuditNotice(R.string.audit_independent_chain) }
-                        chain.epochs.forEach { epoch ->
-                            item {
-                                HorizontalDivider()
-                                AuditField(R.string.audit_epoch_id, auditID(epoch.epoch.copyBytes()), exact = true)
-                                AuditEpochCauseField(epoch.descriptor?.cause)
-                            }
-                            items(auditRows(epoch.records, epoch.gaps, newestFirst = false)) { row ->
-                                when (row) {
-                                    is AuditRow.Gap -> AuditGapNotice(row.value)
-                                    is AuditRow.Event -> AuditEventDetails(row.value)
-                                }
+                if (group.conflictingProofCount > 0) item { AuditNotice(R.string.audit_conflict) }
+                group.chains.forEach { chain ->
+                    if (group.chains.size > 1) item { AuditNotice(R.string.audit_independent_chain) }
+                    chain.epochs.forEach { epoch ->
+                        item {
+                            HorizontalDivider()
+                            AuditField(R.string.audit_epoch_id, auditID(epoch.epoch.copyBytes()), exact = true)
+                            AuditEpochCauseField(epoch.descriptor?.cause)
+                        }
+                        items(auditRows(epoch.records, epoch.gaps, newestFirst = false)) { row ->
+                            when (row) {
+                                is AuditRow.Gap -> AuditGapNotice(row.value)
+                                is AuditRow.Event -> AuditEventDetails(row.value)
                             }
                         }
                     }

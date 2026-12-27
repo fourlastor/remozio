@@ -63,10 +63,14 @@ import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.activity
 import dev.sebastiano.remozio.android.updates.UpdateStatusCard
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** A longer row puts its value too far from its name. */
+private val SettingsWidth = 640.dp
 
 private enum class SettingsPage { ADVANCED, UPDATES }
 
@@ -74,7 +78,7 @@ private enum class SettingsPage { ADVANCED, UPDATES }
 internal fun SettingsScreen() {
     var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
     when (page) {
-        SettingsPage.ADVANCED -> SubPage(stringResource(R.string.settings_advanced), onBack = { page = null }) {
+        SettingsPage.ADVANCED -> SubPage(stringResource(R.string.settings_advanced), onBack = { page = null }, maxWidth = SettingsWidth) {
             LocalNetworkTimeoutCard()
             PushRegistrationStatusCard()
             FCMClientSettingsCard()
@@ -84,7 +88,7 @@ internal fun SettingsScreen() {
             AuditWorkSettingsCard()
             DevelopmentTools()
         }
-        SettingsPage.UPDATES -> SubPage(stringResource(R.string.app_updates), onBack = { page = null }) { UpdateStatusCard() }
+        SettingsPage.UPDATES -> SubPage(stringResource(R.string.app_updates), onBack = { page = null }, maxWidth = SettingsWidth) { UpdateStatusCard() }
         null -> SettingsHome(onAdvanced = { page = SettingsPage.ADVANCED }, onUpdates = { page = SettingsPage.UPDATES })
     }
 }
@@ -134,29 +138,31 @@ internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?,
     problem: Int?, onNotifications: () -> Unit, onAlertStyle: () -> Unit, onTest: () -> Unit, onNetwork: () -> Unit, onAdvanced: () -> Unit, onUpdates: () -> Unit) {
     val off = notificationWarning(access) != NotificationWarning.NONE
     TabPage(stringResource(R.string.nav_settings)) { insets ->
-        Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState()).padding(start = Edge, end = Edge, bottom = 24.dp)) {
-            problem?.let { Text(stringResource(it), Modifier.padding(horizontal = Edge, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error) }
-            RowsHeading(stringResource(R.string.nav_requests))
-            Settings(listOfNotNull(
-                Setting(R.string.notification_settings_title, R.drawable.ic_notifications, onNotifications, warn = off || access == NotificationAccess.UNAVAILABLE,
-                    support = if (off) stringResource(R.string.notification_warning_requests) else null, value = when {
-                        access == null -> null
-                        access == NotificationAccess.UNAVAILABLE -> stringResource(R.string.settings_unknown)
-                        else -> stringResource(if (off || access == NotificationAccess.CHANNEL_MISSING) R.string.settings_off else R.string.settings_on)
-                    }),
-                if (access?.canTest == true) Setting(R.string.settings_alert_style, R.drawable.ic_alert, onAlertStyle,
-                    stringResource(if (access == NotificationAccess.QUIET) R.string.settings_alert_quiet else R.string.settings_alert_urgent)) else null,
-                if (access?.canTest == true) Setting(R.string.notification_local_test, R.drawable.ic_send, onTest, support = test?.let { stringResource(testLabel(it)) }, live = true) else null,
-                Setting(R.string.lan_title, R.drawable.ic_network, onNetwork, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
-                    support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null),
-            ))
-            RowsHeading(stringResource(R.string.settings_app))
-            Settings(listOf(
-                Setting(R.string.app_updates, R.drawable.ic_update, onUpdates, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null),
-                Setting(R.string.settings_advanced, R.drawable.ic_advanced, onAdvanced),
-            ))
-            if (version != null) Text(stringResource(R.string.settings_version, version), Modifier.padding(horizontal = Edge, vertical = 16.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState())) {
+            Column(Modifier.widthIn(max = SettingsWidth).fillMaxWidth().padding(start = Edge, end = Edge, bottom = 24.dp)) {
+                problem?.let { Text(stringResource(it), Modifier.padding(horizontal = Edge, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error) }
+                RowsHeading(stringResource(R.string.nav_requests))
+                Settings(listOfNotNull(
+                    Setting(R.string.notification_settings_title, R.drawable.ic_notifications, onNotifications, warn = off || access == NotificationAccess.UNAVAILABLE,
+                        support = if (off) stringResource(R.string.notification_warning_requests) else null, value = when {
+                            access == null -> null
+                            access == NotificationAccess.UNAVAILABLE -> stringResource(R.string.settings_unknown)
+                            else -> stringResource(if (off || access == NotificationAccess.CHANNEL_MISSING) R.string.settings_off else R.string.settings_on)
+                        }),
+                    if (access?.canTest == true) Setting(R.string.settings_alert_style, R.drawable.ic_alert, onAlertStyle,
+                        stringResource(if (access == NotificationAccess.QUIET) R.string.settings_alert_quiet else R.string.settings_alert_urgent)) else null,
+                    if (access?.canTest == true) Setting(R.string.notification_local_test, R.drawable.ic_send, onTest, support = test?.let { stringResource(testLabel(it)) }, live = true) else null,
+                    Setting(R.string.lan_title, R.drawable.ic_network, onNetwork, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
+                        support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null),
+                ))
+                RowsHeading(stringResource(R.string.settings_app))
+                Settings(listOf(
+                    Setting(R.string.app_updates, R.drawable.ic_update, onUpdates, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null),
+                    Setting(R.string.settings_advanced, R.drawable.ic_advanced, onAdvanced),
+                ))
+                if (version != null) Text(stringResource(R.string.settings_version, version), Modifier.padding(horizontal = Edge, vertical = 16.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }

@@ -1,10 +1,24 @@
 package dev.sebastiano.remozio.android.ui
 
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.foundation.focusGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,12 +26,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -53,6 +69,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -72,10 +89,49 @@ internal fun TabPage(title: String, action: @Composable () -> Unit = {}, content
     }, content = content)
 }
 
+/**
+ * A list and the subject that is open. The [detail] has its own pane when both fit, and otherwise shows itself over the list.
+ * In a pane it uses [DetailPane], and its row in the list is an open [ListRow].
+ * A window of 840 dp has this space beside the navigation rail.
+ */
+@Composable
+internal fun Panes(insets: PaddingValues, list: @Composable () -> Unit, detail: @Composable (pane: Boolean) -> Unit) = BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
+    val listWidth = (maxWidth * .4f).coerceIn(360.dp, 420.dp)
+    if (maxWidth >= 760.dp) CompositionLocalProvider(LocalOpenRow provides remember { FocusRequester() }) {
+        Row {
+            Box(Modifier.width(listWidth).fillMaxHeight()) { list() }
+            Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+        }
+    } else {
+        list()
+        detail(false)
+    }
+}
+
+/** The focus of the row whose subject is in the pane. */
+private val LocalOpenRow = compositionLocalOf<FocusRequester?> { null }
+
+/**
+ * The open subject beside its list. It is in the window of the list, so it does here what a dialog does by itself:
+ * a screen reader says its [title], the keyboard goes into it, and Close, Back and Escape give the focus back to its row.
+ */
+@Composable
+internal fun DetailPane(title: String, onClose: () -> Unit, content: @Composable (close: () -> Unit) -> Unit) {
+    val focus = remember { FocusRequester() }
+    val row = LocalOpenRow.current
+    val close = { row?.requestFocus(); onClose() }
+    BackHandler(onBack = close)
+    // Compose uses Escape to leave a group, so the pane takes the key first.
+    val escape = Modifier.onKeyEvent { event -> (event.key == Key.Escape).also { if (it && event.type == KeyEventType.KeyUp) close() } }
+    Box(escape.semantics { paneTitle = title }.focusRequester(focus).focusGroup()) { content(close) }
+    // Other content has another title. Touch gives nothing the focus.
+    LaunchedEffect(title) { focus.requestFocus() }
+}
+
 /** One subject of a tab, on its own page. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit, maxWidth: Dp = 720.dp, content: @Composable ColumnScope.() -> Unit) {
     BackHandler(onBack = onBack)
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(Modifier.nestedScroll(scroll.nestedScrollConnection), contentWindowInsets = WindowInsets(0), topBar = {
@@ -84,7 +140,7 @@ internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit,
             navigationIcon = { IconButton(onBack, Modifier.focusRing(gap = (-4).dp)) { Icon(painterResource(R.drawable.ic_back), stringResource(R.string.commands_back)) } })
     }) { insets ->
         Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState())) {
-            Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(start = Edge, end = Edge, top = 8.dp, bottom = 24.dp),
+            Column(Modifier.widthIn(max = maxWidth).fillMaxWidth().padding(start = Edge, end = Edge, top = 8.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
         }
     }
@@ -133,17 +189,18 @@ internal class Place(val index: Int, val count: Int) {
     companion object { val Alone = Place(0, 1) }
 }
 
-/** One subject: a mark, its name, one line about it, and a value or an action at the end. */
+/** One subject: a mark, its name, one line about it, and a value or an action at the end. [open]: its details are in the pane beside the list. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun ListRow(title: String, modifier: Modifier = Modifier, place: Place = Place.Alone, support: String? = null, minHeight: Dp = 64.dp, enabled: Boolean = true,
+internal fun ListRow(title: String, modifier: Modifier = Modifier, place: Place = Place.Alone, support: String? = null, minHeight: Dp = 64.dp, enabled: Boolean = true, open: Boolean = false,
     titleColor: Color = Color.Unspecified, supportColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     onClick: (() -> Unit)? = null, clickLabel: String? = null, mark: (@Composable () -> Unit)? = null,
     below: (@Composable ColumnScope.() -> Unit)? = null, end: (@Composable () -> Unit)? = null) {
     val shapes = ListItemDefaults.segmentedShapes(place.index, place.count)
-    val colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceBright)
+    val colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.run { if (open) primaryContainer else surfaceBright })
     val frame = Modifier.padding(bottom = if (place.index < place.count - 1) ListItemDefaults.SegmentedGap else 0.dp)
         .widthIn(max = 720.dp).fillMaxWidth().heightIn(min = minHeight).then(modifier)
+        .then(LocalOpenRow.current?.takeIf { open }?.let { Modifier.focusRequester(it) } ?: Modifier)
     val supporting: (@Composable () -> Unit)? = if (support == null && below == null) null else { {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (support != null) Text(support, style = MaterialTheme.typography.bodySmall, color = supportColor)
@@ -155,7 +212,10 @@ internal fun ListRow(title: String, modifier: Modifier = Modifier, place: Place 
     }
     if (onClick == null) SegmentedListItem(shapes, frame, leadingContent = mark, trailingContent = end, supportingContent = supporting,
         verticalAlignment = Alignment.CenterVertically, colors = colors, content = headline)
-    else SegmentedListItem(onClick, shapes, frame.focusRing(gap = (-4).dp).semantics { if (clickLabel != null) onClick(clickLabel, null) }, enabled = enabled,
+    else SegmentedListItem(onClick, shapes, frame.focusRing(gap = (-4).dp).semantics {
+        if (clickLabel != null) onClick(clickLabel, null)
+        if (open) selected = true
+    }, enabled = enabled,
         leadingContent = mark, trailingContent = end, supportingContent = supporting,
         verticalAlignment = Alignment.CenterVertically, colors = colors, content = headline)
 }
