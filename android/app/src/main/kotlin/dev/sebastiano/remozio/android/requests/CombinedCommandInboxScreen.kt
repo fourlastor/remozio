@@ -250,12 +250,11 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
     onReconnect: (CommandConnection) -> Unit, onRepair: ((CborValue.Bytes) -> Unit)?, link: MacLink, onlyTask: Boolean, failedAt: Long?) {
     val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } }, failedAt)
     val detail = when (link) {
-        MacLink.INCOMPLETE -> R.string.commands_capacity
         MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable
-        else -> link.line
+        else -> link.missing ?: link.line
     }
     if (onlyTask) {
-        if (link == MacLink.INCOMPLETE || link == MacLink.UNAVAILABLE) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
+        if (link.missing != null || link == MacLink.UNAVAILABLE) Text(stringResource(detail), Modifier.padding(start = Side, end = Side, top = 16.dp))
         if (action != null) {
             BandAction(action.label, action.run)
             LastAttempt(action, Modifier.padding(horizontal = Side))

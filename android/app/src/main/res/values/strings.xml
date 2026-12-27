@@ -663,6 +663,7 @@
     <string name="macs_reachable">%1$d of %2$d reachable</string>
     <string name="macs_line_away">%1$s · requests go to your phones now</string>
     <string name="macs_line_here">%1$s · requests stay on the Mac now</string>
+    <string name="commands_unreadable">The phone could not read a request. Answer it on the Mac.</string>
     <string name="macs_line_incomplete">Some requests are missing</string>
     <string name="macs_line_unavailable">Can\'t check it</string>
     <string name="macs_line_offline_mode">Can\'t reach it · last known: %1$s</string>

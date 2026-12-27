@@ -18,12 +18,20 @@ internal enum class MacLink(val headline: InboxHeadline, val line: Int) {
     CONNECTING(InboxHeadline.CONNECTING, R.string.commands_connecting),
     /** Connected, but some requests did not fit. */
     INCOMPLETE(InboxHeadline.INCOMPLETE, R.string.macs_line_incomplete),
+    /** Connected, but the phone could not read a request. A new connection does not help. */
+    UNREADABLE(InboxHeadline.INCOMPLETE, R.string.macs_line_incomplete),
     UNREACHABLE(InboxHeadline.UNREACHABLE, R.string.commands_disconnected),
     UNAVAILABLE(InboxHeadline.UNAVAILABLE, R.string.macs_line_unavailable),
     NEEDS_PAIRING(InboxHeadline.NEEDS_PAIRING, R.string.commands_certificate_recovery),
     SETUP(InboxHeadline.UNFINISHED, R.string.macs_setup_incomplete);
 
-    val reaches get() = this == CONNECTED || this == INCOMPLETE
+    val reaches get() = this == CONNECTED || this == INCOMPLETE || this == UNREADABLE
+    /** Why some requests are missing. */
+    val missing get() = when (this) {
+        INCOMPLETE -> R.string.commands_capacity
+        UNREADABLE -> R.string.commands_unreadable
+        else -> null
+    }
     /** Only a new pairing, or the end of this one, helps. */
     val broken get() = this == NEEDS_PAIRING || this == SETUP
 }
@@ -37,10 +45,12 @@ internal class MacRepair(val label: Int, val failedAt: Long? = null, val run: ()
 internal class MacStatus(val link: MacLink, val repair: MacRepair? = null)
 
 /** [offerRetry]: the automatic attempts have failed for a while. [asks]: one of its requests already waits. */
-internal fun macLink(state: CommandConnectionState?, limited: Boolean, settled: Boolean, offerRetry: Boolean, asks: Boolean = false): MacLink = when (state) {
+internal fun macLink(state: CommandConnectionState?, limited: Boolean, settled: Boolean, offerRetry: Boolean, asks: Boolean = false,
+    unreadable: Boolean = false): MacLink = when (state) {
     null, CommandConnectionState.CLOSED -> MacLink.UNAVAILABLE
     CommandConnectionState.CONNECTED -> when {
         limited -> MacLink.INCOMPLETE
+        unreadable -> MacLink.UNREADABLE
         // The Mac sends its waiting requests just after the connection opens. When one already asks, the band shows it.
         settled || asks -> MacLink.CONNECTED
         else -> MacLink.CONNECTING
@@ -57,12 +67,13 @@ internal fun macLink(owner: StoredCommandOwner, offerRetry: Boolean, asks: Boole
     val state by connection.connectionState.collectAsStateWithLifecycle()
     val limited by connection.capacityLimited.collectAsStateWithLifecycle()
     val settled by connection.settled.collectAsStateWithLifecycle()
-    return macLink(state, limited, settled, offerRetry, asks)
+    val unreadable by connection.unreadableRequests.collectAsStateWithLifecycle()
+    return macLink(state, limited, settled, offerRetry, asks, unreadable.isNotEmpty())
 }
 
 internal fun macRepair(link: MacLink, connection: CommandConnection?, onRetry: () -> Unit, onReconnect: (CommandConnection) -> Unit,
     onRepair: (() -> Unit)?, failedAt: Long? = null): MacRepair? = when (link) {
-    MacLink.CONNECTED, MacLink.CONNECTING, MacLink.SETUP -> null
+    MacLink.CONNECTED, MacLink.CONNECTING, MacLink.UNREADABLE, MacLink.SETUP -> null
     MacLink.NEEDS_PAIRING -> onRepair?.let { MacRepair(R.string.commands_pair_again, run = it) }
     MacLink.INCOMPLETE, MacLink.UNREACHABLE, MacLink.UNAVAILABLE ->
         if (connection == null) MacRepair(R.string.macs_retry, run = onRetry) else MacRepair(R.string.commands_reconnect, failedAt) { onReconnect(connection) }

@@ -72,6 +72,10 @@ class CommandRequestReceiverTest {
             if (terminal) RequestStatusReason.AUTHORIZATION_EXPIRED else RequestStatusReason.NONE, id(7),
             if (terminal) 60000u else 10u, if (terminal) null else 60000u, null, false, if (terminal) 60000u else null, null).encode(bound),
             ApprovalMessageType.STATUS, SigningPurpose.STATUS)
+        /** The person approved on the Mac, and the command runs. */
+        fun running() = envelope(RequestStatusPayload(id(identity), id(2), id(requestID), request.requestDigest(bound, bound), request.challenge, 2u,
+            RequestPhase.EXECUTING, RequestStatusReason.NONE, id(7), 20u, null, null, false, null, null).encode(bound),
+            ApprovalMessageType.STATUS, SigningPurpose.STATUS)
         fun enroll(inbox: CommandRequestInbox = CommandRequestInbox(2, 4), retired: RetiredCommandRequests? = null,
             requestLimits: RequestLimits = limits,
         ) = inbox.add(id(identity), id(2), publicKey, requestLimits, retired)
@@ -221,6 +225,29 @@ class CommandRequestReceiverTest {
             assertContentEquals(bytes, wire.sent.tryReceive().getOrThrow())
             assertTrue(wire.sent.tryReceive().isFailure)
         } finally { enrollment.close() }
+    }
+
+    @Test fun anUnreadableRequestIsMissingUntilItHasAnAnswerOrTheConnectionEnds() = runBlocking<Unit> {
+        val fixture = CommandCaptureBudgetFixture(capture, bound)
+        val mac = Mac().apply { captureBytes = fixture.longCapture }
+        val enrollment = mac.enroll(requestLimits = fixture.receiverLimits)
+        val missing = setOf(CborValue.Bytes(id(mac.requestID)))
+        try {
+            deliver(enrollment, mac, mac.issued(), mac.status())
+            assertEquals(missing, enrollment.unreadableRequests.value)
+            assertFalse(enrollment.capacityLimited.value)
+            // Its command can still run for a long time, or it expires. A late copy of the request does not bring it back.
+            for (answered in listOf(mac.running(), mac.status(terminal = true))) {
+                deliver(enrollment, mac, mac.issued(), answered, mac.issued())
+                assertEquals(emptySet(), enrollment.unreadableRequests.value)
+            }
+            deliver(enrollment, mac, mac.issued())
+            assertEquals(missing, enrollment.unreadableRequests.value)
+            deliver(enrollment, mac)
+            assertEquals(emptySet(), enrollment.unreadableRequests.value)
+        } finally {
+            enrollment.close()
+        }
     }
 
     @Test fun captureRefusalStillRequiresVerifiedSignatureScopeAndDigest() = runBlocking<Unit> {

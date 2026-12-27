@@ -139,6 +139,9 @@ class CommandRequestEnrollment internal constructor(
     private val limited = MutableStateFlow(false)
     /** A request was omitted during this connection attempt. No omitted capture is retained. */
     val capacityLimited = limited.asStateFlow()
+    private val unreadable = MutableStateFlow<Set<CborValue.Bytes>>(emptySet())
+    /** IDs of the requests of this connection that still wait for an answer, but whose command the phone could not read. Only the Mac can answer them. */
+    val unreadableRequests = unreadable.asStateFlow()
     private var closed = false
 
     init { require(authorityKey.size == 65 && authorityKey[0] == 4.toByte()) }
@@ -215,6 +218,7 @@ class CommandRequestEnrollment internal constructor(
         val previous = receiver
         receiver = owner
         limited.value = false
+        unreadable.value = emptySet()
         previous?.close()
     }
 
@@ -225,6 +229,7 @@ class CommandRequestEnrollment internal constructor(
         if (receiver != null) return false
         receiver = owner
         limited.value = false
+        unreadable.value = emptySet()
         return true
     }
 
@@ -274,6 +279,7 @@ class CommandRequestEnrollment internal constructor(
                     return CommandDeliveryOutcome.Delivered
                 }
                 val result = if (rejected.remember(id, failure.requestDigest)) {
+                    unreadable.value += id
                     logger.warning("Command capture refused: requestId=${id.copyBytes().toHexString()} " +
                         "digest=${failure.requestDigest.copyBytes().toHexString()} reason=${failure.reasonCode}")
                     RequestDeliveryResult(id.copyBytes(), failure.requestDigest.copyBytes(), failure.reason)
@@ -307,6 +313,7 @@ class CommandRequestEnrollment internal constructor(
                     require(ApprovalSignature.verify(signature, authorityKey, 1u, ApprovalMessageType.STATUS, SigningPurpose.STATUS,
                         body, limits.status, limits.signing))
                     // Unowned statuses are authenticated but cannot create a request or grant action authority.
+                    if (claim.phase != RequestPhase.QUEUED && claim.phase != RequestPhase.PRESENTED) unreadable.value -= key.requestID
                 }
                 query?.answer(claim)
                 liveQuery?.answer(claim)
