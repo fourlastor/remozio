@@ -19,7 +19,6 @@ import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
-import dev.sebastiano.remozio.android.push.AndroidWakeNotifications
 import dev.sebastiano.remozio.android.push.WaitingAlerts
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandNotificationText
@@ -40,7 +39,7 @@ class RequestsWidgetTest {
     private val app = instrumentation.targetContext.applicationContext as RemozioApplication
     private val manager = AppWidgetManager.getInstance(app)
     private val host = AppWidgetHost(app, 1373)
-    private val publisher = AndroidWakeNotifications(app) { app.widget.changed() }
+    private val publisher = app.notificationPublisher
     private val record = id(1)
     private lateinit var view: AppWidgetHostView
 
@@ -124,6 +123,11 @@ class RequestsWidgetTest {
         post(7)
         await("1 request is waiting", "Open requests", "Review")
         publisher.cancelRequest(target(7))
+        await("No Macs paired", "Pair a Mac")
+        // The buttons in Settings remove all alerts at once.
+        post(9)
+        await("1 request is waiting", "Open requests", "Review")
+        assertTrue(publisher.cancelAll())
         await("No Macs paired", "Pair a Mac")
         // Only Android knows when this time is over.
         post(8, lifetime = 2_000)

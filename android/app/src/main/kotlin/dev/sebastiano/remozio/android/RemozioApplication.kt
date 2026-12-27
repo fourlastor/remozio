@@ -97,7 +97,8 @@ class RemozioApplication : Application() {
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
-    private val notificationPublisher by lazy { AndroidWakeNotifications(this) { widget.changed() } }
+    /** The only one that posts and removes, so the widget learns of each change. */
+    internal val notificationPublisher by lazy { AndroidWakeNotifications(this) { widget.changed() } }
     internal val widget: RequestsWidgetUpdates by lazy { RequestsWidgetUpdates(this, macs::read, macModels.state, notificationPublisher) }
     private val commandNotifications: CommandRequestNotifications by lazy {
         CommandRequestNotifications(RequestElapsedClock::now, { notice ->

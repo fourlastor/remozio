@@ -33,7 +33,7 @@ import dev.remozio.protocol.CborValue
 class AndroidWakeNotifications(
     context: Context,
     /** Runs after each post and each removal. Android can need a moment until [waiting] shows it. */
-    private val changed: () -> Unit = {},
+    private val changed: () -> Unit,
 ) {
     private val context = context.applicationContext
     private val manager = requireNotNull(this.context.getSystemService(NotificationManager::class.java))

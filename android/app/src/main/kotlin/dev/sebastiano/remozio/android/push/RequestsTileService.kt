@@ -16,7 +16,8 @@ import dev.sebastiano.remozio.android.requests.CommandNotificationIntents
  */
 class RequestsTileService : TileService() {
     private val handler = Handler(Looper.getMainLooper())
-    private val notifications by lazy { AndroidWakeNotifications(this) }
+    /** The tile only reads. */
+    private val notifications by lazy { AndroidWakeNotifications(this) { } }
     private var shown: WaitingAlerts? = null
 
     /** Runs only while the panel is open. A request can arrive, end or time out in that time. */
