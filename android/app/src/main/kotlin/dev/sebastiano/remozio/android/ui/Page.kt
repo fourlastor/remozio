@@ -80,7 +80,7 @@ internal fun SubPage(title: String, support: String? = null, onBack: () -> Unit,
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(Modifier.nestedScroll(scroll.nestedScrollConnection), contentWindowInsets = WindowInsets(0), topBar = {
         MediumFlexibleTopAppBar({ Text(title, Modifier.semantics { heading() }) }, scrollBehavior = scroll, colors = barColors(),
-            subtitle = support?.let { { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
+            subtitle = support?.let { { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium) } },
             navigationIcon = { IconButton(onBack, Modifier.focusRing(gap = (-4).dp)) { Icon(painterResource(R.drawable.ic_back), stringResource(R.string.commands_back)) } })
     }) { insets ->
         Column(Modifier.padding(insets).fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -172,15 +172,15 @@ internal fun RowsHeading(text: String, modifier: Modifier = Modifier) = Text(tex
     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.primary)
 
 /** Each state has its own shape. A word always stands beside it, so the mark itself is not read aloud. */
-internal enum class Mark { CHECK, CROSS, CLOCK, DASH, QUESTION }
+internal enum class Mark { CHECK, CROSS, CLOCK, DASH, QUESTION, DOTS }
 
 /** A result at the start of a row. */
 @Composable
-internal fun MarkDisc(mark: Mark?) {
+internal fun MarkDisc(mark: Mark) {
     val colors = MaterialTheme.colorScheme
     val good = mark == Mark.CHECK
     Box(Modifier.size(40.dp).background(if (good) colors.secondaryContainer else colors.surfaceVariant, CircleShape), Alignment.Center) {
-        if (mark != null) StateMark(mark, if (good) colors.onSecondaryContainer else colors.onSurface)
+        StateMark(mark, if (good) colors.onSecondaryContainer else colors.onSurface)
     }
 }
 
@@ -198,6 +198,7 @@ private fun DrawScope.draw(mark: Mark, color: Color) {
         Mark.CROSS -> { lines(5f to 5f, 15f to 15f); lines(15f to 5f, 5f to 15f) }
         Mark.CLOCK -> { drawCircle(color, 7.5f * unit, style = stroke); lines(10f to 6f, 10f to 10.5f, 13f to 12f) }
         Mark.DASH -> lines(4f to 10f, 16f to 10f)
+        Mark.DOTS -> for (x in listOf(4f, 10f, 16f)) drawCircle(color, 1.5f * unit, Offset(x * unit, 10 * unit))
         Mark.QUESTION -> {
             drawPath(Path().apply {
                 moveTo(6.5f * unit, 7f * unit)

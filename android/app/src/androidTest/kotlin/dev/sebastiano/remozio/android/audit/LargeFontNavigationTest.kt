@@ -17,7 +17,7 @@ class LargeFontNavigationTest {
         val failures = mutableListOf<String>()
         for (id in listOf(R.string.nav_requests, R.string.nav_macs, R.string.nav_audit, R.string.nav_settings)) {
             val text = ui.activity.getString(id)
-            val label = ui.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed()
+            val label = ui.onNode(hasText(text) and hasAnyAncestor(isSelectable()), useUnmergedTree = true).assertIsDisplayed()
             val layouts = mutableListOf<TextLayoutResult>()
             label.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { check(it(layouts)) }
             val layout = layouts.single()
