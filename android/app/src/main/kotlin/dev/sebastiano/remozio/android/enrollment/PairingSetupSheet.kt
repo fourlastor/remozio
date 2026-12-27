@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -54,6 +55,9 @@ import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.requests.spokenDuration
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
+import dev.sebastiano.remozio.android.ui.MacDrawing
+import dev.sebastiano.remozio.android.ui.MacScreen
+import dev.sebastiano.remozio.android.ui.Rule
 import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.bleed
 import dev.sebastiano.remozio.android.ui.commandStyle
@@ -342,19 +346,22 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
     }
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (preview && standIns == null) Text(stringResource(R.string.pairing_setup_preview), color = MaterialTheme.colorScheme.error)
-        Text(stringResource(when (state.phase) {
-            PairingPhase.COMPARING -> R.string.pairing_setup_question
-            PairingPhase.SUBMITTING -> R.string.pairing_setup_type_title
-            else -> R.string.pairing_setup_title
-        }),
-            style = MaterialTheme.typography.headlineMedium,
-            modifier = Modifier.semantics { heading() })
+        // The readiness is read again on every resume, so the guidance changes once the user enrolls a biometric.
+        val needsBiometric = state.biometricNotEnrolled && biometric == PairingBiometricReadiness.NOT_ENROLLED
+        val status = when (state.phase) {
+            // The hints for these states have their own text.
+            PairingPhase.INPUT -> (if (recovery) R.string.pairing_certificate_recovery_intro else R.string.pairing_setup_intro)
+                .takeUnless { denied || biometric == PairingBiometricReadiness.NOT_ENROLLED }
+            PairingPhase.ALREADY_PAIRED -> null
+            else -> if (needsBiometric) null else if (state.biometricNotEnrolled) R.string.pairing_setup_biometric_ready else pairingStatus(state)
+        }
+        PairingHeader(stringResource(pairingTitle(state)), status?.let { stringResource(it) }, pairingScreen(state.phase),
+            busy = state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CHECKING, PairingPhase.CLOSING))
         if (state.phase == PairingPhase.INPUT && biometric == PairingBiometricReadiness.NOT_ENROLLED) {
             BiometricEnrollmentHint()
         } else if (state.phase == PairingPhase.INPUT && denied) {
             NetworkAccessHint()
         } else if (state.phase == PairingPhase.INPUT) {
-            Text(stringResource(if (recovery) R.string.pairing_certificate_recovery_intro else R.string.pairing_setup_intro))
             val scan = {
                 scannerBusy = true; scannerFailed = false; scanned = false; wrongInvitationVersion = false
                 if (standIns != null) standIns.scan { text ->
@@ -449,43 +456,21 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         } else if (state.phase == PairingPhase.ALREADY_PAIRED) {
             AlreadyPairedHint(onOpenMacs)
         } else {
-            val status = when (state.phase) {
-                PairingPhase.CONNECTING -> R.string.pairing_setup_waiting
-                PairingPhase.COMPARING -> R.string.pairing_setup_compare
-                PairingPhase.PREPARING, PairingPhase.BIOMETRIC -> R.string.pairing_setup_preparing
-                PairingPhase.SUBMITTING -> R.string.pairing_setup_submitting
-                PairingPhase.CHECKING -> R.string.pairing_setup_checking
-                PairingPhase.COMPLETE -> R.string.pairing_setup_complete
-                PairingPhase.RECOVERY_PENDING -> R.string.pairing_repair_pending
-                PairingPhase.EXPIRED -> R.string.pairing_setup_expired
-                PairingPhase.CLOSING -> R.string.pairing_setup_closing
-                else -> if (state.mayHaveSavedSetup) R.string.pairing_setup_incomplete else R.string.pairing_setup_failed
-            }
-            // The readiness is read again on every resume, so the guidance changes once the user enrolls a biometric.
-            if (state.biometricNotEnrolled && biometric == PairingBiometricReadiness.NOT_ENROLLED) BiometricEnrollmentHint()
-            else if (state.biometricNotEnrolled) Text(stringResource(R.string.pairing_setup_biometric_ready),
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            else Text(stringResource(status), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (needsBiometric) BiometricEnrollmentHint()
             val unconfirmed = state.unconfirmedRecordID.takeIf { state.phase == PairingPhase.FAILED }
             if (unconfirmed != null && onCheckAgain != null) {
                 Button(onClick = { onCheckAgain(unconfirmed) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_check_again)) }
-            } else if ((status == R.string.pairing_setup_incomplete || state.phase == PairingPhase.RECOVERY_PENDING) && onOpenMacs != null) {
+            } else if ((pairingStatus(state) == R.string.pairing_setup_incomplete || state.phase == PairingPhase.RECOVERY_PENDING) && onOpenMacs != null) {
                 Button(onClick = onOpenMacs, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_open_macs)) }
             }
             if (state.phase == PairingPhase.COMPLETE && !preview) PairingNotificationPrompt()
             if (state.phase == PairingPhase.RE_PAIR_FAILED && !state.mayHaveSavedSetup) {
                 Text(stringResource(R.string.pairing_repair_new_pairing_guidance))
             }
-            val needsBiometric = state.biometricNotEnrolled && biometric == PairingBiometricReadiness.NOT_ENROLLED
             if (state.canStartAgain && !needsBiometric && onStartAgain != null) Button(onClick = onStartAgain, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.pairing_setup_start_again))
             }
-            if (state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CHECKING, PairingPhase.CLOSING)) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            if (state.phase == PairingPhase.CONNECTING) {
-                SelectionContainer { Text(stringResource(R.string.pairing_setup_phone, state.phoneSuffix), style = MaterialTheme.typography.titleMedium) }
-            }
+            if (state.phase == PairingPhase.CONNECTING) PhoneID(state.phoneSuffix, bleed = if (wide) 24.dp else Side)
             state.comparisonCode?.let { code ->
                 if (state.phase.displaysComparison) {
                     if (state.clockSkewAdvisory) Text(stringResource(R.string.pairing_setup_clock_advisory))
@@ -503,10 +488,10 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                     yes = Answer(stringResource(R.string.pairing_setup_match), enabled = canMatch, onClick = onCompare))
             }
         }
-        if (state.phase != PairingPhase.COMPARING) TextButton(onClick = onClose, modifier = Modifier.alignLabelToStart(),
+        if (state.phase == PairingPhase.COMPLETE) Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pairing_setup_done)) }
+        else if (state.phase != PairingPhase.COMPARING) TextButton(onClick = onClose, modifier = Modifier.alignLabelToStart(),
             enabled = state.phase != PairingPhase.CLOSING) {
             Text(stringResource(when (state.phase) {
-                PairingPhase.COMPLETE -> R.string.pairing_setup_done
                 // Nothing is left to cancel. An unfinished pairing stays on the phone.
                 PairingPhase.CHECKING, PairingPhase.FAILED, PairingPhase.EXPIRED -> R.string.approval_close
                 else -> R.string.pairing_biometric_cancel
@@ -514,6 +499,70 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
         }
         standIns?.note()
     }
+}
+
+internal fun pairingTitle(state: PairingScreenState) = when (state.phase) {
+    PairingPhase.CONNECTING -> R.string.pairing_setup_choose_title
+    PairingPhase.COMPARING -> R.string.pairing_setup_question
+    PairingPhase.PREPARING, PairingPhase.BIOMETRIC -> R.string.pairing_setup_confirm_title
+    PairingPhase.SUBMITTING -> R.string.pairing_setup_type_title
+    PairingPhase.CHECKING -> R.string.pairing_setup_checking_title
+    PairingPhase.COMPLETE -> R.string.pairing_setup_complete_title
+    PairingPhase.RECOVERY_PENDING -> R.string.macs_setup_incomplete
+    PairingPhase.ALREADY_PAIRED -> R.string.pairing_setup_already_title
+    PairingPhase.EXPIRED -> R.string.status_time_ran_out
+    PairingPhase.FAILED, PairingPhase.RE_PAIR_FAILED -> when {
+        state.biometricNotEnrolled -> R.string.pairing_setup_title
+        state.mayHaveSavedSetup -> R.string.macs_setup_incomplete
+        else -> R.string.pairing_setup_failed_title
+    }
+    PairingPhase.CLOSED, PairingPhase.INPUT, PairingPhase.CLOSING -> R.string.pairing_setup_title
+}
+
+private fun pairingStatus(state: PairingScreenState) = when (state.phase) {
+    PairingPhase.CONNECTING -> R.string.pairing_setup_waiting
+    PairingPhase.COMPARING -> R.string.pairing_setup_compare
+    PairingPhase.PREPARING, PairingPhase.BIOMETRIC -> R.string.pairing_setup_preparing
+    PairingPhase.SUBMITTING -> R.string.pairing_setup_submitting
+    PairingPhase.CHECKING -> R.string.pairing_setup_checking
+    PairingPhase.COMPLETE -> R.string.pairing_setup_complete
+    PairingPhase.RECOVERY_PENDING -> R.string.pairing_repair_pending
+    PairingPhase.EXPIRED -> R.string.pairing_setup_expired
+    PairingPhase.CLOSING -> R.string.pairing_setup_closing
+    else -> if (state.mayHaveSavedSetup) R.string.pairing_setup_incomplete else R.string.pairing_setup_failed
+}
+
+/** The Mac has the app sign only when the pairing is done. */
+internal fun pairingScreen(phase: PairingPhase) = when (phase) {
+    PairingPhase.COMPLETE, PairingPhase.ALREADY_PAIRED -> MacScreen.ON
+    PairingPhase.FAILED, PairingPhase.RE_PAIR_FAILED, PairingPhase.EXPIRED -> MacScreen.OFF
+    else -> MacScreen.CHECKS
+}
+
+/** What is true now, with the Mac on its line, like the card on Requests. Large text needs the full width. [busy]: the line itself moves. */
+@Composable
+private fun PairingHeader(title: String, status: String?, screen: MacScreen, busy: Boolean) = Column {
+    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f).padding(bottom = 14.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineMedium)
+            if (status != null) Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (LocalDensity.current.fontScale <= 1.5f) MacDrawing(null, screen, 56.dp)
+    }
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else Rule(4.dp)
+}
+
+/** The Mac lists the phones that it finds by this ID, so it looks like a code. */
+@Composable
+private fun PhoneID(id: String, bleed: Dp) = Column(Modifier.bleed(bleed)) {
+    HorizontalDivider()
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = bleed, vertical = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
+        itemVerticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.pairing_setup_phone))
+        SelectionContainer { Text(id, Modifier.semantics { contentDescription = id.toList().joinToString(" ") }, style = commandStyle(20, FontWeight.Bold)) }
+    }
+    HorizontalDivider()
 }
 
 /**

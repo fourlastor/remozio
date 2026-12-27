@@ -66,6 +66,22 @@ class PairingComparisonProtectionTest {
         assertEquals(0, closed)
     }
 
+    @Test fun aFinishedPairingSaysSoAndCloses() {
+        // Android's own question about notifications would cover the window, and a preview does not ask it.
+        show(preview = true) { PairingPhase.COMPLETE }
+        ui.onNodeWithText(text(R.string.pairing_setup_complete_title)).assertIsDisplayed()
+        ui.onNodeWithText(text(R.string.pairing_setup_title)).assertDoesNotExist()
+        ui.onNodeWithText(text(R.string.pairing_setup_done)).performClick()
+        ui.waitForIdle()
+        assertEquals(1, closed)
+    }
+
+    @Test fun thePhoneShowsTheIDThatTheMacLists() {
+        show(PairingPhase.CONNECTING)
+        ui.onNodeWithText(text(R.string.pairing_setup_choose_title)).assertIsDisplayed()
+        ui.onNodeWithText("C4D8E012").assertIsDisplayed()
+    }
+
     @Test fun backHidesAPairingThatGoesOn() {
         assumeTrue("This build cannot hide overlays", canHideOverlays)
         show()
@@ -126,14 +142,14 @@ class PairingComparisonProtectionTest {
 
     private fun show(phase: PairingPhase = PairingPhase.COMPARING, mayHaveSavedSetup: Boolean = false) = show(mayHaveSavedSetup) { phase }
 
-    private fun show(mayHaveSavedSetup: Boolean = false, phase: () -> PairingPhase) {
+    private fun show(mayHaveSavedSetup: Boolean = false, preview: Boolean = false, phase: () -> PairingPhase) {
         val first = PairingScreenState(phase = phase(), phoneSuffix = "C4D8E012", comparisonCode = code,
             expiresElapsedMillis = SystemClock.elapsedRealtime() + 60_000, mayHaveSavedSetup = mayHaveSavedSetup)
         ui.runOnUiThread {
             ui.activity.setContent {
                 RemozioTheme {
                     PairingSetupSurface(first.copy(phase = phase()), onConnect = { false }, onCompare = { compared++ }, onExpire = {}, onClose = { closed++ },
-                        onStartAgain = { restarted++ }, onHide = { hidden++ })
+                        onStartAgain = { restarted++ }, onHide = { hidden++ }, preview = preview)
                 }
             }
         }
