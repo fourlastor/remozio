@@ -198,7 +198,7 @@ internal class SampleModel(private val scope: CoroutineScope, private val templa
         situation == SampleSituation.THREE -> listOf(storedMac(incomplete = false),
             StoredMac(CborValue.Bytes(ByteArray(16) { 2 }), "MacBook Pro", false, 1u, false),
             StoredMac(CborValue.Bytes(ByteArray(16) { 3 }), "Mac mini", true, 1u, false))
-        mac != null -> listOf(storedMac(incomplete = false))
+        mac != null -> listOfNotNull(storedMac(incomplete = false), silentMac?.owner?.let { StoredMac(it.recordID, it.label, false, 1u, false) })
         incomplete -> listOf(storedMac(incomplete = true))
         else -> emptyList()
     }

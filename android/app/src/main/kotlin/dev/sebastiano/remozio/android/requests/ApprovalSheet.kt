@@ -68,7 +68,7 @@ import dev.remozio.protocol.RequestPhase
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
-import dev.sebastiano.remozio.android.ui.BandLine
+import dev.sebastiano.remozio.android.ui.Rule
 import dev.sebastiano.remozio.android.ui.LocalBandColors
 import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.Side
@@ -569,7 +569,7 @@ internal fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
                 buildAnnotatedString { append(alternateLabel); markApprovalEscapes(alternateLabel, colors) }
             }, modifier = Modifier.padding(top = 4.dp))
         }
-        BandLine(3.dp)
+        Rule(3.dp)
     }
 }
 
@@ -650,7 +650,7 @@ internal fun RequestTimeLeft(status: TrackedRequestStatus, words: Boolean = fals
     Text(if (words) stringResource(R.string.approval_time_left, clock) else clock,
         style = if (inBand) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
         fontWeight = if (soon) FontWeight.Bold else if (inBand) FontWeight.SemiBold else FontWeight.Normal,
-        color = if (inBand) LocalBandColors.current.onSolid else if (soon) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        color = if (inBand) LocalBandColors.current.onSolid else if (words) androidx.compose.material3.LocalContentColor.current else if (soon) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.semantics { contentDescription = left })
 }
 
@@ -678,7 +678,7 @@ internal fun approvalTimingNotice(status: TrackedRequestStatus, initialAgeMs: Lo
 private fun ApprovalTimingNotice(label: Int, modifier: Modifier) = Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.primaryContainer)) {
     Text(stringResource(label), Modifier.padding(horizontal = Side, vertical = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
         color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
-    BandLine(1.dp)
+    Rule(1.dp)
 }
 
 /** The vibration for a new result. The Mac's signed expiry only confirms what the phone's own clock already announced. */

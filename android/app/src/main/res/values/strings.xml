@@ -656,6 +656,8 @@
     <string name="approval_send_unknown">Your answer may not have reached the Mac. Look at the terminal on your Mac.</string>
     <string name="approval_refused">Your Mac refused this answer because the request changed.</string>
     <string name="pairing_setup_unreadable">Remozio can\'t read this text. Copy the pairing text on your Mac again.</string>
+    <string name="commands_asking">%1$s is asking</string>
+    <string name="settings_app">App</string>
     <plurals name="commands_waiting"><item quantity="one">%1$d request is waiting</item><item quantity="other">%1$d requests are waiting</item></plurals>
     <plurals name="macs_count"><item quantity="one">%1$d Mac</item><item quantity="other">%1$d Macs</item></plurals>
     <string name="approval_started_by_unknown">Started by: not known</string>

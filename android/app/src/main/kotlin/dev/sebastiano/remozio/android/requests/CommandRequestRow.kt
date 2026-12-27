@@ -12,13 +12,14 @@ import dev.remozio.protocol.CborValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import dev.sebastiano.remozio.android.ui.ListRow
+import dev.sebastiano.remozio.android.ui.Place
+import dev.remozio.phone.requests.CommandRequestSnapshot
 import dev.remozio.phone.requests.TrackedRequestStatus
 import dev.remozio.protocol.RequestPhase
 
-/** [finished]: the group that the list put this request in. The row reads the same status, so the two never disagree. */
+/** The state of [request] now, or null while the app is in the background. It is read again each second, because time alone changes it. */
 @Composable
-internal fun CommandRequestRow(request: ScopedCommandRequest, finished: Boolean, title: String, macName: String, phoneID: CborValue.Bytes, onOpen: () -> Unit,
-    accountName: String? = null, denying: Boolean = false) {
+internal fun rememberRequestStatus(request: ScopedCommandRequest, finished: Boolean): CommandRequestSnapshot? {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var visible by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var tick by remember { mutableIntStateOf(0) }
@@ -29,27 +30,27 @@ internal fun CommandRequestRow(request: ScopedCommandRequest, finished: Boolean,
         }
     }
     // Each new status arrives as a new [request], in the same frame in which the list moves it.
-    val snapshot = if (visible) remember(request, finished, tick) { request.session.snapshot(RequestElapsedClock::now) } else null
-    snapshot?.takeUnless { it.closed }?.let { current ->
-        val status = current.status
-        if (status != null && status.status.phase.isTerminal) {
-            FinishedRequestRow(status, macName, phoneID.copyBytes(), listOfNotNull(title.takeIf { it != macName }, accountName))
-            return@let
-        }
-        val answerable = needsAnswer(status, denying)
-        ListRow(title, minHeight = 72.dp, bright = true, large = true, support = accountName, onClick = onOpen,
-            clickLabel = stringResource(R.string.commands_review),
-            below = {
-                when {
-                    status == null -> Text(stringResource(R.string.commands_waiting_status), style = MaterialTheme.typography.bodySmall)
-                    answerable -> { RequestTimeLeft(status, words = true); RequestStatusNote(status) }
-                    else -> RequestStatusSummary(status, denying)
-                }
-            }, end = {
-                if (answerable) Text(stringResource(R.string.commands_review_short), style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary)
-            })
+    return if (visible) remember(request, finished, tick) { request.session.snapshot(RequestElapsedClock::now) }.takeUnless { it.closed } else null
+}
+
+/**
+ * A request that needs no answer now. The card shows those that wait.
+ * [finished]: the group that the list put this request in. The row reads the same status, so the two never disagree.
+ */
+@Composable
+internal fun CommandRequestRow(request: ScopedCommandRequest, finished: Boolean, macName: String, phoneID: CborValue.Bytes, place: Place, onOpen: () -> Unit,
+    accountName: String? = null, denying: Boolean = false, dated: Boolean = false) {
+    val current = rememberRequestStatus(request, finished) ?: return
+    val status = current.status
+    if (status != null && status.status.phase.isTerminal) {
+        FinishedRequestRow(status, macName, phoneID.copyBytes(), listOfNotNull(accountName), place, dated)
+        return
     }
+    ListRow(macName, place = place, minHeight = 72.dp, support = accountName, onClick = onOpen, clickLabel = stringResource(R.string.commands_review),
+        below = {
+            if (status == null) Text(stringResource(R.string.commands_waiting_status), style = MaterialTheme.typography.bodySmall)
+            else RequestStatusSummary(status, denying)
+        })
 }
 
 /** The phone can still answer this request. */

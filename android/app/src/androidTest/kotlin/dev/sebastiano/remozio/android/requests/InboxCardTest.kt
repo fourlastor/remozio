@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
+import android.text.format.DateUtils
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,17 +24,17 @@ import org.junit.Rule
 import org.junit.Test
 
 /** The phone says that nothing waits only for the Macs that answered and had time to send their requests. */
-class InboxBandTest {
+class InboxCardTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
 
-    @Test fun onlyConnectedMacsLetTheBandSayThatNothingWaits() {
+    @Test fun onlyConnectedMacsLetTheCardSayThatNothingWaits() {
         show(listOf(mac(1, "Studio Mac"), mac(2, "MacBook Pro")))
         waitFor(text(R.string.commands_empty))
     }
 
     @Test fun aRequestJustAfterTheConnectionNeverFollowsNothingIsWaiting() {
         show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000)))
-        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        val one = text(R.string.commands_asking, "Studio Mac")
         rule.waitUntil(5_000) {
             neverSaysThatNothingWaits()
             rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
@@ -42,8 +43,8 @@ class InboxBandTest {
 
     @Test fun aFinishedRequestDoesNotShortenTheWait() {
         show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000, finished = true)))
-        waitFor(text(R.string.commands_finished))
-        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        waitFor(today())
+        val one = text(R.string.commands_asking, "Studio Mac")
         rule.waitUntil(5_000) {
             neverSaysThatNothingWaits()
             rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
@@ -55,11 +56,19 @@ class InboxBandTest {
         waitFor(text(R.string.commands_review_short))
         // The end arrives between two ticks of the clock. The row and its group must change together.
         rule.waitUntil(5_000) {
-            val finished = rule.onAllNodesWithText(text(R.string.commands_finished)).fetchSemanticsNodes().isNotEmpty()
+            val finished = rule.onAllNodesWithText(today()).fetchSemanticsNodes().isNotEmpty()
             if (finished) rule.onNodeWithText(text(R.string.commands_review_short)).assertDoesNotExist()
             finished
         }
         rule.onNodeWithText(text(R.string.result_cancelled)).assertIsDisplayed()
+    }
+
+    @Test fun severalWaitingRequestsEachHaveTheirOwnAnswer() {
+        show(listOf(mac(1, "Studio Mac", waiting = true), mac(2, "MacBook Pro", waiting = true)))
+        waitFor(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 2, 2))
+        rule.onNodeWithText("Studio Mac").assertIsDisplayed()
+        rule.onNodeWithText("MacBook Pro").assertIsDisplayed()
+        assertEquals(2, rule.onAllNodesWithText(text(R.string.commands_review_short)).fetchSemanticsNodes().size)
     }
 
     @Test fun theNavigationSaysThatARequestWaitsOnOtherPages() {
@@ -83,7 +92,7 @@ class InboxBandTest {
         assertEquals(1, currentCommandInbox(listOf(owner)).size)
         show(listOf(owner))
         neverSaysThatNothingWaits()
-        rule.onNodeWithText(rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)).assertIsDisplayed()
+        rule.onNodeWithText(text(R.string.commands_asking, "Studio Mac")).assertIsDisplayed()
     }
 
     @Test fun aMacThatIsStillConnectingShowsNoStateAndLeavesTheQuestionOpen() {
@@ -166,6 +175,8 @@ class InboxBandTest {
     private fun show(owners: List<StoredCommandOwner>, manualRetry: Map<CborValue.Bytes, Long> = emptyMap()) = rule.runOnUiThread {
         rule.activity.setContent { RemozioTheme { CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), {}, {}, manualRetry = manualRetry) } }
     }
+    /** The name of the group of requests that ended today. */
+    private fun today() = System.currentTimeMillis().let { DateUtils.getRelativeTimeSpanString(it, it, DateUtils.DAY_IN_MILLIS).toString() }
     private fun text(id: Int, vararg values: Any) = rule.activity.getString(id, *values)
     private fun waitFor(text: String) = rule.waitUntil(5_000) { rule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     private fun neverSaysThatNothingWaits() = rule.onNodeWithText(text(R.string.commands_empty)).assertDoesNotExist()
