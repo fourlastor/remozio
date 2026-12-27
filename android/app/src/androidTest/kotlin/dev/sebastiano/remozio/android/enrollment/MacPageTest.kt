@@ -1,11 +1,25 @@
 package dev.sebastiano.remozio.android.enrollment
 
-import androidx.activity.compose.setContent
+import android.view.KeyEvent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.requestFocus
+import androidx.test.espresso.Espresso
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.RoutingStatusDestination
 import dev.remozio.protocol.RoutingStatusMode
@@ -19,7 +33,7 @@ import dev.sebastiano.remozio.android.routing.MacRoutingAction
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
-import dev.sebastiano.remozio.android.ui.RemozioTheme
+import dev.sebastiano.remozio.android.ui.TestWindow
 import dev.sebastiano.remozio.android.updates.MacUpdateDisplay
 import dev.sebastiano.remozio.android.updates.MacUpdateStatusBody
 import org.junit.Assert.assertEquals
@@ -28,7 +42,7 @@ import org.junit.Test
 
 class MacPageTest {
     @get:Rule val rule = createAndroidComposeRule<InboxEmptyPreviewActivity>()
-    private val mac = StoredMac(CborValue.Bytes(ByteArray(16) { 1 }), "Studio Mac", false, 1u, false)
+    private var mac by mutableStateOf(StoredMac(CborValue.Bytes(ByteArray(16) { 1 }), "Studio Mac", false, 1u, false))
     private var repairs = 0
     private var aways = 0
     private var checks = 0
@@ -69,17 +83,52 @@ class MacPageTest {
         rule.waitUntil { removed == 1 }
     }
 
-    private fun open(status: MacStatus) {
+    @Test fun theOpenMacIsBesideTheListOnALargeWindowAndStaysWhenTheWindowChangesItsSize() {
+        val window = open(MacStatus(MacLink.CONNECTED), width = 900f)
+        // Only the list has this button. A screen reader says its name.
+        rule.onNodeWithContentDescription(text(R.string.pairing_setup_title)).assertIsDisplayed()
+        rule.onNodeWithText(text(R.string.macs_remove_local)).assertExists()
+        // A screen reader says which Mac opened.
+        rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, mac.label)).assertExists()
+
+        window.resize(400f)
+        rule.onNodeWithText(text(R.string.macs_remove_local)).assertExists()
+        rule.onNodeWithContentDescription(text(R.string.pairing_setup_title)).assertDoesNotExist()
+
+        window.resize(900f)
+        rule.onNodeWithText(text(R.string.macs_remove_local)).assertExists()
+        Espresso.pressBack()
+        rule.onNodeWithText(text(R.string.macs_select)).assertIsDisplayed()
+
+        // The keyboard goes into the pane and back to the row.
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+        val row = rule.onNode(hasText(mac.label) and hasClickAction())
+        row.requestFocus()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+        rule.onNode(isFocused() and hasAnyAncestor(SemanticsMatcher.keyIsDefined(SemanticsProperties.PaneTitle))).assertExists()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE)
+        rule.onNodeWithText(text(R.string.macs_select)).assertIsDisplayed()
+        row.assertIsFocused()
+
+        // A change of an open Mac does not take the keyboard away from the list.
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+        row.requestFocus()
+        mac = StoredMac(mac.recordID, "Office Mac", false, 2u, false)
+        rule.onNode(hasText("Office Mac") and hasClickAction()).assertIsFocused()
+    }
+
+    private fun open(status: MacStatus, width: Float = 400f): TestWindow {
         val routing = MacRoutingDisplay(MacRoutingAvailability.ONLINE, RoutingStatusMode.AUTOMATIC, null, RoutingStatusDestination.PHONES,
             RoutingStatusReason.IDLE, false, 1000, MacRoutingAction.IDLE, true)
-        rule.runOnUiThread { rule.activity.setContent { RemozioTheme {
+        val window = TestWindow(rule, width) {
             StoredMacSurface(MacInventoryState.Ready(listOf(mac)), onChanged = {}, onPair = {}, onRemove = { removed++ }, status = { status },
                 routing = { MacRoutingControls(routing, onSetAway = { aways++ }, onRefresh = { checks++ }) }, update = {
                     MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false,
                         canDefer = false, canCancelDrain = false), working = false, incomplete = false, onSchedule = {})
                 }, onCheck = {})
-        } } }
+        }
         rule.onNodeWithText(mac.label).performClick()
+        return window
     }
 
     private fun text(id: Int) = rule.activity.getString(id)

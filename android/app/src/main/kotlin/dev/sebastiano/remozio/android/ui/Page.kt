@@ -89,15 +89,17 @@ internal fun TabPage(title: String, action: @Composable () -> Unit = {}, content
     }, content = content)
 }
 
+/** A window of 840 dp has this space beside the navigation rail. */
+internal fun fitsPanes(width: Dp) = width >= 760.dp
+
 /**
  * A list and the subject that is open. The [detail] has its own pane when both fit, and otherwise shows itself over the list.
  * In a pane it uses [DetailPane], and its row in the list is an open [ListRow].
- * A window of 840 dp has this space beside the navigation rail.
  */
 @Composable
 internal fun Panes(insets: PaddingValues, list: @Composable () -> Unit, detail: @Composable (pane: Boolean) -> Unit) = BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
     val listWidth = (maxWidth * .4f).coerceIn(360.dp, 420.dp)
-    if (maxWidth >= 760.dp) CompositionLocalProvider(LocalOpenRow provides remember { FocusRequester() }) {
+    if (fitsPanes(maxWidth)) CompositionLocalProvider(LocalOpenRow provides remember { FocusRequester() }) {
         Row {
             Box(Modifier.width(listWidth).fillMaxHeight()) { list() }
             Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
@@ -114,9 +116,10 @@ private val LocalOpenRow = compositionLocalOf<FocusRequester?> { null }
 /**
  * The open subject beside its list. It is in the window of the list, so it does here what a dialog does by itself:
  * a screen reader says its [title], the keyboard goes into it, and Close, Back and Escape give the focus back to its row.
+ * The keyboard goes into it again for another [page] of the subject, but not for a new title: that can change by itself.
  */
 @Composable
-internal fun DetailPane(title: String, onClose: () -> Unit, content: @Composable (close: () -> Unit) -> Unit) {
+internal fun DetailPane(title: String, onClose: () -> Unit, page: Any? = null, content: @Composable (close: () -> Unit) -> Unit) {
     val focus = remember { FocusRequester() }
     val row = LocalOpenRow.current
     val close = { row?.requestFocus(); onClose() }
@@ -124,8 +127,8 @@ internal fun DetailPane(title: String, onClose: () -> Unit, content: @Composable
     // Compose uses Escape to leave a group, so the pane takes the key first.
     val escape = Modifier.onKeyEvent { event -> (event.key == Key.Escape).also { if (it && event.type == KeyEventType.KeyUp) close() } }
     Box(escape.semantics { paneTitle = title }.focusRequester(focus).focusGroup()) { content(close) }
-    // Other content has another title. Touch gives nothing the focus.
-    LaunchedEffect(title) { focus.requestFocus() }
+    // Touch gives nothing the focus.
+    LaunchedEffect(page) { focus.requestFocus() }
 }
 
 /** One subject of a tab, on its own page. */
