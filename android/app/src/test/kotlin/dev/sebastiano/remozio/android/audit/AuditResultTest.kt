@@ -30,7 +30,7 @@ class AuditResultTest {
         assertEquals(Triple(Mark.DASH, R.string.result_cancelled, R.string.result_restarted),
             result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.AUTHORITY_RESTARTED))
         assertEquals(Triple(Mark.QUESTION, R.string.result_disappeared, null),
-            result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.TARGET_DISAPPEARED))
+            result(AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, AuditReason.TARGET_DISAPPEARED))
         assertEquals(Triple(Mark.CLOCK, R.string.status_time_ran_out, R.string.result_not_run),
             result(AuditEventKind.EXPIRED, AuditOutcome.EXPIRED, AuditReason.AUTHORIZATION_EXPIRED))
         assertEquals(Triple(Mark.QUESTION, R.string.result_unknown, null),

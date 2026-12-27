@@ -16,13 +16,13 @@ internal fun auditResult(event: AuditEventMetadata): FinishedResult? {
         AuditOutcome.NO_DISPATCH -> when (event.reason) {
             AuditReason.USER_DECLINED -> StatusHeadline.DECLINED
             AuditReason.USER_CANCELLED -> StatusHeadline.CANCELLED
-            AuditReason.TARGET_DISAPPEARED -> StatusHeadline.DISAPPEARED
             AuditReason.AUTHORITY_RESTARTED -> StatusHeadline.RESTART_CANCELLED
             else -> StatusHeadline.NOT_DISPATCHED
         }
         AuditOutcome.CANCELLED -> StatusHeadline.CANCELLED
         AuditOutcome.EXPIRED -> if (event.reason == AuditReason.TARGET_TIMED_OUT) StatusHeadline.TARGET_EXPIRED else StatusHeadline.AUTHORIZATION_EXPIRED
-        AuditOutcome.UNRESOLVED -> StatusHeadline.UNKNOWN
+        // Nobody approved a request whose program disappeared, so nothing ran.
+        AuditOutcome.UNRESOLVED -> if (event.reason == AuditReason.TARGET_DISAPPEARED) StatusHeadline.DISAPPEARED else StatusHeadline.UNKNOWN
         AuditOutcome.PENDING, AuditOutcome.REJECTED, AuditOutcome.UNKNOWN -> return null
     }
     val result = finishedResult(headline)

@@ -144,7 +144,7 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                         when (val content = archive.content) {
                             CachedAuditContent.Missing -> item { AuditNotice(R.string.audit_missing) }
                             CachedAuditContent.Unavailable -> item { AuditNotice(R.string.audit_scope_unavailable, onRetry) }
-                            is CachedAuditContent.Loaded -> auditGroup(content.history) { selection = AuditSelection(scope, archive, content, it) }
+                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = category != null || outcome != null) { selection = AuditSelection(scope, archive, content, it) }
                         }
                     } }
                 }
@@ -249,7 +249,7 @@ private fun ChoiceLabel(label: String) = Column {
     if ('\n' in label) Text(label.substringAfter('\n'), style = commandStyle(12))
 }
 
-private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEventMetadata) -> Unit) {
+private fun LazyListScope.auditGroup(group: AuditHistoryGroup, filtered: Boolean, onEvent: (AuditEventMetadata) -> Unit) {
     if (group.conflictingProofCount > 0) item { AuditNotice(R.string.audit_conflict) }
     if (group.reports.any { it.status.disposition == AuditHistoryDisposition.UNAVAILABLE || it.status.disposition == AuditHistoryDisposition.CURSOR_AHEAD }) {
         item { AuditNotice(R.string.audit_report_discontinuity) }
@@ -264,7 +264,10 @@ private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEv
                 Quiet(stringResource(R.string.audit_segment_started, stringResource(epoch.descriptor?.cause?.let { auditLabel(it) } ?: R.string.audit_unknown)),
                     Modifier.padding(horizontal = Edge * 2, vertical = 8.dp))
             }
-            if (epoch.records.isEmpty()) item { AuditNotice(if (epoch.retainedRecordCount > 0) R.string.audit_no_matching else R.string.audit_no_events) }
+            // Without a filter, retained events and no rows mean that every request continues in a newer segment.
+            if (epoch.records.isEmpty() && (filtered || epoch.retainedRecordCount == 0)) item {
+                AuditNotice(if (epoch.retainedRecordCount > 0) R.string.audit_no_matching else R.string.audit_no_events)
+            }
             val rows = auditRows(epoch.records, epoch.gaps, newestFirst = true)
             itemsIndexed(rows) { index, row ->
                 Box(Modifier.padding(horizontal = Edge)) { when (row) {
