@@ -45,7 +45,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any) {
+internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.macs
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -68,14 +68,14 @@ internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Uni
             else -> app.pairing.remove(mac.recordID, mac.revision)
         }
     }, routing = { mac -> rememberRoutingControls(mac.recordID) }, update = { mac -> MacUpdateStatusContent(mac.recordID) },
-        onCheck = { onCheck(it.recordID) })
+        onCheck = { onCheck(it.recordID) }, pairLabel = pairLabel)
 }
 
 /** The list and the page of one Mac, without their storage. The caller reads the Macs, removes them and gives their live status. */
 @Composable
 internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, onPair: () -> Unit,
     onRemove: suspend (StoredMac) -> Unit, routing: @Composable (StoredMac) -> MacRoutingControls, update: @Composable (StoredMac) -> Unit,
-    onCheck: (StoredMac) -> Unit) {
+    onCheck: (StoredMac) -> Unit, pairLabel: Int = R.string.pairing_setup_title) {
     val scope = rememberCoroutineScope()
     var opened by remember { mutableStateOf<CborValue.Bytes?>(null) }
     var removal by remember { mutableStateOf<StoredMac?>(null) }
@@ -141,7 +141,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         is MacInventoryState.Ready -> {
             val mac = state.macs.singleOrNull { it.recordID == opened }
             if (mac == null) {
-                MacRows(state.macs, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair,
+                MacRows(state.macs, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
                     notice = { if (removalError != null) androidx.compose.foundation.layout.Box(Modifier.padding(horizontal = Side, vertical = 16.dp)) { error() } })
                 return
             }

@@ -27,6 +27,11 @@ class PairingWindowProtectionTest {
         }
     }
 
+    @Test fun onlyStepsThatWaitForTheUserOrTheMacCanBeHidden() {
+        assertEquals(setOf(PairingPhase.CONNECTING, PairingPhase.COMPARING, PairingPhase.SUBMITTING, PairingPhase.CHECKING),
+            PairingPhase.entries.filter { it.canWaitHidden }.toSet())
+    }
+
     @Test fun aSignerCannotLaunchAPromptBeforeWindowProtectionSucceeds() {
         val window = PairingWindowProtection()
         val signer = Any()

@@ -9,7 +9,11 @@ internal val PairingPhase.displaysComparison: Boolean
     get() = this == PairingPhase.COMPARING || this == PairingPhase.PREPARING || this == PairingPhase.BIOMETRIC ||
         this == PairingPhase.SUBMITTING
 
-/** A tap outside the sheet or a swipe must not end these steps. Back and the buttons still do. */
+/** Back hides the sheet in these steps, and the attempt goes on. In the others Back ends it. */
+internal val PairingPhase.canWaitHidden: Boolean get() = this == PairingPhase.CONNECTING || this == PairingPhase.COMPARING ||
+    this == PairingPhase.SUBMITTING || this == PairingPhase.CHECKING
+
+/** A tap outside the sheet or a swipe must not end these steps. */
 internal val PairingPhase.keepsSheetOpen: Boolean get() = this == PairingPhase.CONNECTING || this == PairingPhase.CHECKING || displaysComparison
 
 internal fun requiresPairingWindowProtection(phase: PairingPhase, preview: Boolean): Boolean =

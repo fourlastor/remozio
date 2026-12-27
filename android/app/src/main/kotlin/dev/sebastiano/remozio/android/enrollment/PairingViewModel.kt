@@ -15,7 +15,10 @@ import dev.remozio.protocol.PairingTranscript
 import dev.remozio.protocol.RePairInvitation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 
 internal enum class RePairAvailability { ELIGIBLE, PENDING, UNAVAILABLE }
 internal enum class PairingPhase { CLOSED, INPUT, CONNECTING, COMPARING, PREPARING, BIOMETRIC, SUBMITTING, CHECKING, COMPLETE, RECOVERY_PENDING, ALREADY_PAIRED, FAILED, RE_PAIR_FAILED, EXPIRED, CLOSING }
@@ -73,6 +76,9 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
     private val scope = CoroutineScope(job + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(PairingScreenState())
     val state = mutable.asStateFlow()
+    private val hiddenIn = MutableStateFlow<PairingPhase?>(null)
+    /** The user hid the sheet, and the attempt goes on. The next step shows the sheet again, because it asks or tells something. */
+    val hidden = combine(mutable, hiddenIn) { state, phase -> phase == state.phase }.stateIn(scope, SharingStarted.Eagerly, false)
     private var attempt: AndroidPairingAttempt? = null
     private var operation: Job? = null
     private var foreground = false
@@ -80,10 +86,15 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
     /** What follows [PairingPhase.CLOSING]. */
     private var afterClosing = PairingScreenState()
 
+    fun hide() { if (mutable.value.phase.canWaitHidden) hiddenIn.value = mutable.value.phase }
+
+    /** Also shows a hidden attempt again. */
     fun open() {
+        hiddenIn.value = null
         if (mutable.value.phase == PairingPhase.CLOSED) mutable.value = PairingScreenState(PairingPhase.INPUT)
     }
     fun openRecovery(recordID: CborValue.Bytes) {
+        hiddenIn.value = null
         if (mutable.value.phase == PairingPhase.CLOSED) {
             mutable.value = PairingScreenState(PairingPhase.INPUT, recoveryRecordID = recordID)
         }
@@ -153,6 +164,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                     val deadline = owner.deadline
                     mutable.value = mutable.value.copy(phase = PairingPhase.COMPARING, transcript = transcript, comparisonCode = transcript.verificationCode(),
                         expiresElapsedMillis = deadline.expiresElapsedMillis, clockSkewAdvisory = deadline.clockSkewAdvisory)
+                    expireAt(owner, deadline.expiresElapsedMillis)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -233,6 +245,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
 
     /** Asks the Mac whether it saved this pairing. It never sends a proof again. */
     fun checkAgain(recordID: CborValue.Bytes) {
+        hiddenIn.value = null
         val current = mutable.value
         if (current.phase != PairingPhase.CLOSED && !(current.phase == PairingPhase.FAILED && current.unconfirmedRecordID == recordID)) return
         if (operation?.isActive == true) return
@@ -251,6 +264,14 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
         val inventory = app.macs.read() as? MacInventoryState.Ready
         // Without a readable list the phone cannot say how the check ended.
         mutable.value = checkedPairing(recordID, outcome.takeIf { inventory != null }, inventory?.macs?.find { it.recordID == recordID })
+    }
+    /** A hidden sheet does not count the time. */
+    private fun expireAt(owner: AndroidPairingAttempt, elapsedMillis: Long) = scope.launch {
+        while (attempt === owner) {
+            val remaining = elapsedMillis - SystemClock.elapsedRealtime()
+            if (remaining <= 0) { expire(); return@launch }
+            delay(remaining)
+        }
     }
     fun expire() {
         if (mutable.value.phase == PairingPhase.COMPARING) {

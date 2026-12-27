@@ -66,9 +66,10 @@ import dev.sebastiano.remozio.android.ui.TextButton
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActivity, testV2: Boolean = false,
-    onOpenMacs: (() -> Unit)? = null) {
+    onOpenMacs: (() -> Unit)? = null, onHide: (() -> Unit)? = null) {
     val state by model.state.collectAsState()
-    if (state.phase == PairingPhase.CLOSED) return
+    val hidden by model.hidden.collectAsState()
+    if (state.phase == PairingPhase.CLOSED || hidden) return
     val lifecycle = activity.lifecycle
     DisposableEffect(lifecycle, model) {
         val observer = object : DefaultLifecycleObserver {
@@ -84,7 +85,7 @@ internal fun PairingSetupSheet(model: PairingViewModel, activity: ComponentActiv
         inspectRePairV2 = model::inspectRePairV2, legacyInputEnabled = !testV2,
         biometrics = PairingBiometricHost(activity, model::biometricResult),
         isAlreadyPaired = model::isAlreadyPaired, onOpenMacs = onOpenMacs, onStartAgain = model::startAgain,
-        onCheckAgain = rememberPairingCheck(model::checkAgain))
+        onCheckAgain = rememberPairingCheck(model::checkAgain), onHide = onHide)
 }
 
 /** The check looks for the Mac on the local network first. Without the permission it can still use another way. */
@@ -130,6 +131,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     onOpenMacs: (() -> Unit)? = null,
     onStartAgain: (() -> Unit)? = null,
     onCheckAgain: ((CborValue.Bytes) -> Unit)? = null,
+    onHide: (() -> Unit)? = null,
 ) {
     require(standIns == null || preview) { "Only a preview can use stand-ins" }
     var seconds by remember(state.transcript) { mutableLongStateOf(0) }
@@ -143,6 +145,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
             delay(1000)
         }
     }
+    val onDismiss = onHide.takeIf { state.phase.canWaitHidden } ?: onClose
     val needsProtection = requiresPairingWindowProtection(state.phase, preview)
     val capturePolicy = if (needsProtection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
     val timedContent: @Composable (Modifier, Boolean) -> Unit = { modifier, wide ->
@@ -179,7 +182,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
         // Keep capture protection on the old window until Compose removes it and its content.
         key(needsProtection) {
             if (maxWidth >= 600.dp) {
-                Dialog(onDismissRequest = onClose,
+                Dialog(onDismissRequest = onDismiss,
                     properties = DialogProperties(securePolicy = capturePolicy, usePlatformDefaultWidth = false,
                         dismissOnClickOutside = !state.phase.keepsSheetOpen)) {
                     Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(24.dp), shape = MaterialTheme.shapes.extraLarge) {
@@ -187,13 +190,13 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                     }
                 }
             } else {
-                ModalBottomSheet(onDismissRequest = onClose,
+                ModalBottomSheet(onDismissRequest = onDismiss,
                     sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
                         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
                     sheetGesturesEnabled = !state.phase.keepsSheetOpen, dragHandle = null,
                     properties = ModalBottomSheetProperties(securePolicy = capturePolicy,
                         shouldDismissOnClickOutside = !state.phase.keepsSheetOpen)) {
-                    EscapeCloses(onClose = onClose)
+                    EscapeCloses(onClose = onDismiss)
                     timedContent(Modifier.padding(horizontal = Side).padding(top = 18.dp, bottom = 14.dp), false)
                 }
             }

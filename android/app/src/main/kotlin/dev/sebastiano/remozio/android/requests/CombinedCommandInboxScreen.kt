@@ -46,7 +46,7 @@ import dev.sebastiano.remozio.android.ui.TextButton
 
 @Composable
 internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandInboxNavigation,
-    onRepair: (CborValue.Bytes) -> Unit, onCheck: (CborValue.Bytes) -> Unit, pairingOpen: Boolean) {
+    onRepair: (CborValue.Bytes) -> Unit, onCheck: (CborValue.Bytes) -> Unit, pairingOpen: Boolean, pairLabel: Int) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val runtime = app.foregroundCommands
     val denying by app.denials.pending.collectAsStateWithLifecycle()
@@ -57,7 +57,7 @@ internal fun CombinedCommandInboxScreen(onPair: () -> Unit, navigation: CommandI
         val macs = if ((state as? ForegroundCommandState.Ready)?.owners?.isEmpty() == true) (app.macs.read() as? MacInventoryState.Ready)?.macs else null
         value = macs?.firstOrNull { it.setupIncomplete }
     }
-    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, unfinished = unfinished, onCheck = onCheck, onReconnect = runtime::reconnect,
+    CombinedCommandInboxSurface(state, onPair, runtime::refresh, navigation, unfinished = unfinished, onCheck = onCheck, pairLabel = pairLabel, onReconnect = runtime::reconnect,
         onRepair = onRepair, manualRetry = manualRetry, denying = denying,
         routing = { rememberRoutingDisplay(it) },
         notificationWarning = { dev.sebastiano.remozio.android.push.NotificationWarningRow() })
@@ -70,7 +70,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     onReconnect: (CommandConnection) -> Unit = { onRetry() },
     onRepair: ((CborValue.Bytes) -> Unit)? = null, manualRetry: Set<CborValue.Bytes> = emptySet(),
     denying: Set<String> = emptySet(),
-    unfinished: StoredMac? = null, onCheck: (CborValue.Bytes) -> Unit = {},
+    unfinished: StoredMac? = null, onCheck: (CborValue.Bytes) -> Unit = {}, pairLabel: Int = R.string.pairing_setup_title,
     routing: @Composable (CborValue.Bytes) -> MacRoutingDisplay? = { null },
     notificationWarning: @Composable () -> Unit = {}) {
     val ready = state is ForegroundCommandState.Ready
@@ -117,7 +117,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 if (state == ForegroundCommandState.Unavailable) item(key = "retry") { BandAction(R.string.macs_retry, onRetry) }
                 if (ready && owners.isEmpty()) item(key = "pair") {
                     if (unfinished != null) BandAction(R.string.pairing_check_again) { onCheck(unfinished.recordID) }
-                    else BandAction(R.string.pairing_setup_title, onPair)
+                    else BandAction(pairLabel, onPair)
                 }
                 items(unsettled, key = { "connection:${commandIdentityText(it.recordID)}" }) { owner ->
                     CommandPeerStatus(owner, owners, onRetry, onReconnect, onRepair, owner.recordID in manualRetry, onlyTask)

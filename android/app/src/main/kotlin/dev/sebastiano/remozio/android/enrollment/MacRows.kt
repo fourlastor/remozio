@@ -35,7 +35,7 @@ import dev.sebastiano.remozio.android.ui.alignLabelToStart
 /** One row for each Mac. The page of a Mac keeps its details and Remove. */
 @Composable
 internal fun MacRows(macs: List<StoredMac>, routing: @Composable (StoredMac) -> MacRoutingControls, onOpen: (StoredMac) -> Unit, onPair: () -> Unit,
-    notice: @Composable ColumnScope.() -> Unit = {}) {
+    pairLabel: Int = R.string.pairing_setup_title, notice: @Composable ColumnScope.() -> Unit = {}) {
     val states = macs.map { mac -> key(mac.recordID) { mac to routing(mac) } }
     val reachable = states.count { (mac, state) -> isReachable(mac, state.model) }
     BandScreen {
@@ -43,12 +43,12 @@ internal fun MacRows(macs: List<StoredMac>, routing: @Composable (StoredMac) -> 
             if (macs.isEmpty()) {
                 Band(stringResource(R.string.no_macs_paired), stringResource(R.string.pairing_empty_description))
                 notice()
-                BandAction(R.string.pairing_setup_title, onPair)
+                BandAction(pairLabel, onPair)
             } else {
                 Band(stringResource(R.string.nav_macs), stringResource(R.string.macs_reachable, reachable, macs.size))
                 notice()
                 states.forEach { (mac, state) -> key(mac.recordID) { MacRow(mac, state, onlyMac = macs.size == 1) { onOpen(mac) } } }
-                TextButton(onPair, Modifier.padding(horizontal = Side, vertical = 8.dp).alignLabelToStart()) { Text(stringResource(R.string.pairing_setup_title)) }
+                TextButton(onPair, Modifier.padding(horizontal = Side, vertical = 8.dp).alignLabelToStart()) { Text(stringResource(pairLabel)) }
             }
         }
     }

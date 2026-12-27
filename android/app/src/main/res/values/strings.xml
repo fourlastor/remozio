@@ -443,6 +443,7 @@
     <string name="pairing_setup_clock_advisory">Check that automatic date and time are on for your phone and Mac.</string>
     <string name="pairing_setup_question">Does your Mac show this code?</string>
     <string name="pairing_setup_type_title">Type this on your Mac</string>
+    <string name="pairing_continue">Continue pairing</string>
     <string name="pairing_check_again">Check again</string>
     <string name="pairing_setup_checking">The reply from your Mac did not arrive. Asking your Mac again…</string>
     <string name="pairing_setup_start_again">Start again</string>

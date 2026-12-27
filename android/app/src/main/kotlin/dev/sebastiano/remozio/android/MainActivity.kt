@@ -106,7 +106,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     var destination by rememberSaveable { mutableIntStateOf(0) }
     val route by navigation.state.collectAsStateWithLifecycle()
     val setup by pairing.state.collectAsStateWithLifecycle()
-    val pairingOpen = setup.phase != PairingPhase.CLOSED
+    val hidden by pairing.hidden.collectAsStateWithLifecycle()
+    val pairingOpen = setup.phase != PairingPhase.CLOSED && !hidden
     LaunchedEffect(route.inboxRequested, pairingOpen) {
         if (route.inboxRequested && !pairingOpen) {
             destination = 0
@@ -133,11 +134,13 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
             2 -> AuditScreen()
             3 -> SettingsScreen()
             else -> CombinedCommandInboxScreen(pairing::open, navigation, pairing::openRecovery,
-                onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen)
+                onCheck = rememberPairingCheck(pairing::checkAgain), pairingOpen = pairingOpen, pairLabel = pairLabel(hidden))
         }
     }
-    PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 })
+    PairingSetupSheet(pairing, activity, onOpenMacs = { pairing.close(); destination = 1 }, onHide = pairing::hide)
 }
+
+private fun pairLabel(hidden: Boolean) = if (hidden) R.string.pairing_continue else R.string.pairing_setup_title
 
 /** The same adaptive navigation shell is used by the app and its debug display fixtures. [waiting]: requests that need an answer. */
 @Composable
@@ -219,5 +222,7 @@ private fun navigationItemWeights(texts: List<String>, width: Dp): List<Float> {
 @Composable
 private fun MacsScreen(pairing: PairingViewModel) {
     val setup by pairing.state.collectAsState()
-    StoredMacList(onPair = pairing::open, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED)
+    val hidden by pairing.hidden.collectAsState()
+    StoredMacList(onPair = pairing::open, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED,
+        pairLabel = pairLabel(hidden))
 }
