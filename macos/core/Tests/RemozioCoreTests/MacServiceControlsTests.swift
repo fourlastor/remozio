@@ -21,7 +21,12 @@ final class MacServiceControlsTests: XCTestCase {
         func setUnreachable() { unreachable = true }
         func turnOff(_ service: SetupServiceStatus.Service) { off = [service] }
         func failStart(_ error: any Error) { startResult = .failure(error) }
-        func services() throws -> [SetupServiceStatus.Observation]? {
+        private var holding = false
+        private(set) var held = false
+        /// The next reading gets no answer. It ends only when its task is cancelled.
+        func holdNextReading() { holding = true; held = false }
+        func services() async throws -> [SetupServiceStatus.Observation]? {
+            if holding { holding = false; held = true; try await Task.sleep(for: .seconds(3600)) }
             if unreachable { throw Failure() }
             return readings
         }
@@ -39,10 +44,23 @@ final class MacServiceControlsTests: XCTestCase {
     private lazy var controls = MacServiceControls(driver: driver, now: { [clock] in clock.now })
     private let recent = State.running(milliseconds: 2000, lastExit: nil)
 
+    /// Reads at least every 30 seconds, like the window while it is active.
     private func problem(after wait: Duration = .zero, answers: Bool = false) async -> MacServiceProblem? {
-        clock.now += wait
+        var left = wait
+        while left > .seconds(30) {
+            clock.now += .seconds(30); left -= .seconds(30)
+            await controls.refresh(authorityAnswers: answers)
+        }
+        clock.now += left
         await controls.refresh(authorityAnswers: answers)
         return controls.problem
+    }
+    /// A reading that waits for its answer.
+    private func heldReading(answers: Bool) async -> Task<Void, Never> {
+        await driver.holdNextReading()
+        let reading = Task { await controls.refresh(authorityAnswers: answers) }
+        while await !driver.held { await Task.yield() }
+        return reading
     }
 
     func testAMissingServiceCanBeStartedUntilTheAuthorityAnswersAndTransportRuns() async {
@@ -102,6 +120,30 @@ final class MacServiceControlsTests: XCTestCase {
         found = await problem(after: MacServiceControls.startLimit); XCTAssertEqual(found, .notAnswering)
         found = await problem(answers: true); XCTAssertNil(found)
         found = await problem(); XCTAssertEqual(found, .starting, "An answer starts the time again")
+    }
+
+    func testTimeWithoutReadingsDoesNotCount() async {
+        await driver.set()
+        var found = await problem(); XCTAssertEqual(found, .starting)
+        // The window was in the background, or the Mac slept.
+        clock.now += .seconds(600)
+        found = await problem(); XCTAssertEqual(found, .starting, "Nobody saw what happened in that time")
+        found = await problem(after: MacServiceControls.startLimit); XCTAssertEqual(found, .notAnswering)
+    }
+
+    func testACancelledReadingChangesNothing() async {
+        await driver.set(transport: .notLoaded)
+        _ = await problem(answers: true)
+        let reading = await heldReading(answers: true)
+        reading.cancel(); await reading.value
+        XCTAssertEqual(controls.problem, .notLoaded(startFailed: false))
+    }
+
+    func testAReadingThatFollowsACancelledOneIsNotSkipped() async {
+        await driver.set(transport: .notLoaded)
+        let old = await heldReading(answers: false)
+        old.cancel()
+        let found = await problem(answers: true); XCTAssertEqual(found, .notLoaded(startFailed: false))
     }
 
     func testAStartCannotFixAServiceThatIsTurnedOffOrBlocked() async {

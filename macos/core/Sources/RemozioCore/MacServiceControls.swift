@@ -63,17 +63,20 @@ private struct NativeMacServiceDriver: MacServiceDriver {
 public final class MacServiceControls {
     /// A service that needs less time than this to answer is not reported as broken.
     static let startLimit = Duration.seconds(60)
+    /// The window reads at least every 30 seconds while it is active. After a longer gap, nobody saw what happened.
+    private static let longestGap = Duration.seconds(45)
 
     public private(set) var problem: MacServiceProblem?
     @ObservationIgnored private let driver: any MacServiceDriver
     @ObservationIgnored private let now: () -> ContinuousClock.Instant
     /// When each service was first seen in a state that a start also passes through.
     @ObservationIgnored private var unsettled: [SetupServiceStatus.Service: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var lastReading: ContinuousClock.Instant?
     @ObservationIgnored private var startFailed = false
     /// After a start, a transport that is not up yet counts, although the authority already answers.
     @ObservationIgnored private var confirmingStart = false
     @ObservationIgnored private var startRequested = false
-    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var refreshing: Task<Void, Never>?
 
     public convenience init() { self.init(driver: NativeMacServiceDriver()) }
     init(driver: any MacServiceDriver, now: @escaping () -> ContinuousClock.Instant = { .now }) {
@@ -82,27 +85,39 @@ public final class MacServiceControls {
     }
 
     /// `authorityAnswers` is the proof that launchd cannot give.
+    /// A reading waits for the one before it. A cancelled reading changes nothing.
     public func refresh(authorityAnswers: Bool) async {
-        guard !refreshing, !startRequested else { return }
-        refreshing = true
-        defer { refreshing = false }
+        let previous = refreshing
+        let reading = Task {
+            await previous?.value
+            await read(authorityAnswers: authorityAnswers)
+        }
+        refreshing = reading
+        await withTaskCancellationHandler { await reading.value } onCancel: { reading.cancel() }
+    }
+
+    private func read(authorityAnswers: Bool) async {
+        guard !Task.isCancelled, !startRequested else { return }
         let services: [SetupServiceStatus.Observation]
         do {
             guard let current = try await driver.services() else {
                 // Setup is busy. The last answer stays, unless the authority proves it wrong.
-                if authorityAnswers, !startRequested { problem = nil }
+                if authorityAnswers, !startRequested, !Task.isCancelled { problem = nil }
                 return
             }
             services = current
         } catch {
-            if !startRequested { problem = nil }
+            if !startRequested, !Task.isCancelled { problem = nil }
             return
         }
+        guard !Task.isCancelled else { return }
+        if let lastReading, lastReading.duration(to: now()) > Self.longestGap { unsettled = [:] }
+        lastReading = now()
         var found: [MacServiceProblem] = []
         for service in services where service.service != .gateway {
             if let value = await problem(service, answers: service.service == .authority && authorityAnswers) { found.append(value) }
         }
-        guard !startRequested else { return }
+        guard !startRequested, !Task.isCancelled else { return }
         if !found.contains(where: { if case .notLoaded = $0 { true } else { false } }) { startFailed = false }
         let worst = found.max { $0.urgency < $1.urgency }
         if worst == nil { confirmingStart = false }
