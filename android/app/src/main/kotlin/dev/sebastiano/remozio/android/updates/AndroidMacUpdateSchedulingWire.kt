@@ -6,6 +6,7 @@ import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
 import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.transport.ApprovalCarrierRoute
@@ -59,7 +60,8 @@ internal suspend fun androidMacUpdateSchedulingWire(
         val connector = ApprovalChannelConnector(arrayOf(identity.keyManager), enrollment.transportPublicKey.copyBytes(),
             ChannelScope(enrollment.macID.copyBytes(), enrollment.accountID.copyBytes(), enrollment.phoneID.copyBytes(),
                 enrollment.epoch.copyBytes()), emptyList(), emptySet(), PhoneUpdateSchedulingFrame.MAXIMUM_BYTES,
-            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_SCHEDULING)
+            trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = EnrolledChannelPurpose.UPDATE_SCHEDULING,
+            onRouteFailure = ::logRouteFailure)
         val relay = enrollment.relayCredential?.let { credential ->
             ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) }
         }

@@ -10,6 +10,7 @@ import dev.remozio.protocol.PhoneRoutingFrame
 import dev.remozio.protocol.PhonePushRecoveryFrame
 import java.io.IOException
 import javax.net.ssl.KeyManager
+import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -33,9 +34,12 @@ fun interface ApprovalCarrierRoute {
 /** How far an attempt came. [AUTHENTICATION] covers pinned TLS and the protocol negotiation. */
 enum class ChannelConnectStage { DISCOVERY, CONNECTION, AUTHENTICATION }
 
-/** One failed route, for diagnostics. It holds type names only, because an error message can contain an address. */
-class ChannelConnectFailure internal constructor(val relay: Boolean, val stage: ChannelConnectStage, val error: String) {
-    override fun toString() = "${if (relay) "relay" else "direct"} route failed at ${stage.name}: $error"
+/** One failed or cancelled route, for diagnostics. It holds type names only, because an error message can contain an address. */
+class ChannelConnectFailure internal constructor(
+    val purpose: EnrolledChannelPurpose, val relay: Boolean, val stage: ChannelConnectStage, val elapsedMillis: Long, val error: String,
+) {
+    override fun toString() =
+        "${purpose.name} ${if (relay) "relay" else "direct"} route failed at ${stage.name} after $elapsedMillis ms: $error"
 }
 
 /** The type names of a failure and its causes, without any message. */
@@ -58,18 +62,30 @@ class ApprovalChannelConnector(
 
     suspend fun connect(parent: CoroutineScope, direct: Flow<ApprovalCarrierRoute>, relay: ApprovalCarrierRoute?,
                         directTimeoutMillis: Long = 3_000): NegotiatedTLSChannel {
+        var relayed = false
         var stage = ChannelConnectStage.DISCOVERY
-        fun report(relayed: Boolean, error: String) = onRouteFailure(ChannelConnectFailure(relayed, stage, error))
-        return directFirst(direct, relay, directTimeoutMillis, { route ->
-            try { open(parent, route) { stage = it } }
-            catch (failure: Exception) {
-                // An inner timeout is also a CancellationException, but it is a failure of this route.
-                if (failure is CancellationException) currentCoroutineContext().ensureActive()
-                report(route === relay, failureTypes(failure))
-                stage = ChannelConnectStage.DISCOVERY
-                throw failure
-            }
-        }, { it.close() }, { error -> report(false, error); stage = ChannelConnectStage.DISCOVERY })
+        var started = TimeSource.Monotonic.markNow()
+        fun report(error: String) {
+            onRouteFailure(ChannelConnectFailure(purpose, relayed, stage, started.elapsedNow().inWholeMilliseconds, error))
+            stage = ChannelConnectStage.DISCOVERY
+            started = TimeSource.Monotonic.markNow()
+        }
+        try {
+            return directFirst(direct, relay, directTimeoutMillis, { route ->
+                relayed = route === relay
+                started = TimeSource.Monotonic.markNow()
+                try { open(parent, route) { stage = it } }
+                catch (failure: Exception) {
+                    // An inner timeout is also a CancellationException, but it is a failure of this route.
+                    if (failure is CancellationException) currentCoroutineContext().ensureActive()
+                    report(failureTypes(failure))
+                    throw failure
+                }
+            }, { it.close() }, ::report)
+        } catch (cancelled: CancellationException) {
+            if (!currentCoroutineContext().isActive) report("Cancelled")
+            throw cancelled
+        }
     }
 
     private suspend fun open(parent: CoroutineScope, route: ApprovalCarrierRoute, reached: (ChannelConnectStage) -> Unit): NegotiatedTLSChannel {
