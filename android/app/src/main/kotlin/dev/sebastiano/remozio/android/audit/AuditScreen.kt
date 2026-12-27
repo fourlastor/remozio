@@ -1,10 +1,10 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.sebastiano.remozio.android.ui.DetailPane
 import androidx.annotation.StringRes
 import dev.sebastiano.remozio.android.ui.LocalSheetClose
 import dev.sebastiano.remozio.android.ui.sheetMargins
 import dev.sebastiano.remozio.android.ui.Sheet
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
@@ -132,6 +132,8 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                           listState: LazyListState = rememberLazyListState(), sync: AuditSyncDisplays? = null,
                           moment: ElapsedInstant? = null) {
     var selectedKey by rememberSaveable(mac, outcome) { mutableStateOf<ByteArray?>(null) }
+    // It is here and not in the record, because the record has another place in each window size.
+    var technical by rememberSaveable(selectedKey) { mutableStateOf(false) }
     val selection = remember(state, selectedKey) { state.selection(selectedKey) }
     TabPage(stringResource(R.string.nav_audit)) { insets -> Panes(insets, list = {
         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -176,26 +178,24 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
             }
         }
     }, detail = { pane ->
-        if (selection != null) key(selectedKey.contentHashCode()) { AuditOpened(selection, pane) { selectedKey = null } }
+        if (selection != null) key(selectedKey.contentHashCode()) { AuditOpened(selection, pane, technical, onTechnical = { technical = true }) { selectedKey = null } }
         else if (pane && state is StoredAuditState.Ready) Quiet(stringResource(R.string.audit_select), Modifier.padding(Edge * 2))
     }) }
 }
 
 /** The record of a request, or the details of an event that has none. */
 @Composable
-private fun AuditOpened(selected: AuditSelection, pane: Boolean, onClose: () -> Unit) {
-    var technical by rememberSaveable { mutableStateOf(false) }
+private fun AuditOpened(selected: AuditSelection, pane: Boolean, technical: Boolean, onTechnical: () -> Unit, onClose: () -> Unit) {
     // The outer null means that the phone still reads the events.
     val read by produceState<Result<RequestRecord?>?>(null, selected) { value = Result.success(withContext(Dispatchers.Default) { selected.record() }) }
     val record = (read ?: return).getOrNull()
-    val content: @Composable () -> Unit = {
-        if (technical || record == null) AuditDetailsContent(selected, onClose)
-        else RequestRecordContent(record, selected.scope.label, onClose, onTechnical = { technical = true })
+    val content: @Composable (close: () -> Unit) -> Unit = { close ->
+        if (technical || record == null) AuditDetailsContent(selected, close)
+        else RequestRecordContent(record, selected.scope.label, close, onTechnical)
     }
-    if (!pane) Sheet(onClose) { content() }
-    else {
-        BackHandler(onBack = onClose)
-        Surface(Modifier.padding(start = Edge, end = Edge, bottom = 24.dp).widthIn(max = 560.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceBright) { content() }
+    if (!pane) Sheet(onClose) { content(onClose) }
+    else DetailPane(stringResource(if (technical || record == null) R.string.audit_details else record.result.word), onClose) { close ->
+        Surface(Modifier.padding(start = Edge, end = Edge, bottom = 24.dp).widthIn(max = 560.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceBright) { content(close) }
     }
 }
 

@@ -1,5 +1,18 @@
 package dev.sebastiano.remozio.android.ui
 
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.foundation.focusGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -78,18 +91,41 @@ internal fun TabPage(title: String, action: @Composable () -> Unit = {}, content
 
 /**
  * A list and the subject that is open. The [detail] has its own pane when both fit, and otherwise shows itself over the list.
+ * In a pane it uses [DetailPane], and its row in the list is an open [ListRow].
  * A window of 840 dp has this space beside the navigation rail.
  */
 @Composable
 internal fun Panes(insets: PaddingValues, list: @Composable () -> Unit, detail: @Composable (pane: Boolean) -> Unit) = BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
     val listWidth = (maxWidth * .4f).coerceIn(360.dp, 420.dp)
-    if (maxWidth >= 760.dp) Row {
-        Box(Modifier.width(listWidth).fillMaxHeight()) { list() }
-        Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+    if (maxWidth >= 760.dp) CompositionLocalProvider(LocalOpenRow provides remember { FocusRequester() }) {
+        Row {
+            Box(Modifier.width(listWidth).fillMaxHeight()) { list() }
+            Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+        }
     } else {
         list()
         detail(false)
     }
+}
+
+/** The focus of the row whose subject is in the pane. */
+private val LocalOpenRow = compositionLocalOf<FocusRequester?> { null }
+
+/**
+ * The open subject beside its list. It is in the window of the list, so it does here what a dialog does by itself:
+ * a screen reader says its [title], the keyboard goes into it, and Close, Back and Escape give the focus back to its row.
+ */
+@Composable
+internal fun DetailPane(title: String, onClose: () -> Unit, content: @Composable (close: () -> Unit) -> Unit) {
+    val focus = remember { FocusRequester() }
+    val row = LocalOpenRow.current
+    val close = { row?.requestFocus(); onClose() }
+    BackHandler(onBack = close)
+    // Compose uses Escape to leave a group, so the pane takes the key first.
+    val escape = Modifier.onKeyEvent { event -> (event.key == Key.Escape).also { if (it && event.type == KeyEventType.KeyUp) close() } }
+    Box(escape.semantics { paneTitle = title }.focusRequester(focus).focusGroup()) { content(close) }
+    // Other content has another title. Touch gives nothing the focus.
+    LaunchedEffect(title) { focus.requestFocus() }
 }
 
 /** One subject of a tab, on its own page. */
@@ -164,6 +200,7 @@ internal fun ListRow(title: String, modifier: Modifier = Modifier, place: Place 
     val colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.run { if (open) primaryContainer else surfaceBright })
     val frame = Modifier.padding(bottom = if (place.index < place.count - 1) ListItemDefaults.SegmentedGap else 0.dp)
         .widthIn(max = 720.dp).fillMaxWidth().heightIn(min = minHeight).then(modifier)
+        .then(LocalOpenRow.current?.takeIf { open }?.let { Modifier.focusRequester(it) } ?: Modifier)
     val supporting: (@Composable () -> Unit)? = if (support == null && below == null) null else { {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (support != null) Text(support, style = MaterialTheme.typography.bodySmall, color = supportColor)
