@@ -109,7 +109,7 @@ private fun SampleMacs(model: SampleModel) = StoredMacSurface(MacInventoryState.
     status = { mac -> sampleStatus(model, mac) },
     routing = { mac -> MacRoutingControls(sampleRouting(model, mac.recordID.copyBytes()[0] - 1)) }, update = {
         MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false, canDefer = false, canCancelDrain = false),
-            checking = false, working = false, incomplete = false, onSchedule = {})
+            working = false, incomplete = false, onSchedule = {})
     }, onCheck = { model.checkPairingAgain() })
 
 /** A Mac that has no sample connection stays out of reach. */

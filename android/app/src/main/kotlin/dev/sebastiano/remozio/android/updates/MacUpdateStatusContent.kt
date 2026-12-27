@@ -96,29 +96,15 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
         val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         var tick by remember { mutableLongStateOf(0) }
-        // Any read in flight blocks a choice, because a newer observation would invalidate it.
-        var checking by remember { mutableStateOf(false) }
         var working by remember { mutableStateOf(false) }
         var incomplete by remember { mutableStateOf(false) }
-        suspend fun refresh() {
-            if (checking || working) return
-            checking = true
-            try {
-                val progressRead = app.refreshMacUpdateProgress(progress)
-                val schedulingRead = app.refreshMacUpdateScheduling(scheduling)
-                progressRead.await()
-                schedulingRead.await()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Each application owner retains its last verified observation.
-            } finally {
-                checking = false
-            }
-        }
-        LaunchedEffect(progress, scheduling, lifecycle) {
+        val watch = remember { MacUpdateWatch(progress, scheduling,
+            readProgress = { app.refreshMacUpdateProgress(progress).await() },
+            readScheduling = { app.refreshMacUpdateScheduling(scheduling).await() },
+            send = { status, action -> app.scheduleMacUpdate(scheduling, status, action).await() }) }
+        LaunchedEffect(watch, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                refresh()
+                launch { watch.run { app.routingWorkSettings.read().refreshSeconds * 1000L } }
                 // Eligibility follows freshness every second. Displayed ages change at most once a minute.
                 while (isActive) { tick++; delay(1000) }
             }
@@ -132,15 +118,12 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
             canSchedule = safeEligibility { displayedScheduling?.let(scheduling::canSchedule) == true },
             canOffer = { action -> safeEligibility { displayedProgress != null && displayedScheduling != null &&
                 progress.canOffer(displayedProgress, displayedScheduling, action) } })
-        MacUpdateStatusBody(model, checking, working, incomplete, onSchedule = { action ->
-            if (!working && !checking && displayedProgress != null && displayedScheduling != null &&
-                safeEligibility { scheduling.canSchedule(displayedScheduling) &&
-                    progress.canOffer(displayedProgress, displayedScheduling, action) }) {
+        MacUpdateStatusBody(model, working, incomplete, onSchedule = { action ->
+            if (!working && displayedScheduling != null) {
                 working = true
                 incomplete = false
-                val operation = app.scheduleMacUpdate(scheduling, displayedScheduling, action)
                 scope.launch {
-                    try { incomplete = !operation.await() }
+                    try { incomplete = !watch.choose(displayedScheduling, action) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { incomplete = true }
                     finally { working = false }
@@ -151,9 +134,9 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
 }
 
 @Composable
-internal fun MacUpdateStatusBody(model: MacUpdateDisplay, checking: Boolean, working: Boolean,
+internal fun MacUpdateStatusBody(model: MacUpdateDisplay, working: Boolean,
     incomplete: Boolean, onSchedule: (UpdateSchedulingAction) -> Unit, initiallyShowDetails: Boolean = false) {
-    val idle = !working && !checking
+    val idle = !working
     val current = model.current
     val frame = current ?: model.lastKnown
     val outcome = model.attempt?.outcome
