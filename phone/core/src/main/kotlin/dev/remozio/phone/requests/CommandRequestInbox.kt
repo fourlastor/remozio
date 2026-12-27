@@ -140,7 +140,7 @@ class CommandRequestEnrollment internal constructor(
     /** A request was omitted during this connection attempt. No omitted capture is retained. */
     val capacityLimited = limited.asStateFlow()
     private val unreadable = MutableStateFlow<Set<CborValue.Bytes>>(emptySet())
-    /** IDs of the open requests of this connection whose command the phone could not read. Only the Mac can answer them. */
+    /** IDs of the requests of this connection that still wait for an answer, but whose command the phone could not read. Only the Mac can answer them. */
     val unreadableRequests = unreadable.asStateFlow()
     private var closed = false
 
@@ -313,7 +313,7 @@ class CommandRequestEnrollment internal constructor(
                     require(ApprovalSignature.verify(signature, authorityKey, 1u, ApprovalMessageType.STATUS, SigningPurpose.STATUS,
                         body, limits.status, limits.signing))
                     // Unowned statuses are authenticated but cannot create a request or grant action authority.
-                    if (claim.phase.isTerminal) unreadable.value -= key.requestID
+                    if (claim.phase != RequestPhase.QUEUED && claim.phase != RequestPhase.PRESENTED) unreadable.value -= key.requestID
                 }
                 query?.answer(claim)
                 liveQuery?.answer(claim)
