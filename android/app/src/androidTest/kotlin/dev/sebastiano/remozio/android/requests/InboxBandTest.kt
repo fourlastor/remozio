@@ -1,12 +1,19 @@
 package dev.sebastiano.remozio.android.requests
 
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasStateDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.RemozioNavigation
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -38,6 +45,33 @@ class InboxBandTest {
             neverSaysThatNothingWaits()
             rule.onAllNodesWithText(one).fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    @Test fun aFinishedRowNeverOffersAnAnswer() {
+        show(listOf(mac(1, "Studio Mac", waiting = true, endsAfterMillis = 1_500)))
+        waitFor(text(R.string.commands_review_short))
+        // The end arrives between two ticks of the clock. The row and its group must change together.
+        rule.waitUntil(5_000) {
+            val finished = rule.onAllNodesWithText(text(R.string.commands_finished)).fetchSemanticsNodes().isNotEmpty()
+            if (finished) rule.onNodeWithText(text(R.string.commands_review_short)).assertDoesNotExist()
+            finished
+        }
+        rule.onNodeWithText(text(R.string.result_cancelled)).assertIsDisplayed()
+    }
+
+    @Test fun theNavigationSaysThatARequestWaitsOnOtherPages() {
+        val state = ForegroundCommandState.Ready(listOf(mac(1, "Studio Mac", waiting = true, endsAfterMillis = 1_500)))
+        rule.runOnUiThread {
+            rule.activity.setContent { RemozioTheme {
+                var waiting by remember { mutableIntStateOf(0) }
+                WaitingCount(state, emptySet()) { waiting = it }
+                RemozioNavigation(1, {}, waiting) {}
+            } }
+        }
+        val one = rule.activity.resources.getQuantityString(R.plurals.commands_waiting, 1, 1)
+        val item = hasText(text(R.string.nav_requests)) and hasStateDescription(one)
+        rule.waitUntil(5_000) { rule.onAllNodes(item).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(5_000) { rule.onAllNodes(item).fetchSemanticsNodes().isEmpty() }
     }
 
     @Test fun aHeldRequestIsInTheFirstFrame() {
@@ -78,9 +112,9 @@ class InboxBandTest {
     }
 
     private fun mac(number: Int, name: String, waiting: Boolean = false, reachable: Boolean = true, lateMillis: Long = 0,
-        finished: Boolean = false): StoredCommandOwner {
+        finished: Boolean = false, endsAfterMillis: Long? = null): StoredCommandOwner {
         var owner: StoredCommandOwner? = null
-        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis, finished) }
+        rule.runOnUiThread { owner = rule.activity.peer(number, 19 + number, 100, name, waiting, reachable, lateMillis, finished, endsAfterMillis) }
         return checkNotNull(owner)
     }
     private fun show(owners: List<StoredCommandOwner>, manualRetry: Set<CborValue.Bytes> = emptySet()) = rule.runOnUiThread {

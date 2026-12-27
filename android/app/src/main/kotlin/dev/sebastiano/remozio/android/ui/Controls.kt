@@ -43,8 +43,11 @@ private val ButtonPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
 
 /** Material's button in the shape of this app. */
 @Composable
-internal fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, content: @Composable RowScope.() -> Unit) =
+internal fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, looksEnabled: Boolean = enabled,
+    content: @Composable RowScope.() -> Unit) =
     androidx.compose.material3.Button(onClick, modifier.heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
+        colors = if (looksEnabled && !enabled) ButtonDefaults.buttonColors(disabledContainerColor = MaterialTheme.colorScheme.primary,
+            disabledContentColor = MaterialTheme.colorScheme.onPrimary) else ButtonDefaults.buttonColors(),
         contentPadding = ButtonPadding, content = content)
 
 /** The same weight of text and border as [Button], so the second choice is not a smaller one. */
@@ -64,8 +67,8 @@ internal fun TextButton(onClick: () -> Unit, modifier: Modifier = Modifier, enab
 internal fun Modifier.alignLabelToStart() = offset(x = (-12).dp)
 internal fun Modifier.alignLabelToEnd() = offset(x = 12.dp)
 
-/** One of two [Answers]. [state] says why it is off. */
-internal class Answer(val label: String, val enabled: Boolean, val state: String? = null, val onClick: () -> Unit)
+/** One of two [Answers]. [state] says why it is off. [opening]: it is off only until its sheet is open, so it does not look off. */
+internal class Answer(val label: String, val enabled: Boolean, val state: String? = null, val opening: Boolean = false, val onClick: () -> Unit)
 
 /**
  * Two answers of the same size in fixed places: [no] on the left and [yes] on the right.
@@ -83,7 +86,7 @@ internal fun Answers(no: Answer?, yes: Answer?) {
             if (no != null) OutlinedButton(no.onClick, modifier.heightIn(min = 52.dp).answer(no, 0f), no.enabled) { Text(no.label) }
         }
         val second: @Composable (Modifier) -> Unit = { modifier ->
-            if (yes != null) Button(yes.onClick, modifier.heightIn(min = 52.dp).answer(yes, 1f), yes.enabled) { Text(yes.label) }
+            if (yes != null) Button(yes.onClick, modifier.heightIn(min = 52.dp).answer(yes, 1f), yes.enabled, looksEnabled = yes.enabled || yes.opening) { Text(yes.label) }
         }
         val group = Modifier.semantics { isTraversalGroup = true }
         if (stack) Column(group, verticalArrangement = Arrangement.spacedBy(12.dp)) {

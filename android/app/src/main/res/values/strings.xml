@@ -374,7 +374,7 @@
     <string name="notification_refresh">Refresh status</string>
     <string name="notification_test_title">Remozio local test</string>
     <string name="notification_test_body">This is a local test, not an approval request. It clears after one minute.</string>
-    <string name="notification_test_submitted">Android accepted the local test. Check the notification shade; visibility is not confirmed.</string>
+    <string name="notification_test_submitted">Sent. Look for it in your notifications.</string>
     <string name="notification_test_blocked">No test was posted because notifications are blocked or unavailable. Review the status above.</string>
     <string name="notification_action_failed">The notification action could not complete. Try again or open Android settings.</string>
     <string name="command_biometric_title">Approve command</string>
@@ -605,7 +605,7 @@
     <string name="approval_target_uid">user ID %1$s</string>
     <string name="approval_folder">in %1$s</string>
     <string name="approval_time_left">%1$s left</string>
-    <string name="approval_age_warning">This request is not new. Approve only if you just ran this command.</string>
+    <string name="approval_age_warning">Approve only if you just ran this command.</string>
     <string name="approval_observed_late">Your Mac saw this request late. Approve only if you just ran this command.</string>
     <string name="approval_check_time">Checking the time with your Mac…</string>
     <string name="approval_details">Details</string>
@@ -662,7 +662,6 @@
     <string name="macs_line_offline_mode">Can\'t reach it · last known: %1$s</string>
     <string name="commands_review_short">Review</string>
     <string name="commands_finished">Finished</string>
-    <string name="commands_all_history">All history</string>
     <string name="band_needs_pairing">Pair %1$s again</string>
     <string name="band_needs_pairing_detail">The old pairing expired. No requests can arrive until then.</string>
     <string name="band_unavailable">Can\'t check %1$s</string>

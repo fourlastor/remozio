@@ -63,9 +63,9 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
     }
     /**
      * [waiting]: the Mac sends one request, [lateMillis] after the connection opened. [reachable]: the Mac answers at all.
-     * [finished]: the phone already holds a request that ended. */
+     * [finished]: the phone already holds a request that ended. [endsAfterMillis]: the waiting request ends that long after it arrived. */
     internal fun peer(n: Int, mac: Int, account: Int, label: String, waiting: Boolean = true, reachable: Boolean = true, lateMillis: Long = 0,
-        finished: Boolean = false): StoredCommandOwner {
+        finished: Boolean = false, endsAfterMillis: Long? = null): StoredCommandOwner {
         val bounds = CborLimits(32768, 32, 4096)
         fun id(value: Int, length: Int = 16) = ByteArray(length) { value.toByte() }
         fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
@@ -85,23 +85,31 @@ open class CombinedInboxPreviewActivity : ComponentActivity() {
         val connection = CommandConnection(StoredPhoneEnrollment(enrollment, EnrollmentPhase.ACTIVE), RequestLimits(bounds, bounds, bounds, bounds), { _, requests ->
             if (!reachable) throw IOException("This preview Mac never answers")
             val actions = listOf(CapturedAction(ActionChoice.DECLINE, ActionScope.CurrentRequest), CapturedAction(ActionChoice.EXECUTE, ActionScope.CurrentRequest))
-            fun deliver(requestID: Int = 7, ended: Boolean = false) {
+            fun deliver(requestID: Int = 7, ended: Boolean = false): (Boolean) -> Unit {
                 val request = IssuedRequestPayload(RequestContract(RequestKind.COMMAND, 1u, 1u), id(mac), id(account), id(requestID), id(8, 32), emptySet(),
                     1u, 60001u, resources.openRawResource(R.raw.sample_command).use { it.readBytes() }, actions, bounds, bounds)
                 val body = request.encode(bounds)
                 val session = requests.accept(body, sign(body, ApprovalMessageType.REQUEST, SigningPurpose.ISSUED_REQUEST))
-                val status = RequestStatusPayload(id(mac), id(account), id(requestID), request.requestDigest(bounds, bounds), request.challenge, 1u,
-                    if (ended) RequestPhase.CANCELLED else RequestPhase.PRESENTED,
-                    if (ended) RequestStatusReason.USER_CANCELLED else RequestStatusReason.NONE,
-                    id(20), 1000u, if (ended) null else 59000u, null, false, if (ended) 1000u else null, null).encode(bounds)
-                session.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS),
-                    RequestElapsedClock.now(), RequestElapsedClock::now)
+                var revision = 0uL
+                val report = { over: Boolean ->
+                    val age = 1000uL + revision * 1000uL
+                    val status = RequestStatusPayload(id(mac), id(account), id(requestID), request.requestDigest(bounds, bounds), request.challenge, ++revision,
+                        if (over) RequestPhase.CANCELLED else RequestPhase.PRESENTED,
+                        if (over) RequestStatusReason.USER_CANCELLED else RequestStatusReason.NONE,
+                        id(20), age, if (over) null else 60000u - age, null, false, if (over) age else null, null).encode(bounds)
+                    session.observe(status, sign(status, ApprovalMessageType.STATUS, SigningPurpose.STATUS),
+                        RequestElapsedClock.now(), RequestElapsedClock::now)
+                    Unit
+                }
+                report(ended)
+                return report
             }
             if (finished) deliver(requestID = 9, ended = true)
-            if (waiting && lateMillis == 0L) deliver()
+            var end = if (waiting && lateMillis == 0L) deliver() else null
             object : CommandConnectionWire {
                 override suspend fun receive() {
-                    if (waiting && lateMillis > 0) { delay(lateMillis); deliver() }
+                    if (waiting && lateMillis > 0) { delay(lateMillis); end = deliver() }
+                    if (endsAfterMillis != null) { delay(endsAfterMillis); end?.invoke(true) }
                     awaitCancellation()
                 }
                 override suspend fun send(bytes: ByteArray) { error("Display fixture cannot deliver a decision") }

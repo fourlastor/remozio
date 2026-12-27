@@ -129,8 +129,8 @@ internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?,
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             Band(stringResource(R.string.nav_settings), if (off) stringResource(R.string.notification_warning_requests) else null)
             problem?.let { ListRow(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, titleColor = error) }
-            @Composable fun row(name: Int, value: String? = null, support: String? = null, warn: Boolean = false, onClick: (() -> Unit)? = null) =
-                ListRow(stringResource(name), minHeight = 56.dp, support = support, onClick = onClick, end = {
+            @Composable fun row(name: Int, value: String? = null, support: String? = null, warn: Boolean = false, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) =
+                ListRow(stringResource(name), modifier, minHeight = 56.dp, support = support, onClick = onClick, end = {
                     if (value != null) Text(value, style = MaterialTheme.typography.bodySmall,
                         color = if (warn) error else MaterialTheme.colorScheme.onSurfaceVariant)
                 })
@@ -142,7 +142,8 @@ internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?,
             if (access?.canTest == true) {
                 row(R.string.settings_alert_style, stringResource(if (access == NotificationAccess.QUIET) R.string.settings_alert_quiet else R.string.settings_alert_urgent),
                     onClick = onAlertStyle)
-                row(R.string.notification_local_test, support = test?.let { stringResource(testLabel(it)) }, onClick = onTest)
+                row(R.string.notification_local_test, support = test?.let { stringResource(testLabel(it)) },
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, onClick = onTest)
             }
             row(R.string.lan_title, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
                 support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null, onClick = onNetwork)
