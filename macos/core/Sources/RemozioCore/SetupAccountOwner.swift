@@ -762,7 +762,8 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let jobs: [(SetupServiceStatus.Service, InstalledAccountJobManifest)]?
         do { defer { lock.unlock() }; jobs = try? registeredServices(callerUID: authenticatedPeer.userID) }
         // launchd is read after the lock and the store are released, so a slow reply cannot hold up setup work.
-        return try? jobs?.map { .init(service: $0, state: try inspectService($1)) }
+        // One service that cannot be read must not hide the others.
+        return jobs?.map { .init(service: $0, state: (try? inspectService($1)) ?? .unknown) }
     }
     private func registeredServices(callerUID: uid_t) throws -> [(SetupServiceStatus.Service, InstalledAccountJobManifest)]? {
         guard !closing, asynchronousWork.isIdle else { return nil }

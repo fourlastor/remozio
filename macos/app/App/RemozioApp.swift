@@ -125,6 +125,7 @@ private struct MainWindow: View {
     @Bindable var sheets: MainWindowSheets
     @State private var rePairControls = MacPairingControls()
     @State private var setupChecked = false
+    @State private var services = MacServiceControls()
     @State private var phones: PairedPhoneSnapshot?
     @State private var phonesUnavailable = false
 
@@ -167,6 +168,14 @@ private struct MainWindow: View {
                     do { try await Task.sleep(for: .seconds(10)) } catch { return }
                 }
             }
+            .task(id: servicesReading) {
+                guard let reading = servicesReading else { return }
+                while !Task.isCancelled {
+                    await services.refresh(authorityAnswers: reading.authorityAnswers)
+                    let settled = reading.authorityAnswers && services.problem == nil
+                    do { try await Task.sleep(for: .seconds(settled ? 30 : 5)) } catch { return }
+                }
+            }
             .sheet(item: $sheets.current) { sheet in
                 switch sheet {
                 case .pairing: PairingSheet()
@@ -182,7 +191,8 @@ private struct MainWindow: View {
 
     private var state: MainWindowState {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
-            configured: presence.checked ? presence.configured : nil, destination: presence.status?.routing.destination,
+            configured: presence.checked ? presence.configured : nil, problem: services.problem,
+            destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
     }
 
@@ -201,6 +211,7 @@ private struct MainWindow: View {
         case .openSystemSettings: setup.openSettings()
         case .tryAgain: Task { await refreshSetup() }
         case .checkSetup: sheets.open(.setup)
+        case .startServices: Task { await services.start() }
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)
         }
@@ -215,6 +226,14 @@ private struct MainWindow: View {
     private var phonesBinding: AuthorityPresenceBinding? {
         guard scenePhase == .active, sheets.current == nil else { return nil }
         return presence.status?.binding
+    }
+
+    private struct ServicesReading: Equatable { let authorityAnswers: Bool }
+
+    /// Only a completed setup has services to report, and only the setup service can report them.
+    private var servicesReading: ServicesReading? {
+        guard scenePhase == .active, sheets.current == nil, setup.state == .enabled, presence.checked, presence.configured else { return nil }
+        return .init(authorityAnswers: presence.status != nil)
     }
 
     private func readPhones(_ binding: AuthorityPresenceBinding) async throws -> PairedPhoneSnapshot {

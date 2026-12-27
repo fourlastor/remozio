@@ -11,7 +11,7 @@ protocol MacAccountSetupDriver: Sendable {
     func serviceAccountsProgress() async throws -> SetupServiceAccountProgress?
     func prepareServiceAccounts(_ expected: SetupServiceAccountProgress) async throws -> SetupServiceAccountProgress
 }
-private actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
+actor NativeMacAccountSetupDriver: MacAccountSetupDriver {
     private func readProgress<Value: Sendable>(_ operation: SetupProgressDiagnostics.Operation,
         opening: () async throws -> AdministrativeSetupChannel,
         read: (AdministrativeSetupChannel) async throws -> Value) async throws -> Value {

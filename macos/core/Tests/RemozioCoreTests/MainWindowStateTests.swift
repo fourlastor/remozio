@@ -4,9 +4,10 @@ import XCTest
 
 final class MainWindowStateTests: XCTestCase {
     private func state(_ service: MacSetupServiceState? = .enabled, operation: MacSetupServiceOperation? = nil,
-                       notice: MacSetupServiceNotice? = nil, configured: Bool? = true, destination: RequestDestination? = nil,
+                       notice: MacSetupServiceNotice? = nil, configured: Bool? = true,
+                       problem: MacServiceProblem? = nil, destination: RequestDestination? = nil,
                        phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false) -> MainWindowState {
-        .init(service: service, operation: operation, notice: notice, configured: configured, destination: destination,
+        .init(service: service, operation: operation, notice: notice, configured: configured, problem: problem, destination: destination,
             phones: phones, phonesUnavailable: phonesUnavailable)
     }
 
@@ -52,6 +53,29 @@ final class MainWindowStateTests: XCTestCase {
         XCTAssertEqual(MainWindowState.noPhone.action, .pairPhone)
         XCTAssertEqual(MainWindowState.needsNewPairing.action, .showPhones)
         for ready in [MainWindowState.ready(phones: 1), .readyOnThisMac, .checkingPhones, .phonesUnavailable] { XCTAssertNil(ready.action) }
+    }
+
+    func testOnlyAMissingServiceOffersAStart() {
+        let cases: [(MacServiceProblem, MainWindowState.Action?)] = [
+            (.notLoaded(startFailed: false), .startServices), (.notLoaded(startFailed: true), .startServices),
+            (.turnedOff, .openSystemSettings), (.keepsStopping(.code(78)), .checkSetup), (.notAnswering, .checkSetup),
+            (.conflicting, nil), (.starting, nil),
+        ]
+        for (problem, action) in cases {
+            XCTAssertEqual(state(problem: problem), .services(problem))
+            XCTAssertEqual(state(problem: problem).action, action, "\(problem)")
+            XCTAssertEqual(state(problem: problem).working, problem == .starting)
+        }
+    }
+
+    func testAMacIsNotReadyWhileAServiceIsMissing() {
+        let phones = MainWindowState.Phones(usable: 1, needNewPairing: 0), missing = MacServiceProblem.notLoaded(startFailed: false)
+        for destination in [RequestDestination.phones, .localMac] {
+            XCTAssertEqual(state(problem: missing, destination: destination, phones: phones), .services(missing))
+        }
+        // Before setup is complete or allowed, the next setup step comes first.
+        XCTAssertEqual(state(.requiresApproval, problem: missing), .needsSystemApproval)
+        XCTAssertEqual(state(configured: false, problem: missing), .needsSetup)
     }
 
     func testAPhoneThatNeedsANewPairingIsNotUsable() {
