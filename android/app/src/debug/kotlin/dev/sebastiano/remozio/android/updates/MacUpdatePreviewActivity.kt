@@ -89,8 +89,7 @@ class MacUpdatePreviewActivity : ComponentActivity() {
                                             if (!largeFont) {
                                                 RoutingStatusContent(MacRoutingControls(routing()), stringResource(R.string.routing_preview_studio))
                                             }
-                                            MacUpdateStatusBody(display(scene), checking = scene == Scene.SENDING,
-                                                working = scene == Scene.SENDING, incomplete = false,
+                                            MacUpdateStatusBody(display(scene), working = scene == Scene.SENDING, incomplete = false,
                                                 onSchedule = {}, initiallyShowDetails = scene == Scene.DRAINING)
                                         }
                                     }

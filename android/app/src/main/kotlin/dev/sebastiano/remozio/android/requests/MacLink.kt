@@ -72,6 +72,8 @@ internal fun rememberMacStatus(recordID: CborValue.Bytes, onRepair: (CborValue.B
         ForegroundCommandState.Unavailable -> null
         is ForegroundCommandState.Ready -> current.owners.find { it.recordID == recordID }
     }
+    // Requests also counts a Mac as connected when one of its requests already waits. That can differ from this only for the
+    // two seconds in which the connection settles.
     val link = if (owner == null) MacLink.UNAVAILABLE else macLink(owner, recordID in manualRetry)
     return MacStatus(link, macRepair(link, owner?.connection, runtime::refresh, runtime::reconnect) { onRepair(recordID) })
 }

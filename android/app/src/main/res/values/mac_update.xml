@@ -2,7 +2,7 @@
 <resources>
     <string name="mac_update_heading">Mac update</string>
     <string name="mac_update_last_known_phase">Last known: %1$s</string>
-    <string name="mac_update_last_known_hint">This may be out of date. Refresh before making a change.</string>
+    <string name="mac_update_last_known_hint">This may be out of date. The phone keeps checking.</string>
     <string name="mac_update_security">Security update</string>
     <string name="mac_update_details_show">Show details</string>
     <string name="mac_update_details_hide">Hide details</string>
@@ -67,8 +67,8 @@
     <string name="mac_update_last_known_too_late">Last known: this update can no longer be changed.</string>
     <string name="mac_update_submitting">Sending your choice…</string>
     <string name="mac_update_acknowledged">The Mac accepted your choice.</string>
-    <string name="mac_update_uncertain">We don\'t know if your last choice reached the Mac. Refresh to check.</string>
-    <string name="mac_update_not_confirmed">Your choice was not confirmed. Refresh before choosing again.</string>
+    <string name="mac_update_uncertain">We don\'t know if your last choice reached the Mac. Look at the state above before you choose again.</string>
+    <string name="mac_update_not_confirmed">Your choice was not confirmed. Look at the state above before you choose again.</string>
     <string name="mac_update_drain_effect">If you choose this, the Mac stops taking new requests. It installs when current work ends. There is no time limit.</string>
     <string name="mac_update_drain_active">New requests are paused. The Mac installs when current work ends. There is no time limit.</string>
     <string name="mac_update_cancel_effect">Cancelling reopens new requests. The update stays pending.</string>

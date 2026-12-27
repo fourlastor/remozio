@@ -76,7 +76,7 @@ class MacPageTest {
             StoredMacSurface(MacInventoryState.Ready(listOf(mac)), onChanged = {}, onPair = {}, onRemove = { removed++ }, status = { status },
                 routing = { MacRoutingControls(routing, onSetAway = { aways++ }, onRefresh = { checks++ }) }, update = {
                     MacUpdateStatusBody(MacUpdateDisplay(null, null, null, null, emptyList(), null, tooLate = false, canInstall = false,
-                        canDefer = false, canCancelDrain = false), checking = false, working = false, incomplete = false, onSchedule = {})
+                        canDefer = false, canCancelDrain = false), working = false, incomplete = false, onSchedule = {})
                 }, onCheck = {})
         } } }
         rule.onNodeWithText(mac.label).performClick()

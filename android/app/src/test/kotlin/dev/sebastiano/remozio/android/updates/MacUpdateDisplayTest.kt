@@ -2,6 +2,7 @@ package dev.sebastiano.remozio.android.updates
 
 import dev.remozio.phone.enrollment.*
 import dev.remozio.phone.transport.*
+import dev.remozio.phone.updates.PhoneUpdateSchedulingChallenge
 import dev.remozio.phone.updates.PhoneUpdateSchedulingQuery
 import dev.remozio.phone.updates.PhoneUpdateSchedulingTooLateObservation
 import dev.remozio.protocol.*
@@ -10,6 +11,11 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import kotlin.test.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
@@ -249,5 +255,88 @@ class MacUpdateDisplayTest {
     @Test fun descriptionsNeverExposeSignedProgressOrRequestIdentifiers() = runTest {
         val f = Fixture(); val model = f.display(f.progress(), f.status())
         assertEquals("MacUpdateDisplay(redacted)", model.toString())
+    }
+
+    /** Both connections and the clock of an open page. [beforeRead] runs on the wire of each progress read. */
+    private class Page(val f: Fixture, private val time: TestScope, val beforeRead: suspend () -> Unit = {}, var revision: ULong = 0u) {
+        private val here = StandardTestDispatcher(time.testScheduler)
+        val sent = mutableListOf<PhoneUpdateSchedulingStatus>()
+        val progress = MacUpdateProgressConnection(f.record, open = { _, _ -> object : MacUpdateProgressWire {
+            override suspend fun read(): PhoneUpdateProgressObservation { beforeRead(); return f.progress(revision = revision, action = action()) }
+            override suspend fun closeAndJoin() {}
+            override fun close() {}
+        } }, currentEnrollment = { f.record }, freshnessMillis = { 30_000 }, timeoutMillis = { 30_000 }, dispatcher = here)
+        val scheduling = MacUpdateSchedulingConnection(f.record, open = { _, _ -> object : MacUpdateSchedulingWire {
+            override suspend fun status() = f.status(revision = revision, action = action())
+            override suspend fun challenge(query: PhoneUpdateSchedulingQuery) = error("Unexpected challenge")
+            override suspend fun apply(challenge: PhoneUpdateSchedulingChallenge, signature: ByteArray) = error("Unexpected apply")
+            override suspend fun closeAndJoin() {}
+            override fun close() {}
+        } }, loadSigner = { error("Unexpected signer") }, currentEnrollment = { f.record }, elapsedRealtimeNanos = { f.nanos },
+            freshnessMillis = { 30_000 }, timeoutMillis = { 30_000 }, dispatcher = here)
+        val watch = MacUpdateWatch(progress, scheduling, { progress.refresh() }, { scheduling.refresh() }) { status, _ -> sent += status; true }
+        private fun action() = UpdateSchedulingAction.DEFER_UPDATE.takeIf { revision > 0u }
+
+        fun pass(seconds: Int) = repeat(seconds) {
+            f.nanos += 1_000_000_000
+            time.testScheduler.advanceTimeBy(1000)
+            time.testScheduler.runCurrent()
+        }
+        fun display(): MacUpdateDisplay {
+            val reading = progress.snapshot(); val status = scheduling.snapshot()
+            return macUpdateDisplay(f.record, reading, status, 30_000, status.observation?.let(scheduling::canSchedule) == true) { action ->
+                reading.observation != null && status.observation != null && progress.canOffer(reading.observation, status.observation, action)
+            }
+        }
+    }
+
+    @Test fun theActionsStayWhileThePageIsOpenForLongerThanAReadingIsFresh() = runTest {
+        val page = Page(Fixture(), this)
+        backgroundScope.launch { page.watch.run { 10_000 } }
+        page.pass(1)
+        repeat(90) { page.pass(1); assertTrue(page.display().canInstall, "after $it seconds") }
+    }
+
+    @Test fun withoutAnotherReadTheActionsEnd() = runTest {
+        val page = Page(Fixture(), this)
+        val once = backgroundScope.launch { page.watch.run { 10_000 } }
+        page.pass(1); assertTrue(page.display().canInstall)
+        once.cancel(); page.pass(31)
+        assertNoActions(page.display())
+    }
+
+    @Test fun aFirstReadThatFailsIsTriedAgain() = runTest {
+        var failures = 1
+        val page = Page(Fixture(), this, beforeRead = { if (failures-- > 0) error("Not connected yet") })
+        backgroundScope.launch { page.watch.run { 10_000 } }
+        page.pass(1); assertNull(page.display().current)
+        page.pass(10); assertTrue(page.display().canInstall)
+    }
+
+    @Test fun aChoiceDuringAReadWaitsAndUsesTheNewReading() = runTest {
+        var slow = false
+        val page = Page(Fixture(), this, beforeRead = { if (slow) delay(3000) })
+        backgroundScope.launch { page.watch.run { 10_000 } }
+        page.pass(1)
+        val shown = checkNotNull(page.scheduling.snapshot().observation)
+        slow = true; page.pass(10)
+        val choice = async { page.watch.choose(shown, UpdateSchedulingAction.INSTALL_WHEN_CURRENT_WORK_FINISHES) }
+        page.pass(1)
+        assertTrue(page.display().canInstall); assertTrue(page.sent.isEmpty())
+        page.pass(3)
+        assertTrue(choice.await())
+        assertNotSame(shown, page.sent.single())
+    }
+
+    @Test fun aChoiceIsNotSentWhenTheMacHasChangedTheUpdateMeanwhile() = runTest {
+        var slow = false
+        val page = Page(Fixture(), this, beforeRead = { if (slow) delay(3000) })
+        backgroundScope.launch { page.watch.run { 10_000 } }
+        page.pass(1)
+        val shown = checkNotNull(page.scheduling.snapshot().observation)
+        slow = true; page.pass(10); page.revision = 1u
+        val choice = async { page.watch.choose(shown, UpdateSchedulingAction.INSTALL_WHEN_CURRENT_WORK_FINISHES) }
+        page.pass(4)
+        assertFalse(choice.await()); assertTrue(page.sent.isEmpty())
     }
 }
