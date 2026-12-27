@@ -38,6 +38,7 @@ public actor AuthorityTrustFeed {
     private var started = false
     private var ready = false
     private var closed = false
+    private(set) var failure: AuthorityXPCError?
     private var busy = false
     private var refreshDue = false
     private var scheduledRefresh = false
@@ -89,7 +90,7 @@ public actor AuthorityTrustFeed {
                     await self.scheduleRefresh()
                 }
             }
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     func scheduleRefresh() {
         guard ready, !closed, !scheduledRefresh else { return }
@@ -99,14 +100,14 @@ public actor AuthorityTrustFeed {
     private func runScheduledRefresh() async {
         defer { scheduledRefresh = false; release() }
         do { try await update(try activeChannel()) }
-        catch { await close() }
+        catch { await close(after: error) }
     }
     public func refresh() async throws {
         inFlightOperations += 1; defer { finishOperation() }
         try await acquire()
         defer { release() }
-        do { try await update(try activeChannel()) }
-        catch { await close(); throw error }
+        do { try await shared { try await self.update($0) } }
+        catch { await close(after: error); throw error }
     }
     /// Every call reaches the authority. A previous allow result is never cached.
     public func validatePeer(_ peer: DirectApprovalPeer, revision: UUID) async throws {
@@ -115,9 +116,8 @@ public actor AuthorityTrustFeed {
         defer { release() }
         let allowed: Bool
         do {
-            allowed = try await activeChannel().validatePeer(AuthorityPeerBinding(peer: peer, revision: revision))
-            try requireActive()
-        } catch { await close(); throw error }
+            allowed = try await shared { try await $0.validatePeer(AuthorityPeerBinding(peer: peer, revision: revision)) }
+        } catch { await close(after: error); throw error }
         guard allowed else { throw DirectHostError.staleSession }
     }
     /// Fetch through the same ordered authority connection as trust refreshes and peer validation.
@@ -130,14 +130,14 @@ public actor AuthorityTrustFeed {
         try await acquire()
         defer { release() }
         do {
-            let frame = try await activeChannel().requestFrame(binding: AuthorityPeerBinding(peer: peer, revision: revision),
-                requestID: requestID)
-            try requireActive()
+            let frame = try await shared {
+                try await $0.requestFrame(binding: AuthorityPeerBinding(peer: peer, revision: revision), requestID: requestID)
+            }
             return frame
         } catch AuthorityXPCError.unsupportedRequestDelivery {
             try requireActive()
             throw AuthorityXPCError.unsupportedRequestDelivery
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     /// Discover through the ordered authority connection. IDs are hints, never terminal request statuses.
     public func pendingRequestIDs(_ peer: DirectApprovalPeer, revision: UUID) async throws -> [Data] {
@@ -146,23 +146,21 @@ public actor AuthorityTrustFeed {
         try await acquire()
         defer { release() }
         do {
-            let ids = try await activeChannel().pendingRequestIDs(binding: AuthorityPeerBinding(peer: peer, revision: revision))
-            try requireActive()
+            let ids = try await shared { try await $0.pendingRequestIDs(binding: AuthorityPeerBinding(peer: peer, revision: revision)) }
             return ids
         } catch AuthorityXPCError.unsupportedRequestDiscovery {
             try requireActive()
             throw AuthorityXPCError.unsupportedRequestDiscovery
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     func supportsRequestExchange() async throws -> Bool {
         inFlightOperations += 1; defer { finishOperation() }
         try await acquire()
         defer { release() }
         do {
-            let supported = try await activeChannel().supportsRequestExchange()
-            try requireActive()
+            let supported = try await shared { try await $0.supportsRequestExchange() }
             return supported
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     /// Status and signed decisions share the ordered authority connection. No decision is retried after an uncertain reply.
     public func exchangeRequest(_ peer: DirectApprovalPeer, revision: UUID, requestID: Data, decisionFrame: Data? = nil,
@@ -173,14 +171,15 @@ public actor AuthorityTrustFeed {
         try await acquire()
         defer { release() }
         do {
-            let status = try await activeChannel().exchangeRequest(binding: AuthorityPeerBinding(peer: peer, revision: revision),
-                requestID: requestID, decisionFrame: decisionFrame, refusalAttempt: refusalAttempt)
-            try requireActive()
+            let status = try await shared {
+                try await $0.exchangeRequest(binding: AuthorityPeerBinding(peer: peer, revision: revision),
+                    requestID: requestID, decisionFrame: decisionFrame, refusalAttempt: refusalAttempt)
+            }
             return status
         } catch AuthorityXPCError.unsupportedRequestExchange {
             try requireActive()
             throw AuthorityXPCError.unsupportedRequestExchange
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     func recordPhoneRepairNotice(_ peer: DirectApprovalPeer, revision: UUID, notice: PhoneRepairNoticeFrame) async throws -> Bool {
         guard peer.scope == notice.scope, peer.scope.macID == macID, peer.scope.accountID == accountID else {
@@ -189,8 +188,7 @@ public actor AuthorityTrustFeed {
         inFlightOperations += 1; defer { finishOperation() }
         try await acquire()
         defer { release() }
-        let accepted = try await activeChannel().recordPhoneRepairNotice(binding: AuthorityPeerBinding(peer: peer, revision: revision), notice: notice)
-        try requireActive()
+        let accepted = try await shared { try await $0.recordPhoneRepairNotice(binding: AuthorityPeerBinding(peer: peer, revision: revision), notice: notice) }
         return accepted
     }
 
@@ -231,13 +229,12 @@ public actor AuthorityTrustFeed {
         try await acquire()
         defer { release() }
         do {
-            let receipt = try await activeChannel().pairingReceipt(binding: AuthorityPeerBinding(peer: peer, revision: revision), setupID: setupID)
-            try requireActive()
+            let receipt = try await shared { try await $0.pairingReceipt(binding: AuthorityPeerBinding(peer: peer, revision: revision), setupID: setupID) }
             return receipt
         } catch AuthorityXPCError.unsupportedPairingReceipt {
             try requireActive()
             throw AuthorityXPCError.unsupportedPairingReceipt
-        } catch { await close(); throw error }
+        } catch { await close(after: error); throw error }
     }
     /// The transport performs this harmless preflight before accepting private recovery fields.
     public func requirePhonePushRecoverySupport() async throws {
@@ -488,6 +485,11 @@ public actor AuthorityTrustFeed {
         let value = updateSchedulingLink?.channel; updateSchedulingLink = nil; value?.abort()
     }
 
+    /// Keeps the first useful cause for the service log. A call that only found the connection closed says nothing new.
+    private func close(after error: any Error) async {
+        if failure == nil || failure == .closed, let cause = error as? AuthorityXPCError { failure = cause }
+        await close()
+    }
     public func close() async {
         if !closed {
             closed = true; ready = false; refreshDue = false; lease.invalidate()
@@ -531,8 +533,21 @@ public actor AuthorityTrustFeed {
         try requireActive(); lastSnapshot = bytes; auditAdvertised = trust.peers.contains { $0.auditVersions.contains(1) }
         emptyTrustSnapshot = trust.peers.isEmpty
     }
+    /// Every phone session uses this one connection. A session that ends cancels its task, and a cancelled call retires
+    /// its connection. So each call runs in a task of its own: only its time limit, a failure or `close` ends it.
+    /// A cancelled caller keeps its place until the reply arrives. The service then discards the result.
+    private func shared<Value: Sendable>(_ call: @escaping @Sendable (AuthorityXPCChannel) async throws -> Value) async throws -> Value {
+        try requireOpen()
+        guard let channel else { throw AuthorityXPCError.closed }
+        let value = try await Task { try await call(channel) }.value
+        try requireOpen()
+        return value
+    }
     private func requireActive() throws {
         try Task.checkCancellation()
+        try requireOpen()
+    }
+    private func requireOpen() throws {
         guard !closed, lease.isActive, channel?.lifetimeActive != false else { throw AuthorityXPCError.closed }
     }
     private func activeChannel() throws -> AuthorityXPCChannel {

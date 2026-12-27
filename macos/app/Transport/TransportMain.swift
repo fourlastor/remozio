@@ -40,7 +40,7 @@ struct TransportMain {
         } catch ApprovalTransportStartupError.invalidIdentity {
             fail("Transport identity does not match its configured custody and installation pin.", code: EX_CONFIG)
         } catch {
-            fail("Transport is unavailable. Restart requires fresh configuration and authority authentication.", code: EX_TEMPFAIL)
+            fail("Transport is unavailable (\(cause(error))). Restart requires fresh configuration and authority authentication.", code: EX_TEMPFAIL)
         }
     }
 
@@ -71,7 +71,7 @@ struct TransportMain {
         } catch is CancellationError {} catch HostFailure.configuration {
             fail("Transport requires protected configuration, the dedicated account and the signed release.", code: EX_CONFIG)
         } catch {
-            fail("Transport is unavailable. Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL)
+            fail("Transport is unavailable (\(cause(error))). Restart requires fresh protected configuration and authority authentication.", code: EX_TEMPFAIL)
         }
         exit(EX_OK)
     }
@@ -108,7 +108,7 @@ struct TransportMain {
                 if previous != state { report(state); previous = state }
                 try await relay?.update(state)
                 switch state {
-                case .stopped, .authorityUnavailable, .failed: throw DirectHostError.authorityUnavailable
+                case .stopped, .authorityUnavailable, .failed: throw await service.stop
                 case .noEligiblePhones, .starting, .ready: break
                 }
                 try await Task.sleep(for: .milliseconds(250))
@@ -165,6 +165,15 @@ struct TransportMain {
         case .starting: log("Transport is starting.")
         case .ready: log("Transport is ready.")
         case .stopped, .authorityUnavailable, .failed: break
+        }
+    }
+    /// Only fixed names reach the log. Any other error could carry a path or an address.
+    private static func cause(_ error: any Error) -> String {
+        switch error {
+        case let stop as DirectTransportStop: "\(stop)"
+        case let authority as AuthorityXPCError: "authority(\(authority))"
+        case let host as DirectHostError: "\(host)"
+        default: "\(type(of: error))"
         }
     }
     private static func log(_ message: String) { FileHandle.standardError.write(Data((message + "\n").utf8)) }
