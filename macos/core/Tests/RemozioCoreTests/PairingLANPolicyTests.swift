@@ -169,8 +169,8 @@ final class PairingLANPolicyTests: XCTestCase {
     private typealias Addresses = PairingLANAddressSelection.Addresses
 
     /// Types come from SystemConfiguration. The array order is the system's service order.
-    private func choose(_ services: [(name: String, type: String)], _ addresses: [String: Addresses]) -> String? {
-        PairingLANChoice.choose(services.map { .init(interfaceName: $0.name, type: $0.type) }) { addresses[$0.interfaceName] }
+    private func choose(_ services: [(name: String, type: String)], _ addresses: [String: Addresses], withoutRouter: Set<String> = []) -> String? {
+        PairingLANChoice.choose(services.map { .init(interfaceName: $0.name, type: $0.type, hasRouter: !withoutRouter.contains($0.name)) }) { addresses[$0.interfaceName] }
             .map { "\($0.interfaceName)/\($0.family)" }
     }
 
@@ -182,6 +182,9 @@ final class PairingLANPolicyTests: XCTestCase {
         XCTAssertEqual(choose([wifi, ethernet], ["en0": v4, "en7": v4]), "en0/ipv4")
         XCTAssertEqual(choose([ethernet, wifi], ["en0": v4]), "en0/ipv4", "An unplugged port has no address")
         XCTAssertNil(choose([ethernet, wifi], [:]))
+        XCTAssertEqual(choose([ethernet, wifi], ["en0": v4, "en7": v4], withoutRouter: ["en7"]), "en0/ipv4", "A cable to one device")
+        XCTAssertEqual(choose([ethernet, wifi], ["en7": v4], withoutRouter: ["en7"]), "en7/ipv4")
+        XCTAssertEqual(choose([ethernet, wifi], ["en0": v4, "en7": v4], withoutRouter: ["en0", "en7"]), "en7/ipv4")
         XCTAssertNil(choose([], ["en0": v4]))
     }
 
