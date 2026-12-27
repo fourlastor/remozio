@@ -319,8 +319,13 @@ internal fun ApprovalReview(
             if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
             val unread = !commandWasShown && list.canScrollForward
             val offersMore = approvalOffersMore(height.value, density.fontScale)
-            // Part of the last page stays visible, so the user does not lose the place.
-            val showMore: () -> Unit = { scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) } }
+            // Part of the last page stays visible, so the user does not lose the place. What the arrow covered comes into view above it.
+            val arrow = with(density) { 48.dp.toPx() }
+            val showMore: () -> Unit = {
+                val page = list.layoutInfo.viewportSize.height
+                scope.launch { list.animateScrollBy(if (offersMore) page * .8f else page - arrow) }
+            }
+            val arrowFits by remember(arrow) { derivedStateOf { list.layoutInfo.viewportSize.height >= arrow * 2 } }
             Box(Modifier.weight(1f, fill = false)) { LazyColumn(state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
@@ -361,7 +366,7 @@ internal fun ApprovalReview(
                     onRaw = { raw = !raw })
                 if (controlsScroll) item { controls() }
             }
-                if (unread && !offersMore) MoreArrow(showMore, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp))
+                if (unread && !offersMore && arrowFits) MoreArrow(showMore, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp))
             }
             if (unread && offersMore) {
                 TextButton(onClick = showMore, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
@@ -373,7 +378,7 @@ internal fun ApprovalReview(
     }
 }
 
-/** A small stand-in for the wide button. It lies over the corner of the command, so it takes no room. */
+/** A small stand-in for the wide button. It lies over the corner of the command, so it takes no room. In a very low list it would cover too much. */
 @Composable
 private fun MoreArrow(onClick: () -> Unit, modifier: Modifier) {
     val label = stringResource(R.string.approval_show_more)
