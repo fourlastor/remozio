@@ -1,18 +1,10 @@
 "Remozio" = "Remozio";
-"Setup is not available yet" = "Setup is not available yet";
-"Routing, device pairing, and background services are still being built." = "Routing, device pairing, and background services are still being built.";
-"This early build cannot pair devices, send requests, or approve actions." = "This early build cannot pair devices, send requests, or approve actions.";
-"Mac service setup is still being built." = "Mac service setup is still being built.";
 "Open Remozio" = "Open Remozio";
 "Quit Remozio" = "Quit Remozio";
-"Preview setup file" = "Preview setup file";
-"Inspect shared configuration exported from another Mac." = "Inspect shared configuration exported from another Mac.";
 "Choose file…" = "Choose file…";
 "Export password" = "Export password";
 "Opening encrypted file…" = "Opening encrypted file…";
-"This preview does not apply settings or create Mac resources. Setup is still being built." = "This preview does not apply settings or create Mac resources. Setup is still being built.";
 "Close" = "Close";
-"Preview" = "Preview";
 "Included configuration" = "Included configuration";
 "Presence and push defaults" = "Presence and push defaults";
 "Firebase push credentials" = "Firebase push credentials";
@@ -21,25 +13,10 @@
 "Cloudflare account" = "Cloudflare account";
 "DNS zone" = "DNS zone";
 "DNS suffix" = "DNS suffix";
-"Provider access has not been checked. Credential values stay hidden." = "Provider access has not been checked. Credential values stay hidden.";
 "Pairings, approval keys, audit history, and ADB grants are not included." = "Pairings, approval keys, audit history, and ADB grants are not included.";
 "Could not open the file picker. Try choosing the file again." = "Could not open the file picker. Try choosing the file again.";
 "Could not read this file. Choose a local setup file and try again." = "Could not read this file. Choose a local setup file and try again.";
 "Could not open this setup file. Check the password and use a supported Remozio export." = "Could not open this setup file. Check the password and use a supported Remozio export.";
-"Preview setup file…" = "Preview setup file…";
-"Default command I/O" = "Default command I/O";
-"Terminal (PTY)" = "Terminal (PTY)";
-"Pipes" = "Pipes";
-"If the caller disconnects" = "If the caller disconnects";
-"Terminate the command" = "Terminate the command";
-"Let the command continue" = "Let the command continue";
-"Readiness wait (ms)" = "Readiness wait (ms)";
-"Initial connection backoff (ms)" = "Initial connection backoff (ms)";
-"Maximum connection backoff (ms)" = "Maximum connection backoff (ms)";
-"Control validation timeout (ms)" = "Control validation timeout (ms)";
-"Control retry interval (ms)" = "Control retry interval (ms)";
-"Foreground retry interval (ms)" = "Foreground retry interval (ms)";
-"Use positive whole milliseconds. Intervals must not exceed 60000, and maximum backoff must be at least initial backoff." = "Use positive whole milliseconds. Intervals must not exceed 60000, and maximum backoff must be at least initial backoff.";
 "Automatic" = "Automatic";
 "New requests stay on this Mac." = "New requests stay on this Mac.";
 "New requests go to your phones." = "New requests go to your phones.";
@@ -63,7 +40,6 @@
 "This phone needs a new pairing." = "This phone needs a new pairing.";
 "Phones that need a new pairing" = "Phones that need a new pairing";
 "On your phone, open Your Macs and choose Remove from this phone for this Mac. Then use Pair a Mac to pair as a new phone." = "On your phone, open Your Macs and choose Remove from this phone for this Mac. Then use Pair a Mac to pair as a new phone.";
-"Pairing requires configured Mac services. The complete approval flow is still being connected." = "Pairing requires configured Mac services. The complete approval flow is still being connected.";
 "Set up this Mac’s protected services before pairing a phone." = "Set up this Mac’s protected services before pairing a phone.";
 "Confirm pairing code" = "Confirm pairing code";
 "Waiting for %@ to connect…" = "Waiting for %@ to connect…";
@@ -89,7 +65,6 @@
 "Authority key pending" = "Authority key pending";
 "Account storage prepared" = "Account storage prepared";
 "Account storage pending" = "Account storage pending";
-"Approval services are not configured yet. This step does not pair a phone or enable command execution." = "Approval services are not configured yet. This step does not pair a phone or enable command execution.";
 "Allowed target UIDs" = "Allowed target UIDs";
 "0 is root. Separate multiple UIDs with commas." = "0 is root. Separate multiple UIDs with commas.";
 "I accept the separate Remozio command policy for these target users" = "I accept the separate Remozio command policy for these target users";
@@ -100,14 +75,12 @@
 "Service accounts prepared" = "Service accounts prepared";
 "Service accounts pending" = "Service accounts pending";
 "Remozio creates two hidden service accounts with disabled login, one for transport and one for push delivery." = "Remozio creates two hidden service accounts with disabled login, one for transport and one for push delivery.";
-"Runtime services are not configured yet. This step does not pair a phone or enable command execution." = "Runtime services are not configured yet. This step does not pair a phone or enable command execution.";
 "Prepare service accounts…" = "Prepare service accounts…";
 
 /* Setup file import */
 "A provider change needs review" = "A provider change needs review";
 "Accept the required storage choices before importing." = "Accept the required storage choices before importing.";
 "Administrator approval expired. Refresh this Mac’s status before continuing." = "Administrator approval expired. Refresh this Mac’s status before continuing.";
-"App and command caller preferences" = "App and command caller preferences";
 "App preferences" = "App preferences";
 "App preferences still need to be applied. Review the current settings, then try applying them again." = "App preferences still need to be applied. Review the current settings, then try applying them again.";
 "Apply app preferences" = "Apply app preferences";
@@ -127,7 +100,7 @@
 "Includes saved push timings and limits." = "Includes saved push timings and limits.";
 "Login registration and the current presence mode stay local." = "Login registration and the current presence mode stay local.";
 "Mac setup is saved" = "Mac setup is saved";
-"Mac setup is saved, but app preferences could not be applied. Review Settings, then try again." = "Mac setup is saved, but app preferences could not be applied. Review Settings, then try again.";
+"Mac setup is saved, but app preferences could not be applied. Try again." = "Mac setup is saved, but app preferences could not be applied. Try again.";
 "No app preference overrides are included." = "No app preference overrides are included.";
 "Only listed app preferences are included. Unset values are absent." = "Only listed app preferences are included. Unset values are absent.";
 "Only the listed app preferences were applied. Phone pairing and live connection checks are separate." = "Only the listed app preferences were applied. Phone pairing and live connection checks are separate.";
@@ -149,7 +122,6 @@
 "Return to the setup file after the service accounts are prepared. Import will prepare the runtime with the reviewed settings." = "Return to the setup file after the service accounts are prepared. Import will prepare the runtime with the reviewed settings.";
 "Review" = "Review";
 "Review shared configuration exported from another Mac." = "Review shared configuration exported from another Mac.";
-"Review the provider configuration before continuing setup. Saved changes have not been removed." = "Review the provider configuration before continuing setup. Saved changes have not been removed.";
 "Review the storage choices, then import on this Mac." = "Review the storage choices, then import on this Mac.";
 "Reviewing the file does not apply settings or create resources." = "Reviewing the file does not apply settings or create resources.";
 "Saving reviewed configuration…" = "Saving reviewed configuration…";
@@ -162,7 +134,6 @@
 "Store this Mac’s relay credential in a private file" = "Store this Mac’s relay credential in a private file";
 "Store this Mac’s transport key in a private file" = "Store this Mac’s transport key in a private file";
 "The authority key stays in hardware." = "The authority key stays in hardware.";
-"The imported command caller settings conflict with this Mac’s settings. Review Settings, then try again." = "The imported command caller settings conflict with this Mac’s settings. Review Settings, then try again.";
 "The last setup result could not be confirmed. Refresh this Mac’s status before continuing." = "The last setup result could not be confirmed. Refresh this Mac’s status before continuing.";
 "The main window checks the live authority connection separately. Pair a phone after the services connect. Configure push notifications separately in Settings." = "The main window checks the live authority connection separately. Pair a phone after the services connect. Configure push notifications separately in Settings.";
 "The provider did not confirm a change. Remozio stopped without repeating it. Keep this file for recovery." = "The provider did not confirm a change. Remozio stopped without repeating it. Keep this file for recovery.";
@@ -217,7 +188,6 @@
 "This is the result of the last explicit attempt. Refresh reads saved metadata and clears these observations." = "This is the result of the last explicit attempt. Refresh reads saved metadata and clears these observations.";
 "No audit upgrade is needed. Service and phone connectivity are checked separately." = "No audit upgrade is needed. Service and phone connectivity are checked separately.";
 "Audit history setup…" = "Audit history setup…";
-"Correct the setup waits in Settings, then refresh this panel." = "Correct the setup waits in Settings, then refresh this panel.";
 "Audit upgrade status is unavailable." = "Audit upgrade status is unavailable.";
 "Another audit upgrade may still be running. Refresh to check its saved progress." = "Another audit upgrade may still be running. Refresh to check its saved progress.";
 "New changes stay disabled until a fresh read succeeds." = "New changes stay disabled until a fresh read succeeds.";

@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 public enum MacAuditUpgradeActivity: Equatable, Sendable { case refreshing, upgrading }
-public enum MacAuditUpgradeNotice: Equatable, Sendable { case refreshFailed, progressUnavailable, invalidSettings, notSubmitted, progressChanged, outcomeUnknown }
+public enum MacAuditUpgradeNotice: Equatable, Sendable { case refreshFailed, progressUnavailable, notSubmitted, progressChanged, outcomeUnknown }
 
 /// Saved observations and explicit maintenance actions. No observation asserts current service health.
 @MainActor @Observable
@@ -20,9 +20,6 @@ public final class MacAuditUpgradeControls {
     @ObservationIgnored private let driver: any MacAuditUpgradeDriver
     @ObservationIgnored private var closed = false
     public convenience init() { self.init(driver: NativeMacAuditUpgradeDriver()) }
-    public convenience init(operationTimeoutMilliseconds: UInt64) throws {
-        self.init(driver: try NativeMacAuditUpgradeDriver(operationTimeoutMilliseconds: operationTimeoutMilliseconds))
-    }
     init(driver: any MacAuditUpgradeDriver) { self.driver = driver }
 
     public func refresh() async {
@@ -40,7 +37,6 @@ public final class MacAuditUpgradeControls {
         } catch {
             guard !closed else { return }
             if error as? AuditUpgradeSetupChannelError == .progressUnavailable { notice = .progressUnavailable }
-            else if error is MacAuditUpgradeSettingsError { notice = .invalidSettings }
             else { notice = Task.isCancelled || error is CancellationError ? nil : .refreshFailed }
         }
     }
@@ -61,7 +57,6 @@ public final class MacAuditUpgradeControls {
             guard !closed else { return }
             loaded = false; progress = nil
             switch error {
-            case is MacAuditUpgradeSettingsError: notice = .invalidSettings
             case MacAuditUpgradeDriverError.progressUnavailable: notice = .progressUnavailable
             case MacAuditUpgradeDriverError.notSubmitted: notice = .notSubmitted
             case MacAuditUpgradeDriverError.progressChanged: notice = .progressChanged

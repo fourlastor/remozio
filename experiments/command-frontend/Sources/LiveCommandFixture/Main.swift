@@ -295,9 +295,8 @@ private struct Probe {
         let relay = try CommandFrontendRelay(channel: observed, terminal: terminal)
         defer { try? relay.close() }
         try runtime.attach(session: session, terminal: terminal)
-        let settings = try CommandFrontendCallerSettings(preferences: [:], defaultIOMode: .pty,
-            defaultDisconnectBehavior: .terminate, defaultReadiness: configuration)
-        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime, settings: settings)
+        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
+            controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)
         traceStale(mode, "frontend loop returned")
         try relay.close(); try runtime.close()
         traceStale(mode, "frontend cleanup returned")

@@ -25,19 +25,13 @@ private final class NativeAuditUpgradeAppAuthorization: MacAuditUpgradeAppAuthor
 actor NativeMacAuditUpgradeDriver: MacAuditUpgradeDriver {
     private let open: @Sendable (SetupAuditUpgradeProgress?) async throws -> AuditUpgradeSetupChannel
     private let authorization: @Sendable () throws -> any MacAuditUpgradeAppAuthorization
-    init(settings: @escaping @Sendable () throws -> MacAuditUpgradeSettings = {
-        try .capture { UserDefaults.standard.object(forKey: $0) }
-    }) {
+    /// These waits do not limit command runtime or approval expiry.
+    init() {
         open = { expected in
-            let selected = try settings()
-            return try await MacAccountSetupConnection.openAuditUpgrade(expected: expected,
-                timeoutMilliseconds: selected.readTimeoutMilliseconds, operationTimeoutMilliseconds: selected.operationTimeoutMilliseconds)
+            try await MacAccountSetupConnection.openAuditUpgrade(expected: expected,
+                timeoutMilliseconds: 60_000, operationTimeoutMilliseconds: 60_000)
         }
         authorization = { try NativeAuditUpgradeAppAuthorization() }
-    }
-    init(operationTimeoutMilliseconds: UInt64) throws {
-        let selected = try MacAuditUpgradeSettings(operationTimeoutMilliseconds: operationTimeoutMilliseconds)
-        self.init(settings: { selected })
     }
     init(open: @escaping @Sendable (SetupAuditUpgradeProgress?) async throws -> AuditUpgradeSetupChannel,
          authorization: @escaping @Sendable () throws -> any MacAuditUpgradeAppAuthorization) {
@@ -56,7 +50,6 @@ actor NativeMacAuditUpgradeDriver: MacAuditUpgradeDriver {
         }
         let channel: AuditUpgradeSetupChannel
         do { channel = try await open(expected) }
-        catch let error as MacAuditUpgradeSettingsError { throw error }
         catch AuditUpgradeSetupChannelError.progressUnavailable { throw MacAuditUpgradeDriverError.progressUnavailable }
         catch { throw MacAuditUpgradeDriverError.notSubmitted }
         let exported = Mutex(false)
