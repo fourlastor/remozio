@@ -4,6 +4,7 @@ import RemozioCore
 
 @main
 struct TransportMain {
+    private static let serviceLog = ServiceLog(.transport)
     static func main() async {
         guard CommandLine.arguments.count == 3, ["--configuration", "--remote-configuration", "--pairing-configuration", "--host"].contains(CommandLine.arguments[1]) else {
             fail("Usage: RemozioTransport --configuration PATH or --remote-configuration PATH or --pairing-configuration PATH or --host PATH", code: EX_USAGE)
@@ -176,6 +177,6 @@ struct TransportMain {
         default: "\(type(of: error))"
         }
     }
-    private static func log(_ message: String) { FileHandle.standardError.write(Data((message + "\n").utf8)) }
-    private static func fail(_ message: String, code: Int32) -> Never { log(message); exit(code) }
+    private static func log(_ message: String) { serviceLog.notice(message) }
+    private static func fail(_ message: String, code: Int32) -> Never { serviceLog.exit(message, code: code) }
 }

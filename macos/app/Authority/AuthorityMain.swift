@@ -4,6 +4,7 @@ import RemozioCore
 
 @main
 struct AuthorityMain {
+    private static let serviceLog = ServiceLog(.authority)
     private enum RunFailure: Error { case startup(AuthorityStartupFailure), retired, shutdown }
     static func main() async {
         guard CommandLine.arguments.count == 3,
@@ -100,10 +101,9 @@ struct AuthorityMain {
         }
     }
     private static func log(_ message: String) {
-        FileHandle.standardError.write(Data((message + "\n").utf8))
+        serviceLog.notice(message)
     }
     private static func fail(_ message: String, code: Int32) -> Never {
-        log(message)
-        exit(code)
+        serviceLog.exit(message, code: code)
     }
 }
