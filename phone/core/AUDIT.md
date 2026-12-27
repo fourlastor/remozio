@@ -65,7 +65,7 @@ Platform references: [Keystore AES example](https://developer.android.com/refere
 
 `AuditHistory.list` returns separate Mac/account groups. Snapshot scope comes from the evidence store, including when the store is empty. Duplicate scopes are rejected instead of merging possibly different owners. Device names remain editable UI labels; this model uses stable identities.
 
-The list keeps only the latest event of each request in a chain, also when the request continues in a later epoch. Events without a request all stay. Mac, category and outcome filters select from these events, so a filter never matches an earlier state of a request. Filters never remove gaps, epoch boundaries, conflict warnings or retained reconciliation reports. Null means all values; an empty filter set means none. Each epoch reports its total retained record count separately from the filtered list.
+The list keeps only the latest event of each request in a chain, also when the request continues in a later epoch. Events without a request all stay. A filter selects from these events, so it never matches an earlier state of a request. It never removes gaps, epoch boundaries, conflict warnings or retained reconciliation reports. Each epoch reports its total retained record count separately from the filtered list.
 
 Within an epoch, the list uses descending sequence order. A request timeline uses ascending sequence order and ignores list filters. Timestamps, missing timestamps and unknown outcomes remain unchanged. No method infers a final outcome or offers an action.
 

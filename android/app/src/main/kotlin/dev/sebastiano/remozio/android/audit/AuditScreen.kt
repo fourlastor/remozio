@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.audit
 
+import androidx.annotation.StringRes
 import dev.sebastiano.remozio.android.ui.LocalSheetClose
 import dev.sebastiano.remozio.android.ui.sheetMargins
 import dev.sebastiano.remozio.android.ui.Sheet
@@ -71,8 +72,7 @@ internal fun AuditScreen() {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var mac by remember { mutableStateOf<CborValue.Bytes?>(null) }
     var macLabel by remember { mutableStateOf<String?>(null) }
-    var category by remember { mutableStateOf<AuditCategory?>(null) }
-    var outcome by remember { mutableStateOf<AuditOutcome?>(null) }
+    var outcome by remember { mutableStateOf<Int?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var options by remember { mutableStateOf(emptyList<AuditMacOption>()) }
     var sync by remember { mutableStateOf<AuditSyncDisplays>(AuditSyncDisplays.Loading) }
@@ -87,33 +87,32 @@ internal fun AuditScreen() {
             } finally { value = null }
         }
     }
-    val state by produceState<StoredAuditState>(StoredAuditState.Loading, reader, lifecycle, mac, category, outcome, retry) {
+    val state by produceState<StoredAuditState>(StoredAuditState.Loading, reader, lifecycle, mac, outcome, retry) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             value = StoredAuditState.Loading
             try {
                 displays.collect { current ->
                     sync = current
-                    val result = reader.read(mac, category, outcome)
+                    val result = reader.read(mac, outcome)
                     if (result is StoredAuditState.Ready) options = result.macs
                     value = result
                 }
             } finally { value = StoredAuditState.Loading; sync = AuditSyncDisplays.Loading }
         }
     }
-    AuditContent(state, options, mac, macLabel, category, outcome,
+    AuditContent(state, options, mac, macLabel, outcome,
         onMac = { mac = it; macLabel = options.firstOrNull { option -> option.macID == it }?.label },
-        onCategory = { category = it }, onOutcome = { outcome = it }, onRetry = { retry++; foreground.enrollmentsChanged() }, sync = sync, moment = moment)
+        onOutcome = { outcome = it }, onRetry = { retry++; foreground.enrollmentsChanged() }, sync = sync, moment = moment)
 }
 
 /** Display-only content also used by disposable debug previews. The host owns reads and filter changes. */
 @Composable
 internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>, mac: CborValue.Bytes? = null,
-                          macLabel: String? = null, category: AuditCategory? = null, outcome: AuditOutcome? = null,
-                          onMac: (CborValue.Bytes?) -> Unit = {}, onCategory: (AuditCategory?) -> Unit = {},
-                          onOutcome: (AuditOutcome?) -> Unit = {}, onRetry: () -> Unit = {},
+                          macLabel: String? = null, @StringRes outcome: Int? = null,
+                          onMac: (CborValue.Bytes?) -> Unit = {}, onOutcome: (Int?) -> Unit = {}, onRetry: () -> Unit = {},
                           listState: LazyListState = rememberLazyListState(), sync: AuditSyncDisplays? = null,
                           moment: ElapsedInstant? = null) {
-    var selection by remember(mac, category, outcome) { mutableStateOf<AuditSelection?>(null) }
+    var selection by remember(mac, outcome) { mutableStateOf<AuditSelection?>(null) }
     LaunchedEffect(state) { if (state !is StoredAuditState.Ready) selection = null }
     TabPage(stringResource(R.string.nav_audit)) { insets ->
         LazyColumn(Modifier.padding(insets).fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -126,10 +125,8 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                             else stringResource(R.string.audit_mac_choice, option.label, checkNotNull(auditID(option.macID.copyBytes())))
                         },
                         onMac)
-                    AuditFilter(stringResource(category?.let { auditLabel(it) } ?: R.string.audit_all_categories), active = category != null,
-                        listOf<Pair<AuditCategory?, String>>(null to stringResource(R.string.audit_all_categories)) + AuditCategory.entries.map { it to stringResource(auditLabel(it)) }, onCategory)
-                    AuditFilter(stringResource(outcome?.let { auditLabel(it) } ?: R.string.audit_all_outcomes), active = outcome != null,
-                        listOf<Pair<AuditOutcome?, String>>(null to stringResource(R.string.audit_all_outcomes)) + AuditOutcome.entries.map { it to stringResource(auditLabel(it)) }, onOutcome)
+                    AuditFilter(stringResource(outcome ?: R.string.audit_all_outcomes), active = outcome != null,
+                        listOf<Pair<Int?, String>>(null to stringResource(R.string.audit_all_outcomes)) + auditOutcomes.map { it to stringResource(it) }, onOutcome)
                 }
             }
             when (val current = state) {
@@ -153,7 +150,7 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                         when (val content = archive.content) {
                             CachedAuditContent.Missing -> item { AuditNotice(R.string.audit_missing) }
                             CachedAuditContent.Unavailable -> item { AuditNotice(R.string.audit_scope_unavailable, onRetry) }
-                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = category != null || outcome != null) { selection = AuditSelection(scope, archive, content, it) }
+                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = outcome != null) { selection = AuditSelection(scope, archive, content, it) }
                         }
                     } }
                 }

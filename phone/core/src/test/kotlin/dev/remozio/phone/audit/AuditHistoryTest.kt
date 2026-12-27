@@ -37,8 +37,6 @@ class AuditHistoryTest {
         val groups = AuditHistory.list(listOf(second, third, first))
         assertEquals(listOf(scope(), otherAccount, otherMac), groups.map { it.scope })
         assertEquals(1, records(AuditHistory.timeline(first, id(8))).size)
-        assertEquals(listOf(scope(), otherAccount), AuditHistory.list(listOf(second, third, first),
-            AuditHistoryFilter(macIDs = setOf(bytes(1)))).map { it.scope })
         assertFailsWith<IllegalArgumentException> { AuditHistory.list(listOf(first, first)) }
     }
 
@@ -47,11 +45,11 @@ class AuditHistoryTest {
             event(3u, request = 9, outcome = AuditOutcome.EXPIRED), event(4u, request = null)))
         val after = epoch(4, listOf(event(1u, epoch = 4, request = 8, outcome = AuditOutcome.UNRESOLVED)), previous = 3)
         val source = snapshot(listOf(before, after))
-        fun listed(filter: AuditHistoryFilter = AuditHistoryFilter()) = AuditHistory.list(listOf(source), filter).single()
+        fun listed(include: (AuditEventMetadata) -> Boolean = { true }) = AuditHistory.list(listOf(source), include).single()
             .chains.single().epochs.map { epoch -> epoch.records.map { it.sequence } }
         assertEquals(listOf(listOf(1uL), listOf(4uL, 3uL)), listed())
         // A finished request is not pending because an earlier event was.
-        assertEquals(listOf(emptyList(), listOf(4uL)), listed(AuditHistoryFilter(outcomes = setOf(AuditOutcome.PENDING))))
+        assertEquals(listOf(emptyList(), listOf(4uL)), listed { it.outcome == AuditOutcome.PENDING })
     }
 
     @Test fun ordersSequencesInsteadOfTimestampsAndKeepsUnknownOutcomes() {
@@ -91,15 +89,14 @@ class AuditHistoryTest {
             CborValue.Bytes(ByteArray(64)), setOf(AuditEvidenceConflict.RECORD))
         val source = snapshot(listOf(epoch(3, listOf(event(1u), event(2u, outcome = AuditOutcome.UNRESOLVED),
             event(5u, request = 9, category = AuditCategory.LITTLE_SNITCH)), gaps = listOf(gap))), proofs = listOf(conflict))
-        val filtered = AuditHistory.list(listOf(source), AuditHistoryFilter(categories = setOf(AuditCategory.COMMAND),
-            outcomes = setOf(AuditOutcome.UNRESOLVED))).single()
+        val filtered = AuditHistory.list(listOf(source)) { it.outcome == AuditOutcome.UNRESOLVED }.single()
         assertEquals(listOf(2uL), records(filtered).map { it.sequence })
         assertEquals(3, filtered.chains.single().epochs.single().retainedRecordCount)
         assertEquals(listOf(gap), filtered.chains.single().epochs.single().gaps)
         assertEquals(setOf(AuditEvidenceConflict.RECORD), filtered.conflicts)
         assertEquals(1, filtered.conflictingProofCount)
         assertEquals(listOf(1uL, 2uL), records(AuditHistory.timeline(source, id(8))).map { it.sequence })
-        val empty = AuditHistory.list(listOf(source), AuditHistoryFilter(categories = emptySet())).single()
+        val empty = AuditHistory.list(listOf(source)) { false }.single()
         assertTrue(records(empty).isEmpty())
         assertEquals(listOf(gap), empty.chains.single().epochs.single().gaps)
         assertEquals(filtered.conflicts, empty.conflicts)
@@ -115,22 +112,19 @@ class AuditHistoryTest {
         val proof = StoredAuditProof(AuditEvidenceKind.HISTORY_STATUS, CborValue.Bytes(status.encode(limits)),
             CborValue.Bytes(ByteArray(64)), setOf(AuditEvidenceConflict.DESCRIPTOR), status)
         val source = snapshot(listOf(epoch(3)), proofs = listOf(proof))
-        val report = AuditHistory.list(listOf(source), AuditHistoryFilter(outcomes = emptySet())).single().reports.single()
+        val report = AuditHistory.list(listOf(source)) { false }.single().reports.single()
         assertEquals(AuditHistoryDisposition.UNAVAILABLE, report.status.disposition)
         assertContentEquals(id(9), report.status.requestedEpoch)
         assertEquals(setOf(AuditEvidenceConflict.DESCRIPTOR), report.conflicts)
     }
 
-    @Test fun ownsFilterSetsAndReturnsImmutableViews() {
-        val categories = mutableSetOf(AuditCategory.COMMAND)
-        val filter = AuditHistoryFilter(categories = categories); categories.clear()
+    @Test fun returnsImmutableViews() {
         val source = snapshot(listOf(epoch(3, listOf(event(1u)))))
-        val groups = AuditHistory.list(listOf(source), filter)
+        val groups = AuditHistory.list(listOf(source))
         assertEquals(1, records(groups.single()).size)
         assertFailsWith<UnsupportedOperationException> { (groups as MutableList<*>).clear() }
         assertFailsWith<UnsupportedOperationException> { (groups.single().chains as MutableList<*>).clear() }
         assertFailsWith<UnsupportedOperationException> { (groups.single().chains.single().epochs.single().records as MutableList<*>).clear() }
-        assertFailsWith<UnsupportedOperationException> { (filter.categories as MutableSet<*>).clear() }
         groups.single().scope.macID.copyBytes().fill(0)
         assertEquals(scope(), groups.single().scope)
     }
