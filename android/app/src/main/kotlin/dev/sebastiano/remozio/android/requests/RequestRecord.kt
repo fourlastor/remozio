@@ -57,7 +57,11 @@ internal fun answeredBy(thisPhone: Boolean?): Int = when (thisPhone) {
 
 /** [onTechnical]: only History has more to show. */
 @Composable
-internal fun RequestRecordSheet(record: RequestRecord, macName: String, onDismiss: () -> Unit, onTechnical: (() -> Unit)? = null) = Sheet(onDismiss) {
+internal fun RequestRecordSheet(record: RequestRecord, macName: String, onDismiss: () -> Unit, onTechnical: (() -> Unit)? = null) =
+    Sheet(onDismiss) { RequestRecordContent(record, macName, onDismiss, onTechnical) }
+
+@Composable
+internal fun RequestRecordContent(record: RequestRecord, macName: String, onDismiss: () -> Unit, onTechnical: (() -> Unit)?) {
     val close = LocalSheetClose.current
     Column(Modifier.fillMaxWidth().sheetMargins().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {

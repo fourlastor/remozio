@@ -333,6 +333,7 @@
     <string name="audit_no_matching">No matching events in this segment.</string>
     <string name="audit_no_events">No events are cached for this segment.</string>
     <string name="audit_no_segments">No history segments are cached.</string>
+    <string name="audit_select">Select a request to see its record.</string>
     <string name="audit_details">History details</string>
     <string name="audit_close">Close</string>
     <string name="audit_not_retained">Full request contents were not retained. History cannot approve or repeat an action.</string>
