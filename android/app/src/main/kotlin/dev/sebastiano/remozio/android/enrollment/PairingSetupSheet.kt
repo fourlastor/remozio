@@ -1,6 +1,5 @@
 package dev.sebastiano.remozio.android.enrollment
 
-import dev.sebastiano.remozio.android.ui.LocalSheetClose
 import dev.sebastiano.remozio.android.ui.sheetMargins
 import dev.sebastiano.remozio.android.ui.Sheet
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
@@ -145,18 +144,20 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
         }
     }
     val onDismiss = onHide.takeIf { state.phase.canWaitHidden } ?: onClose
-    val needsProtection = requiresPairingWindowProtection(state.phase, preview)
+    // The cleanup keeps the window that it started in, so the sheet does not go away and come back.
+    val protectedBefore = remember { booleanArrayOf(false) }
+    val needsProtection = if (state.phase == PairingPhase.CLOSING) protectedBefore[0] else requiresPairingWindowProtection(state.phase, preview)
+    SideEffect { protectedBefore[0] = needsProtection }
     val capturePolicy = if (needsProtection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
     val timedContent: @Composable (Modifier, Boolean) -> Unit = { modifier, wide ->
         PairingComparisonWindow(needsProtection) { protection ->
             val hasCode = !state.comparisonCode.isNullOrEmpty()
-            val closeSheet = LocalSheetClose.current
             when (protection?.state) {
                 PairingWindowProtection.State.CHECKING -> Unit
                 PairingWindowProtection.State.UNAVAILABLE -> {
                     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text(stringResource(R.string.pairing_setup_protection_unavailable))
-                        TextButton(onClick = { closeSheet(onClose) }) { Text(stringResource(R.string.pairing_biometric_cancel)) }
+                        TextButton(onClick = onClose) { Text(stringResource(R.string.pairing_biometric_cancel)) }
                     }
                     val signer = state.signer
                     if (state.phase == PairingPhase.BIOMETRIC && signer != null && biometrics != null) {
@@ -167,7 +168,7 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
                     val canMatch = hasCode && (preview || protection?.canMatch(state.phase, hasCode) == true)
                     PairingSetupContent(state, onConnect, onCompare = {
                         if (preview || protection?.canMatch(state.phase, hasCode) == true) onCompare()
-                    }, canMatch = canMatch, seconds = seconds, onClose = { closeSheet(onClose) }, preview = preview, modifier = modifier, wide = wide,
+                    }, canMatch = canMatch, seconds = seconds, onClose = onClose, preview = preview, modifier = modifier, wide = wide,
                         inspectRePair = inspectRePair, onConnectV2 = onConnectV2, inspectRePairV2 = inspectRePairV2,
                         legacyInputEnabled = legacyInputEnabled, standIns = standIns, isAlreadyPaired = isAlreadyPaired, onOpenMacs = onOpenMacs,
                         onStartAgain = onStartAgain, onCheckAgain = onCheckAgain)
@@ -180,7 +181,8 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
     }
     // Keep capture protection on the old window until Compose removes it and its content.
     key(needsProtection) {
-        Sheet(onDismiss, capturePolicy, held = state.phase.keepsSheetOpen) { wide -> timedContent(Modifier.sheetMargins(), wide) }
+        // A cleanup that fails has a message, also after a swipe. A button leaves the sheet in place until the cleanup ends.
+        Sheet(onDismiss, capturePolicy, held = state.phase.keepsSheetOpen, returns = state.phase != PairingPhase.CLOSING) { wide -> timedContent(Modifier.sheetMargins(), wide) }
     }
 }
 

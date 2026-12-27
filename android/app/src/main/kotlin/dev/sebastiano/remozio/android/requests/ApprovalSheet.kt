@@ -35,6 +35,12 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -390,7 +396,7 @@ internal fun approvalHeaderScrolls(vararg names: String?) =
  * Android can break a line after a slash. Then "rm -r /private/tmp" can look like "rm -r /" at the end of a line.
  * A word joiner after each slash prevents that. A word that is longer than a line of [columns] characters still has to break:
  * before a slash, "?", "&" or "=", else before a dot. Only a part of more than half a line breaks off, so "/a" never stands alone.
- * The marks have no width, and the Mac's own text never contains one unescaped.
+ * The marks have no width, and the Mac's own text never contains one unescaped. [CommandText] shows where a word continues.
  */
 internal fun commandLines(text: String, columns: Int): String = buildString(text.length + text.length / 8) {
     var start = 0
@@ -493,7 +499,7 @@ private fun LayoutCoordinates.showsItsEnd(): Boolean {
  * There is one text for all arguments, because a command can have thousands.
  */
 @Composable
-private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
+internal fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val alternateLabel = command.alternateName?.let { stringResource(R.string.approval_alternate_program_name, "\u2068$it\u2069") }
     val description = pluralStringResource(R.plurals.approval_command_description, command.argumentCount,
@@ -519,8 +525,8 @@ private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
     }
     Column(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = description }) {
         Column(Modifier.padding(start = Side, end = Side, top = 4.dp, bottom = 12.dp).fillMaxWidth().onSizeChanged { width = it.width }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(program, style = commandStyle(21))
-            if (command.lines.size > 1) Text(arguments, style = commandStyle(16).copy(textIndent = TextIndent(firstLine = 16.sp, restLine = WRAP_INDENT)))
+            CommandText(program, commandStyle(21))
+            if (command.lines.size > 1) CommandText(arguments, commandStyle(16).copy(textIndent = TextIndent(firstLine = 16.sp, restLine = WRAP_INDENT)))
             if (alternateLabel != null) Text(remember(alternateLabel, colors) {
                 buildAnnotatedString { append(alternateLabel); markApprovalEscapes(alternateLabel, colors) }
             }, modifier = Modifier.padding(top = 4.dp))
@@ -528,6 +534,40 @@ private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
         BandLine(3.dp)
     }
 }
+
+/**
+ * A line that continues a word gets a hook before it. Without it, "rm -r /a/b" and "rm -r /a /b" could give the same lines.
+ * The hook is drawn from the final layout, not written in the text, so a command cannot contain one and no break goes without it.
+ */
+@Composable
+private fun CommandText(text: AnnotatedString, style: TextStyle) {
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val color = MaterialTheme.colorScheme.primary
+    Text(text, style = style, onTextLayout = { layout = it }, modifier = Modifier.drawWithContent {
+        drawContent()
+        val result = layout ?: return@drawWithContent
+        // The space before the text has room for the hook at every text size.
+        val size = (style.fontSize.toPx() * .5f).coerceAtMost(12.dp.toPx())
+        for (line in 0 until result.lineCount - 1) {
+            if (!endsInsideWord(result.layoutInput.text.text, result.getLineEnd(line))) continue
+            val right = result.getHorizontalPosition(result.getLineStart(line + 1), usePrimaryDirection = true) - 4.dp.toPx()
+            val bottom = result.getLineBaseline(line + 1)
+            val middle = bottom - size * .35f
+            val hook = Path().apply {
+                moveTo(right - size, bottom - size)
+                lineTo(right - size, middle)
+                lineTo(right, middle)
+                moveTo(right - size * .35f, middle - size * .35f)
+                lineTo(right, middle)
+                lineTo(right - size * .35f, middle + size * .35f)
+            }
+            drawPath(hook, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    })
+}
+
+/** [end] is where the next line starts. Only a space or the end of an argument separates words. */
+internal fun endsInsideWord(text: String, end: Int) = end in 1 until text.length && text[end - 1] != ' ' && text[end - 1] != '\n'
 
 /** How far a line moves in when it continues the argument above it. */
 private val WRAP_INDENT = 40.sp
