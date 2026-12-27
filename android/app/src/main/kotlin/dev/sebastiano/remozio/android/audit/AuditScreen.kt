@@ -1,6 +1,10 @@
 package dev.sebastiano.remozio.android.audit
 
+import dev.sebastiano.remozio.android.ui.LocalSheetClose
+import dev.sebastiano.remozio.android.ui.sheetMargins
+import dev.sebastiano.remozio.android.ui.Sheet
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,8 +16,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -21,7 +23,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -46,6 +47,8 @@ import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.StateMark
 import dev.sebastiano.remozio.android.ui.TextButton
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
+import dev.sebastiano.remozio.android.ui.commandStyle
+import dev.sebastiano.remozio.android.ui.focusRing
 
 internal class AuditSelection(val scope: CachedAuditScope, val archive: CachedAuditArchive,
                              val loaded: CachedAuditContent.Loaded, val event: AuditEventMetadata)
@@ -107,9 +110,12 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
             item { Band(stringResource(R.string.nav_audit)) }
             item {
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Side, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Two Macs can have the same name, so the choice shows the ID too.
+                    // Only Macs with the same name need their ID to tell them apart.
                     AuditFilter(macLabel ?: stringResource(R.string.audit_all_macs), active = mac != null,
-                        listOf<Pair<CborValue.Bytes?, String>>(null to stringResource(R.string.audit_all_macs)) + options.map { it.macID to stringResource(R.string.audit_mac_choice, it.label, checkNotNull(auditID(it.macID.copyBytes()))) },
+                        listOf<Pair<CborValue.Bytes?, String>>(null to stringResource(R.string.audit_all_macs)) + options.map { option ->
+                            option.macID to if (options.count { it.label == option.label } == 1) option.label
+                            else stringResource(R.string.audit_mac_choice, option.label, checkNotNull(auditID(option.macID.copyBytes())))
+                        },
                         onMac)
                     AuditFilter(stringResource(category?.let { auditLabel(it) } ?: R.string.audit_all_categories), active = category != null,
                         listOf<Pair<AuditCategory?, String>>(null to stringResource(R.string.audit_all_categories)) + AuditCategory.entries.map { it to stringResource(auditLabel(it)) }, onCategory)
@@ -228,11 +234,19 @@ private fun AuditSyncMoment(label: Int, moment: AuditSyncTimestamp) {
 private fun <T> AuditFilter(selected: String, active: Boolean, choices: List<Pair<T, String>>, onSelect: (T) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        FilterChip(active, onClick = { expanded = true }, label = { Text(selected) })
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            choices.forEach { (value, label) -> DropdownMenuItem(text = { Text(label) }, onClick = { expanded = false; onSelect(value) }) }
+        FilterChip(active, onClick = { expanded = true }, label = { Text(selected) }, modifier = Modifier.focusRing())
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
+            choices.forEach { (value, label) -> DropdownMenuItem(text = { ChoiceLabel(label) }, onClick = { expanded = false; onSelect(value) }, modifier = Modifier.focusRing(gap = (-4).dp)) }
         }
     }
+}
+
+/** A second line holds an ID. */
+@Composable
+private fun ChoiceLabel(label: String) = Column {
+    Text(label.substringBefore('\n'))
+    if ('\n' in label) Text(label.substringAfter('\n'), style = commandStyle(12))
 }
 
 private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEventMetadata) -> Unit) {
@@ -315,32 +329,32 @@ private fun AuditNotice(resource: Int, onRetry: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun AuditField(label: Int, value: String?) {
+private fun AuditField(label: Int, value: String?, exact: Boolean = false) {
     Column {
         Text(stringResource(label), style = MaterialTheme.typography.labelMedium)
-        Text(value ?: stringResource(R.string.audit_not_available), style = MaterialTheme.typography.bodyMedium)
+        Text(value ?: stringResource(R.string.audit_not_available), style = if (exact && value != null) commandStyle(14) else MaterialTheme.typography.bodyMedium)
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AuditDetails(selection: AuditSelection, onDismiss: () -> Unit) {
-    val width = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() }
     val timeline by produceState<AuditHistoryGroup?>(null, selection) {
         selection.event.requestID?.let { request -> value = withContext(Dispatchers.Default) { AuditHistory.timeline(selection.loaded.snapshot, request) } }
     }
-    val content: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth().heightIn(max = 720.dp).padding(24.dp)) {
+    Sheet(onDismiss) {
+        val closeSheet = LocalSheetClose.current
+        Column(Modifier.fillMaxWidth().sheetMargins()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(R.string.audit_details), style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.weight(1f).semantics { heading() })
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.audit_close)) }
+                TextButton(onClick = { closeSheet(onDismiss) }) { Text(stringResource(R.string.audit_close)) }
             }
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     Text(selection.scope.label, style = MaterialTheme.typography.titleMedium)
                     Text(stringResource(if (selection.archive.retired) R.string.audit_archive_previous else R.string.audit_archive_current))
-                    AuditField(R.string.audit_archive_key, selection.archive.fingerprint)
+                    AuditField(R.string.audit_archive_key, selection.archive.fingerprint, exact = true)
                 }
                 item { Text(stringResource(R.string.audit_not_retained)) }
                 item { Text(stringResource(R.string.audit_time_notice)) }
@@ -361,7 +375,7 @@ internal fun AuditDetails(selection: AuditSelection, onDismiss: () -> Unit) {
                         chain.epochs.forEach { epoch ->
                             item {
                                 HorizontalDivider()
-                                AuditField(R.string.audit_epoch_id, auditID(epoch.epoch.copyBytes()))
+                                AuditField(R.string.audit_epoch_id, auditID(epoch.epoch.copyBytes()), exact = true)
                                 AuditEpochCauseField(epoch.descriptor?.cause)
                             }
                             items(auditRows(epoch.records, epoch.gaps, newestFirst = false)) { row ->
@@ -374,15 +388,6 @@ internal fun AuditDetails(selection: AuditSelection, onDismiss: () -> Unit) {
                     }
                 }
             }
-        }
-    }
-    if (width < 600.dp) {
-        ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-        )) { content() }
-    } else {
-        Dialog(onDismissRequest = onDismiss) {
-            Surface(modifier = Modifier.widthIn(max = 720.dp), shape = MaterialTheme.shapes.extraLarge) { content() }
         }
     }
 }
@@ -400,15 +405,15 @@ private fun AuditEventDetails(event: AuditEventMetadata, epochCause: (@Composabl
         AuditField(R.string.audit_authentication, stringResource(auditLabel(event.authentication)))
         AuditField(R.string.audit_event_time, auditTime(event.eventTimeMs))
         AuditField(R.string.audit_receipt_time, auditTime(event.authorityReceiptTimeMs))
-        AuditField(R.string.audit_mac_id, auditID(event.macID))
-        AuditField(R.string.audit_account_id, auditID(event.accountID))
-        AuditField(R.string.audit_request_id, auditID(event.requestID))
-        AuditField(R.string.audit_event_id, auditID(event.eventID))
-        AuditField(R.string.audit_epoch_id, auditID(event.journalEpoch))
+        AuditField(R.string.audit_mac_id, auditID(event.macID), exact = true)
+        AuditField(R.string.audit_account_id, auditID(event.accountID), exact = true)
+        AuditField(R.string.audit_request_id, auditID(event.requestID), exact = true)
+        AuditField(R.string.audit_event_id, auditID(event.eventID), exact = true)
+        AuditField(R.string.audit_epoch_id, auditID(event.journalEpoch), exact = true)
         epochCause?.invoke()
         AuditField(R.string.audit_sequence, event.sequence.toString())
-        AuditField(R.string.audit_deciding_phone, auditID(event.decisionPhoneID))
-        AuditField(R.string.audit_peer, auditID(event.peerDeviceID))
+        AuditField(R.string.audit_deciding_phone, auditID(event.decisionPhoneID), exact = true)
+        AuditField(R.string.audit_peer, auditID(event.peerDeviceID), exact = true)
         AuditField(R.string.audit_dropped_events, event.droppedEventCount?.toString())
     }
 }

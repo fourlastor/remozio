@@ -10,14 +10,29 @@ class ApprovalLayoutTest {
 
     @Test fun inAVeryLowWindowTheAnswersScrollSoTheCommandHasRoom() = assertTrue(approvalAnswersScroll(300f, 2f))
 
-    @Test fun aLineCannotEndAfterASlashInsideAPath() {
-        assertEquals("rm -r /\u2060private/\u2060tmp", keepPathsWhole("rm -r /private/tmp"))
-        assertEquals("rm -r /private/tmp", keepPathsWhole("rm -r /private/tmp").replace("\u2060", ""))
+    /** The lines that a command of [columns] characters shows, without the marks. */
+    private fun lines(text: String, columns: Int) = commandLines(text, columns).split('\u200B').map { it.replace("\u2060", "") }
+
+    @Test fun aLineCannotEndAfterASlashInsideAPath() =
+        assertEquals("rm -r /\u2060private/\u2060tmp", commandLines("rm -r /private/tmp", 30))
+
+    @Test fun aLongWordBreaksBeforeASeparatorAndThenBeforeADot() {
+        assertEquals(listOf("https://example.com", "/releases/latest", "?channel=stable"), lines("https://example.com/releases/latest?channel=stable", 20))
+        assertEquals(listOf("downloads.example", ".organisation"), lines("downloads.example.organisation", 20))
+        assertEquals(listOf("a".repeat(50)), lines("a".repeat(50), 20))
+    }
+
+    @Test fun aShortStartOfAPathNeverBreaksOff() = assertEquals(listOf("/a/" + "b".repeat(40)), lines("/a/" + "b".repeat(40), 20))
+
+    @Test fun theMarksDoNotChangeTheCommand() {
+        val command = "curl -o /tmp/x https://a.example.com/b/c?d=e&f=g\n--header=accept/json;q=1"
+        for (columns in 1..60) assertEquals(command, commandLines(command, columns).replace("\u2060", "").replace("\u200B", ""))
     }
 
     @Test fun aWordJoinerFromTheMacIsVisible() {
         val shown = ApprovalCommandText(dev.remozio.protocol.CborValue.Bytes("/bin/a\u2060b".encodeToByteArray()), emptyList())
         assertTrue(shown.hasUnusualCharacters)
         assertFalse('\u2060' in shown.command)
+        assertTrue(ApprovalCommandText(dev.remozio.protocol.CborValue.Bytes("/bin/a\u200Bb".encodeToByteArray()), emptyList()).hasUnusualCharacters)
     }
 }

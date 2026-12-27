@@ -33,7 +33,8 @@ internal fun LazyListScope.approvalDetails(
 ) {
     item {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (requester.chain.isNotEmpty()) Fact(R.string.approval_started_by, requester.chain.joinToString(", "))
+            // The sheet already names a short chain in full.
+            if (requester.chain.size > 3) Fact(R.string.approval_started_by, requester.chain.joinToString(", "))
             if (capture.ancestry.completeness != AncestryCompleteness.COMPLETE) Text(stringResource(R.string.approval_chain_incomplete),
                 style = MaterialTheme.typography.bodySmall)
             // The technical details name a developer that the Mac confirmed. Only the other cases are a warning.
@@ -309,7 +310,7 @@ private fun Value(label: String, bytes: ByteArray?, raw: Boolean, modifier: Modi
 private fun Numeric(label: Int, value: String?) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
-        Text(value ?: stringResource(R.string.not_available), style = MaterialTheme.typography.bodyMedium)
+        Text(value ?: stringResource(R.string.not_available), style = if (value != null) commandStyle(14) else MaterialTheme.typography.bodyMedium)
     }
 }
 @Composable

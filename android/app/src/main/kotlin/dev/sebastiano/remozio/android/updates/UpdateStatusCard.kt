@@ -43,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import dev.sebastiano.remozio.android.ui.Button
 import dev.sebastiano.remozio.android.ui.TextButton
+import dev.sebastiano.remozio.android.ui.focusRing
 
 @Composable
 internal fun UpdateStatusCard() {
@@ -152,7 +153,7 @@ private fun UpdateSettingsDialog(current: UpdatePreferences, onDismiss: () -> Un
         text = {
             Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(stringResource(if (current.overridden) R.string.update_settings_phone else R.string.update_settings_default))
-                Row(Modifier.fillMaxWidth().toggleable(automatic, role = Role.Switch, onValueChange = { automatic = it }), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth().focusRing().toggleable(automatic, role = Role.Switch, onValueChange = { automatic = it }), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.update_automatic), modifier = Modifier.weight(1f))
                     Switch(checked = automatic, onCheckedChange = null)
                 }
@@ -162,7 +163,7 @@ private fun UpdateSettingsDialog(current: UpdatePreferences, onDismiss: () -> Un
                     supportingText = { Text(stringResource(R.string.update_interval_range)) },
                     isError = parsedHours == null, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                Row(Modifier.fillMaxWidth().toggleable(prereleases, role = Role.Switch, onValueChange = { prereleases = it }), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth().focusRing().toggleable(prereleases, role = Role.Switch, onValueChange = { prereleases = it }), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.update_prereleases), modifier = Modifier.weight(1f))
                     Switch(checked = prereleases, onCheckedChange = null)
                 }

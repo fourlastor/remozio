@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 import dev.sebastiano.remozio.android.ui.Button
 import dev.sebastiano.remozio.android.ui.OutlinedButton
 import dev.sebastiano.remozio.android.ui.TextButton
+import dev.sebastiano.remozio.android.ui.focusRing
 
 @Composable
 internal fun FCMClientSettingsCard() {
@@ -79,7 +80,7 @@ internal fun FCMClientSettingsCard() {
             val enableLabel = stringResource(R.string.fcm_enable_client)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(enableLabel, modifier = Modifier.weight(1f))
-                Switch(modifier = Modifier.semantics { contentDescription = enableLabel },
+                Switch(modifier = Modifier.focusRing().semantics { contentDescription = enableLabel },
                     checked = owner.enabled(), enabled = !busy, onCheckedChange = { enabled ->
                     scope.launch {
                         busy = true; result = null
