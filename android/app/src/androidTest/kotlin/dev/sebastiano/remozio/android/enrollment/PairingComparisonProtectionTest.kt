@@ -66,6 +66,21 @@ class PairingComparisonProtectionTest {
         assertEquals(0, closed)
     }
 
+    @Test fun aFinishedPairingSaysSoAndCloses() {
+        show(PairingPhase.COMPLETE)
+        ui.onNodeWithText(text(R.string.pairing_setup_complete_title)).assertIsDisplayed()
+        ui.onNodeWithText(text(R.string.pairing_setup_title)).assertDoesNotExist()
+        ui.onNodeWithText(text(R.string.pairing_setup_done)).performClick()
+        ui.waitForIdle()
+        assertEquals(1, closed)
+    }
+
+    @Test fun thePhoneShowsTheIDThatTheMacLists() {
+        show(PairingPhase.CONNECTING)
+        ui.onNodeWithText(text(R.string.pairing_setup_choose_title)).assertIsDisplayed()
+        ui.onNodeWithText("C4D8E012").assertIsDisplayed()
+    }
+
     @Test fun backHidesAPairingThatGoesOn() {
         assumeTrue("This build cannot hide overlays", canHideOverlays)
         show()

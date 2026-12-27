@@ -427,7 +427,13 @@
     <string name="pairing_setup_v2_wrong_field">This is a v2 invitation. Use a standard invitation in this field.</string>
     <string name="pairing_setup_lan_denied">Remozio needs access to your local network to find your Mac. Allow it in Android settings, then come back here.</string>
     <string name="pairing_setup_connect">Connect to Mac</string>
-    <string name="pairing_setup_waiting">On your Mac, choose this phone.</string>
+    <string name="pairing_setup_waiting">Your Mac lists it with this ID.</string>
+    <string name="pairing_setup_choose_title">Choose this phone on your Mac</string>
+    <string name="pairing_setup_confirm_title">Confirm the pairing</string>
+    <string name="pairing_setup_checking_title">Checking with your Mac</string>
+    <string name="pairing_setup_complete_title">Paired</string>
+    <string name="pairing_setup_already_title">Already paired</string>
+    <string name="pairing_setup_failed_title">Could not pair</string>
     <string name="pairing_setup_already_paired">This phone is already paired with this Mac. To pair again, open Paired phones on your Mac and revoke this phone. Then choose Re-pair on the Mac and scan the new code.</string>
     <string name="pairing_setup_open_macs">Open Your Macs</string>
     <string name="pairing_repair_connect">Re-pair</string>
@@ -449,7 +455,7 @@
     <string name="macs_abandon_repair_confirm">Abandon</string>
     <string name="macs_abandon_repair_description">If your Mac is available, check the pairing first. This discards the pending re-pair and its keys. If the Mac completed setup, an extra phone may still appear in Paired phones. Revoke that phone on the Mac.</string>
     <string name="macs_abandon_repair_failed">Could not finish local re-pair cleanup. Check the current list and try again.</string>
-    <string name="pairing_setup_phone">Phone ID: %1$s</string>
+    <string name="pairing_setup_phone">Phone ID</string>
     <string name="pairing_setup_compare">Compare the three groups. They match only if every character is the same.</string>
     <string name="pairing_setup_clock_advisory">Check that automatic date and time are on for your phone and Mac.</string>
     <string name="pairing_setup_question">Does your Mac show this code?</string>
@@ -461,9 +467,9 @@
     <string name="pairing_setup_last_group">Then type this on your Mac</string>
     <string name="pairing_setup_match">They match</string>
     <string name="pairing_setup_mismatch">Different</string>
-    <string name="pairing_setup_preparing">Confirm pairing with your biometrics.</string>
+    <string name="pairing_setup_preparing">Use your fingerprint or face.</string>
     <string name="pairing_setup_submitting">Waiting for your Mac…</string>
-    <string name="pairing_setup_complete">This Mac is paired.</string>
+    <string name="pairing_setup_complete">This Mac can now ask this phone for approval.</string>
     <string name="pairing_setup_incomplete">Your Mac did not confirm the pairing yet. Make sure it is awake and on the same network. Then check again.</string>
     <string name="pairing_setup_biometric_missing">Pairing needs a fingerprint or face unlock on this phone. Set one up in Android settings, then come back here.</string>
     <string name="pairing_setup_biometric_ready">A fingerprint or face unlock is set up now.</string>
