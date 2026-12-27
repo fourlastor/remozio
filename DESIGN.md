@@ -15,7 +15,7 @@ Remozio looks calm and exact, and takes only the space that it needs. The comman
 - A result uses the words on the buttons: Approved, Denied.
 - The sheet is as tall as its content. It is never a full screen by default.
 - Pairing shows one main button. The other way to pair is behind a text button.
-- Each step of the pairing sheet has its own title, one sentence, and the drawn Mac on its line. The screen of the Mac is empty while the pairing goes on. It shows the app sign when the Mac is paired, and it is off when the pairing stopped.
+- Each step of the pairing sheet has its own title, one sentence, and the drawn Mac on its line. The screen of the Mac is empty while the pairing goes on. It shows the app sign when the Mac is paired, and it is off when the pairing stopped. While the phone waits, the line itself shows the progress.
 - The Mac window shows a state, one sentence, and one button when there is something to do.
 
 ## Color

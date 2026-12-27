@@ -355,7 +355,8 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             PairingPhase.ALREADY_PAIRED -> null
             else -> if (needsBiometric) null else if (state.biometricNotEnrolled) R.string.pairing_setup_biometric_ready else pairingStatus(state)
         }
-        PairingHeader(stringResource(pairingTitle(state)), status?.let { stringResource(it) }, pairingScreen(state.phase))
+        PairingHeader(stringResource(pairingTitle(state)), status?.let { stringResource(it) }, pairingScreen(state.phase),
+            busy = state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CHECKING, PairingPhase.CLOSING))
         if (state.phase == PairingPhase.INPUT && biometric == PairingBiometricReadiness.NOT_ENROLLED) {
             BiometricEnrollmentHint()
         } else if (state.phase == PairingPhase.INPUT && denied) {
@@ -469,9 +470,6 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
             if (state.canStartAgain && !needsBiometric && onStartAgain != null) Button(onClick = onStartAgain, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.pairing_setup_start_again))
             }
-            if (state.phase in setOf(PairingPhase.CONNECTING, PairingPhase.PREPARING, PairingPhase.BIOMETRIC, PairingPhase.SUBMITTING, PairingPhase.CHECKING, PairingPhase.CLOSING)) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
             if (state.phase == PairingPhase.CONNECTING) PhoneID(state.phoneSuffix, bleed = if (wide) 24.dp else Side)
             state.comparisonCode?.let { code ->
                 if (state.phase.displaysComparison) {
@@ -541,9 +539,9 @@ internal fun pairingScreen(phase: PairingPhase) = when (phase) {
     else -> MacScreen.CHECKS
 }
 
-/** What is true now, with the Mac on its line, like the card on Requests. Large text needs the full width. */
+/** What is true now, with the Mac on its line, like the card on Requests. Large text needs the full width. [busy]: the line itself moves. */
 @Composable
-private fun PairingHeader(title: String, status: String?, screen: MacScreen) = Column {
+private fun PairingHeader(title: String, status: String?, screen: MacScreen, busy: Boolean) = Column {
     Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f).padding(bottom = 14.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -552,7 +550,7 @@ private fun PairingHeader(title: String, status: String?, screen: MacScreen) = C
         }
         if (LocalDensity.current.fontScale <= 1.5f) MacDrawing(null, screen, 56.dp)
     }
-    Rule(4.dp)
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else Rule(4.dp)
 }
 
 /** The Mac lists the phones that it finds by this ID, so it looks like a code. */
