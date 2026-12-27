@@ -42,14 +42,27 @@ class AuditHistoryTest {
         assertFailsWith<IllegalArgumentException> { AuditHistory.list(listOf(first, first)) }
     }
 
+    @Test fun listsEachRequestOnceAtItsLatestEventEvenAcrossARestart() {
+        val before = epoch(3, listOf(event(1u, request = 8), event(2u, request = 9),
+            event(3u, request = 9, outcome = AuditOutcome.EXPIRED), event(4u, request = null)))
+        val after = epoch(4, listOf(event(1u, epoch = 4, request = 8, outcome = AuditOutcome.UNRESOLVED)), previous = 3)
+        val source = snapshot(listOf(before, after))
+        fun listed(filter: AuditHistoryFilter = AuditHistoryFilter()) = AuditHistory.list(listOf(source), filter).single()
+            .chains.single().epochs.map { epoch -> epoch.records.map { it.sequence } }
+        assertEquals(listOf(listOf(1uL), listOf(4uL, 3uL)), listed())
+        // A finished request is not pending because an earlier event was.
+        assertEquals(listOf(emptyList(), listOf(4uL)), listed(AuditHistoryFilter(outcomes = setOf(AuditOutcome.PENDING))))
+    }
+
     @Test fun ordersSequencesInsteadOfTimestampsAndKeepsUnknownOutcomes() {
-        val source = snapshot(listOf(epoch(3, listOf(event(ULong.MAX_VALUE, time = 1u, outcome = AuditOutcome.UNRESOLVED),
-            event(1u, time = ULong.MAX_VALUE), event(2u, time = null, outcome = AuditOutcome.UNKNOWN)))))
-        val feed = records(AuditHistory.list(listOf(source)).single())
+        fun source(request: Int?) = snapshot(listOf(epoch(3, listOf(
+            event(ULong.MAX_VALUE, request = request, time = 1u, outcome = AuditOutcome.UNRESOLVED),
+            event(1u, request = request, time = ULong.MAX_VALUE), event(2u, request = request, time = null, outcome = AuditOutcome.UNKNOWN)))))
+        val feed = records(AuditHistory.list(listOf(source(null))).single())
         assertEquals(listOf(ULong.MAX_VALUE, 2uL, 1uL), feed.map { it.sequence })
         assertEquals(listOf(AuditOutcome.UNRESOLVED, AuditOutcome.UNKNOWN, AuditOutcome.PENDING), feed.map { it.outcome })
         assertNull(feed[1].eventTimeMs)
-        assertEquals(listOf(1uL, 2uL, ULong.MAX_VALUE), records(AuditHistory.timeline(source, id(8))).map { it.sequence })
+        assertEquals(listOf(1uL, 2uL, ULong.MAX_VALUE), records(AuditHistory.timeline(source(8), id(8))).map { it.sequence })
     }
 
     @Test fun ordersOnlyUnambiguousChainsAndPreservesMissingEpochBoundaries() {

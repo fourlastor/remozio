@@ -280,11 +280,14 @@ private fun LazyListScope.auditGroup(group: AuditHistoryGroup, onEvent: (AuditEv
 @Composable
 private fun AuditEventRow(event: AuditEventMetadata, place: Place, onOpen: () -> Unit) {
     val context = LocalContext.current
-    val time = remember(event, context) { auditRowTime(event.eventTimeMs, context) }
-    ListRow(stringResource(auditLabel(event.kind)), place = place,
-        support = listOf(auditLabel(event.category), auditLabel(event.outcome)).map { stringResource(it) }.joinToString(" · "),
+    // The Mac gives its requests only the time when it received them.
+    val time = remember(event, context) { auditRowTime(event.eventTimeMs ?: event.authorityReceiptTimeMs, context) }
+    val result = auditResult(event)
+    ListRow(stringResource(result?.word ?: auditLabel(event.kind)), place = place,
+        support = (if (result != null) listOf(result.detail ?: auditLabel(event.category)) else listOf(auditLabel(event.category), auditLabel(event.outcome)))
+            .map { stringResource(it) }.joinToString(" · "),
         onClick = onOpen, clickLabel = stringResource(R.string.audit_event_details),
-        mark = { MarkDisc(auditMark(event.outcome)) }, end = time?.let { { RowTime(it) } })
+        mark = { MarkDisc(result?.mark ?: auditMark(event.outcome)) }, end = time?.let { { RowTime(it) } })
 }
 
 internal fun auditMark(outcome: AuditOutcome): Mark = when (outcome) {

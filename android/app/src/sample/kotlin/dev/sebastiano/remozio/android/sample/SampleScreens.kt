@@ -19,13 +19,14 @@ import dev.sebastiano.remozio.android.push.NotificationAccess
 internal fun SampleHistory() {
     val scopes = remember {
         val now = System.currentTimeMillis()
-        fun event(kind: AuditEventKind, outcome: AuditOutcome, minutesAgo: Int) = PreviewEvent(kind, outcome, (now - minutesAgo * 60_000L).toULong())
+        fun event(request: Int, kind: AuditEventKind, outcome: AuditOutcome, minutesAgo: Int) =
+            PreviewEvent(kind, outcome, (now - minutesAgo * 60_000L).toULong(), request = request)
         listOf(previewAuditScope(SampleMac.NAME, listOf(PreviewArchive(listOf(
-            event(AuditEventKind.EXPIRED, AuditOutcome.EXPIRED, 1_600), event(AuditEventKind.CANCELLED, AuditOutcome.CANCELLED, 1_500),
-            event(AuditEventKind.DECISION_ACCEPTED, AuditOutcome.ACCEPTED, 31), event(AuditEventKind.VERIFIED_RESULT, AuditOutcome.VERIFIED_FAILURE, 30),
-            event(AuditEventKind.REQUEST_CREATED, AuditOutcome.PENDING, 4), event(AuditEventKind.DECISION_ACCEPTED, AuditOutcome.ACCEPTED, 3),
-            event(AuditEventKind.VERIFIED_RESULT, AuditOutcome.VERIFIED_SUCCESS, 3)), missing = 0))),
-            previewAuditScope("MacBook Pro", listOf(PreviewArchive(listOf(event(AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, 4_000)), missing = 0)), mac = 5))
+            event(1, AuditEventKind.EXPIRED, AuditOutcome.EXPIRED, 1_600), event(2, AuditEventKind.CANCELLED, AuditOutcome.CANCELLED, 1_500),
+            event(3, AuditEventKind.DECISION_ACCEPTED, AuditOutcome.ACCEPTED, 31), event(3, AuditEventKind.VERIFIED_RESULT, AuditOutcome.VERIFIED_FAILURE, 30),
+            event(4, AuditEventKind.REQUEST_CREATED, AuditOutcome.PENDING, 4), event(4, AuditEventKind.DECISION_ACCEPTED, AuditOutcome.ACCEPTED, 3),
+            event(4, AuditEventKind.VERIFIED_RESULT, AuditOutcome.VERIFIED_SUCCESS, 3)), missing = 0))),
+            previewAuditScope("MacBook Pro", listOf(PreviewArchive(listOf(event(1, AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, 4_000)), missing = 0)), mac = 5))
     }
     val macs = scopes.map { AuditMacOption(it.scope.macID, it.label) }
     val sync = remember(scopes) { AuditSyncDisplays.Ready(scopes.map { scope ->

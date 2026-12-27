@@ -64,23 +64,33 @@ class AuditHistoryGroup internal constructor(
 }
 
 object AuditHistory {
-    /** Mac/account groups and independent chains use stable identity order, not a global event chronology. */
+    /**
+     * Mac/account groups and independent chains use stable identity order, not a global event chronology.
+     * A request appears once in each chain, at its latest event. The filter looks only at that event.
+     */
     fun list(snapshots: List<AuditEvidenceSnapshot>, filter: AuditHistoryFilter = AuditHistoryFilter()): List<AuditHistoryGroup> {
         require(snapshots.map { it.scope }.toSet().size == snapshots.size) { "Duplicate audit history scope" }
         return immutableList(snapshots.filter { filter.macIDs == null || it.scope.macID in filter.macIDs }
             .sortedWith(compareBy({ identity(it.scope.macID) }, { identity(it.scope.accountID) }))
-            .map { project(it, newestFirst = true, filter::includes) })
+            .map { snapshot -> project(snapshot, newestFirst = true, ::latestOfEachRequest, filter::includes) })
     }
 
     /** A request detail ignores list filters and retains all its events, with explicit epoch boundaries. */
     fun timeline(snapshot: AuditEvidenceSnapshot, requestID: ByteArray): AuditHistoryGroup {
         require(requestID.size == 16)
         val request = CborValue.Bytes(requestID)
-        return project(snapshot, newestFirst = false) { it.requestID?.let(CborValue::Bytes) == request }
+        return project(snapshot, newestFirst = false, { it.flatMap { epoch -> epoch.records } }) { it.requestID?.let(CborValue::Bytes) == request }
+    }
+
+    /** [newestFirst] is one chain. After a restart, a request can continue in the next epoch. */
+    private fun latestOfEachRequest(newestFirst: List<AuditEpochEvidence>): List<AuditEventMetadata> {
+        val seen = HashSet<CborValue.Bytes>()
+        return newestFirst.flatMap { epoch -> epoch.records.sortedByDescending { it.sequence } }
+            .filter { event -> event.requestID?.let { seen.add(CborValue.Bytes(it)) } ?: true }
     }
 
     private fun project(snapshot: AuditEvidenceSnapshot, newestFirst: Boolean,
-                        include: (AuditEventMetadata) -> Boolean): AuditHistoryGroup {
+                        select: (List<AuditEpochEvidence>) -> List<AuditEventMetadata>, include: (AuditEventMetadata) -> Boolean): AuditHistoryGroup {
         val epochs = snapshot.epochs.associateBy { it.epoch }
         val previous = epochs.mapValues { (_, epoch) -> epoch.descriptor?.previousEpoch?.let(CborValue::Bytes) }
         val children = previous.values.filterNotNull().groupingBy { it }.eachCount()
@@ -98,9 +108,10 @@ object AuditHistory {
                 chain.add(epochs.getValue(cursor))
                 cursor = linearPrevious[cursor]
             }
+            val selected = select(chain).filter(include).groupBy { CborValue.Bytes(it.journalEpoch) }
             val ordered = if (newestFirst) chain else chain.asReversed()
             AuditHistoryChain(ordered.map { epoch ->
-                val records = epoch.records.filter(include).sortedBy { it.sequence }
+                val records = selected[epoch.epoch].orEmpty().sortedBy { it.sequence }
                 AuditHistoryEpoch(epoch.epoch, epoch.generation, epoch.descriptor, epoch.highestObservedHead,
                     epoch.highestRetainedAfter, epoch.records.size,
                     if (newestFirst) records.asReversed() else records, epoch.gaps)
