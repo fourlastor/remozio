@@ -61,10 +61,16 @@ private sealed interface MacUpdateOwners {
     class Ready(val progress: MacUpdateProgressConnection, val scheduling: MacUpdateSchedulingConnection) : MacUpdateOwners
 }
 
+/**
+ * No Mac version offers `remozio-update-progress/1` yet (#1361). Without it this section has nothing to show, and the Mac refuses
+ * each read. Set this to true together with the Mac side.
+ */
+private const val MACS_OFFER_UPDATE_PROGRESS = false
 
 /** The application owns both connections and every explicit scheduling operation. */
 @Composable
 internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
+    if (!MACS_OFFER_UPDATE_PROGRESS) return
     val app = LocalContext.current.applicationContext as RemozioApplication
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val owners by produceState<MacUpdateOwners>(MacUpdateOwners.Loading, app, recordID, lifecycle) {
