@@ -8,6 +8,7 @@ import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
+import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.requests.CommandMemoryBudget
@@ -51,7 +52,7 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
                     capabilities, emptySet(), maximumPayloadBytes,
                     trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u,
                     purpose = if (snapshot) EnrolledChannelPurpose.PENDING_SNAPSHOT else EnrolledChannelPurpose.APPROVALS,
-                    onRouteFailure = { Log.w("RemozioRequests", "Mac connection: $it") })
+                    onRouteFailure = ::logRouteFailure)
                 val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { parent -> RelayConnector().connect(parent, credential) } }
                 channel = connector.connect(scope, androidDirectRoutes(context, e.macID.copyBytes()), relay,
                     directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
