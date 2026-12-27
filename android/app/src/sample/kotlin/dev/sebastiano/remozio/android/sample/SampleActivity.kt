@@ -174,7 +174,7 @@ private fun SampleApproval(model: SampleModel) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
                             ApprovalAnnouncement(model.sendingText)
                         } else ApprovalDecisionButtons(showDeny = true, denyEnabled = true,
-                            approveLabel = R.string.command_action_approve, approveEnabled = shown,
+                            approveLabel = R.string.command_action_approve, approveReady = true,
                             onDeny = model::deny, onApprove = model::approve, approveNeedsReading = !shown)
                     }
                 }

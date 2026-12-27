@@ -101,7 +101,7 @@ open class ApprovalSheetPreviewActivity : ComponentActivity() {
                                     ApprovalDecisionButtons(
                                         showDeny = true, denyEnabled = false,
                                         approveLabel = R.string.command_action_approve,
-                                        approveEnabled = shown, onDeny = {}, onApprove = {}, approveNeedsReading = !shown,
+                                        approveReady = true, onDeny = {}, onApprove = {}, approveNeedsReading = !shown,
                                     )
                                 }
                             }
