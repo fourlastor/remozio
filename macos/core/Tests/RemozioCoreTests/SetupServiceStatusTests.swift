@@ -12,6 +12,8 @@ final class SetupServiceStatusTests: XCTestCase {
         let f: RuntimeActivationFixture
         var onRegister: (() -> Void)?
         private(set) var inspections = 0
+        private(set) var starts: [String] = []
+        var unreadable: String?
         var loaded: [String: SetupServiceStatus.State] = [:]
         var identities: [uid_t: LocalAccountIdentity]
         private(set) var owner: SetupAccountOwner!
@@ -28,12 +30,19 @@ final class SetupServiceStatusTests: XCTestCase {
                     return identity
                 },
                 activationOperations: .init(prepare: { _, _, _, _, _, _ in }, validate: { _, _, _, _, _, _ in },
-                    register: { [unowned self] job, _, _ in
-                        loaded[job.declaration.label] = .running(milliseconds: 5000, lastExit: nil)
+                    register: { [unowned self] job, verifyCurrent, verifyBoundary in
+                        let label = job.declaration.label
+                        try RuntimeJobRegistration.reconcile(verifyCurrent: verifyCurrent,
+                            inspect: { self.loaded[label] == nil ? .absent : .matching },
+                            bootstrap: {
+                                self.starts.append(label)
+                                self.loaded[label] = .running(milliseconds: 5000, lastExit: nil)
+                            }, verifyBoundary: verifyBoundary)
                         onRegister?()
                     }, didStage: { _ in }),
                 inspectService: { [unowned self] job in
                     inspections += 1
+                    if job.declaration.label == unreadable { throw Interrupted() }
                     // Setup work must be able to take the writer while launchd answers.
                     try f.f.open().close()
                     return loaded[job.declaration.label] ?? .notLoaded
@@ -54,6 +63,26 @@ final class SetupServiceStatusTests: XCTestCase {
         XCTAssertEqual(h.owner.serviceStatus(authenticatedPeer: h.peer), [
             .init(service: .authority, state: .running(milliseconds: 5000, lastExit: nil)),
             .init(service: .transport, state: .notLoaded),
+        ])
+    }
+
+    func testRestoreAfterCompletedSetupLoadsOnlyTheMissingService() throws {
+        let h = try Harness()
+        try h.completeSetup()
+        let transport = h.f.plan.transportJob.declaration.label
+        XCTAssertEqual(h.starts, [h.f.plan.authorityJob.declaration.label, transport])
+        h.loaded[transport] = nil
+        try h.completeSetup()
+        XCTAssertEqual(h.starts.dropFirst(2), [transport])
+    }
+
+    func testAServiceThatCannotBeReadDoesNotHideTheOthers() throws {
+        let h = try Harness()
+        try h.completeSetup()
+        h.unreadable = h.f.plan.authorityJob.declaration.label
+        h.loaded[h.f.plan.transportJob.declaration.label] = nil
+        XCTAssertEqual(h.owner.serviceStatus(authenticatedPeer: h.peer), [
+            .init(service: .authority, state: .unknown), .init(service: .transport, state: .notLoaded),
         ])
     }
 
@@ -160,6 +189,7 @@ final class SetupServiceStatusTests: XCTestCase {
             [.init(service: .authority, state: .running(milliseconds: 61_000, lastExit: .code(75))),
              .init(service: .transport, state: .starting), .init(service: .gateway, state: .conflicting)],
             [.init(service: .authority, state: .stopped(lastExit: .signal(9))), .init(service: .transport, state: .notLoaded)],
+            [.init(service: .authority, state: .unknown), .init(service: .transport, state: .running(milliseconds: 0, lastExit: nil))],
             [.init(service: .authority, state: .stopped(lastExit: nil)), .init(service: .transport, state: .stopped(lastExit: .code(78)))],
             nil,
         ]

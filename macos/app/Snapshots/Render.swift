@@ -53,6 +53,11 @@ struct RenderSetupPreview {
             ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
             ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
             ("ready-local", .readyOnThisMac, false),
+            ("services-not-loaded", .services(.notLoaded(startFailed: false)), false),
+            ("services-start-failed", .services(.notLoaded(startFailed: true)), false),
+            ("services-starting", .services(.starting), false), ("services-turned-off", .services(.turnedOff), false),
+            ("services-keep-stopping", .services(.keepsStopping(.code(78))), false),
+            ("services-not-answering", .services(.notAnswering), false), ("services-conflicting", .services(.conflicting), false),
         ]
         for (label, state, late) in states {
             for dark in [false, true] {

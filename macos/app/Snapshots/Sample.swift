@@ -145,7 +145,8 @@ final class SampleModel {
         case .progress:
             approved = true; setupNotice = .unavailable; main = .needsSetup
         case .service:
-            finishSetup(); main = .notRunning; presence = .init(detail: "Remozio is not running on this Mac.")
+            finishSetup(); main = .services(.notLoaded(startFailed: false))
+            presence = .init(detail: "Remozio is not running on this Mac.")
             relay = .init(failed: true)
         case .network, .comparison, .expired, .reply, .connection: finishSetup()
         case .ready, .waiting:
@@ -262,6 +263,12 @@ final class SampleModel {
         prompt = nil
         let answer = promptAnswer; promptAnswer = nil
         answer?(allowed)
+    }
+
+    /// The installed app asks for the administrator password first.
+    func startServices() {
+        main = .services(.starting)
+        launch { [self] in await wait(3); if !Task.isCancelled { finishSetup() } }
     }
 
     // MARK: Pairing
