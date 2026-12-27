@@ -79,8 +79,8 @@ public struct AccountPreparationIntent: Equatable, Sendable, CustomStringConvert
                 7: .unsigned(UInt64(ownerUID)), 8: .bytes(withUnsafeBytes(of: &uuid) { Data($0) }),
                 9: .bytes(policyBytes), 10: .bytes(initializationBytes),
                 11: authorityPublicKey.map(CBORValue.bytes) ?? .null, 12: .boolean(storagePrepared)]
-            if let scope = pairingPolicy.enabledScope {
-                fields[0] = .unsigned(2); fields[13] = scope
+            if let usesLAN = pairingPolicy.enabledLAN {
+                fields[0] = .unsigned(2); fields[13] = usesLAN
             }
             return try DeterministicCBOR.encode(.map(fields), limits: Self.limits())
         }
@@ -100,8 +100,8 @@ public struct AccountPreparationIntent: Equatable, Sendable, CustomStringConvert
         case .unsigned(1) where Set(f.keys) == Set(UInt64(0)...12):
             pairingPolicy = .disabled
         case .unsigned(2) where Set(f.keys) == Set(UInt64(0)...13):
-            guard let scope = f[13] else { throw AccountPreparationError.invalidRecord }
-            pairingPolicy = try SetupPairingPolicy.decodeEnabledScope(scope)
+            guard let usesLAN = f[13] else { throw AccountPreparationError.invalidRecord }
+            pairingPolicy = try SetupPairingPolicy.decodeEnabledLAN(usesLAN)
         default: throw AccountPreparationError.invalidRecord
         }
         let id = directory.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }

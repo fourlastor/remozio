@@ -137,8 +137,7 @@ final class SharedSetupImportRuntimePreparationTests: XCTestCase {
         XCTAssertEqual(try f.progress(), completed); XCTAssertEqual(f.published, count); XCTAssertEqual(f.validated, 2)
     }
     func testPublishedOptInAcceptsOnlyTheExactCompletedColdDisabledCommand() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        let f = try ImportedRuntimeFixture(pairingPolicy: .v2WithDecisionProof(lanScope: scope))
+        let f = try ImportedRuntimeFixture(pairingPolicy: .v2WithDecisionProof(usesLAN: true))
         let intent = try f.retain(), bundle = try f.bundle(intent)
         try f.write(bundle)
         _ = try f.run(allowPublication: false)

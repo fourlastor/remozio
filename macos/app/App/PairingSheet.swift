@@ -492,7 +492,7 @@ struct PairingSheetContent: View {
             Text("Close this sheet and start again. No new phone was confirmed here.")
         case .unavailableInterface:
             Text("Pairing has no network").font(.headline)
-            Text("Connect this Mac to its usual network, then close this sheet and try again.")
+            Text("Connect this Mac to Wi-Fi or Ethernet, then close this sheet and try again.")
         case .newPairingRequired:
             Text("This phone needs a new pairing.").font(.headline)
             NewPhonePairingInstructions()

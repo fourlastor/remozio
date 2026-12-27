@@ -132,31 +132,80 @@ final class PairingLANPolicyTests: XCTestCase {
             XCTAssertEqual(configuration.canonicalBytes, expected)
             XCTAssertEqual(try AuthorityPairingSetupConfiguration.decode(expected).v2ActivationEnabled, flag)
         }
-        for family in [PairingLANScope.AddressFamily.ipv4, .ipv6] {
-            let scope = try PairingLANScope(interfaceName: "en0", family: family)
-            let expected = bytes("a50003015841" + point + "021a0001d4c003f5048263656e300" + String(family.rawValue))
+        for (proof, encoded) in [(false, "a50003015841" + point + "021a0001d4c003f504f5"),
+                                 (true, "a60004015841" + point + "021a0001d4c003f504f505f5")] {
             let configuration = try AuthorityPairingSetupConfiguration(transportPublicKey: bytes(point), v2ActivationEnabled: true,
-                                                                        lanScope: scope)
-            XCTAssertEqual(configuration.canonicalBytes, expected)
-            XCTAssertEqual(try AuthorityPairingSetupConfiguration.decode(expected).lanScope, scope)
+                                                                        usesLAN: true, decisionProofRequired: proof)
+            XCTAssertEqual(configuration.canonicalBytes, bytes(encoded))
+            let decoded = try AuthorityPairingSetupConfiguration.decode(bytes(encoded))
+            XCTAssertTrue(decoded.usesLAN)
+            XCTAssertEqual(decoded.decisionProofRequired, proof)
         }
-        let maxScope = try PairingLANScope(interfaceName: "a12345678901234", family: .ipv6)
-        let largest = try AuthorityPairingSetupConfiguration(transportPublicKey: bytes(point), lifetimeMilliseconds: 300_000,
-                                                              v2ActivationEnabled: true, lanScope: maxScope)
-        XCTAssertEqual(largest.canonicalBytes.count, 98)
-        XCTAssertEqual(try AuthorityPairingSetupConfiguration.decode(largest.canonicalBytes).lanScope, maxScope)
     }
 
-    func testPairingSchemaRejectsFalseScopeAndMalformedScopeFields() throws {
+    func testPairingSchemaRejectsAFixedInterfaceAndMalformedNetworkFields() throws {
         let prefix = "a50003015841" + point + "021a0001d4c0"
-        for suffix in ["03f4048263656e3004", "03f5048263656e3005", "03f5048263456e3004", "03f504826004",
-                       "03f5048363656e300400", "03f5048263656e301804", "03f5048263656e300400"] {
+        for suffix in ["03f404f5", "03f504f4", "03f504f6", "03f5048263656e3004"] {
             XCTAssertThrowsError(try AuthorityPairingSetupConfiguration.decode(bytes(prefix + suffix)))
         }
+        for network in ["f6", "8263656e3004"] {
+            XCTAssertThrowsError(try AuthorityPairingSetupConfiguration.decode(
+                bytes("a60004015841" + point + "021a0001d4c003f504" + network + "05f5")))
+        }
         XCTAssertThrowsError(try AuthorityPairingSetupConfiguration.decode(bytes("a40003015841" + point + "021a0001d4c003f5")))
-        XCTAssertThrowsError(try AuthorityPairingSetupConfiguration.decode(bytes("a50002015841" + point + "021a0001d4c003f5048263656e3004")))
-        let lan = try PairingLANScope(interfaceName: "en0", family: .ipv4)
-        XCTAssertThrowsError(try AuthorityPairingSetupConfiguration(transportPublicKey: bytes(point), v2ActivationEnabled: false, lanScope: lan))
+        XCTAssertThrowsError(try AuthorityPairingSetupConfiguration.decode(bytes("a50002015841" + point + "021a0001d4c003f504f5")))
+        XCTAssertThrowsError(try AuthorityPairingSetupConfiguration(transportPublicKey: bytes(point), v2ActivationEnabled: false, usesLAN: true))
+    }
+
+    func testLANScopeAcceptsOnlyAnInterfaceNameAndAKnownFamily() throws {
+        let longest = try PairingLANScope(interfaceName: "a12345678901234", family: .ipv6)
+        XCTAssertEqual(try PairingLANScope.decode(longest.cborValue), longest)
+        let malformed: [CBORValue] = [.null, .array([.text("en0")]), .array([.text("en0"), .unsigned(5)]),
+            .array([.text("En0"), .unsigned(4)]), .array([.text(""), .unsigned(4)]),
+            .array([.text("a123456789012345"), .unsigned(4)]), .array([.text("en0"), .unsigned(4), .unsigned(0)])]
+        for value in malformed { XCTAssertThrowsError(try PairingLANScope.decode(value)) }
+    }
+
+    private typealias Addresses = PairingLANAddressSelection.Addresses
+
+    /// Types come from SystemConfiguration. The array order is the system's service order.
+    private func choose(_ services: [(name: String, type: String)], _ addresses: [String: Addresses]) -> String? {
+        PairingLANChoice.choose(services.map { .init(interfaceName: $0.name, type: $0.type) }) { addresses[$0.interfaceName] }
+            .map { "\($0.interfaceName)/\($0.family)" }
+    }
+
+    func testChoiceTakesTheFirstUsablePhysicalInterfaceInSystemOrder() {
+        let v4 = Addresses(ipv4: [Data([192, 0, 2, 7])])
+        let wifi = (name: "en0", type: "IEEE80211"), ethernet = (name: "en7", type: "Ethernet")
+        XCTAssertEqual(choose([wifi], ["en0": v4]), "en0/ipv4")
+        XCTAssertEqual(choose([ethernet, wifi], ["en0": v4, "en7": v4]), "en7/ipv4")
+        XCTAssertEqual(choose([wifi, ethernet], ["en0": v4, "en7": v4]), "en0/ipv4")
+        XCTAssertEqual(choose([ethernet, wifi], ["en0": v4]), "en0/ipv4", "An unplugged port has no address")
+        XCTAssertNil(choose([ethernet, wifi], [:]))
+        XCTAssertNil(choose([], ["en0": v4]))
+    }
+
+    func testChoiceIgnoresTunnelsBridgesAndPeerLinksEvenWhenTheyComeFirst() {
+        let v4 = Addresses(ipv4: [Data([192, 0, 2, 7])])
+        let others = [(name: "utun4", type: "VPN"), (name: "ipsec0", type: "IPSec"), (name: "ppp0", type: "PPP"),
+                      (name: "bridge100", type: "Bridge"), (name: "bridge0", type: "Ethernet"), (name: "vnic0", type: "Ethernet"),
+                      (name: "awdl0", type: "IEEE80211"), (name: "llw0", type: "IEEE80211"), (name: "lo0", type: "Loopback"),
+                      (name: "en8", type: "Bluetooth"), (name: "en", type: "Ethernet")]
+        var addresses = Dictionary(uniqueKeysWithValues: others.map { ($0.name, v4) })
+        XCTAssertNil(choose(others, addresses))
+        addresses["en0"] = v4
+        XCTAssertEqual(choose(others + [(name: "en0", type: "IEEE80211")], addresses), "en0/ipv4")
+    }
+
+    func testChoicePrefersIPv4AndUsesTheExistingAddressRules() {
+        let services = [(name: "en0", type: "IEEE80211")]
+        let v4 = Data([192, 0, 2, 7]), linkLocal4 = Data([169, 254, 1, 9])
+        let v6 = PairingLANAddressSelection.IPv6Candidate(address: bytes("20010db8000000000000000000000001"), flags: 0)
+        let linkLocal6 = PairingLANAddressSelection.IPv6Candidate(address: bytes("fe800000000000000000000000000001"), flags: 0)
+        XCTAssertEqual(choose(services, ["en0": .init(ipv4: [v4], ipv6: [v6])]), "en0/ipv4")
+        XCTAssertEqual(choose(services, ["en0": .init(ipv6: [linkLocal6, v6])]), "en0/ipv6")
+        XCTAssertEqual(choose(services, ["en0": .init(ipv4: [linkLocal4], ipv6: [v6])]), "en0/ipv6")
+        XCTAssertNil(choose(services, ["en0": .init(ipv4: [linkLocal4], ipv6: [linkLocal6])]))
     }
 
     func testLANBindingRequiresTheExactWindowAndCanonicalProtectedScope() throws {

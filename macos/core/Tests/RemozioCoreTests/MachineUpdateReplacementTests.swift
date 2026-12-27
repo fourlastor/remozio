@@ -947,9 +947,8 @@ final class MachineUpdateReplacementTests: XCTestCase {
     }
 
     func testSignedReleaseRenewalKeepsEnabledAndColdDisabledPairingBytes() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
         for coldDisable in [false, true] {
-            let f = try Fixture(configurationEpoch: true, pairingPolicy: .v2WithDecisionProof(lanScope: scope),
+            let f = try Fixture(configurationEpoch: true, pairingPolicy: .v2WithDecisionProof(usesLAN: true),
                 consumerHealthFormats: coldDisable, beforeActivation: { files in
                     guard coldDisable else { return }
                     let source = files.machine.f.plan, store = files.machine.store
@@ -963,7 +962,7 @@ final class MachineUpdateReplacementTests: XCTestCase {
             let pairing = try XCTUnwrap(foreground.host.command.presence.pairing)
             XCTAssertEqual(pairing.v2ActivationEnabled, !coldDisable)
             XCTAssertTrue(pairing.decisionProofRequired)
-            XCTAssertEqual(pairing.lanScope, coldDisable ? nil : scope)
+            XCTAssertEqual(pairing.usesLAN, !coldDisable)
             XCTAssertEqual(archive.startup.host.command.presence.pairing?.canonicalBytes, pairing.canonicalBytes)
             XCTAssertEqual(archive.completion.host.command.presence.pairing?.canonicalBytes, pairing.canonicalBytes)
         }

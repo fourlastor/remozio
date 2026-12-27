@@ -51,7 +51,8 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let account: Data
         init(auditVersions: Set<UInt64> = [1], activity: ReleaseActivityBarrier? = nil, configureGateway: Bool = false,
              accountByte: UInt8 = 2, configureTransport: Bool = false, pairingLifetime: UInt64 = 1000,
-             v2ActivationEnabled: Bool? = nil, lanScope: PairingLANScope? = nil, transportIdentity: P256.Signing.PrivateKey? = nil,
+             v2ActivationEnabled: Bool? = nil, usesLAN: Bool = false,
+             chooseLANScope: @escaping @Sendable () -> PairingLANScope? = { nil }, transportIdentity: P256.Signing.PrivateKey? = nil,
              decisionProofRequired: Bool = false, observePairingContention: @escaping @Sendable () -> Void = {},
              readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil }) throws {
             transport = transportIdentity ?? P256.Signing.PrivateKey()
@@ -106,13 +107,13 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 approvedCodeDirectoryHashes: [app.codeDirectoryHash], expectedUserID: getuid())
             let journal = journal, environment = environment, authority = authority
             pairingConfiguration = try .init(transportPublicKey: transport.publicKey.x963Representation,
-                lifetimeMilliseconds: pairingLifetime, v2ActivationEnabled: v2ActivationEnabled, lanScope: lanScope,
+                lifetimeMilliseconds: pairingLifetime, v2ActivationEnabled: v2ActivationEnabled, usesLAN: usesLAN,
                 decisionProofRequired: decisionProofRequired)
             access = try .init(journal: journal, macID: mac, accountID: account, authorityPublicKey: authority.publicKey.x963Representation,
                 appPolicy: policy, configuration: pairingConfiguration,
                 minimumEnvelopeVersion: 1, auditVersions: auditVersions, now: { environment.now() }, unixMilliseconds: { 1000 }, validateSelf: { _ in
                     if environment.selfDenied.value { throw Failure.denied }
-                }, readColdDisableIntent: readColdDisableIntent,
+                }, readColdDisableIntent: readColdDisableIntent, chooseLANScope: chooseLANScope,
                 commit: { attempt, proof, event, authorize, validate in
                     environment.commitEntries.value += 1
                     return try journal.commitPairingFixture(attempt, biometricProof: proof, authorityPublicKey: authority.publicKey.x963Representation,
@@ -1212,9 +1213,10 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         return (TransportPairingChannel(configuration: pairing.configuration, driver: driver), driver, owner, server)
     }
 
-    func testInstalledLANProofCarriesTheProtectedScopeAndWindowRevision() async throws {
+    func testInstalledLANProofKeepsTheScopeChosenForItsWindowAfterTheNetworkChanges() async throws {
         let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        let f = try Fixture(v2ActivationEnabled: true, lanScope: scope), requirement = try testRequirement()
+        let network = Box<PairingLANScope?>(scope)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { network.value }), requirement = try testRequirement()
         let app = NativeServer(f, requirement: requirement, installedPairing: true)
         defer { app.close() }
         let owners = try XCTUnwrap(app.pairingOwners)
@@ -1227,6 +1229,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let offered = try await root.negotiateInstalledPairing()
         let negotiation = try XCTUnwrap(offered)
         XCTAssertTrue(negotiation.requiresLAN)
+        network.value = try PairingLANScope(interfaceName: "en7", family: .ipv4)
         let configuration = try TransportPairingFixture().transportConfiguration()
         let prepared = try await AuthorityPairingProofClient.prepare(configuration: configuration,
             rendezvousID: negotiation.rendezvousID, onClose: {}) { _, ended in
@@ -1251,7 +1254,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(if_nametoindex(name), 0)
         let scope = try PairingLANScope(interfaceName: name, family: .ipv4)
         let pairing = try TransportPairingFixture()
-        let f = try Fixture(v2ActivationEnabled: true, lanScope: scope, transportIdentity: pairing.macTransport)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { scope }, transportIdentity: pairing.macTransport)
         let requirement = try testRequirement(), server = NativeServer(f, requirement: requirement, installedPairing: true)
         defer { server.close() }
         let (transport, driver, owner, proofServer) = try installedTransportFixture(pairing: pairing, owners: XCTUnwrap(server.pairingOwners))
@@ -1271,6 +1274,56 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(snapshot.invitationV2)
         XCTAssertEqual(driver.calls, ["hello", "v2Hello", "prepareV2", "beginV2LAN"])
         XCTAssertEqual(proofServer.events.acceptedProofLinks.withLock { $0 }, 1)
+        let endpoint = await owner.listenerLocalEndpoint
+        XCTAssertNil(endpoint)
+    }
+
+    func testEachWindowGetsTheInterfaceOfItsOwnOpening() throws {
+        let first = try PairingLANScope(interfaceName: "en0", family: .ipv4)
+        let second = try PairingLANScope(interfaceName: "en7", family: .ipv6)
+        let network = Box<PairingLANScope?>(first)
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, chooseLANScope: { network.value }, decisionProofRequired: true)
+        let owners = AuthorityMaintenancePairingOwners(admission: f.access.maintenanceAdmission)
+        var offered: [AuthorityPairingRendezvous] = []
+        func negotiate() throws -> UInt64 {
+            let endpoint = try f.endpoint(), version = Box<UInt64>(0), id = Box<Data?>(nil)
+            endpoint.attachInstalledPairing(to: owners)
+            try hello(endpoint)
+            endpoint.pairingSetupHello(maximumVersion: 5) { version.value = $0; id.value = $1 }
+            if let id = id.value { offered.append(try XCTUnwrap(owners.lookupRendezvous(id))) }
+            endpoint.close()
+            return version.value
+        }
+        XCTAssertEqual(try negotiate(), 5)
+        network.value = second
+        XCTAssertEqual(try negotiate(), 5)
+        XCTAssertEqual(offered.map(\.lanScope), [first, second])
+        network.value = nil
+        XCTAssertEqual(try negotiate(), AuthorityPairingSetupHelloReply.unavailableInterface)
+        XCTAssertEqual(offered.count, 2)
+    }
+
+    func testInstalledSessionWithoutALocalNetworkReportsItBeforeTransportStarts() async throws {
+        let pairing = try TransportPairingFixture()
+        let f = try Fixture(v2ActivationEnabled: true, usesLAN: true, transportIdentity: pairing.macTransport)
+        let requirement = try testRequirement(), server = NativeServer(f, requirement: requirement, installedPairing: true)
+        defer { server.close() }
+        let (transport, driver, owner, _) = try installedTransportFixture(pairing: pairing, owners: XCTUnwrap(server.pairingOwners))
+        let session = try MacPairingSession(openInstalledRoot: {
+            AuthorityPairingChannel(driver: NativeDriver(endpoint: server.listener.endpoint, policy: f.policy, requirement: requirement),
+                macID: f.mac, accountID: f.account)
+        }, installedTransport: transport, administrator: V2AdministratorFixture(), unixMilliseconds: { 1000 }, elapsedMilliseconds: { 100 })
+        defer { session.abort() }
+
+        do {
+            _ = try await session.start(label: "Fixture")
+            XCTFail("Pairing must not open without a local network")
+        } catch TransportPairingControlError.unavailableInterface {}
+        let snapshot = await session.snapshot()
+        XCTAssertEqual(snapshot.phase, .unavailableInterface)
+        XCTAssertNil(snapshot.invitation)
+        XCTAssertNil(snapshot.invitationV2)
+        XCTAssertEqual(driver.calls, [])
         let endpoint = await owner.listenerLocalEndpoint
         XCTAssertNil(endpoint)
     }
@@ -3011,12 +3064,11 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
         let fixture = try Fixture(decisionProofRequired: true)
         XCTAssertNil(fixture.pairingConfiguration.v2ActivationEnabled)
         XCTAssertTrue(try AuthorityPairingSetupConfiguration.decode(fixture.pairingConfiguration.canonicalBytes).decisionProofRequired)
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
         let installed = try AuthorityPairingSetupConfiguration(transportPublicKey: fixture.transport.publicKey.x963Representation,
-            v2ActivationEnabled: true, lanScope: scope, decisionProofRequired: true)
+            v2ActivationEnabled: true, usesLAN: true, decisionProofRequired: true)
         let roundTrip = try AuthorityPairingSetupConfiguration.decode(installed.canonicalBytes)
         XCTAssertTrue(roundTrip.decisionProofRequired)
-        XCTAssertEqual(roundTrip.lanScope, scope)
+        XCTAssertTrue(roundTrip.usesLAN)
         let legacy = try fixture.endpoint()
         try hello(legacy)
         let staged = Box<Data?>(nil)

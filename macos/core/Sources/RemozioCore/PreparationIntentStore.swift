@@ -695,7 +695,7 @@ public final class PreparationIntentStore {
         let before = try expected.encoded
         let after = try target.encoded
         guard target.host.command.presence.pairing?.v2ActivationEnabled == false,
-              target.host.command.presence.pairing?.lanScope == nil,
+              target.host.command.presence.pairing?.usesLAN == false,
               try expected.replacingPairingHost(target.host).encoded == after else {
             throw RuntimeActivationError.changedScope
         }

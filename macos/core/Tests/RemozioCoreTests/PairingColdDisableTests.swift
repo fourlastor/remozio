@@ -20,7 +20,7 @@ final class PairingColdDisableTests: XCTestCase {
                 let presence = original.command.presence
                 let pairing = try XCTUnwrap(presence.pairing)
                 let scoped = try AuthorityPairingSetupConfiguration(transportPublicKey: pairing.transportPublicKey,
-                    lifetimeMilliseconds: 52_001, v2ActivationEnabled: true, lanScope: .init(interfaceName: "en0", family: .ipv6))
+                    lifetimeMilliseconds: 52_001, v2ActivationEnabled: true, usesLAN: true)
                 let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 6, maxItems: 1024)
                 let nextPresence = try Self.replace(presence.canonicalBytes, 10, scoped.canonicalBytes, limits: limits)
                 let command = try Self.replace(original.command.canonicalBytes, 1, nextPresence, limits: limits)
@@ -102,8 +102,7 @@ final class PairingColdDisableTests: XCTestCase {
     }
 
     func testColdDisableKeepsTheDecisionRequirementAndCanValidateTheRetainedBytes() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        try withFixture(pairingPolicy: .v2WithDecisionProof(lanScope: scope)) { fixture in
+        try withFixture(pairingPolicy: .v2WithDecisionProof(usesLAN: true)) { fixture in
             let original = try XCTUnwrap(fixture.host.command.presence.pairing)
             XCTAssertTrue(original.decisionProofRequired)
             XCTAssertThrowsError(try fixture.apply(didPublish: { if case .host = $0 { throw StopFailure.interrupted } }))
@@ -114,7 +113,7 @@ final class PairingColdDisableTests: XCTestCase {
             let pairing = try XCTUnwrap(stopped.presence.pairing)
             XCTAssertEqual(pairing.v2ActivationEnabled, false)
             XCTAssertTrue(pairing.decisionProofRequired)
-            XCTAssertNil(pairing.lanScope)
+            XCTAssertFalse(pairing.usesLAN)
             XCTAssertEqual(pairing.transportPublicKey, original.transportPublicKey)
             XCTAssertEqual(pairing.lifetimeMilliseconds, original.lifetimeMilliseconds)
             try RuntimeActivationFiles.validateCommand(derived: fixture.activation.plan.host.command, retained: stopped,
@@ -136,7 +135,7 @@ final class PairingColdDisableTests: XCTestCase {
             XCTAssertEqual(Set(fields.keys), Set(UInt64(0)...3))
             XCTAssertEqual(fields[0], .unsigned(2))
             XCTAssertEqual(fields[3], .boolean(false))
-            XCTAssertNil(pairing.lanScope)
+            XCTAssertFalse(pairing.usesLAN)
             XCTAssertEqual(pairing.transportPublicKey, original.transportPublicKey)
             XCTAssertEqual(pairing.lifetimeMilliseconds, original.lifetimeMilliseconds)
             XCTAssertEqual(updatedHost.command.presence.wake.canonicalBytes, fixture.host.command.presence.wake.canonicalBytes)

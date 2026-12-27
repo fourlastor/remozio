@@ -331,7 +331,7 @@
 "Pairing took too long" = "Pairing took too long";
 "Close this sheet and start again. No new phone was confirmed here." = "Close this sheet and start again. No new phone was confirmed here.";
 "Pairing has no network" = "Pairing has no network";
-"Connect this Mac to its usual network, then close this sheet and try again." = "Connect this Mac to its usual network, then close this sheet and try again.";
+"Connect this Mac to Wi-Fi or Ethernet, then close this sheet and try again." = "Connect this Mac to Wi-Fi or Ethernet, then close this sheet and try again.";
 "Your phone shows this code and five more characters. The code must be the same on both." = "Your phone shows this code and five more characters. The code must be the same on both.";
 "Remozio did not start" = "Remozio did not start";
 "Waiting for Remozio…" = "Waiting for Remozio…";

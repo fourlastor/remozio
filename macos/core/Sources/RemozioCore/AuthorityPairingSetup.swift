@@ -16,31 +16,32 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
     public let lifetimeMilliseconds: UInt64
     public let v2ActivationEnabled: Bool?
     public let decisionProofRequired: Bool
-    public let lanScope: PairingLANScope?
+    /// Root chooses the interface for each window. The configuration never names one.
+    public let usesLAN: Bool
     public let canonicalBytes: Data
     public var description: String { "AuthorityPairingSetupConfiguration(redacted)" }
     public init(transportPublicKey: Data, lifetimeMilliseconds: UInt64 = 120_000,
-                v2ActivationEnabled: Bool? = nil, lanScope: PairingLANScope? = nil,
+                v2ActivationEnabled: Bool? = nil, usesLAN: Bool = false,
                 decisionProofRequired: Bool = false) throws {
         guard transportPublicKey.count == 65, transportPublicKey.first == 4,
               (try? P256.Signing.PublicKey(x963Representation: transportPublicKey)) != nil,
               (1...Self.maximumLifetimeMilliseconds).contains(lifetimeMilliseconds),
-              lanScope == nil || v2ActivationEnabled == true else { throw AuthorityPairingSetupError.invalidConfiguration }
+              !usesLAN || v2ActivationEnabled == true else { throw AuthorityPairingSetupError.invalidConfiguration }
         self.transportPublicKey = transportPublicKey; self.lifetimeMilliseconds = lifetimeMilliseconds
-        self.v2ActivationEnabled = v2ActivationEnabled; self.lanScope = lanScope
+        self.v2ActivationEnabled = v2ActivationEnabled; self.usesLAN = usesLAN
         self.decisionProofRequired = decisionProofRequired
         let version: UInt64 = if decisionProofRequired { 4 }
-            else if lanScope != nil { 3 }
+            else if usesLAN { 3 }
             else if v2ActivationEnabled != nil { 2 }
             else { 1 }
         var fields: [UInt64: CBORValue] = [0: .unsigned(version), 1: .bytes(transportPublicKey), 2: .unsigned(lifetimeMilliseconds)]
         if decisionProofRequired {
             fields[3] = v2ActivationEnabled.map(CBORValue.boolean) ?? .null
-            fields[4] = lanScope?.cborValue ?? .null
+            fields[4] = .boolean(usesLAN)
             fields[5] = .boolean(true)
         } else {
             if let v2ActivationEnabled { fields[3] = .boolean(v2ActivationEnabled) }
-            if let lanScope { fields[4] = lanScope.cborValue }
+            if usesLAN { fields[4] = .boolean(true) }
         }
         canonicalBytes = try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
@@ -50,19 +51,19 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
             throw AuthorityPairingSetupError.invalidConfiguration
         }
         let activation: Bool?
-        let lanScope: PairingLANScope?
+        let usesLAN: Bool
         let decisionProofRequired = fields[0] == .unsigned(4)
         switch fields[0] {
         case .unsigned(1) where Set(fields.keys) == Set(UInt64(0)...2):
-            activation = nil; lanScope = nil
+            activation = nil; usesLAN = false
         case .unsigned(2) where Set(fields.keys) == Set(UInt64(0)...3):
             guard case .boolean(let flag) = fields[3] else { throw AuthorityPairingSetupError.invalidConfiguration }
-            activation = flag; lanScope = nil
+            activation = flag; usesLAN = false
         case .unsigned(3) where Set(fields.keys) == Set(UInt64(0)...4):
-            guard fields[3] == .boolean(true), let scope = fields[4] else { throw AuthorityPairingSetupError.invalidConfiguration }
-            activation = true; lanScope = try PairingLANScope.decode(scope)
+            guard fields[3] == .boolean(true), fields[4] == .boolean(true) else { throw AuthorityPairingSetupError.invalidConfiguration }
+            activation = true; usesLAN = true
         case .unsigned(4) where Set(fields.keys) == Set(UInt64(0)...5):
-            guard fields[5] == .boolean(true), let scope = fields[4] else {
+            guard fields[5] == .boolean(true), case .boolean(let lan) = fields[4] else {
                 throw AuthorityPairingSetupError.invalidConfiguration
             }
             switch fields[3] {
@@ -70,12 +71,12 @@ public struct AuthorityPairingSetupConfiguration: Sendable, CustomStringConverti
             case .boolean(let flag): activation = flag
             default: throw AuthorityPairingSetupError.invalidConfiguration
             }
-            lanScope = scope == .null ? nil : try PairingLANScope.decode(scope)
+            usesLAN = lan
         default:
             throw AuthorityPairingSetupError.invalidConfiguration
         }
         let result = try Self(transportPublicKey: key, lifetimeMilliseconds: lifetime,
-            v2ActivationEnabled: activation, lanScope: lanScope, decisionProofRequired: decisionProofRequired)
+            v2ActivationEnabled: activation, usesLAN: usesLAN, decisionProofRequired: decisionProofRequired)
         guard result.canonicalBytes == bytes else { throw AuthorityPairingSetupError.invalidConfiguration }; return result
     }
     private static var limits: CBORLimits { get throws { try .init(maxBytes: 512, maxDepth: 2, maxItems: 15) } }
@@ -129,6 +130,7 @@ final class AuthorityPairingSetupAccess: Sendable {
     private let validateSelf: @Sendable (JournalTransaction) throws -> Void
     private let commitPairing: Commit
     private let readColdDisableIntent: @Sendable () throws -> Data?
+    let chooseLANScope: @Sendable () -> PairingLANScope?
 
     convenience init(journal: AuthorityJournal, signer: EnclaveAuthorityRequestSigner, appPolicy: XPCPeerPolicy,
                      configuration: AuthorityPairingSetupConfiguration, minimumEnvelopeVersion: UInt64, auditVersions: Set<UInt64>,
@@ -154,6 +156,7 @@ final class AuthorityPairingSetupAccess: Sendable {
          random: @escaping @Sendable (Int) throws -> Data = AuthorityPairingSetupAccess.secureRandom,
          validateSelf: @escaping @Sendable (JournalTransaction) throws -> Void,
          readColdDisableIntent: @escaping @Sendable () throws -> Data? = { nil },
+         chooseLANScope: @escaping @Sendable () -> PairingLANScope? = PairingLANChoice.current,
          commit: @escaping Commit) throws {
         guard macID.count == 16, accountID.count == 16, appPolicy.expectedUserID > 0, appPolicy.expectedUserID < UInt32.max,
               minimumEnvelopeVersion == 1, auditVersions.count <= 16, !auditVersions.contains(0), authorityPublicKey.count == 65,
@@ -181,12 +184,12 @@ final class AuthorityPairingSetupAccess: Sendable {
         self.configuration = configuration; self.minimumEnvelopeVersion = minimumEnvelopeVersion; self.auditVersions = auditVersions
         appEntry = retained.0; appRevision = retained.1
         self.now = now; self.unixMilliseconds = unixMilliseconds; self.random = random; self.validateSelf = validateSelf; self.commitPairing = commit
-        self.readColdDisableIntent = readColdDisableIntent
+        self.readColdDisableIntent = readColdDisableIntent; self.chooseLANScope = chooseLANScope
     }
 
     var requiresInstalledV2: Bool { configuration.v2ActivationEnabled == true }
     var requiresDecisionProof: Bool { configuration.decisionProofRequired }
-    var lanScope: PairingLANScope? { configuration.lanScope }
+    var usesLAN: Bool { configuration.usesLAN }
 
     func requirePairingOpen() throws {
         try PairingColdDisableIntent.requirePairingOpen(read: readColdDisableIntent)
