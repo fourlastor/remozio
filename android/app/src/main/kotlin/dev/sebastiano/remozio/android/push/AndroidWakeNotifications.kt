@@ -127,6 +127,13 @@ class AndroidWakeNotifications(context: Context) {
             .setAutoCancel(true).setOnlyAlertOnce(true).setTimeoutAfter(MISSED_LIFETIME_MILLIS).build())
     }
 
+    /** The requests of one pairing that Android shows, also those that an earlier process posted. */
+    internal fun shownRequests(recordID: CborValue.Bytes): List<CommandNotificationTarget> = try {
+        val prefix = recordTag(recordID) + ".request."
+        manager.activeNotifications.filter { it.id == NOTIFICATION_ID && it.tag?.startsWith(prefix) == true }
+            .mapNotNull { CommandNotificationTarget.decode(it.tag.removePrefix(prefix)) }
+    } catch (_: RuntimeException) { emptyList() }
+
     /** An unknown state counts as removed, so a dismissed notification never comes back. */
     internal fun isMissedShown(target: CommandNotificationTarget): Boolean = try {
         manager.activeNotifications.any { it.id == NOTIFICATION_ID && it.tag == missedTag(target) }

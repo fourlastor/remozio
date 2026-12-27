@@ -37,12 +37,14 @@ import dev.sebastiano.remozio.android.updates.applicationMacUpdateScheduling
 import dev.remozio.phone.push.WakeNotificationResult
 import dev.remozio.phone.transport.PhoneUpdateSchedulingStatus
 import dev.remozio.protocol.UpdateSchedulingAction
+import dev.sebastiano.remozio.android.requests.CommandConnectionState
 import dev.sebastiano.remozio.android.requests.CommandNotificationTarget
 import dev.sebastiano.remozio.android.requests.CommandRequestNotifications
 import dev.sebastiano.remozio.android.requests.MissedRequests
 import dev.sebastiano.remozio.android.requests.PendingDenials
 import dev.sebastiano.remozio.android.requests.runWhileNeeded
 import dev.sebastiano.remozio.android.requests.RequestElapsedClock
+import dev.sebastiano.remozio.android.requests.ForegroundCommandState
 import dev.sebastiano.remozio.android.requests.ForegroundCommandConnections
 import dev.sebastiano.remozio.android.requests.StoredCommandConnections
 import dev.sebastiano.remozio.android.requests.androidCommandConnection
@@ -86,7 +88,9 @@ class RemozioApplication : Application() {
         StoredWakeFetches(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, wakeDemand, { commands.acquire(it) },
-            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = { wakeHints.finished(it) },
+            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = {
+                try { commandNotifications.removeLeftovers(it) } finally { wakeHints.finished(it.record.enrollment.recordID) }
+            },
         )
     }
     internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
@@ -98,7 +102,8 @@ class RemozioApplication : Application() {
             notificationPublisher.postRequest(notice).also {
                 if (notice.alert && it == WakeNotificationResult.POSTED) wakeHints.requestAlerted(notice.target.recordID)
             }
-        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) })
+        }, notificationPublisher::cancelRequest, missedRequests::expect, missedRequests::settle, denied = { denials.isDenied(it) },
+            endedElsewhere = { wakeHints.requestEnded(it) }, shown = notificationPublisher::shownRequests)
     }
     internal val missedRequests: MissedRequests by lazy {
         MissedRequests(
@@ -131,7 +136,11 @@ class RemozioApplication : Application() {
     }
     internal val wakeHints by lazy {
         WakeHints(SystemClock::elapsedRealtime, notificationPublisher::postChecking, notificationPublisher::postGeneric,
-            notificationPublisher::clearHints)
+            notificationPublisher::clearHints, showsRequest = { notificationPublisher.shownRequests(it).isNotEmpty() },
+            connected = { recordID ->
+                (foregroundCommands.state.value as? ForegroundCommandState.Ready)?.owners?.firstOrNull { it.recordID == recordID }
+                    ?.connection?.connectionState?.value == CommandConnectionState.CONNECTED
+            })
     }
     internal val wakeNotifications by lazy {
         val notifications = notificationPublisher

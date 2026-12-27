@@ -64,6 +64,7 @@ EOF, cancellation and timeout cannot complete it. `requireComplete()` refuses a 
 The caller must verify every returned frame with the existing Root signature, scope and request checks.
 Transfer completion grants no decision authority, request freshness or terminal outcome.
 Omission from a snapshot cannot expire or dismiss a retained request.
+After a complete snapshot, the phone may remove a notification that an earlier process left for an omitted request.
 The caller discards failed transfer bookkeeping and closes its channel without retrying a decision.
 It keeps individually verified request and status updates. An incomplete set does not undo a verified terminal status.
 
