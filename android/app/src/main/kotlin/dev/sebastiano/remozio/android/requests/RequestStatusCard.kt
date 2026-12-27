@@ -150,7 +150,7 @@ internal fun RowTime(text: String) = Text(text, color = MaterialTheme.colorSchem
 /** The result, the Mac and the time. The details sheet and the history keep every other fact. [identity] tells equal names apart. [dated]: the group already names the day. */
 @Composable
 internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String, phoneID: ByteArray, identity: List<String>,
-    place: Place = Place.Alone, dated: Boolean = false) {
+    place: Place = Place.Alone, dated: Boolean = false, onOpen: (FinishedRequestTimes?) -> Unit) {
     // The age grows with the clock, so the times are taken once and do not move.
     val times = remember(snapshot.status.revision, snapshot.timing.clockUncertain) { finishedRequestTimes(snapshot, System.currentTimeMillis()) }
     val result = finishedResult(snapshot, phoneID)
@@ -158,7 +158,7 @@ internal fun FinishedRequestRow(snapshot: TrackedRequestStatus, macName: String,
     ListRow(stringResource(result.word), Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, place,
         support = (listOf(macName) + identity + listOfNotNull(result.detail?.let { stringResource(it) })).joinToString(" · "),
         supportColor = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        mark = { MarkDisc(result.mark) },
+        onClick = { onOpen(times) }, clickLabel = stringResource(R.string.record_open), mark = { MarkDisc(result.mark) },
         end = times?.let { {
             val context = LocalContext.current
             RowTime(if (dated) android.text.format.DateFormat.getTimeFormat(context).format(Date(it.ended)) else requestTimeText(it.ended, context))

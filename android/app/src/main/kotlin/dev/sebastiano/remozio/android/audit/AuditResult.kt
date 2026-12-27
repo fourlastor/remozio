@@ -7,8 +7,14 @@ import dev.sebastiano.remozio.android.requests.finishedResult
 
 /** What happened to a request, from its latest event. Null for an event that has no request or no answer yet. */
 internal fun auditResult(event: AuditEventMetadata): FinishedResult? {
+    val result = finishedResult(auditHeadline(event) ?: return null)
+    // The details speak about a command.
+    return if (event.category == AuditCategory.COMMAND) result else FinishedResult(result.mark, result.word, null)
+}
+
+internal fun auditHeadline(event: AuditEventMetadata): StatusHeadline? {
     if (event.requestID == null) return null
-    val headline = when (event.outcome) {
+    return when (event.outcome) {
         AuditOutcome.ACCEPTED, AuditOutcome.ATTEMPTED -> StatusHeadline.AUTHORIZED
         AuditOutcome.VERIFIED_SUCCESS -> StatusHeadline.SUCCEEDED
         AuditOutcome.VERIFIED_FAILURE -> StatusHeadline.FAILED
@@ -23,9 +29,6 @@ internal fun auditResult(event: AuditEventMetadata): FinishedResult? {
         AuditOutcome.EXPIRED -> if (event.reason == AuditReason.TARGET_TIMED_OUT) StatusHeadline.TARGET_EXPIRED else StatusHeadline.AUTHORIZATION_EXPIRED
         // Nobody approved a request whose program disappeared, so nothing ran.
         AuditOutcome.UNRESOLVED -> if (event.reason == AuditReason.TARGET_DISAPPEARED) StatusHeadline.DISAPPEARED else StatusHeadline.UNKNOWN
-        AuditOutcome.PENDING, AuditOutcome.REJECTED, AuditOutcome.UNKNOWN -> return null
+        AuditOutcome.PENDING, AuditOutcome.REJECTED, AuditOutcome.UNKNOWN -> null
     }
-    val result = finishedResult(headline)
-    // The details speak about a command.
-    return if (event.category == AuditCategory.COMMAND) result else FinishedResult(result.mark, result.word, null)
 }

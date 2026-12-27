@@ -119,13 +119,18 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
             })
     }
     val finished = finishedDays(inbox.finished)
+    // The record is a copy, so it stays when its request leaves the list.
+    var record by remember { mutableStateOf<Pair<RequestRecord, String>?>(null) }
+    record?.let { (value, mac) -> RequestRecordSheet(value, mac, onDismiss = { record = null }) }
     TabPage(stringResource(R.string.nav_requests)) { insets ->
         BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
             val twoPanes = maxWidth >= 840.dp && inbox.finished.isNotEmpty()
             fun LazyListScope.row(request: ScopedCommandRequest, place: Place, finished: Boolean = false, dated: Boolean = false) = item(key = request.key) {
                 val macName = commandMacLabel(request.owner, owners)
+                val accountName = accountName(request.owner, owners)
                 CommandRequestRow(request, finished, macName, request.connection.record.enrollment.phoneID, place,
-                    onOpen = { navigation.show(request) }, accountName = accountName(request.owner, owners), denying = isDenying(request, denying), dated = dated)
+                    onOpen = { navigation.show(request) }, onRecord = { record = it to listOfNotNull(macName, accountName).joinToString(" · ") },
+                    accountName = accountName, denying = isDenying(request, denying), dated = dated)
             }
             val waitingItems: LazyListScope.() -> Unit = {
                 // A list keeps its first row in place. The card stays first, so a new request never arrives above the screen.

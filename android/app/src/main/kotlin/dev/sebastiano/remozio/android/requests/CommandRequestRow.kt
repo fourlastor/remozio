@@ -39,11 +39,13 @@ internal fun rememberRequestStatus(request: ScopedCommandRequest, finished: Bool
  */
 @Composable
 internal fun CommandRequestRow(request: ScopedCommandRequest, finished: Boolean, macName: String, phoneID: CborValue.Bytes, place: Place, onOpen: () -> Unit,
-    accountName: String? = null, denying: Boolean = false, dated: Boolean = false) {
+    onRecord: (RequestRecord) -> Unit, accountName: String? = null, denying: Boolean = false, dated: Boolean = false) {
     val current = rememberRequestStatus(request, finished) ?: return
     val status = current.status
     if (status != null && status.status.phase.isTerminal) {
-        FinishedRequestRow(status, macName, phoneID.copyBytes(), listOfNotNull(accountName), place, dated)
+        FinishedRequestRow(status, macName, phoneID.copyBytes(), listOfNotNull(accountName), place, dated) { times ->
+            requestRecord(status, phoneID.copyBytes(), times)?.let(onRecord)
+        }
         return
     }
     ListRow(macName, place = place, minHeight = 72.dp, support = accountName, onClick = onOpen, clickLabel = stringResource(R.string.commands_review),
