@@ -6,6 +6,7 @@ import dev.sebastiano.remozio.android.ui.SheetTop
 import dev.sebastiano.remozio.android.ui.Sheet
 import dev.sebastiano.remozio.android.ui.alignLabelToEnd
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
@@ -316,7 +317,11 @@ internal fun ApprovalReview(
     presentControls { controls ->
         CompositionLocalProvider(LocalApprovalOpening provides (opening && fits)) { Column {
             if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
-            LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(horizontal = Side),
+            val unread = !commandWasShown && list.canScrollForward
+            val offersMore = approvalOffersMore(height.value, density.fontScale)
+            // Part of the last page stays visible, so the user does not lose the place.
+            val showMore: () -> Unit = { scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) } }
+            Box(Modifier.weight(1f, fill = false)) { LazyColumn(state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
@@ -356,16 +361,36 @@ internal fun ApprovalReview(
                     onRaw = { raw = !raw })
                 if (controlsScroll) item { controls() }
             }
-            if (!commandWasShown && list.canScrollForward && approvalOffersMore(height.value, density.fontScale)) {
-                TextButton(onClick = {
-                    // Part of the last page stays visible, so the user does not lose the place.
-                    scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
-                }, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
+                if (unread && !offersMore) MoreArrow(showMore, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp))
+            }
+            if (unread && offersMore) {
+                TextButton(onClick = showMore, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
                     Text(stringResource(R.string.approval_show_more), textAlign = TextAlign.Center)
                 }
             }
             if (!controlsScroll) Box(Modifier.padding(start = Side, end = Side, top = 8.dp)) { controls() }
         } }
+    }
+}
+
+/** A small stand-in for the wide button. It lies over the corner of the command, so it takes no room. */
+@Composable
+private fun MoreArrow(onClick: () -> Unit, modifier: Modifier) {
+    val label = stringResource(R.string.approval_show_more)
+    val color = MaterialTheme.colorScheme.onPrimaryContainer
+    FilledIconButton(onClick, modifier.semantics { contentDescription = label }, colors = IconButtonDefaults.filledIconButtonColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = color)) {
+        Canvas(Modifier.size(20.dp)) {
+            val head = size.width * .3f
+            val arrow = Path().apply {
+                moveTo(center.x, size.height * .15f)
+                lineTo(center.x, size.height * .85f)
+                moveTo(center.x - head, size.height * .85f - head)
+                lineTo(center.x, size.height * .85f)
+                lineTo(center.x + head, size.height * .85f - head)
+            }
+            drawPath(arrow, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
     }
 }
 
@@ -388,7 +413,7 @@ internal fun StartedBy(chain: List<String>, complete: Boolean, style: TextStyle)
 /** The answers stay in place, so that Deny is always one touch away. They scroll only when no room for the command would be left. */
 internal fun approvalAnswersScroll(heightDp: Float, fontScale: Float) = heightDp / fontScale < 180f
 
-/** The list scrolls without the button too. In a low window with large text, the command needs the room of the button more. */
+/** In a low window with large text, the command needs the room of the wide button. [MoreArrow] then does the same. */
 internal fun approvalOffersMore(heightDp: Float, fontScale: Float) = heightDp / fontScale >= 240f
 
 /** Names have no useful limit, and an escaped character is up to ten characters long. Long names scroll with the command, in full. */
