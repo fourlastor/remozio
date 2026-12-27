@@ -702,6 +702,7 @@
     <string name="result_unknown">Result unknown</string>
     <string name="record_open">Open the record</string>
     <string name="record_command">Command</string>
+    <string name="record_started">The command started. Its result is not known yet.</string>
     <string name="record_ran_unknown">It is not known if the command ran</string>
     <string name="record_mac">Mac</string>
     <string name="record_answer">Answer</string>

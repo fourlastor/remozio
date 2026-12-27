@@ -26,7 +26,7 @@ Busy clicks do not queue duplicate work. Leaving the foreground joins active str
 Saved response and completion times use the phone clock.
 They do not prove current Mac presence, trust or action authority.
 
-A request with a result opens the same short record from Requests and from history.
+A finished request opens the same short record from Requests and from history. In history, so does an approved one whose result is not known yet.
 It has the outcome, whether the command ran, the Mac, the phone that answered and the times. It never has the command or the program that asked.
 Requests builds it from the signed status, which has no time for the answer. History builds it from the events of the request.
 A time that is not known has no line. History also opens the technical details of each event.

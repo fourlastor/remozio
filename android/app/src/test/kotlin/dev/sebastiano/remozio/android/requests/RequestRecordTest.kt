@@ -69,5 +69,9 @@ class RequestRecordTest {
         assertNull(auditRecord(listOf(created), emptySet()))
         assertEquals(listOf(R.string.status_authorized, R.string.record_ran_unknown, R.string.record_this_phone),
             facts(auditRecord(listOf(created, consumed(AuditOutcome.ACCEPTED, AuditReason.NONE, mine)), setOf(CborValue.Bytes(mine)))))
+        // The command runs now, or a gap hides its result.
+        val running = assertNotNull(auditRecord(listOf(created, consumed(AuditOutcome.ACCEPTED, AuditReason.NONE, mine),
+            event(3, AuditEventKind.DISPATCHED, AuditOutcome.ATTEMPTED, AuditReason.NONE, 21_000, mine)), setOf(CborValue.Bytes(mine))))
+        assertEquals(listOf<Any?>(R.string.record_started, asked + 20_000, null), listOf(running.ran, running.answered, running.ended))
     }
 }

@@ -29,8 +29,10 @@ internal sealed interface CachedAuditContent {
     }
 }
 
-/** One trusted Root binding. A request identifier never joins timelines across this boundary. */
-/** [phoneIDs] are the names that the Mac had for this phone: a new pairing can give it another one. */
+/**
+ * One trusted Root binding. A request identifier never joins timelines across this boundary.
+ * [phoneIDs] are the names that the Mac had for this phone: a new pairing can give it another one.
+ */
 internal class CachedAuditArchive(val authorityPublicKey: CborValue.Bytes, val retired: Boolean,
                                  val content: CachedAuditContent, val phoneIDs: Set<CborValue.Bytes>) {
     val fingerprint: String = MessageDigest.getInstance("SHA-256").digest(authorityPublicKey.copyBytes())
