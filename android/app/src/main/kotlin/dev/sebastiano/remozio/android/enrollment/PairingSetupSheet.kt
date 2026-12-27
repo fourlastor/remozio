@@ -1,5 +1,7 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import dev.sebastiano.remozio.android.ui.sheetMargins
+import dev.sebastiano.remozio.android.ui.Sheet
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import android.Manifest
 import android.os.SystemClock
@@ -25,8 +27,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.viewinterop.AndroidView
@@ -42,7 +42,6 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.PairingInvitation
 import dev.remozio.protocol.PairingInvitationV2
-import dev.remozio.protocol.RePairInvitation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +54,6 @@ import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.requests.spokenDuration
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
-import dev.sebastiano.remozio.android.ui.EscapeCloses
 import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.bleed
 import dev.sebastiano.remozio.android.ui.commandStyle
@@ -146,7 +144,10 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
         }
     }
     val onDismiss = onHide.takeIf { state.phase.canWaitHidden } ?: onClose
-    val needsProtection = requiresPairingWindowProtection(state.phase, preview)
+    // The cleanup keeps the window that it started in, so the sheet does not go away and come back.
+    val protectedBefore = remember { booleanArrayOf(false) }
+    val needsProtection = if (state.phase == PairingPhase.CLOSING) protectedBefore[0] else requiresPairingWindowProtection(state.phase, preview)
+    SideEffect { protectedBefore[0] = needsProtection }
     val capturePolicy = if (needsProtection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
     val timedContent: @Composable (Modifier, Boolean) -> Unit = { modifier, wide ->
         PairingComparisonWindow(needsProtection) { protection ->
@@ -178,29 +179,10 @@ internal fun PairingSetupSurface(state: PairingScreenState, onConnect: (String) 
             }
         }
     }
-    BoxWithConstraints {
-        // Keep capture protection on the old window until Compose removes it and its content.
-        key(needsProtection) {
-            if (maxWidth >= 600.dp) {
-                Dialog(onDismissRequest = onDismiss,
-                    properties = DialogProperties(securePolicy = capturePolicy, usePlatformDefaultWidth = false,
-                        dismissOnClickOutside = !state.phase.keepsSheetOpen)) {
-                    Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(24.dp), shape = MaterialTheme.shapes.extraLarge) {
-                        timedContent(Modifier.padding(24.dp), true)
-                    }
-                }
-            } else {
-                ModalBottomSheet(onDismissRequest = onDismiss,
-                    sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
-                        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-                    sheetGesturesEnabled = !state.phase.keepsSheetOpen, dragHandle = null,
-                    properties = ModalBottomSheetProperties(securePolicy = capturePolicy,
-                        shouldDismissOnClickOutside = !state.phase.keepsSheetOpen)) {
-                    EscapeCloses(onClose = onDismiss)
-                    timedContent(Modifier.padding(horizontal = Side).padding(top = 18.dp, bottom = 14.dp), false)
-                }
-            }
-        }
+    // Keep capture protection on the old window until Compose removes it and its content.
+    key(needsProtection) {
+        // A cleanup that fails has a message, also after a swipe. A button leaves the sheet in place until the cleanup ends.
+        Sheet(onDismiss, capturePolicy, held = state.phase.keepsSheetOpen, returns = state.phase != PairingPhase.CLOSING) { wide -> timedContent(Modifier.sheetMargins(), wide) }
     }
 }
 

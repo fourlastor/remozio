@@ -56,6 +56,8 @@ import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.activity
 import dev.sebastiano.remozio.android.updates.UpdateStatusCard
+import androidx.compose.foundation.layout.padding
+import dev.sebastiano.remozio.android.ui.Side
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
@@ -148,7 +150,9 @@ internal fun SettingsRows(access: NotificationAccess?, networkAllowed: Boolean?,
             row(R.string.lan_title, networkAllowed?.let { stringResource(if (it) R.string.settings_allowed else R.string.settings_off) },
                 support = if (networkAllowed == false) stringResource(R.string.lan_not_allowed) else null, onClick = onNetwork)
             row(R.string.settings_advanced, onClick = onAdvanced)
-            row(R.string.settings_version, version, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null, onClick = onUpdates)
+            row(R.string.app_updates, support = if (updateWaits) stringResource(R.string.settings_update_waits) else null, onClick = onUpdates)
+            if (version != null) Text(stringResource(R.string.settings_version, version), Modifier.padding(horizontal = Side, vertical = 16.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

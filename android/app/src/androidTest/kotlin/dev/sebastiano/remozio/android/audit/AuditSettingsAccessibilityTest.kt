@@ -42,9 +42,9 @@ class AuditSettingsAccessibilityTest {
         // Back goes to Settings, then to the requests. Only the next Back leaves the app.
         Espresso.pressBackUnconditionally()
         ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.audit_settings_save)).fetchSemanticsNodes().isEmpty() }
-        ui.onNodeWithText(text(R.string.settings_version)).assertExists()
+        ui.onNodeWithText(text(R.string.app_updates)).assertExists()
         Espresso.pressBackUnconditionally()
-        ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.settings_version)).fetchSemanticsNodes().isEmpty() }
+        ui.waitUntil(5_000) { ui.onAllNodesWithText(text(R.string.app_updates)).fetchSemanticsNodes().isEmpty() }
         assertEquals(Lifecycle.State.RESUMED, ui.activityRule.scenario.state)
         assertEquals(original, AuditWorkSettings(app).read())
         Espresso.pressBackUnconditionally()

@@ -73,9 +73,11 @@ private val RemozioTypography = Typography(
     titleSmall = style(16, 22, FontWeight.SemiBold),
     bodyLarge = style(16, 22), bodyMedium = style(15, 21), bodySmall = style(14, 19),
     labelLarge = style(16, 22, FontWeight.SemiBold),
+    // Four of these share the width of the screen at every text size, so they get no extra letter spacing.
+    labelMedium = style(12, 16, FontWeight.Medium),
 )
 
-/** Only commands and pairing codes use this typeface. Its `0O`, `1lI` and dashes are easy to tell apart. */
+/** Exact strings use this typeface: commands, paths, identifiers and pairing codes. Labels never do. Its `0O`, `1lI` and dashes are easy to tell apart. */
 internal val CommandFont = FontFamily(Font(R.font.plex_mono_medium, FontWeight.Medium), Font(R.font.plex_mono_bold, FontWeight.Bold))
 
 /** Always left to right, so a command keeps its order in every language. */

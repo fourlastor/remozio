@@ -1,5 +1,9 @@
 package dev.sebastiano.remozio.android.requests
 
+import dev.sebastiano.remozio.android.ui.LocalSheetClose
+import dev.sebastiano.remozio.android.ui.SheetBottom
+import dev.sebastiano.remozio.android.ui.SheetTop
+import dev.sebastiano.remozio.android.ui.Sheet
 import dev.sebastiano.remozio.android.ui.alignLabelToEnd
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
@@ -13,6 +17,8 @@ import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -29,18 +35,23 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -56,13 +67,13 @@ import dev.remozio.protocol.RequestPhase
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
-import dev.sebastiano.remozio.android.ui.EscapeCloses
 import dev.sebastiano.remozio.android.ui.BandLine
 import dev.sebastiano.remozio.android.ui.LocalBandColors
 import dev.sebastiano.remozio.android.ui.Mark
 import dev.sebastiano.remozio.android.ui.Side
 import dev.sebastiano.remozio.android.ui.StateMark
 import dev.sebastiano.remozio.android.ui.bleed
+import dev.sebastiano.remozio.android.ui.CommandFont
 import dev.sebastiano.remozio.android.ui.commandStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -115,10 +126,6 @@ internal fun ApprovalWindow(
     padded: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val bounds = LocalWindowInfo.current.containerSize
-    val density = LocalDensity.current
-    val width = with(density) { bounds.width.toDp() }
-    val height = with(density) { bounds.height.toDp() } * .9f
     val dismiss = { if (!sending) onClose() }
     val body: @Composable () -> Unit = {
         val window = generateSequence(LocalView.current.parent) { it.parent }
@@ -127,38 +134,17 @@ internal fun ApprovalWindow(
             val protected by produceState<Boolean?>(null) {
                 value = window?.let(::protectApprovalWindow) == true
             }
-            Column(Modifier.fillMaxWidth().heightIn(max = height).padding(bottom = 14.dp),
+            Column(Modifier.fillMaxWidth().padding(bottom = SheetBottom),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when (protected) {
-                    true -> if (padded) ApprovalMargins(Modifier.padding(top = 18.dp), content) else content()
-                    false -> ApprovalMargins(Modifier.padding(top = 18.dp)) { ApprovalMessageContent(R.string.approval_unprotected, onClose) }
+                    true -> if (padded) ApprovalMargins(Modifier.padding(top = SheetTop), content) else content()
+                    false -> ApprovalMargins(Modifier.padding(top = SheetTop)) { ApprovalMessageContent(R.string.approval_unprotected, onClose) }
                     null -> Unit
                 }
             }
         }
     }
-    if (width < 600.dp) {
-        ModalBottomSheet(onDismissRequest = dismiss,
-            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-            sheetGesturesEnabled = !sending, dragHandle = null,
-            // The dimmed screen above the sheet is dark in both themes.
-            properties = ModalBottomSheetProperties(
-                isAppearanceLightStatusBars = false, isAppearanceLightNavigationBars = !LocalBandColors.current.dark,
-                securePolicy = SecureFlagPolicy.SecureOn, shouldDismissOnBackPress = !sending,
-                shouldDismissOnClickOutside = !sending,
-            )) {
-            EscapeCloses(enabled = !sending, onClose = dismiss)
-            body()
-        }
-    } else {
-        Dialog(onDismissRequest = dismiss,
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false,
-                dismissOnBackPress = !sending, dismissOnClickOutside = !sending)) {
-            Surface(Modifier.padding(24.dp).widthIn(max = 560.dp).fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge) { body() }
-        }
-    }
+    Sheet(dismiss, SecureFlagPolicy.SecureOn, held = sending, backHeld = sending) { body() }
 }
 
 @Composable
@@ -213,7 +199,7 @@ internal fun CommandRequestApproval(
             reviewState.SaveableStateProvider("review") {
                 ApprovalPending(session, capture, status, macName, approval, model, onClose)
             }
-        } else ApprovalMargins(Modifier.padding(top = 18.dp)) {
+        } else ApprovalMargins(Modifier.padding(top = SheetTop)) {
             ApprovalMacName(macName)
             when {
                 outcome != null && outcome != ApprovalResult.PENDING -> ApprovalOutcome(outcome, onClose, sending)
@@ -352,8 +338,13 @@ internal fun ApprovalReview(
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val quiet = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.ContentOrLtr)
                             StartedBy(requester.chain, capture.ancestry.completeness == AncestryCompleteness.COMPLETE, quiet)
-                            Text(stringResource(R.string.approval_folder, commandArgumentText(capture.directory.path.copyBytes())),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
+                            val folder = commandArgumentText(capture.directory.path.copyBytes())
+                            val line = stringResource(R.string.approval_folder, folder)
+                            Text(remember(line, folder) { buildAnnotatedString {
+                                append(line)
+                                val at = line.indexOf(folder)
+                                addStyle(SpanStyle(fontFamily = CommandFont, fontWeight = FontWeight.Medium), at, at + folder.length)
+                            } }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = quiet)
                         }
                         TextButton(onClick = { details = !details; if (!details) { technical = false; raw = false } }, modifier = Modifier.alignLabelToEnd()) {
                             Text(stringResource(if (details) R.string.approval_hide_details else R.string.approval_details))
@@ -369,7 +360,9 @@ internal fun ApprovalReview(
                 TextButton(onClick = {
                     // Part of the last page stays visible, so the user does not lose the place.
                     scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
-                }, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) { Text(stringResource(R.string.approval_show_more)) }
+                }, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
+                    Text(stringResource(R.string.approval_show_more), textAlign = TextAlign.Center)
+                }
             }
             if (!controlsScroll) Box(Modifier.padding(start = Side, end = Side, top = 8.dp)) { controls() }
         } }
@@ -401,9 +394,40 @@ internal fun approvalHeaderScrolls(vararg names: String?) =
 
 /**
  * Android can break a line after a slash. Then "rm -r /private/tmp" can look like "rm -r /" at the end of a line.
- * A word joiner after each slash prevents that. It has no width, and the Mac's own text never contains one unescaped.
+ * A word joiner after each slash prevents that. A word that is longer than a line of [columns] characters still has to break:
+ * before a slash, "?", "&" or "=", else before a dot. Only a part of more than half a line breaks off, so "/a" never stands alone.
+ * The marks have no width, and the Mac's own text never contains one unescaped. [CommandText] shows where a word continues.
  */
-internal fun keepPathsWhole(text: String) = text.replace("/", "/\u2060")
+internal fun commandLines(text: String, columns: Int): String = buildString(text.length + text.length / 8) {
+    var start = 0
+    while (start < text.length) {
+        val end = text.indexOfAny(charArrayOf(' ', '\n'), start).let { if (it < 0) text.length else it }
+        val long = end - start > columns
+        var piece = start
+        var next = if (long) commandBreak(text, piece, end, columns) else end
+        for (index in start until end) {
+            if (index == next && index > piece) {
+                append(BREAK)
+                piece = index
+                next = commandBreak(text, piece, end, columns)
+            }
+            append(text[index])
+            if (text[index] == '/' || long && text[index] in "?&=") append(JOIN)
+        }
+        if (end < text.length) append(text[end])
+        start = end + 1
+    }
+}
+
+/** Where the line that starts at [from] ends, or [end] when nothing in it is a good place. */
+private fun commandBreak(text: String, from: Int, end: Int, columns: Int): Int {
+    if (end - from <= columns) return end
+    val places = from + columns downTo from + columns / 2 + 1
+    return places.firstOrNull { text[it] in "/?&=" } ?: places.firstOrNull { text[it] == '.' } ?: end
+}
+
+private const val BREAK = '\u200B'
+private const val JOIN = '\u2060'
 
 @Composable
 private fun ApprovalHeader(capture: CommandCapturePayload, requester: ApprovalRequester, status: TrackedRequestStatus, macName: String,
@@ -459,7 +483,7 @@ private fun RequesterMark(requester: ApprovalRequester) {
     Box(box.background(if (odd || !LocalBandColors.current.dark) colors.surfaceContainerLow else colors.primary, shape), contentAlignment = Alignment.Center) {
         val letter = if (odd) "?" else checkNotNull(requester.name).let { it.substring(0, it.offsetByCodePoints(0, 1)) }.uppercase()
         // The box does not grow with the text size, so its letter does not either.
-        Text(letter, style = commandStyle(18, FontWeight.Bold).copy(fontSize = with(LocalDensity.current) { 18.dp.toSp() }, lineHeight = TextUnit.Unspecified),
+        Text(letter, style = MaterialTheme.typography.titleMedium.copy(fontSize = with(LocalDensity.current) { 18.dp.toSp() }, lineHeight = TextUnit.Unspecified),
             color = if (odd) colors.error else if (LocalBandColors.current.dark) colors.onPrimary else colors.primary)
     }
 }
@@ -475,27 +499,34 @@ private fun LayoutCoordinates.showsItsEnd(): Boolean {
  * There is one text for all arguments, because a command can have thousands.
  */
 @Composable
-private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
+internal fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val alternateLabel = command.alternateName?.let { stringResource(R.string.approval_alternate_program_name, "\u2068$it\u2069") }
     val description = pluralStringResource(R.plurals.approval_command_description, command.argumentCount,
         command.argumentCount, if (alternateLabel == null) command.command else "${command.command}\n$alternateLabel")
-    val program = remember(command, colors) {
-        val path = keepPathsWhole(command.lines.first())
+    // Every character of this typeface has the same width.
+    var width by remember { mutableIntStateOf(0) }
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    fun columns(style: TextStyle, indent: TextUnit = 0.sp) = with(density) {
+        ((width - indent.toPx()) / measurer.measure("0", style).size.width).toInt().coerceAtLeast(1)
+    }
+    val program = remember(command, colors, width, density) {
+        val path = commandLines(command.lines.first(), columns(commandStyle(21)))
         buildAnnotatedString {
             append(path)
             addStyle(SpanStyle(fontWeight = FontWeight.Bold), path.lastIndexOf('/') + 1, path.length)
             markApprovalEscapes(path, colors)
         }
     }
-    val arguments = remember(command, colors) {
-        val text = keepPathsWhole(command.lines.drop(1).joinToString("\n"))
+    val arguments = remember(command, colors, width, density) {
+        val text = commandLines(command.lines.drop(1).joinToString("\n"), columns(commandStyle(16), WRAP_INDENT))
         buildAnnotatedString { append(text); markApprovalEscapes(text, colors) }
     }
     Column(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = description }) {
-        Column(Modifier.padding(start = Side, end = Side, top = 4.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(program, style = commandStyle(21))
-            if (command.lines.size > 1) Text(arguments, style = commandStyle(16).copy(textIndent = TextIndent(firstLine = 16.sp, restLine = 40.sp)))
+        Column(Modifier.padding(start = Side, end = Side, top = 4.dp, bottom = 12.dp).fillMaxWidth().onSizeChanged { width = it.width }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            CommandText(program, commandStyle(21))
+            if (command.lines.size > 1) CommandText(arguments, commandStyle(16).copy(textIndent = TextIndent(firstLine = 16.sp, restLine = WRAP_INDENT)))
             if (alternateLabel != null) Text(remember(alternateLabel, colors) {
                 buildAnnotatedString { append(alternateLabel); markApprovalEscapes(alternateLabel, colors) }
             }, modifier = Modifier.padding(top = 4.dp))
@@ -503,6 +534,43 @@ private fun ApprovalCommand(command: ApprovalCommandText, modifier: Modifier) {
         BandLine(3.dp)
     }
 }
+
+/**
+ * A line that continues a word gets a hook before it. Without it, "rm -r /a/b" and "rm -r /a /b" could give the same lines.
+ * The hook is drawn from the final layout, not written in the text, so a command cannot contain one and no break goes without it.
+ */
+@Composable
+private fun CommandText(text: AnnotatedString, style: TextStyle) {
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val color = MaterialTheme.colorScheme.primary
+    Text(text, style = style, onTextLayout = { layout = it }, modifier = Modifier.drawWithContent {
+        drawContent()
+        val result = layout ?: return@drawWithContent
+        // The space before the text has room for the hook at every text size.
+        val size = (style.fontSize.toPx() * .5f).coerceAtMost(12.dp.toPx())
+        for (line in 0 until result.lineCount - 1) {
+            if (!endsInsideWord(result.layoutInput.text.text, result.getLineEnd(line))) continue
+            val right = result.getHorizontalPosition(result.getLineStart(line + 1), usePrimaryDirection = true) - 4.dp.toPx()
+            val bottom = result.getLineBaseline(line + 1)
+            val middle = bottom - size * .35f
+            val hook = Path().apply {
+                moveTo(right - size, bottom - size)
+                lineTo(right - size, middle)
+                lineTo(right, middle)
+                moveTo(right - size * .35f, middle - size * .35f)
+                lineTo(right, middle)
+                lineTo(right - size * .35f, middle + size * .35f)
+            }
+            drawPath(hook, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    })
+}
+
+/** [end] is where the next line starts. Only a space or the end of an argument separates words. */
+internal fun endsInsideWord(text: String, end: Int) = end in 1 until text.length && text[end - 1] != ' ' && text[end - 1] != '\n'
+
+/** How far a line moves in when it continues the argument above it. */
+private val WRAP_INDENT = 40.sp
 
 /** The escape text itself also marks the place, so the color is not the only sign. */
 private fun AnnotatedString.Builder.markApprovalEscapes(text: String, colors: ColorScheme) {
@@ -586,6 +654,7 @@ internal fun approvalFeedback(previous: ApprovalResult?, outcome: ApprovalResult
 @Composable
 internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sending: Boolean = false) {
     val view = LocalView.current
+    val closeSheet = LocalSheetClose.current
     val confirmed = outcome == ApprovalResult.APPROVED || outcome == ApprovalResult.DENIED
     var announced by rememberSaveable { mutableStateOf<ApprovalResult?>(null) }
     LaunchedEffect(outcome) {
@@ -593,7 +662,7 @@ internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sendi
             approvalFeedback(announced, outcome)?.let(view::performHapticFeedback)
             announced = outcome
         }
-        if (confirmed) { delay(1_500); onClose() }
+        if (confirmed) { delay(1_500); closeSheet(onClose) }
     }
     val label = when (outcome) {
         ApprovalResult.APPROVED -> R.string.approval_approved
@@ -627,7 +696,8 @@ internal fun ApprovalAnnouncement(label: Int, style: TextStyle = LocalTextStyle.
 
 @Composable
 internal fun ApprovalCloseButton(onClose: () -> Unit) {
-    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
+    val closeSheet = LocalSheetClose.current
+    OutlinedButton(onClick = { closeSheet(onClose) }, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.approval_close))
     }
 }

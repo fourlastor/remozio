@@ -7,6 +7,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import android.view.View
 import android.view.KeyEvent
@@ -28,6 +31,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.isTraversalGroup
@@ -39,13 +49,31 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 
+/**
+ * One line around the control that has the keyboard focus. Touch never shows it. [gap] is the space between the control and the line.
+ * A negative gap draws inside, for rows that reach the edge of the screen.
+ */
+@Composable
+internal fun Modifier.focusRing(gap: Dp = 2.dp, color: Color = MaterialTheme.colorScheme.onSurface): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    return onFocusChanged { focused = it.isFocused }.drawWithContent {
+        drawContent()
+        if (focused) {
+            val line = 2.dp.toPx()
+            val out = gap.toPx() + line / 2
+            drawRoundRect(color, Offset(-out, -out), Size(size.width + out * 2, size.height + out * 2),
+                CornerRadius((8.dp + gap).toPx().coerceAtLeast(0f)), Stroke(line))
+        }
+    }
+}
+
 private val ButtonPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
 
 /** Material's button in the shape of this app. */
 @Composable
 internal fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, looksEnabled: Boolean = enabled,
     content: @Composable RowScope.() -> Unit) =
-    androidx.compose.material3.Button(onClick, modifier.heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
+    androidx.compose.material3.Button(onClick, modifier.focusRing().heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
         colors = if (looksEnabled && !enabled) ButtonDefaults.buttonColors(disabledContainerColor = MaterialTheme.colorScheme.primary,
             disabledContentColor = MaterialTheme.colorScheme.onPrimary) else ButtonDefaults.buttonColors(),
         contentPadding = ButtonPadding, content = content)
@@ -53,14 +81,15 @@ internal fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled:
 /** The same weight of text and border as [Button], so the second choice is not a smaller one. */
 @Composable
 internal fun OutlinedButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, content: @Composable RowScope.() -> Unit) =
-    androidx.compose.material3.OutlinedButton(onClick, modifier.heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
+    androidx.compose.material3.OutlinedButton(onClick, modifier.focusRing().heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
         border = BorderStroke(1.5.dp, if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
         contentPadding = ButtonPadding, content = content)
 
 @Composable
-internal fun TextButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, content: @Composable RowScope.() -> Unit) =
-    androidx.compose.material3.TextButton(onClick, modifier.heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
+internal fun TextButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, ring: Color = MaterialTheme.colorScheme.onSurface,
+    content: @Composable RowScope.() -> Unit) =
+    androidx.compose.material3.TextButton(onClick, modifier.focusRing(gap = (-2).dp, color = ring).heightIn(min = 48.dp), enabled, shape = MaterialTheme.shapes.medium,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp), content = content)
 
 /** Puts the label of a [TextButton] on the edge that the text around it uses. The touch area keeps its size. */

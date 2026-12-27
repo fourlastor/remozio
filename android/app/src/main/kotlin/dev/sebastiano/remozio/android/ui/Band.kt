@@ -77,7 +77,8 @@ internal fun BandScreen(solid: Boolean = true, content: @Composable ColumnScope.
 internal fun Band(title: String, support: String? = null, solid: Boolean = true, side: Dp = Side, onBack: (() -> Unit)? = null) {
     val colors = LocalBandColors.current
     Column(Modifier.fillMaxWidth().background(if (solid) colors.solid else colors.hollow)) {
-        if (onBack != null) TextButton(onBack, Modifier.padding(start = side).alignLabelToStart()) {
+        if (onBack != null) TextButton(onBack, Modifier.padding(start = side).alignLabelToStart(),
+            ring = if (solid) colors.onSolid else MaterialTheme.colorScheme.onSurface) {
             Text(stringResource(R.string.commands_back), color = if (solid) colors.onSolid else MaterialTheme.colorScheme.primary)
         }
         Column(Modifier.padding(start = side, end = side, top = if (onBack != null) 0.dp else 12.dp, bottom = 16.dp).semantics(mergeDescendants = true) { heading(); liveRegion = LiveRegionMode.Polite },
@@ -117,7 +118,7 @@ internal fun ListRow(title: String, modifier: Modifier = Modifier, support: Stri
     below: (@Composable ColumnScope.() -> Unit)? = null, end: (@Composable RowScope.() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth().background(if (bright) colors.surfaceContainerLow else colors.background)
-        .then(if (onClick != null) Modifier.clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick) else Modifier)) {
+        .then(if (onClick != null) Modifier.focusRing(gap = (-4).dp).clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick) else Modifier)) {
         Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(horizontal = Side, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = if (top) Alignment.Top else Alignment.CenterVertically) {
             mark?.invoke()

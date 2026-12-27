@@ -66,6 +66,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.sebastiano.remozio.android.ui.RemozioTheme
+import dev.sebastiano.remozio.android.ui.focusRing
 
 class MainActivity : ComponentActivity() {
     private lateinit var requestNavigation: CommandNavigationViewModel
@@ -166,7 +167,7 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                     selected = destination == index, onClick = { onDestination(index) },
                     icon = { icon(index) },
                     label = { Text(texts[index]) },
-                    modifier = Modifier.weight(weights[index]).count(index),
+                    modifier = Modifier.weight(weights[index]).focusRing(gap = (-4).dp).count(index),
                 ) }
             }
         }) { insets ->
@@ -176,7 +177,7 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                         selected = destination == index, onClick = { onDestination(index) },
                         icon = { icon(index) },
                         label = { Text(stringResource(labels[index])) },
-                        modifier = Modifier.count(index),
+                        modifier = Modifier.focusRing(gap = (-4).dp).count(index),
                     ) }
                 }
                 Box(Modifier.weight(1f)) {
@@ -213,7 +214,8 @@ private fun navigationItemWeights(texts: List<String>, width: Dp): List<Float> {
         val room = with(density) { (width - NavigationBarItemSpacing * (texts.size - 1)).toPx() }
         when {
             words.all { it <= room / texts.size } -> List(texts.size) { 1f }
-            lines.sum() <= room -> lines
+            // The free space is shared equally, so no label touches the edge.
+            lines.sum() <= room -> lines.map { it + (room - lines.sum()) / lines.size }
             else -> words
         }.map { it.coerceAtLeast(1f) }
     }
