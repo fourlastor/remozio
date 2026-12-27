@@ -103,7 +103,6 @@ struct AuditUpgradeContent: View {
     }
     private func noticeText(_ notice: MacAuditUpgradeNotice) -> Text {
         switch notice {
-        case .invalidSettings: Text("Correct the setup waits in Settings, then refresh this panel.")
         case .refreshFailed: Text("Could not read saved setup. Check that this Remozio release and its setup service are available, then refresh.")
         case .progressUnavailable: Text("New changes stay disabled until a fresh read succeeds.")
         case .notSubmitted: Text("This attempt did not submit an upgrade. Refresh before trying again.")

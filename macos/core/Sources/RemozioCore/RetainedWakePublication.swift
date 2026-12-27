@@ -4,6 +4,8 @@ import Foundation
 public struct RetainedWakePublicationSnapshot: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let registrations: [PhoneRequestDelivery]
     public let withdrawals: [PhoneRequestDelivery]
+    /// Withdrawals whose phone still shows a request that ended without its answer.
+    public let recalledDeliveryIDs: Set<UUID>
     public let readyDeliveryIDs: [UUID]
     public let capacityLimitedRecipients: Int
     public var description: String { "RetainedWakePublicationSnapshot(redacted)" }
@@ -21,6 +23,7 @@ final class RetainedWakePublication {
     private var deliveries: [UUID: PhoneRequestDelivery] = [:]
     private var registered: Set<UUID> = []
     private var withdrawals: [UUID: PhoneRequestDelivery] = [:]
+    private var recalls: Set<UUID> = []
     private var closed = false
     private var session: UUID?
 
@@ -53,6 +56,9 @@ final class RetainedWakePublication {
         guard let controller = controllers.removeValue(forKey: state.requestID) else { return }
         let update = controller.delivery.close(current: state, routing: controller.routing, now: now)
         retainWithdrawals(update.withdrawn)
+        // The phone that decided knows the end. An expired request leaves every phone by its own time limit.
+        guard state.phase != .expired else { return }
+        recalls.formUnion(update.withdrawn.filter { $0.recipient.phoneID != state.decisionPhoneID }.map(\.id))
     }
     private func retainWithdrawals(_ values: [PhoneRequestDelivery]) {
         for delivery in values {
@@ -68,7 +74,7 @@ final class RetainedWakePublication {
     }
     func acknowledgeWithdrawal(_ delivery: PhoneRequestDelivery) -> Bool {
         guard withdrawals[delivery.id] == delivery else { return false }
-        withdrawals.removeValue(forKey: delivery.id)
+        withdrawals.removeValue(forKey: delivery.id); recalls.remove(delivery.id)
         return true
     }
     func snapshot(routing: PresenceRouting, capacityLimitedRecipients: Int) throws -> RetainedWakePublicationSnapshot {
@@ -76,6 +82,7 @@ final class RetainedWakePublication {
         return RetainedWakePublicationSnapshot(
             registrations: deliveries.values.filter { !registered.contains($0.id) }.sorted { $0.id.uuidString < $1.id.uuidString },
             withdrawals: withdrawals.values.sorted { $0.id.uuidString < $1.id.uuidString },
+            recalledDeliveryIDs: recalls,
             readyDeliveryIDs: routing.destination == .phones ? registered.sorted { $0.uuidString < $1.uuidString } : [],
             capacityLimitedRecipients: capacityLimitedRecipients)
     }
@@ -94,6 +101,6 @@ final class RetainedWakePublication {
     /// Authority shutdown discards transient grants. Channel replacement preserves the retained request work.
     func close() {
         closed = true; session = nil
-        controllers.removeAll(); deliveries.removeAll(); registered.removeAll(); withdrawals.removeAll()
+        controllers.removeAll(); deliveries.removeAll(); registered.removeAll(); withdrawals.removeAll(); recalls.removeAll()
     }
 }

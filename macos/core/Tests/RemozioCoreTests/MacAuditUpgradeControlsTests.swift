@@ -26,7 +26,7 @@ final class MacAuditUpgradeControlsTests: XCTestCase {
         var value: SetupAuditUpgradeProgress?
         var result: SetupAuditUpgradeProgress?
         var failure: MacAuditUpgradeDriverError?
-        var readFails = false, readUnavailable = false, invalidSettings = false
+        var readFails = false, readUnavailable = false
         var reads = 0, writes = 0
         var held: CheckedContinuation<Void, Never>?
         var pause = false
@@ -36,18 +36,15 @@ final class MacAuditUpgradeControlsTests: XCTestCase {
         }
         func progress() throws -> SetupAuditUpgradeProgress? {
             reads += 1
-            if invalidSettings { throw MacAuditUpgradeSettingsError.invalidPreferences }
             if readUnavailable { throw AuditUpgradeSetupChannelError.progressUnavailable }
             if readFails { throw AdministrativeSetupChannelError.closed }
             return value
         }
         func perform(_ expected: SetupAuditUpgradeProgress) async throws -> SetupAuditUpgradeProgress {
             writes += 1
-            if invalidSettings { throw MacAuditUpgradeSettingsError.invalidPreferences }
             if pause { await withCheckedContinuation { held = $0 } }
             if let failure { throw failure }; return result ?? expected
         }
-        func setInvalidSettings(_ value: Bool) { invalidSettings = value }
         func counts() -> [Int] { [reads, writes] }
         func release() { held?.resume(); held = nil }
     }
@@ -136,14 +133,6 @@ final class MacAuditUpgradeControlsTests: XCTestCase {
         await driver.configure(result: try AuditAppFixture.done(value)); await controls.refresh(); await controls.upgrade()
         await driver.configure(readFails: true); await controls.refresh()
         XCTAssertEqual(controls.notice, .refreshFailed); XCTAssertNil(controls.progress); XCTAssertFalse(controls.loaded)
-    }
-    func testInvalidSettingsPointToSettingsInsteadOfSuggestingRepeatedReads() async throws {
-        let driver = Driver(try AuditAppFixture.progress()), controls = MacAuditUpgradeControls(driver: driver)
-        await driver.setInvalidSettings(true); await controls.refresh()
-        XCTAssertEqual(controls.notice, .invalidSettings); XCTAssertFalse(controls.loaded)
-        await driver.setInvalidSettings(false); await controls.refresh(); XCTAssertTrue(controls.canUpgrade)
-        await driver.setInvalidSettings(true); await controls.upgrade()
-        XCTAssertEqual(controls.notice, .invalidSettings); XCTAssertFalse(controls.canUpgrade)
     }
     func testMutationOnlyStageCannotBePresentedAsASavedRead() async throws {
         let driver = Driver(try AuditAppFixture.progress(stage: .waitingForMachine)), controls = MacAuditUpgradeControls(driver: driver)
@@ -254,8 +243,5 @@ final class MacAuditUpgradeDriverTests: XCTestCase, @unchecked Sendable {
         do { _ = try await task.value; XCTFail("Unknown result") } catch { XCTAssertEqual(error as? MacAuditUpgradeDriverError, .outcomeUnknown) }
         XCTAssertEqual(wire.state.withLock { $0.history }, ["hello", "read", "write"])
         XCTAssertEqual(grant.state.withLock { $0.closes }, 1)
-    }
-    func testInvalidTimeoutIsRefusedWithoutOpeningServices() throws {
-        for timeout: UInt64 in [0, 300_001, .max] { XCTAssertThrowsError(try NativeMacAuditUpgradeDriver(operationTimeoutMilliseconds: timeout)) }
     }
 }

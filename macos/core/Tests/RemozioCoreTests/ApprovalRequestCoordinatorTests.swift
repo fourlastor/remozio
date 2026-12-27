@@ -1553,9 +1553,11 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertFalse(try owner.acknowledgeWakeRegistration(grant, routing: routing(), now: now(140), receiptTimeMs: nil))
         let pending = try owner.reconcileWakePublications(routing: routing(), now: now(150), receiptTimeMs: nil)
         XCTAssertEqual(pending.withdrawals, [grant]); XCTAssertTrue(pending.readyDeliveryIDs.isEmpty)
+        XCTAssertEqual(pending.recalledDeliveryIDs, [grant.id], "A cancelled request ended without an answer from the phone")
         XCTAssertTrue(pending.registrations.isEmpty)
         XCTAssertTrue(try owner.acknowledgeWakeWithdrawal(grant)); XCTAssertFalse(try owner.acknowledgeWakeWithdrawal(grant))
-        XCTAssertTrue(try owner.reconcileWakePublications(routing: routing(), now: now(160), receiptTimeMs: nil).withdrawals.isEmpty)
+        let cleared = try owner.reconcileWakePublications(routing: routing(), now: now(160), receiptTimeMs: nil)
+        XCTAssertTrue(cleared.withdrawals.isEmpty); XCTAssertTrue(cleared.recalledDeliveryIDs.isEmpty)
     }
     func testWakeExpiryDuringRegistrationRetainsOriginalGrantForWithdrawal() throws {
         let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
@@ -1565,6 +1567,7 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertFalse(try owner.acknowledgeWakeRegistration(grant, routing: routing(), now: now(201), receiptTimeMs: nil))
         let expired = try owner.reconcileWakePublications(routing: routing(), now: now(202), receiptTimeMs: nil)
         XCTAssertEqual(expired.withdrawals, [grant]); XCTAssertTrue(expired.readyDeliveryIDs.isEmpty)
+        XCTAssertTrue(expired.recalledDeliveryIDs.isEmpty, "The phone removes an expired request by itself")
         XCTAssertEqual(try owner.state(requestID: request.requestID).phase, .expired)
     }
     func testWakePresenceAndBoundedWithdrawalQueuePreserveIndependentOriginalRequests() throws {

@@ -112,22 +112,10 @@ An extra item, a missing item, an invalid value, or a mismatched project rejects
 Version 4 stores canonical `PortableAppPreferences` bytes at root key 5.
 That record has a 2,048-byte limit, a depth limit of two, and at most 32 items.
 Its exact root keys are 0 for version 1, 1 for `remozio-shared-app-preferences`, and 2 for the preference map.
-Preference key 0 is an optional Boolean for menu bar visibility. Keys 1 through 8 are optional text values:
-
-| Key | Command caller preference |
-| --- | --- |
-| 1 | Default I/O mode |
-| 2 | Disconnect behavior |
-| 3 | Readiness timeout |
-| 4 | Initial connection backoff |
-| 5 | Maximum connection backoff |
-| 6 | Control timeout |
-| 7 | Control retry interval |
-| 8 | Foreground retry interval |
+Preference key 0 is an optional Boolean for menu bar visibility. No other preference key is valid.
 
 Only explicit stored preferences enter this allowlist. Unset preferences remain absent; they do not capture the source Mac's defaults.
-A future confirmed application must leave omitted destination preferences unchanged. Numeric text uses canonical decimal values.
-Existing command caller validators reject invalid values and conflicting timings. Booleans cannot become numbers or text.
+A future confirmed application must leave omitted destination preferences unchanged. Booleans cannot become numbers or text.
 Unknown preference keys, versions, purposes, or types reject the record. Capture ignores local keys outside the allowlist.
 Login registration, the current presence mode, identities, pairing state, and elevation grants remain local.
 
@@ -141,4 +129,3 @@ Tests use a disposable synthetic RSA key, synthetic provider identifiers, and no
 Protected application, identity creation, credential custody, and provider integration remain pending.
 
 The signed app declaration lists payload versions 1 through 4 as readers only. It advertises no setup export or import calls.
-Sparse command overrides must validate against the destination values before any preference write. Unchanged command settings do not block a menu-bar-only import.

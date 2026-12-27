@@ -374,6 +374,149 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try relay.work().items, [], "One request wakes the phone once")
     }
 
+    /// A relay with one active phone.
+    private func activeRelay(router: Router = Router()) throws -> (AuthorityJournal, PushRelayRoot) {
+        let journal = try journal(enrolled: true), relay = relay(journal, router: router)
+        try relay.start(); try ready(journal, relay)
+        try offer(journal, phone: 5)
+        let stored = try candidate(phone: 5)
+        try journal.withRequests { owner in
+            try owner.updatePushRelay { _ = try $0.advance(phoneID: id(5), candidate: stored, from: .register, to: .active) }
+        }
+        return (journal, relay)
+    }
+    private func cancel(_ journal: AuthorityJournal, _ request: Data, _ reason: PendingRequestRetirement = .cancelled) throws {
+        _ = try journal.withRequests { [clock] in
+            try $0.retirePending(requestID: request, reason: reason, now: clock.now(), receiptTimeMs: nil)
+        }
+    }
+    private func wakes(_ relay: PushRelayRoot) throws -> [PushRelayWorkItem] {
+        try relay.reconcile()
+        let items = try relay.work().items
+        XCTAssertTrue(items.allSatisfy { $0.request.operation == .wake })
+        return items
+    }
+    private let sent = #"{"result":"sent"}"#
+
+    func testACancelledRequestWakesItsPhoneOnceMoreForTheTimeThatIsLeft() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let request = try openRequest(journal)
+        let first = try XCTUnwrap(wakes(relay).first)
+        try relay.result(reply(first, 200, sent))
+        clock.advance(10_000)
+        try cancel(journal, request)
+        let second = try wakes(relay)
+        XCTAssertEqual(second.count, 1)
+        func body(_ item: PushRelayWorkItem) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: item.request.body) as? [String: Any])
+        }
+        let (old, new) = (try body(first), try body(second[0]))
+        XCTAssertEqual(new["phone"] as? String, old["phone"] as? String)
+        XCTAssertNotEqual(new["wake"] as? String, old["wake"] as? String, "The phone drops a wake that it already saw")
+        XCTAssertEqual(new["ttl"] as? Int, 20)
+        XCTAssertEqual(new.keys.sorted(), old.keys.sorted(), "The wake does not say why it was sent")
+        try relay.result(reply(second[0], 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty)
+    }
+
+    func testACancelledRequestSendsNothingWhenItsWakeNeverLeftTheMac() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let request = try openRequest(journal)
+        try relay.reconcile()
+        try cancel(journal, request)
+        XCTAssertTrue(try wakes(relay).isEmpty)
+        let failed = try openRequest(journal)
+        try relay.result(PushRelayWorkResult(workID: XCTUnwrap(wakes(relay).first).workID, status: 0, retryAfter: nil, body: Data()))
+        try cancel(journal, failed)
+        XCTAssertEqual(try wakes(relay).count, 1, "Without an answer, the relay may still have sent the wake")
+    }
+
+    func testAnEndedRequestIsNotForgottenWithTheWakeThatWouldHaveCoveredIt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        let next = try openRequest(journal)
+        try relay.reconcile()
+        try cancel(journal, shown)
+        try relay.reconcile()
+        try cancel(journal, next)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        try relay.result(reply(recall[0], 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty)
+    }
+
+    func testARepeatedWakeDoesNotCoverAnEndAfterItsFirstAttempt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        _ = try openRequest(journal)
+        let next = try XCTUnwrap(wakes(relay).first)
+        try relay.result(PushRelayWorkResult(workID: next.workID, status: 0, retryAfter: nil, body: Data()))
+        try cancel(journal, shown)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        XCTAssertNotEqual(recall[0].workID, next.workID, "The relay can answer the repeat without a new push")
+    }
+
+    func testAWakeThatLeftBeforeTheEndDoesNotCoverIt() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let shown = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        _ = try openRequest(journal)
+        let next = try XCTUnwrap(wakes(relay).first)
+        try cancel(journal, shown)
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        try relay.result(reply(next, 200, sent))
+        try relay.result(reply(recall[0], 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty)
+    }
+
+    func testACancellationWhileTheWakeIsOnItsWayStillReachesThePhone() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let request = try openRequest(journal)
+        let first = try XCTUnwrap(wakes(relay).first)
+        try cancel(journal, request)
+        XCTAssertEqual(try wakes(relay).count, 1)
+        try relay.result(reply(first, 200, sent))
+        XCTAssertTrue(try wakes(relay).isEmpty, "The late answer changes nothing")
+    }
+
+    func testOneWakeCoversEveryEndedRequestAndANewOne() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        let requests = [try openRequest(journal), try openRequest(journal)]
+        for item in try wakes(relay) { try relay.result(reply(item, 200, sent)) }
+        for request in requests { try cancel(journal, request) }
+        let recall = try wakes(relay)
+        XCTAssertEqual(recall.count, 1)
+        try relay.result(reply(recall[0], 200, sent))
+
+        let old = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        try cancel(journal, old)
+        _ = try openRequest(journal)
+        XCTAssertEqual(try wakes(relay).count, 1, "The wake for the new request already makes the phone fetch the open requests")
+    }
+
+    func testAnExpiredRequestNeedsNoSecondWake() throws {
+        let (journal, relay) = try activeRelay(); defer { relay.close() }
+        _ = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        clock.advance(30_001)
+        XCTAssertTrue(try wakes(relay).isEmpty)
+    }
+
+    func testARequestCancelledAfterTheOwnerReturnedToTheMacStillLeavesThePhone() throws {
+        let router = Router(), (journal, relay) = try activeRelay(router: router); defer { relay.close() }
+        let request = try openRequest(journal)
+        try relay.result(reply(XCTUnwrap(wakes(relay).first), 200, sent))
+        router.state.withLock { $0.destination = .localMac }
+        XCTAssertTrue(try wakes(relay).isEmpty)
+        try cancel(journal, request)
+        XCTAssertEqual(try wakes(relay).count, 1)
+    }
+
     /// Returns the push lifetime of the first attempt and of an attempt after `delay` milliseconds without a result.
     private func wakeLifetimes(request lifetime: UInt64, delay: UInt64) throws -> [Int?] {
         let journal = try journal(enrolled: true), relay = relay(journal)

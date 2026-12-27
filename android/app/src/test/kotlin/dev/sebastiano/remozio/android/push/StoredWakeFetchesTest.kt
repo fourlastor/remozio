@@ -29,7 +29,7 @@ class StoredWakeFetchesTest {
                 openSnapshot = { _, _ -> wire { receives++; receive() } })
         }, mutex, Dispatchers.Unconfined)
         val fetches = StoredWakeFetches(archive::open, mutex, client.owner, demand,
-            connections::acquire, { 1000 }, Dispatchers.Unconfined, onComplete = { assertTrue(mutex.isLocked); finished += it })
+            connections::acquire, { 1000 }, Dispatchers.Unconfined, onComplete = { assertTrue(mutex.isLocked); finished += it.record.enrollment.recordID })
         val generation get() = assertNotNull(client.owner.generation())
         val tag get() = record.enrollmentTag
         fun mark() = demand.admit(generation, tag, archive.active().map { it.enrollment.enrollmentTag }.toSet())

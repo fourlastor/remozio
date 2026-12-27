@@ -23,7 +23,7 @@ struct RenderSetupPreview {
             ("registered", .registrationObserved, nil, nil, false), ("current", .alreadyCurrent, nil, nil, false),
             ("empty", nil, nil, nil, false), ("unknown", nil, nil, .outcomeUnknown, false),
             ("unavailable", nil, nil, .progressUnavailable, false),
-            ("changed", nil, nil, .progressChanged, false), ("invalid-settings", nil, nil, .invalidSettings, false), ("failed-read", nil, nil, .refreshFailed, false),
+            ("changed", nil, nil, .progressChanged, false), ("failed-read", nil, nil, .refreshFailed, false),
             ("running", .ready, .upgrading, nil, false), ("reading", nil, .refreshing, nil, false)
         ]
         for (label, stage, activity, notice, canUpgrade) in cases {
@@ -296,8 +296,7 @@ struct RenderSetupPreview {
             probe: .init(maximumAttempts: 2, minimumRetryDelayMillis: 1000, maximumTTLSeconds: 30), wake: defaults.wake),
             activation: .init(wakePollMilliseconds: 2500, wakeTimeoutMilliseconds: 5000))
         let portableDefaults = SharedSetupDefaults(presence: defaults.presence, gateway: portableGateway)
-        let portablePreferences = try PortableAppPreferences(preferences: [PortableAppPreferences.menuBarKey: false,
-            CommandFrontendCallerSettings.modeKey: "pipes", CommandFrontendCallerSettings.controlRetryKey: "17"])
+        let portablePreferences = try PortableAppPreferences(preferences: [PortableAppPreferences.menuBarKey: false])
         let portableKeyProcess = Process(), portableKeyPipe = Pipe()
         portableKeyProcess.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
         portableKeyProcess.arguments = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]

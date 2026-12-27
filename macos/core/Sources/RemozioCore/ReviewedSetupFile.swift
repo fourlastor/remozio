@@ -42,14 +42,14 @@ public final class ReviewedSetupFile: @unchecked Sendable, CustomStringConvertib
         requirements(for: try plannedActions(expected: expected))
     }
 
-    /// The caller must authenticate completion and read/apply these values without suspension.
+    /// The caller must authenticate completion first.
     /// This method returns imported app preferences only; it does not write or assert live readiness.
-    public func appPreferenceValues(completed: SetupPortableImportProgress, readExisting: (String) -> Any?) throws -> [String: Any] {
+    public func appPreferenceValues(completed: SetupPortableImportProgress) throws -> [String: Any] {
         try lock.withLock {
             guard let proposal else { throw AdministrativeSetupChannelError.closed }
             guard completed.phase == .rootComplete else { throw SharedSetupImportCompletionValidation.Failure.incomplete }
             try validateProposal(proposal, expected: completed)
-            return try proposal.appPreferences?.applicationValues(readExisting: readExisting) ?? [:]
+            return proposal.appPreferences?.valuesToApply ?? [:]
         }
     }
 

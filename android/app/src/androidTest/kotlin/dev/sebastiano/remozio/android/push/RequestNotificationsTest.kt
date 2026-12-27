@@ -193,6 +193,17 @@ class RequestNotificationsTest {
         assertFalse(publisher.cancelRequest(notice(7).target))
     }
 
+    @Test fun theShownRequestsOfOneMacAreKnownAlsoToAnotherPublisher() {
+        post(notice(7)); post(notice(8)); await("two requests") { all -> all.count { it.tag.contains(".request.") } == 2 }
+        publisher.postMissed(notice(9).target, "Studio", expired = true)
+        // A new process has a new publisher and no memory of the old one.
+        val next = AndroidWakeNotifications(context)
+        assertEquals(setOf(notice(7).target.encode(), notice(8).target.encode()), next.shownRequests(record).map { it.encode() }.toSet())
+        assertTrue(next.shownRequests(id(9)).isEmpty())
+        assertTrue(next.cancelRequest(notice(7).target))
+        await("the other request stays") { all -> all.count { it.tag.contains(".request.") } == 1 }
+    }
+
     @Test fun aClearedHintLeavesTheRequestOfTheSameMac() {
         post(notice(7)); publisher.postGeneric(record, true); await("both") { it.size == 2 }
         publisher.clearHints(record)

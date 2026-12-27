@@ -6,7 +6,7 @@ The product app is separate from the disposable packaging experiment.
 The SwiftUI app has a main window, a menu bar entry, and a native Settings window. The main window shows one status sentence and, when the user must act, one main action. The other actions are in the Phones and Setup menus and in the More menu of the window. The window fits its content and has no full-screen mode. The menu bar entry can reopen the main window and quit the app. Settings can hide the menu entry; the Dock and Applications remain available. That preference uses the current user's defaults. It carries no enrollment or approval authority.
 
 Settings has no scrolling and no timing fields. It shows the menu bar entry, Open at login, where new requests go, the push relay, and Uninstall. The relay address and its setup steps are in a sheet.
-Settings no longer shows the command caller values and the audit maintenance waits. The code still reads values that were stored before. Their removal from the code is separate work (#1214).
+The command caller values and the audit maintenance waits are fixed in the code.
 
 The app asks the user to set it up until protected metadata is available.
 With protected service metadata, the Pair a phone sheet connects the local pairing channels.
@@ -67,7 +67,6 @@ Unknown provider writes, rejected changes and pending cleanup stop the sequence.
 Refreshing reads local setup metadata. It does not resolve an unknown provider outcome.
 Completed local setup does not prove DNS propagation, provider access, service health or phone connectivity.
 Only the listed app preference keys apply after matching, authenticated local completion.
-Sparse command caller settings validate against the current destination values before any preference writes.
 
 The UI-facing Core boundaries passed 34 focused tests on their committed source.
 The native Debug app passed the ATC build and inert bundle checks for this UI change.
