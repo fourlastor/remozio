@@ -643,6 +643,40 @@ final class UninstallRemovalJournalTests: XCTestCase {
         }
     }
 
+    func testFinalizerLogsTheStepAndTheErrorThatStoppedIt() throws {
+        let (f, initial, plan, journal, binding) = try finalizer()
+        try withExtendedLifetime(f) {
+            try finishAccountSteps(initial, plan)
+            try journal.prepare(plan, binding: binding, source: initial, verify: {})
+            try journal.advance(to: .mayHaveBeenDelivered, plan: plan, binding: binding, verify: {})
+            let start = ContinuousClock.now
+            var jobs: () throws -> Void = {}
+            var retire: () throws -> Void = {}
+            var log: [String] = []
+            func finish() throws {
+                try UninstallFinalizerEntry.reportingFailure(to: { log.append($0) }) { enter in
+                    try UninstallFinalizerExecution(journal: journal, plan: plan, binding: binding,
+                        session: .init(pid: 500, processGroup: 500, session: 500), started: start, now: { start },
+                        verifyOwnership: {}, verifyJobsAbsent: { enter(.checkJobs); try jobs() },
+                        inspectRetirement: { .exact }, retire: { try retire() }, enter: enter)
+                        .complete(.init(attempt: binding.attempt, registration: .notRegistered))
+                }
+            }
+            jobs = {
+                try UninstallFinalizerJobAbsence.requireAbsent(sealedLabels: [], system: {
+                    .init(exitCode: 0, output: Data("unreadable list".utf8), errorOutput: Data())
+                }, directoryEntries: { [] })
+            }
+            XCTAssertThrowsError(try finish()) { XCTAssertEqual($0 as? RuntimeActivationError, .unavailable) }
+            XCTAssertEqual(log, ["uninstall_finalizer_failed step=check_jobs error_type=RuntimeActivationError error_case=unavailable"])
+
+            jobs = {}
+            retire = { throw UninstallFinalizerExecution.Failure.retirementUnverified }
+            XCTAssertThrowsError(try finish())
+            XCTAssertEqual(log.last, "uninstall_finalizer_failed step=move_files error_type=Failure error_case=retirement_unverified")
+        }
+    }
+
     func testFinalizerLeaseExpiresWithoutRecordingAnUnverifiedEffect() throws {
         let (f, initial, plan, journal, binding) = try finalizer()
         try withExtendedLifetime(f) {
