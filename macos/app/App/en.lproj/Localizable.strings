@@ -386,3 +386,16 @@
 "To allow this Mac, run this command where the `cf` tool is signed in to the relay’s Cloudflare account, then select Check:" = "To allow this Mac, run this command where the `cf` tool is signed in to the relay’s Cloudflare account, then select Check:";
 "Remove Remozio from this Mac" = "Remove Remozio from this Mac";
 "Uninstall…" = "Uninstall…";
+"All set" = "All set";
+"You can close System Settings." = "You can close System Settings.";
+"Allow Remozio in the background" = "Allow Remozio in the background";
+"Give Remozio Full Disk Access" = "Give Remozio Full Disk Access";
+"Scroll down to the background apps" = "Scroll down to the background apps";
+"They are below the apps that open at login." = "They are below the apps that open at login.";
+"Turn on this switch" = "Turn on this switch";
+"macOS can ask for your password." = "macOS can ask for your password.";
+"Not in the list? Add Remozio from the Applications folder." = "Not in the list? Add Remozio from the Applications folder.";
+"Confirm Full Disk Access" = "Confirm Full Disk Access";
+"macOS warns you first. Access to single folders is not enough." = "macOS warns you first. Access to single folders is not enough.";
+"Quit and reopen Remozio" = "Quit and reopen Remozio";
+"Then choose Uninstall again." = "Then choose Uninstall again.";

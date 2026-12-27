@@ -108,6 +108,7 @@ struct UninstallSheet: View {
                     Button("Open Privacy Settings") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
                             openURL(url)
+                            PermissionGuide.shared.show(.fullDiskAccess) { controls.canStart }
                         }
                     }
                 } else if controls.failure != nil || controls.status == .retry {
@@ -133,7 +134,10 @@ struct UninstallSheet: View {
             guard controls.failure == nil || controls.failure == .fullDiskAccessDenied else { return }
             Task { await controls.refresh() }
         }
-        .onDisappear { controls.close() }
+        .onDisappear {
+            controls.close()
+            PermissionGuide.shared.close(.fullDiskAccess)
+        }
     }
 
     private func failureText(_ error: SetupUninstallReplyError) -> LocalizedStringKey {
