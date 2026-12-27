@@ -223,6 +223,27 @@ class CommandRequestReceiverTest {
         } finally { enrollment.close() }
     }
 
+    @Test fun anUnreadableRequestIsMissingUntilItEndsOrTheConnectionDoes() = runBlocking<Unit> {
+        val fixture = CommandCaptureBudgetFixture(capture, bound)
+        val mac = Mac().apply { captureBytes = fixture.longCapture }
+        val enrollment = mac.enroll(requestLimits = fixture.receiverLimits)
+        val missing = setOf(CborValue.Bytes(id(mac.requestID)))
+        try {
+            deliver(enrollment, mac, mac.issued(), mac.status())
+            assertEquals(missing, enrollment.unreadableRequests.value)
+            assertFalse(enrollment.capacityLimited.value)
+            // The Mac answers it, and a late copy of the request does not bring it back.
+            deliver(enrollment, mac, mac.issued(), mac.status(terminal = true), mac.issued())
+            assertEquals(emptySet(), enrollment.unreadableRequests.value)
+            deliver(enrollment, mac, mac.issued())
+            assertEquals(missing, enrollment.unreadableRequests.value)
+            deliver(enrollment, mac)
+            assertEquals(emptySet(), enrollment.unreadableRequests.value)
+        } finally {
+            enrollment.close()
+        }
+    }
+
     @Test fun captureRefusalStillRequiresVerifiedSignatureScopeAndDigest() = runBlocking<Unit> {
         val fixture = CommandCaptureBudgetFixture(capture, bound)
         val mac = Mac().apply { captureBytes = fixture.longCapture }

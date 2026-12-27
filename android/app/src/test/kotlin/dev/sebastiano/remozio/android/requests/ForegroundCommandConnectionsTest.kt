@@ -143,13 +143,14 @@ class ForegroundCommandConnectionsTest {
     }
 
     @Test fun disconnectedPeerReadsAsConnectingUntilRetryIsOffered() {
-        fun link(state: CommandConnectionState, offerRetry: Boolean = false, limited: Boolean = false, settled: Boolean = true) =
-            macLink(state, limited, settled, offerRetry)
+        fun link(state: CommandConnectionState, offerRetry: Boolean = false, limited: Boolean = false, settled: Boolean = true,
+            unreadable: Boolean = false) = macLink(state, limited, settled, offerRetry, unreadable = unreadable)
         assertEquals(MacLink.CONNECTING, link(CommandConnectionState.DISCONNECTED))
         assertEquals(MacLink.UNREACHABLE, link(CommandConnectionState.DISCONNECTED, offerRetry = true))
         assertEquals(MacLink.CONNECTING, link(CommandConnectionState.CONNECTED, settled = false))
         assertEquals(MacLink.CONNECTED, link(CommandConnectionState.CONNECTED))
         assertEquals(MacLink.INCOMPLETE, link(CommandConnectionState.CONNECTED, limited = true))
+        assertEquals(MacLink.UNREADABLE, link(CommandConnectionState.CONNECTED, unreadable = true))
         assertEquals(MacLink.UNAVAILABLE, link(CommandConnectionState.CLOSED))
         // A pairing that expired never reads as a Mac that is only out of reach.
         assertEquals(MacLink.NEEDS_PAIRING, link(CommandConnectionState.RECOVERY_REQUIRED, offerRetry = true))
@@ -159,6 +160,7 @@ class ForegroundCommandConnectionsTest {
         fun repair(link: MacLink) = macRepair(link, connection = null, onRetry = {}, onReconnect = {}, onRepair = {})?.label
         assertEquals(null, repair(MacLink.CONNECTED))
         assertEquals(null, repair(MacLink.CONNECTING))
+        assertEquals(null, repair(MacLink.UNREADABLE))
         assertEquals(R.string.commands_pair_again, repair(MacLink.NEEDS_PAIRING))
         assertEquals(R.string.macs_retry, repair(MacLink.UNAVAILABLE))
     }

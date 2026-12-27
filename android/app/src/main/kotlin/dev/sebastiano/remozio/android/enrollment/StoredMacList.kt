@@ -173,7 +173,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                 error()
                 if (mac.setupIncomplete) {
                     Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
-                } else if (current.link == MacLink.INCOMPLETE) Text(stringResource(R.string.commands_capacity))
+                } else current.link.missing?.let { Text(stringResource(it)) }
                 current.repair?.let { Button(onClick = it.run, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
                 // An expired pairing gets no requests, so where they went does not matter.
                 if (!current.link.broken) {

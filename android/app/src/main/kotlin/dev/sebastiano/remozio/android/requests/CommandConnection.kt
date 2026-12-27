@@ -87,6 +87,7 @@ internal class CommandConnection(
     val settled = settling.asStateFlow()
     val requests get() = enrollment.requestSessions
     val capacityLimited get() = enrollment.capacityLimited
+    val unreadableRequests get() = enrollment.unreadableRequests
 
     init {
         require(record.phase == EnrollmentPhase.ACTIVE)
