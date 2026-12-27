@@ -12,6 +12,7 @@ import java.security.spec.ECGenParameterSpec
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
 import org.junit.Test
 import kotlin.test.*
@@ -194,6 +195,46 @@ class ForegroundAuditConnectionsTest {
             cleanup.complete(Unit); runCurrent(); assertFalse(peer.working.value)
             assertTrue(peer.request(false)); runCurrent(); assertEquals(2, a.exchanges)
         } finally { cleanup.complete(Unit); run.cancelAndJoin(); a.connection.closeAndJoin() }
+    }
+
+    @Test fun requestChangesDuringARoundCauseOneMoreRoundForThatMacOnly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val cleanup = CompletableDeferred<Unit>()
+        val a = Peer(1, dispatcher, cleanup = cleanup); val b = Peer(2, dispatcher)
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record, b.record) }, { if (it == a.record.enrollment.recordID) a.connection else b.connection }, changes)
+        val run = launch { host.runForeground() }
+        try {
+            runCurrent(); assertEquals(1, a.exchanges)
+            repeat(5) { changes.emit(a.record.enrollment.recordID); runCurrent() }
+            assertEquals(1, a.exchanges)
+            cleanup.complete(Unit); runCurrent(); assertEquals(2, a.exchanges)
+            changes.emit(a.record.enrollment.recordID); runCurrent(); assertEquals(3, a.exchanges)
+            assertEquals(1, b.exchanges)
+        } finally { cleanup.complete(Unit); run.cancelAndJoin(); a.connection.closeAndJoin(); b.connection.closeAndJoin() }
+    }
+
+    @Test fun aRequestChangeWaitsUntilTheUserContinuesAPausedRound() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher, budget = 1); a.pauseWithSignedHistory()
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record) }, { a.connection }, changes)
+        val run = launch { host.runForeground() }
+        try {
+            runCurrent(); changes.emit(a.record.enrollment.recordID); runCurrent()
+            assertEquals(0, a.exchanges); assertEquals(AuditSyncPhase.PAUSED, a.connection.state.value.phase)
+            assertTrue(host.peers().single().request(true)); runCurrent(); assertEquals(2, a.exchanges)
+        } finally { run.cancelAndJoin(); a.connection.closeAndJoin() }
+    }
+
+    @Test fun leavingHistoryDropsTheWaitingRoundAndLaterChangesReadNothing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher, blockExchange = true)
+        val changes = MutableSharedFlow<CborValue.Bytes>()
+        val host = ForegroundAuditConnections({ listOf(a.record) }, { a.connection }, changes)
+        val run = launch { host.runForeground() }
+        runCurrent(); assertEquals(1, changes.subscriptionCount.value)
+        changes.emit(a.record.enrollment.recordID); runCurrent()
+        run.cancelAndJoin(); changes.emit(a.record.enrollment.recordID); runCurrent()
+        assertEquals(1, a.exchanges); assertEquals(0, changes.subscriptionCount.value)
+        a.connection.closeAndJoin()
     }
 
     @Test fun displayProjectionsKeepRootIdentityAndRetainedEvidenceSeparateFromPresence() = runTest {

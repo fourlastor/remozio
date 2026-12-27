@@ -163,34 +163,18 @@ private fun AuditSyncStatus(scope: CachedAuditScope, archive: CachedAuditArchive
     val observed = if (archive.retired) null else entry?.progress as? AuditSyncProgress.Observed
     when {
         archive.retired -> Quiet(stringResource(R.string.audit_sync_retired))
-        displays is AuditSyncDisplays.Loading || entry?.progress is AuditSyncProgress.Loading ->
-            Quiet(stringResource(R.string.audit_sync_opening))
+        displays is AuditSyncDisplays.Loading || entry?.progress is AuditSyncProgress.Loading -> Unit
         displays is AuditSyncDisplays.Unavailable || entry?.progress is AuditSyncProgress.Unavailable -> {
-            Text(stringResource(R.string.audit_sync_unavailable), style = MaterialTheme.typography.bodySmall)
+            AuditSyncProblem(auditSyncProblem(AuditSyncProgress.Unavailable), scope.label)
             TextButton(onClick = onRetry, modifier = Modifier.alignLabelToStart()) { Text(stringResource(R.string.audit_retry)) }
         }
         observed != null -> {
-            val progress = observed
-            val label = when (progress.phase) {
-                AuditSyncPhase.IDLE, AuditSyncPhase.COMPLETE -> null
-                AuditSyncPhase.SYNCING -> R.string.audit_sync_running
-                AuditSyncPhase.PAUSED -> R.string.audit_sync_paused
-                AuditSyncPhase.CANCELLED, AuditSyncPhase.CLOSED -> R.string.audit_sync_stopped
-                AuditSyncPhase.FAILED -> when (progress.failure) {
-                    AuditSyncFailure.INVALID_RESPONSE -> R.string.audit_sync_invalid
-                    AuditSyncFailure.STORAGE -> R.string.audit_sync_storage
-                    AuditSyncFailure.CONFLICT -> R.string.audit_sync_conflict
-                    AuditSyncFailure.HISTORY_CHANGED -> R.string.audit_sync_changed
-                    else -> R.string.audit_sync_transport
-                }
-            }
-            // The times below already say that nothing is wrong.
-            if (label != null) Text(stringResource(label), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
-            if (entry?.working == true) LinearProgressIndicator(Modifier.fillMaxWidth())
-            AuditSyncTimes(moment, progress.completedAt, progress.responseAt, progress.localTimes)
-            TextButton(enabled = entry != null && !entry.working && progress.phase != AuditSyncPhase.CLOSED, modifier = Modifier.alignLabelToStart(),
-                onClick = { entry?.request?.invoke(progress.phase == AuditSyncPhase.PAUSED) }) {
-                Text(stringResource(if (progress.phase == AuditSyncPhase.PAUSED) R.string.audit_sync_continue else R.string.audit_sync_refresh))
+            AuditSyncProblem(auditSyncProblem(observed), scope.label)
+            AuditSyncTimes(moment, observed.completedAt, observed.responseAt, observed.localTimes)
+            // A round can start by itself, so only the button shows it: nothing above the rows moves.
+            TextButton(enabled = entry != null && !entry.working && observed.phase != AuditSyncPhase.CLOSED, modifier = Modifier.alignLabelToStart(),
+                onClick = { entry?.request?.invoke(observed.phase == AuditSyncPhase.PAUSED) }) {
+                Text(stringResource(if (observed.phase == AuditSyncPhase.PAUSED) R.string.audit_sync_continue else R.string.audit_sync_refresh))
             }
         }
         else -> Quiet(stringResource(R.string.audit_sync_no_active))
@@ -198,6 +182,11 @@ private fun AuditSyncStatus(scope: CachedAuditScope, archive: CachedAuditArchive
     if (observed == null) (archive.content as? CachedAuditContent.Loaded)?.localTimes?.let {
         AuditSyncTimes(moment, null, null, it)
     }
+}
+
+@Composable
+private fun AuditSyncProblem(problem: Int?, mac: String) {
+    if (problem != null) Text(stringResource(problem, mac), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
