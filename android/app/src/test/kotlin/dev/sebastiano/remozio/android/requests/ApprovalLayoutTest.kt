@@ -10,6 +10,18 @@ class ApprovalLayoutTest {
 
     @Test fun inAVeryLowWindowTheAnswersScrollSoTheCommandHasRoom() = assertTrue(approvalAnswersScroll(300f, 2f))
 
+    @Test fun theMoreButtonLeavesItsRoomToTheCommandInALowWindowWithLargeText() {
+        for ((height, scale) in listOf(360f to 1f, 360f to 1.5f, 640f to 2f, 914f to 2f)) assertTrue(approvalOffersMore(height, scale), "$height dp at $scale")
+        for (height in listOf(300f, 360f, 411f)) assertFalse(approvalOffersMore(height, 2f), "$height dp")
+    }
+
+    @Test fun longNamesScrollSoonerWithLargeText() {
+        val name = "a".repeat(70)
+        assertFalse(approvalHeaderScrolls(1f, name))
+        assertTrue(approvalHeaderScrolls(2f, name))
+        assertFalse(approvalHeaderScrolls(2f, "Terminal", "root", "Studio Mac"))
+    }
+
     /** The lines that a command of [columns] characters shows, without the marks. */
     private fun lines(text: String, columns: Int) = commandLines(text, columns).split('\u200B').map { it.replace("\u2060", "") }
 
@@ -42,5 +54,15 @@ class ApprovalLayoutTest {
         assertTrue(shown.hasUnusualCharacters)
         assertFalse('\u2060' in shown.command)
         assertTrue(ApprovalCommandText(dev.remozio.protocol.CborValue.Bytes("/bin/a\u200Bb".encodeToByteArray()), emptyList()).hasUnusualCharacters)
+    }
+
+    @Test fun oneStepNeverSkipsWhatTheArrowCovered() {
+        for (page in 96..600) {
+            val step = approvalMoreStep(page.toFloat(), covered = 48f)
+            assertTrue(approvalArrowFits(page.toFloat(), 48f))
+            assertTrue(page - step >= 48f && step >= 48f, "page $page")
+        }
+        assertFalse(approvalArrowFits(95f, 48f))
+        assertEquals(400f, approvalMoreStep(500f, covered = 0f), .01f)
     }
 }

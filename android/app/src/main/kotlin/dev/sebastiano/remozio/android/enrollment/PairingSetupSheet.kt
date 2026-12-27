@@ -490,10 +490,12 @@ private fun PairingSetupContent(state: PairingScreenState, onConnect: (String) -
                 if (state.phase.displaysComparison) {
                     if (state.clockSkewAdvisory) Text(stringResource(R.string.pairing_setup_clock_advisory))
                     PairingCode(code, bleed = if (wide) 24.dp else Side, onlyLastGroup = state.phase == PairingPhase.SUBMITTING)
-                    val spoken = spokenDuration(seconds)
-                    val left = stringResource(R.string.approval_time_left, spoken)
-                    Text(stringResource(R.string.approval_time_left, "%d:%02d".format(java.util.Locale.ROOT, seconds / 60, seconds % 60)),
-                        Modifier.semantics { contentDescription = left })
+                    // The time can end while the phone waits for the Mac. The attempt then ends soon, and "0:00 left" would say nothing.
+                    if (seconds > 0) {
+                        val left = stringResource(R.string.approval_time_left, spokenDuration(seconds))
+                        Text(stringResource(R.string.approval_time_left, "%d:%02d".format(java.util.Locale.ROOT, seconds / 60, seconds % 60)),
+                            Modifier.semantics { contentDescription = left })
+                    }
                 }
             }
             if (state.phase == PairingPhase.COMPARING) {

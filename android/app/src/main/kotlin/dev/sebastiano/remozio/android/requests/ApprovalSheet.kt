@@ -6,6 +6,7 @@ import dev.sebastiano.remozio.android.ui.SheetTop
 import dev.sebastiano.remozio.android.ui.Sheet
 import dev.sebastiano.remozio.android.ui.alignLabelToEnd
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
@@ -306,7 +307,7 @@ internal fun ApprovalReview(
     val density = LocalDensity.current
     val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
     // The caller controls the names, so a long one must not take the room of the answers.
-    val headerScrolls = height < 480.dp || approvalHeaderScrolls(requester.name, capture.target.observedName, macName)
+    val headerScrolls = height < 480.dp || approvalHeaderScrolls(density.fontScale, requester.name, capture.target.observedName, macName)
     val controlsScroll = approvalAnswersScroll(height.value, density.fontScale)
     val timing = approvalTimingNotice(status, initialAge)
     // The command reports its end only when the sheet has risen. A command that fits needs no other step, so Approve does not change its look then.
@@ -316,7 +317,15 @@ internal fun ApprovalReview(
     presentControls { controls ->
         CompositionLocalProvider(LocalApprovalOpening provides (opening && fits)) { Column {
             if (!headerScrolls) ApprovalHeader(capture, requester, status, macName)
-            LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(horizontal = Side),
+            val unread = !commandWasShown && list.canScrollForward
+            val offersMore = approvalOffersMore(height.value, density.fontScale)
+            val arrow = with(density) { 48.dp.toPx() }
+            val showMore: () -> Unit = {
+                val page = list.layoutInfo.viewportSize.height.toFloat()
+                scope.launch { list.animateScrollBy(approvalMoreStep(page, covered = if (offersMore) 0f else arrow)) }
+            }
+            val arrowFits by remember(arrow) { derivedStateOf { approvalArrowFits(list.layoutInfo.viewportSize.height.toFloat(), arrow) } }
+            Box(Modifier.weight(1f, fill = false)) { LazyColumn(state = list, contentPadding = PaddingValues(horizontal = Side),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Column(Modifier.onGloballyPositioned { if (it.showsItsEnd()) onCommandShown() },
@@ -356,16 +365,36 @@ internal fun ApprovalReview(
                     onRaw = { raw = !raw })
                 if (controlsScroll) item { controls() }
             }
-            if (!commandWasShown && list.canScrollForward) {
-                TextButton(onClick = {
-                    // Part of the last page stays visible, so the user does not lose the place.
-                    scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
-                }, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
+                if (unread && !offersMore && arrowFits) MoreArrow(showMore, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp))
+            }
+            if (unread && offersMore) {
+                TextButton(onClick = showMore, modifier = Modifier.fillMaxWidth().padding(start = Side, end = Side, top = 8.dp)) {
                     Text(stringResource(R.string.approval_show_more), textAlign = TextAlign.Center)
                 }
             }
             if (!controlsScroll) Box(Modifier.padding(start = Side, end = Side, top = 8.dp)) { controls() }
         } }
+    }
+}
+
+/** A small stand-in for the wide button. It lies over the corner of the command, so it takes no room. In a very low list it would cover too much. */
+@Composable
+private fun MoreArrow(onClick: () -> Unit, modifier: Modifier) {
+    val label = stringResource(R.string.approval_show_more)
+    val color = MaterialTheme.colorScheme.onPrimaryContainer
+    FilledIconButton(onClick, modifier.semantics { contentDescription = label }, colors = IconButtonDefaults.filledIconButtonColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = color)) {
+        Canvas(Modifier.size(20.dp)) {
+            val head = size.width * .3f
+            val arrow = Path().apply {
+                moveTo(center.x, size.height * .15f)
+                lineTo(center.x, size.height * .85f)
+                moveTo(center.x - head, size.height * .85f - head)
+                lineTo(center.x, size.height * .85f)
+                lineTo(center.x + head, size.height * .85f - head)
+            }
+            drawPath(arrow, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
     }
 }
 
@@ -388,9 +417,18 @@ internal fun StartedBy(chain: List<String>, complete: Boolean, style: TextStyle)
 /** The answers stay in place, so that Deny is always one touch away. They scroll only when no room for the command would be left. */
 internal fun approvalAnswersScroll(heightDp: Float, fontScale: Float) = heightDp / fontScale < 180f
 
+/** In a low window with large text, the command needs the room of the wide button. [MoreArrow] then does the same. */
+internal fun approvalOffersMore(heightDp: Float, fontScale: Float) = heightDp / fontScale >= 240f
+
+/** Part of the last page stays visible, so the user does not lose the place. All that the arrow [covered] stays too, and is then above it. */
+internal fun approvalMoreStep(page: Float, covered: Float) = minOf(page * .8f, page - covered)
+
+/** In a list that is hardly higher than the arrow, the arrow would cover too much and one step would be too short. */
+internal fun approvalArrowFits(page: Float, arrow: Float) = page >= arrow * 2
+
 /** Names have no useful limit, and an escaped character is up to ten characters long. Long names scroll with the command, in full. */
-internal fun approvalHeaderScrolls(vararg names: String?) =
-    names.sumOf { name -> name?.let { ByteText.quoted(it.encodeToByteArray()).length } ?: 0 } > 80
+internal fun approvalHeaderScrolls(fontScale: Float, vararg names: String?) =
+    names.sumOf { name -> name?.let { ByteText.quoted(it.encodeToByteArray()).length } ?: 0 } * fontScale > 80
 
 /**
  * Android can break a line after a slash. Then "rm -r /private/tmp" can look like "rm -r /" at the end of a line.
