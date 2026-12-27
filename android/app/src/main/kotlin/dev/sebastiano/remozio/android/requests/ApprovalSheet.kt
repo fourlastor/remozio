@@ -306,7 +306,7 @@ internal fun ApprovalReview(
     val density = LocalDensity.current
     val height = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
     // The caller controls the names, so a long one must not take the room of the answers.
-    val headerScrolls = height < 480.dp || approvalHeaderScrolls(requester.name, capture.target.observedName, macName)
+    val headerScrolls = height < 480.dp || approvalHeaderScrolls(density.fontScale, requester.name, capture.target.observedName, macName)
     val controlsScroll = approvalAnswersScroll(height.value, density.fontScale)
     val timing = approvalTimingNotice(status, initialAge)
     // The command reports its end only when the sheet has risen. A command that fits needs no other step, so Approve does not change its look then.
@@ -356,7 +356,7 @@ internal fun ApprovalReview(
                     onRaw = { raw = !raw })
                 if (controlsScroll) item { controls() }
             }
-            if (!commandWasShown && list.canScrollForward) {
+            if (!commandWasShown && list.canScrollForward && approvalOffersMore(height.value, density.fontScale)) {
                 TextButton(onClick = {
                     // Part of the last page stays visible, so the user does not lose the place.
                     scope.launch { list.animateScrollBy(list.layoutInfo.viewportSize.height * .8f) }
@@ -388,9 +388,12 @@ internal fun StartedBy(chain: List<String>, complete: Boolean, style: TextStyle)
 /** The answers stay in place, so that Deny is always one touch away. They scroll only when no room for the command would be left. */
 internal fun approvalAnswersScroll(heightDp: Float, fontScale: Float) = heightDp / fontScale < 180f
 
+/** The list scrolls without the button too. In a low window with large text, the command needs the room of the button more. */
+internal fun approvalOffersMore(heightDp: Float, fontScale: Float) = heightDp / fontScale >= 240f
+
 /** Names have no useful limit, and an escaped character is up to ten characters long. Long names scroll with the command, in full. */
-internal fun approvalHeaderScrolls(vararg names: String?) =
-    names.sumOf { name -> name?.let { ByteText.quoted(it.encodeToByteArray()).length } ?: 0 } > 80
+internal fun approvalHeaderScrolls(fontScale: Float, vararg names: String?) =
+    names.sumOf { name -> name?.let { ByteText.quoted(it.encodeToByteArray()).length } ?: 0 } * fontScale > 80
 
 /**
  * Android can break a line after a slash. Then "rm -r /private/tmp" can look like "rm -r /" at the end of a line.

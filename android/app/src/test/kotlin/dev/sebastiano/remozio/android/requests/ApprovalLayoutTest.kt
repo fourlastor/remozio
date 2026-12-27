@@ -10,6 +10,18 @@ class ApprovalLayoutTest {
 
     @Test fun inAVeryLowWindowTheAnswersScrollSoTheCommandHasRoom() = assertTrue(approvalAnswersScroll(300f, 2f))
 
+    @Test fun theMoreButtonLeavesItsRoomToTheCommandInALowWindowWithLargeText() {
+        for ((height, scale) in listOf(360f to 1f, 360f to 1.5f, 640f to 2f, 914f to 2f)) assertTrue(approvalOffersMore(height, scale), "$height dp at $scale")
+        for (height in listOf(300f, 360f, 411f)) assertFalse(approvalOffersMore(height, 2f), "$height dp")
+    }
+
+    @Test fun longNamesScrollSoonerWithLargeText() {
+        val name = "a".repeat(70)
+        assertFalse(approvalHeaderScrolls(1f, name))
+        assertTrue(approvalHeaderScrolls(2f, name))
+        assertFalse(approvalHeaderScrolls(2f, "Terminal", "root", "Studio Mac"))
+    }
+
     /** The lines that a command of [columns] characters shows, without the marks. */
     private fun lines(text: String, columns: Int) = commandLines(text, columns).split('\u200B').map { it.replace("\u2060", "") }
 
