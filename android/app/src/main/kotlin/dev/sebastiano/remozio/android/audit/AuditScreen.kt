@@ -287,14 +287,13 @@ private fun AuditEventRow(event: AuditEventMetadata, place: Place, onOpen: () ->
         mark = { MarkDisc(auditMark(event.outcome)) }, end = time?.let { { RowTime(it) } })
 }
 
-/** Null while an event has no result yet. */
-internal fun auditMark(outcome: AuditOutcome): Mark? = when (outcome) {
+internal fun auditMark(outcome: AuditOutcome): Mark = when (outcome) {
     AuditOutcome.ACCEPTED, AuditOutcome.VERIFIED_SUCCESS -> Mark.CHECK
     AuditOutcome.REJECTED, AuditOutcome.VERIFIED_FAILURE -> Mark.CROSS
     AuditOutcome.EXPIRED -> Mark.CLOCK
     AuditOutcome.CANCELLED, AuditOutcome.NO_DISPATCH -> Mark.DASH
     AuditOutcome.UNRESOLVED, AuditOutcome.UNKNOWN -> Mark.QUESTION
-    AuditOutcome.PENDING, AuditOutcome.ATTEMPTED -> null
+    AuditOutcome.PENDING, AuditOutcome.ATTEMPTED -> Mark.DOTS
 }
 
 /** The same short time as on Requests. A time that the phone cannot show is left out here and named in the details. */

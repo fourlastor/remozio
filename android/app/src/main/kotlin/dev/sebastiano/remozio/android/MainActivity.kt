@@ -1,5 +1,10 @@
 package dev.sebastiano.remozio.android
 
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.consumeWindowInsets
 import android.os.Bundle
 import android.view.KeyEvent
@@ -182,8 +187,12 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                 ) }
             }
         }) { insets ->
-            Row(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-                if (expanded) NavigationRail(Modifier.verticalScroll(rememberScrollState())) {
+            // The rail reaches the edges of the screen, so it takes care of its own insets.
+            val system = ScaffoldDefaults.contentWindowInsets
+            Row(if (expanded) Modifier.fillMaxSize() else Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                if (expanded) NavigationRail(Modifier.fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer).verticalScroll(rememberScrollState()),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    windowInsets = system.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical)) {
                     labels.indices.forEach { index -> NavigationRailItem(
                         selected = destination == index, onClick = { onDestination(index) },
                         icon = { icon(index) },
@@ -191,7 +200,8 @@ internal fun RemozioNavigation(destination: Int, onDestination: (Int) -> Unit, w
                         modifier = Modifier.focusRing(gap = (-4).dp).count(index),
                     ) }
                 }
-                Box(Modifier.weight(1f)) {
+                Box(if (expanded) Modifier.weight(1f).consumeWindowInsets(system.only(WindowInsetsSides.Start))
+                    .windowInsetsPadding(system.only(WindowInsetsSides.End + WindowInsetsSides.Bottom)) else Modifier.weight(1f)) {
                     content()
                     // On Requests the card announces it.
                     if (destination != 0) Spacer(Modifier.size(1.dp).semantics {

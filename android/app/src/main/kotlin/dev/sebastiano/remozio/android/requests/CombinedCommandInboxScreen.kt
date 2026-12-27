@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
+import androidx.compose.ui.platform.LocalDensity
 import android.text.format.DateUtils
 import dev.sebastiano.remozio.android.ui.alignLabelToStart
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -273,8 +274,9 @@ private fun InboxCard(state: ForegroundCommandState, headline: InboxHeadline?, o
         }
         else -> null
     }
-    // More than two computers do not fit next to the words. Those that ask come first.
-    val drawn = owners.map(screen).sortedBy { it != MacScreen.ASKS }.take(2).ifEmpty { listOf(MacScreen.OFF) }
+    // More than two computers do not fit next to the words, and only one next to large text. Those that ask come first.
+    val room = if (LocalDensity.current.fontScale > 1.5f) 1 else 2
+    val drawn = owners.map(screen).sortedBy { it != MacScreen.ASKS }.take(room).ifEmpty { listOf(MacScreen.OFF) }
     StateCard(title, support, asks = open.isNotEmpty(), drawing = { drawn.forEachIndexed { index, it -> MacDrawing(it, if (index > 0) 40.dp else if (it == MacScreen.ASKS) 72.dp else 56.dp) } },
         detail = only?.let { { TimeToAnswer(it, accountName(it.owner, owners)) } },
         below = when {
@@ -313,7 +315,7 @@ private fun InboxNotices(route: CommandNavigationState, navigation: CommandInbox
 /** The one thing to do about what the card says. */
 @Composable
 internal fun CardAction(label: Int, onClick: () -> Unit) =
-    Button(onClick, Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 52.dp)) { Text(stringResource(label)) }
+    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(stringResource(label)) }
 
 private fun problemText(link: MacLink, owner: StoredCommandOwner) = when (link) {
     MacLink.UNAVAILABLE -> if (owner.connection == null) R.string.commands_storage_unavailable else R.string.commands_enrollment_unavailable

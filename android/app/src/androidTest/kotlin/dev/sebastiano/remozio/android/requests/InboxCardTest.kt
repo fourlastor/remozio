@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.requests
 
+import android.text.format.DateUtils
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -42,7 +43,7 @@ class InboxCardTest {
 
     @Test fun aFinishedRequestDoesNotShortenTheWait() {
         show(listOf(mac(1, "Studio Mac", waiting = true, lateMillis = 1_000, finished = true)))
-        waitFor(text(R.string.commands_finished))
+        waitFor(today())
         val one = text(R.string.commands_asking, "Studio Mac")
         rule.waitUntil(5_000) {
             neverSaysThatNothingWaits()
@@ -55,7 +56,7 @@ class InboxCardTest {
         waitFor(text(R.string.commands_review_short))
         // The end arrives between two ticks of the clock. The row and its group must change together.
         rule.waitUntil(5_000) {
-            val finished = rule.onAllNodesWithText(text(R.string.commands_finished)).fetchSemanticsNodes().isNotEmpty()
+            val finished = rule.onAllNodesWithText(today()).fetchSemanticsNodes().isNotEmpty()
             if (finished) rule.onNodeWithText(text(R.string.commands_review_short)).assertDoesNotExist()
             finished
         }
@@ -174,6 +175,8 @@ class InboxCardTest {
     private fun show(owners: List<StoredCommandOwner>, manualRetry: Map<CborValue.Bytes, Long> = emptyMap()) = rule.runOnUiThread {
         rule.activity.setContent { RemozioTheme { CombinedCommandInboxSurface(ForegroundCommandState.Ready(owners), {}, {}, manualRetry = manualRetry) } }
     }
+    /** The name of the group of requests that ended today. */
+    private fun today() = System.currentTimeMillis().let { DateUtils.getRelativeTimeSpanString(it, it, DateUtils.DAY_IN_MILLIS).toString() }
     private fun text(id: Int, vararg values: Any) = rule.activity.getString(id, *values)
     private fun waitFor(text: String) = rule.waitUntil(5_000) { rule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     private fun neverSaysThatNothingWaits() = rule.onNodeWithText(text(R.string.commands_empty)).assertDoesNotExist()
