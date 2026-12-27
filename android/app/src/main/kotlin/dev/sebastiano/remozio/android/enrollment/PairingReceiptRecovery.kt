@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -50,11 +51,16 @@ internal class PairingReceiptRecovery(
             try {
                 currentCoroutineContext().ensureActive()
                 if (access.record.rePair != null) return@coroutineScope recoverRePair(this, access)
-                val proof = withTimeout(30_000) {
-                    check(access.lease.isCurrent())
-                    wire = open(this@coroutineScope, access.record)
-                    check(access.lease.isCurrent())
-                    checkNotNull(wire).recover()
+                val proof = try {
+                    withTimeout(30_000) {
+                        check(access.lease.isCurrent())
+                        wire = open(this@coroutineScope, access.record)
+                        check(access.lease.isCurrent())
+                        checkNotNull(wire).recover()
+                    }
+                } catch (_: TimeoutCancellationException) {
+                    // The Mac did not answer. That is no cancellation by the caller, so the caller must hear of it.
+                    null
                 }
                 currentCoroutineContext().ensureActive()
                 check(access.lease.isCurrent())

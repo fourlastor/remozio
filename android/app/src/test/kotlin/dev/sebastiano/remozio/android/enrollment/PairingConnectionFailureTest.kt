@@ -2,8 +2,11 @@ package dev.sebastiano.remozio.android.enrollment
 
 import dev.remozio.protocol.CborValue
 import java.io.IOException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Test
@@ -12,6 +15,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PairingConnectionFailureTest {
     private val connecting = PairingScreenState(PairingPhase.CONNECTING)
     private val refusal = IOException("Missing pairing transcript")
@@ -89,18 +93,43 @@ class PairingConnectionFailureTest {
 
     @Test fun aCheckBelievesWhatThePhoneStored() {
         val id = CborValue.Bytes(ByteArray(16) { 1 })
-        fun stored(incomplete: Boolean) = StoredMac(id, "Studio Mac", incomplete, 1u, rePair = false)
-        assertEquals(PairingPhase.COMPLETE, checkedPairing(id, PairingReceiptOutcome.RESOLVED, stored(incomplete = false)).phase)
-        assertEquals(PairingPhase.COMPLETE, checkedPairing(id, null, stored(incomplete = false)).phase)
-        // The Mac signed that a re-pair expired.
-        assertEquals(PairingPhase.EXPIRED, checkedPairing(id, PairingReceiptOutcome.RESOLVED, null).phase)
-        for (outcome in listOf(PairingReceiptOutcome.INCONCLUSIVE, PairingReceiptOutcome.IN_PROGRESS, null)) {
-            val state = checkedPairing(id, outcome, stored(incomplete = true))
+        fun stored(incomplete: Boolean) = listOf(StoredMac(id, "Studio Mac", incomplete, 1u, rePair = false))
+        assertEquals(PairingPhase.COMPLETE, checkedPairing(id, stored(incomplete = false)).phase)
+        // The phone removed the pairing. A new check could never find it.
+        assertEquals(PairingScreenState(PairingPhase.EXPIRED), checkedPairing(id, emptyList()))
+        for (macs in listOf(stored(incomplete = true), null)) {
+            val state = checkedPairing(id, macs)
             assertEquals(PairingPhase.FAILED, state.phase)
             assertEquals(id, state.unconfirmedRecordID)
             assertTrue(state.mayHaveSavedSetup)
             assertFalse(state.canStartAgain)
         }
+    }
+
+    @Test fun aNewAttemptIsNotHiddenInTheStepThatTheUserHidBefore() = runTest(UnconfinedTestDispatcher()) {
+        for (step in listOf(PairingPhase.CONNECTING, PairingPhase.COMPARING)) {
+            val state = MutableStateFlow(PairingScreenState(step))
+            val visibility = HiddenPairing(state, backgroundScope)
+            visibility.hide()
+            assertTrue(visibility.value.value)
+            for (next in listOf(PairingPhase.EXPIRED, PairingPhase.CLOSING, PairingPhase.INPUT, PairingPhase.CONNECTING, PairingPhase.COMPARING)) {
+                state.value = PairingScreenState(next)
+                assertFalse(visibility.value.value, "$step was hidden, now $next")
+            }
+        }
+    }
+
+    @Test fun aHiddenAttemptStaysHiddenUntilItsStepChanges() = runTest(UnconfinedTestDispatcher()) {
+        val state = MutableStateFlow(PairingScreenState(PairingPhase.INPUT))
+        val visibility = HiddenPairing(state, backgroundScope)
+        visibility.hide()
+        assertFalse(visibility.value.value, "This step cannot wait hidden")
+        state.value = PairingScreenState(PairingPhase.COMPARING)
+        visibility.hide()
+        state.value = state.value.copy(clockSkewAdvisory = true)
+        assertTrue(visibility.value.value)
+        visibility.show()
+        assertFalse(visibility.value.value)
     }
 
     @Test fun pendingAndExpiredRePairKeepTheirOwnStates() {

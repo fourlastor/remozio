@@ -45,7 +45,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int) {
+internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Unit, revision: Any, pairLabel: Int, checking: Boolean) {
     val app = LocalContext.current.applicationContext as RemozioApplication
     val reader = app.macs
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -68,14 +68,18 @@ internal fun StoredMacList(onPair: () -> Unit, onCheck: (CborValue.Bytes) -> Uni
             else -> app.pairing.remove(mac.recordID, mac.revision)
         }
     }, routing = { mac -> rememberRoutingControls(mac.recordID) }, update = { mac -> MacUpdateStatusContent(mac.recordID) },
-        onCheck = { onCheck(it.recordID) }, pairLabel = pairLabel)
+        onCheck = { onCheck(it.recordID) }, pairLabel = pairLabel, checking = checking)
 }
 
-/** The list and the page of one Mac, without their storage. The caller reads the Macs, removes them and gives their live status. */
+/**
+ * The list and the page of one Mac, without their storage. The caller reads the Macs, removes them and gives their live status.
+ * [checking]: the phone asks a Mac about an unfinished pairing, so that pairing cannot be discarded now.
+ */
 @Composable
 internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, onPair: () -> Unit,
     onRemove: suspend (StoredMac) -> Unit, routing: @Composable (StoredMac) -> MacRoutingControls, update: @Composable (StoredMac) -> Unit,
-    onCheck: (StoredMac) -> Unit, pairLabel: Int = R.string.pairing_setup_title) {
+    onCheck: (StoredMac) -> Unit, pairLabel: Int = R.string.pairing_setup_title,
+    checking: Boolean = false) {
     val scope = rememberCoroutineScope()
     var opened by remember { mutableStateOf<CborValue.Bytes?>(null) }
     var removal by remember { mutableStateOf<StoredMac?>(null) }
@@ -157,7 +161,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                     update(mac)
                 }
                 HorizontalDivider()
-                TextButton(onClick = { removal = mac },
+                TextButton(onClick = { removal = mac }, enabled = !(checking && mac.setupIncomplete),
                     modifier = Modifier.alignLabelToStart()) {
                     Text(stringResource(when {
                         !mac.setupIncomplete -> R.string.macs_remove_local

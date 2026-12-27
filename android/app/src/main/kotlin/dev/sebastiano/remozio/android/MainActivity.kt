@@ -224,5 +224,5 @@ private fun MacsScreen(pairing: PairingViewModel) {
     val setup by pairing.state.collectAsState()
     val hidden by pairing.hidden.collectAsState()
     StoredMacList(onPair = pairing::open, onCheck = rememberPairingCheck(pairing::checkAgain), revision = setup.phase == PairingPhase.CLOSED,
-        pairLabel = pairLabel(hidden))
+        pairLabel = pairLabel(hidden), checking = setup.phase == PairingPhase.CHECKING)
 }

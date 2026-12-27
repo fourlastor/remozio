@@ -1002,6 +1002,16 @@ class StoredPairingHostTest {
         assertTrue(invalidated.isEmpty())
     }
 
+    @Test fun aMacThatNeverAnswersEndsTheRecoveryWithoutAnAnswer() = runTest {
+        val h = host(); val e = record(1); h.prepare(e, transcript(e), 0u, 1u)
+        val wire = RecoveryWire({ CompletableDeferred<ByteArray?>().await() })
+        assertEquals(PairingReceiptOutcome.INCONCLUSIVE,
+            PairingReceiptRecovery(h, { _, _ -> wire }, StandardTestDispatcher(testScheduler)).recover(e.recordID))
+        assertEquals(30_000, testScheduler.currentTime)
+        assertEquals(1, wire.joins)
+        open().use { assertEquals(EnrollmentPhase.PREPARED, it.snapshot().entries.single().phase) }
+    }
+
     @Test fun localRemovalDuringConnectionStopsRecoveryBeforeAnyQuery() = runBlocking<Unit> {
         val h = host(); val e = record(1); val t = transcript(e); h.prepare(e, t, 0u, 1u)
         val wire = RecoveryWire({ receipt(t).copyBytes() })
