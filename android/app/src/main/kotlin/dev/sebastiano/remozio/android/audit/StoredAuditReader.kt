@@ -53,6 +53,9 @@ internal sealed interface StoredAuditState {
     class Ready(macs: List<AuditMacOption>, scopes: List<CachedAuditScope>) : StoredAuditState {
         val macs: List<AuditMacOption> = Collections.unmodifiableList(macs.toList())
         val scopes: List<CachedAuditScope> = Collections.unmodifiableList(scopes.toList())
+        /** The request types in the saved history, also those that a filter hides. */
+        val categories: List<AuditCategory> = scopes.flatMap { it.archives }.mapNotNull { it.content as? CachedAuditContent.Loaded }
+            .flatMap { it.snapshot.epochs }.flatMapTo(sortedSetOf()) { epoch -> epoch.records.map { it.category } }.toList()
         override fun toString() = "StoredAuditState.Ready(redacted)"
     }
 }
@@ -75,7 +78,7 @@ internal class StoredAuditReader(
     private val mutex = Mutex()
 
     /** [outcome] is one of [auditOutcomes]. */
-    suspend fun read(macID: CborValue.Bytes? = null, @StringRes outcome: Int? = null): StoredAuditState = mutex.withLock {
+    suspend fun read(macID: CborValue.Bytes? = null, category: AuditCategory? = null, @StringRes outcome: Int? = null): StoredAuditState = mutex.withLock {
         try {
             withContext(dispatcher) {
                 val rows = enrollmentAccess.withLock {
@@ -97,7 +100,7 @@ internal class StoredAuditReader(
                             val binding = AuditCacheBinding(scope.macID.copyBytes(), scope.accountID.copyBytes(), authority.copyBytes())
                             val content = if (remaining <= 0) CachedAuditContent.Unavailable else {
                                 val limit = minOf(remaining, budget.perArchiveBytes)
-                                readArchive(binding, limit, outcome).also {
+                                readArchive(binding, limit, category, outcome).also {
                                     if (it is CachedAuditContent.Loaded) remaining -= it.snapshot.storedBytes.toInt()
                                 }
                             }
@@ -115,7 +118,8 @@ internal class StoredAuditReader(
         }
     }
 
-    private suspend fun readArchive(binding: AuditCacheBinding, maximumBytes: Int, @StringRes outcome: Int?): CachedAuditContent {
+    private suspend fun readArchive(binding: AuditCacheBinding, maximumBytes: Int, category: AuditCategory?,
+                                    @StringRes outcome: Int?): CachedAuditContent {
         try {
             currentCoroutineContext().ensureActive()
             val retained = readSnapshot(binding) { openCache(binding, maximumBytes)?.use { AuditRetainedSnapshot(it.snapshot(), it.localSyncTimes()) } }
@@ -123,7 +127,9 @@ internal class StoredAuditReader(
             val snapshot = retained.history
             check(snapshot.scope == AuditHistoryScope(CborValue.Bytes(binding.macID), CborValue.Bytes(binding.accountID)))
             check(snapshot.storedBytes <= maximumBytes)
-            val history = AuditHistory.list(listOf(snapshot)) { outcome == null || auditResult(it)?.word == outcome }.single()
+            val history = AuditHistory.list(listOf(snapshot)) {
+                (category == null || it.category == category) && (outcome == null || auditResult(it)?.word == outcome)
+            }.single()
             return CachedAuditContent.Loaded(snapshot, history, retained.localTimes)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { return CachedAuditContent.Unavailable }

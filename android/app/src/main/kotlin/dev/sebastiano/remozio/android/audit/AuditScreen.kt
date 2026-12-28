@@ -91,9 +91,11 @@ internal fun AuditScreen() {
     var macID by rememberSaveable { mutableStateOf<ByteArray?>(null) }
     val mac = remember(macID) { macID?.let { CborValue.Bytes(it) } }
     var macLabel by rememberSaveable { mutableStateOf<String?>(null) }
+    var category by rememberSaveable { mutableStateOf<AuditCategory?>(null) }
     var outcome by rememberSaveable { mutableStateOf<Int?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var options by remember { mutableStateOf(emptyList<AuditMacOption>()) }
+    var categories by remember { mutableStateOf(emptyList<AuditCategory>()) }
     var sync by remember { mutableStateOf<AuditSyncDisplays>(AuditSyncDisplays.Loading) }
     val displays = remember(foreground) { foreground.displays() }
     LaunchedEffect(foreground, lifecycle) {
@@ -106,14 +108,14 @@ internal fun AuditScreen() {
             } finally { value = null }
         }
     }
-    val state by produceState<StoredAuditState>(StoredAuditState.Loading, reader, lifecycle, mac, outcome, retry) {
+    val state by produceState<StoredAuditState>(StoredAuditState.Loading, reader, lifecycle, mac, category, outcome, retry) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             value = StoredAuditState.Loading
             try {
                 displays.collect { current ->
                     sync = current
-                    val result = reader.read(mac, outcome)
-                    if (result is StoredAuditState.Ready) options = result.macs
+                    val result = reader.read(mac, category, outcome)
+                    if (result is StoredAuditState.Ready) { options = result.macs; categories = result.categories }
                     value = result
                 }
             } finally { value = StoredAuditState.Loading; sync = AuditSyncDisplays.Loading }
@@ -121,7 +123,8 @@ internal fun AuditScreen() {
     }
     AuditContent(state, options, mac, macLabel, outcome,
         onMac = { macID = it?.copyBytes(); macLabel = options.firstOrNull { option -> option.macID == it }?.label },
-        onOutcome = { outcome = it }, onRetry = { retry++; foreground.enrollmentsChanged() }, sync = sync, moment = moment)
+        onOutcome = { outcome = it }, onRetry = { retry++; foreground.enrollmentsChanged() }, sync = sync, moment = moment,
+        category = category, categories = categories, onCategory = { category = it })
 }
 
 /** Display-only content also used by disposable debug previews. The host owns reads and filter changes. */
@@ -130,8 +133,10 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                           macLabel: String? = null, @StringRes outcome: Int? = null,
                           onMac: (CborValue.Bytes?) -> Unit = {}, onOutcome: (Int?) -> Unit = {}, onRetry: () -> Unit = {},
                           listState: LazyListState = rememberLazyListState(), sync: AuditSyncDisplays? = null,
-                          moment: ElapsedInstant? = null) {
-    var selectedKey by rememberSaveable(mac, outcome) { mutableStateOf<ByteArray?>(null) }
+                          moment: ElapsedInstant? = null, category: AuditCategory? = null,
+                          categories: List<AuditCategory> = (state as? StoredAuditState.Ready)?.categories.orEmpty(),
+                          onCategory: (AuditCategory?) -> Unit = {}) {
+    var selectedKey by rememberSaveable(mac, category, outcome) { mutableStateOf<ByteArray?>(null) }
     // It is here and not in the record, because the record has another place in each window size.
     var technical by rememberSaveable(selectedKey) { mutableStateOf(false) }
     val selection = remember(state, selectedKey) { state.selection(selectedKey) }
@@ -146,6 +151,8 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                             else stringResource(R.string.audit_mac_choice, option.label, checkNotNull(auditID(option.macID.copyBytes())))
                         },
                         onMac)
+                    AuditFilter(stringResource(category?.let { auditLabel(it) } ?: R.string.audit_all_categories), active = category != null,
+                        listOf<Pair<AuditCategory?, String>>(null to stringResource(R.string.audit_all_categories)) + categories.map { it to stringResource(auditLabel(it)) }, onCategory)
                     AuditFilter(stringResource(outcome ?: R.string.audit_all_outcomes), active = outcome != null,
                         listOf<Pair<Int?, String>>(null to stringResource(R.string.audit_all_outcomes)) + auditOutcomes.map { it to stringResource(it) }, onOutcome)
                 }
@@ -171,7 +178,7 @@ internal fun AuditContent(state: StoredAuditState, options: List<AuditMacOption>
                         when (val content = archive.content) {
                             CachedAuditContent.Missing -> item { AuditNotice(R.string.audit_missing) }
                             CachedAuditContent.Unavailable -> item { AuditNotice(R.string.audit_scope_unavailable, onRetry) }
-                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = outcome != null, open = selection?.takeIf { it.archive === archive }?.event) { selectedKey = eventKey(archive, it) }
+                            is CachedAuditContent.Loaded -> auditGroup(content.history, filtered = category != null || outcome != null, open = selection?.takeIf { it.archive === archive }?.event) { selectedKey = eventKey(archive, it) }
                         }
                     } }
                 }
