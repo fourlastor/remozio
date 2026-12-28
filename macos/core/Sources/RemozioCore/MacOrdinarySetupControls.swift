@@ -215,6 +215,17 @@ public final class MacOrdinarySetupControls {
         }
     }
 
+    /// Reads progress for the main window until the task is cancelled or the setup needs no attention.
+    /// Another copy of the app can continue the setup, so an unfinished setup is read again.
+    /// So is one that could not be read: the setup service can refuse a read while it answers another one.
+    public func watchUnfinishedSetup() async {
+        while !Task.isCancelled {
+            await load()
+            guard hasUnfinishedSetup || notice == .unavailable else { return }
+            do { try await retryWait(.seconds(10)) } catch { return }
+        }
+    }
+
     public func refresh() async {
         guard !working else { return }
         working = true

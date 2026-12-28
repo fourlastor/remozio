@@ -373,6 +373,30 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         }
     }
 
+    /// The setup service answers one status request at a time, so it can refuse the read of the main window.
+    func testTheMainWindowReadsAgainAfterARefusedRead() async throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
+        let driver = Driver(saved: try Readback(jobsRegistered: false))
+        await driver.loseProgress()
+        let waits = AsyncStream<Void>.makeStream(), next = AsyncStream<Void>.makeStream()
+        let model = MacOrdinarySetupControls(driver: driver, progress: MacAccountSetupControls(driver: driver), retryWait: { _ in
+            waits.continuation.yield()
+            var iterator = next.stream.makeAsyncIterator()
+            _ = await iterator.next()
+            try Task.checkCancellation()
+        })
+        let watch = Task { await model.watchUnfinishedSetup(); waits.continuation.finish() }
+        var iterator = waits.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertFalse(model.hasUnfinishedSetup)
+        next.continuation.yield()
+        _ = await iterator.next()
+        XCTAssertTrue(model.hasUnfinishedSetup)
+        watch.cancel()
+        next.continuation.yield()
+        await watch.value
+    }
+
     func testASetupThatAnotherCopyOfTheAppRunsIsNotUnfinished() async throws {
         guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
         let waiting = AsyncStream<Void>.makeStream(), next = AsyncStream<Void>.makeStream()

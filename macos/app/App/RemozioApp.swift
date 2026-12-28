@@ -166,12 +166,7 @@ private struct MainWindow: View {
             }
             .task(id: readsSavedSetup) {
                 guard readsSavedSetup else { return }
-                while !Task.isCancelled {
-                    await savedSetup.load()
-                    // Another copy of the app can continue the setup, so read again while this window offers to finish it.
-                    guard savedSetup.hasUnfinishedSetup else { return }
-                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                }
+                await savedSetup.watchUnfinishedSetup()
             }
             .sheet(item: $sheets.current) { sheet in
                 switch sheet {
