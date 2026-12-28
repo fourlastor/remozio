@@ -28,6 +28,7 @@ import dev.sebastiano.remozio.android.audit.StoredAuditState
 import dev.sebastiano.remozio.android.audit.previewAuditScope
 import dev.sebastiano.remozio.android.enrollment.StoredMac
 import dev.sebastiano.remozio.android.ui.RemozioTheme
+import dev.sebastiano.remozio.android.ui.TestWindow
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -181,6 +182,21 @@ class InboxCardTest {
             AuditContent(StoredAuditState.Ready(listOf(AuditMacOption(scope.scope.macID, scope.label)), listOf(scope)), emptyList())
         } } }
         opensTheRecord(text(R.string.result_cancelled), history = true)
+    }
+
+    @Test fun anOpenRecordStaysWhenTheWindowChangesItsSize() {
+        val owner = mac(1, "Studio Mac", finished = true)
+        val window = TestWindow(rule, 400f) { CombinedCommandInboxSurface(ForegroundCommandState.Ready(listOf(owner)), {}, {}) }
+        waitFor(text(R.string.result_cancelled))
+        rule.onNodeWithText(text(R.string.result_cancelled)).performClick()
+        waitFor(text(R.string.record_no_command))
+        for (width in listOf(900f, 400f)) {
+            window.resize(width)
+            waitFor(text(R.string.record_no_command))
+            for (fact in listOf(R.string.result_not_run, R.string.record_nobody, R.string.record_ended)) rule.onNodeWithText(text(fact)).assertExists()
+        }
+        rule.onNodeWithText(text(R.string.audit_close)).performClick()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText(text(R.string.record_no_command)).fetchSemanticsNodes().isEmpty() }
     }
 
     @Test fun anUnfinishedPairingIsNamedAndCanBeChecked() {

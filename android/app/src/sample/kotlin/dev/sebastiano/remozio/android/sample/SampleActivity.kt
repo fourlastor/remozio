@@ -19,8 +19,6 @@ import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -41,6 +39,8 @@ import kotlinx.coroutines.delay
 import dev.sebastiano.remozio.android.ui.RemozioTheme
 import dev.sebastiano.remozio.android.updates.MacUpdateDisplay
 import dev.sebastiano.remozio.android.updates.MacUpdateStatusBody
+import dev.sebastiano.remozio.android.ui.Sheet
+import dev.sebastiano.remozio.android.ui.SheetBottom
 
 /** Replaces the app's own class, which starts its services and connections. */
 class SampleApplication : Application()
@@ -161,21 +161,15 @@ private fun SamplePairing(model: SampleModel, onOpenMacs: () -> Unit) {
         onStartAgain = model::startPairingAgain, onCheckAgain = { model.checkPairingAgain() })
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SampleApproval(model: SampleModel) {
     val route by model.navigation.state.collectAsStateWithLifecycle()
     val request = route.selected ?: return
     val snapshot = rememberSnapshot(request.session)
     var shown by remember(request) { mutableStateOf(false) }
-    val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * .9f
     // The real window blocks screenshots. This one shows only invented commands, so it does not.
-    ModalBottomSheet(onDismissRequest = model::closeRequest, dragHandle = null,
-        properties = ModalBottomSheetProperties(isAppearanceLightStatusBars = false,
-            isAppearanceLightNavigationBars = !dev.sebastiano.remozio.android.ui.LocalBandColors.current.dark), sheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
-        dev.sebastiano.remozio.android.ui.EscapeCloses(onClose = model::closeRequest)
-        Column(Modifier.fillMaxWidth().heightIn(max = height).padding(bottom = 14.dp),
+    Sheet(model::closeRequest) {
+        Column(Modifier.fillMaxWidth().padding(bottom = SheetBottom),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val status = snapshot?.status
             val capture = snapshot?.capture

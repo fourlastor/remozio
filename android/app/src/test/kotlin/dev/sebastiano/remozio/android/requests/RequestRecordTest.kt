@@ -23,7 +23,7 @@ class RequestRecordTest {
     private val created = event(1, AuditEventKind.REQUEST_CREATED, AuditOutcome.PENDING, AuditReason.NONE, 0)
     private fun consumed(outcome: AuditOutcome, reason: AuditReason, by: ByteArray) = event(2, AuditEventKind.CONSUMED, outcome, reason, 20_000, by)
 
-    private fun fromStatus(status: TrackedRequestStatus) = requestRecord(status, mine, finishedRequestTimes(status, asked + 70_000))
+    private fun fromStatus(status: TrackedRequestStatus) = finishedRequest(status, mine, finishedRequestTimes(status, asked + 70_000))?.record()
     private fun facts(record: RequestRecord?) = record?.let { listOf(it.result.word, it.ran, it.answeredBy) }
 
     @Test fun requestsAndHistoryTellTheSameStory() {
