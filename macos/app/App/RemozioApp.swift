@@ -187,7 +187,6 @@ private struct MainWindow: View {
                 case .pairing: PairingSheet()
                 case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
                 case .setup: OrdinarySetupSheet { AccountSetupSheet() }
-                case .auditHistory: AuditUpgradeSheet()
                 case .recovery: SetupRecoverySheet(controls: recovery)
                 case .importSetup:
                     SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
