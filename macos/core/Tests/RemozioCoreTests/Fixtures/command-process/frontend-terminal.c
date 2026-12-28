@@ -25,11 +25,11 @@ enum {
 };
 enum fixture_phase {
     session_setup, target_setup, first_stop, second_stop, target_exit, complete,
-    target_setpgid, target_sigaction, target_sigprocmask, target_start, target_dup2,
+    target_sigaction, target_sigprocmask, target_start, target_dup2,
     target_get_flags, target_tcgetattr, target_open_alias, target_open_terminal,
 };
-enum fixture_injection { no_injection, second_stop_timeout, fail_target_setpgid, fail_target_sigaction };
-enum { target_setpgid_status = 30, target_sigaction_status = 29 };
+enum fixture_injection { no_injection, second_stop_timeout, fail_target_sigaction };
+enum { target_sigaction_status = 29 };
 struct fixture_report {
     enum fixture_phase phase;
     int error_number;
@@ -48,7 +48,6 @@ static const char *phase_name(enum fixture_phase phase) {
         case second_stop: return "secondStop";
         case target_exit: return "targetExit";
         case complete: return "complete";
-        case target_setpgid: return "targetSetpgid";
         case target_sigaction: return "targetSigaction";
         case target_sigprocmask: return "targetSigprocmask";
         case target_start: return "targetStart";
@@ -127,10 +126,6 @@ static int report_early_target_failure(int fd, int start, enum fixture_phase pha
     return status;
 }
 static int target(int slave, int start, const char *mode, int report_fd, enum fixture_injection injection) {
-    if (injection == fail_target_setpgid) {
-        return report_early_target_failure(report_fd, start, target_setpgid, target_setpgid_status, EPERM);
-    }
-    if (setpgid(0, 0)) return report_early_target_failure(report_fd, start, target_setpgid, target_setpgid_status, errno);
     if (injection == fail_target_sigaction) {
         return report_early_target_failure(report_fd, start, target_sigaction, target_sigaction_status, EINVAL);
     }
@@ -235,7 +230,8 @@ static int supervise(int slave, const char *mode, int report_fd, enum fixture_in
     close(start[0]);
     bool owned = true;
     int status = 0, error = 0;
-    if ((setpgid(child, child) < 0 && errno != EACCES) || tcsetpgrp(slave, child) || write(start[1], "S", 1) != 1) {
+    /* Only the parent sets the group. If both do, macOS can refuse either call with EPERM. */
+    if (setpgid(child, child) || tcsetpgrp(slave, child) || write(start[1], "S", 1) != 1) {
         error = 64;
         report->error_number = errno;
     }
@@ -297,7 +293,6 @@ int main(int argc, char **argv) {
     enum fixture_injection injection = no_injection;
     if (argc == 3 && !strcmp(argv[1], "terminal-alias")) {
         if (!strcmp(argv[2], "--inject-second-stop-timeout")) injection = second_stop_timeout;
-        else if (!strcmp(argv[2], "--fail-target-setpgid")) injection = fail_target_setpgid;
         else if (!strcmp(argv[2], "--fail-target-sigaction")) injection = fail_target_sigaction;
     }
     if ((argc != 2 && injection == no_injection) || getuid() == 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR) return 2;

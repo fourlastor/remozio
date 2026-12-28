@@ -131,7 +131,7 @@ static int orphaned_group(void) {
     return 56;
 }
 static int worker(int slave, int command, int report) {
-    if (setpgid(0, 0) || !receive(command, 'F')) return 10;
+    if (!receive(command, 'F')) return 10;
     remozio_frontend_runtime_t *owner = NULL;
     if (remozio_frontend_runtime_open(&owner)) return 11;
     mach_port_t reply = MACH_PORT_NULL;
@@ -219,7 +219,8 @@ static int supervise(int slave) {
     if (!child) { close(command[1]); close(report[0]); _exit(worker(slave, command[0], report[1])); }
     close(command[0]); close(report[1]);
     int error = 0, status = 0; bool reaped = false;
-    if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || !byte(command[1], 'F')) error = 35;
+    /* Only the parent sets the group. If both do, macOS can refuse either call with EPERM. */
+    if (setpgid(child, child) || tcsetpgrp(slave, child) || !byte(command[1], 'F')) error = 35;
     for (unsigned i = 0; !error && i < 8; i++) {
         const char expected[] = {'C', 'D', 'H', 'Q', 'J', 'O', 'E', 'W'};
         bool received = receive(report[0], expected[i]), sent = false;
