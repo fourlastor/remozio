@@ -38,7 +38,7 @@ sequenceDiagram
     Authority->>Frontend: Durable verified result
 ```
 
-The runner repeats each case three times and requires matching outcomes.
+The runner repeats each other case three times and requires matching outcomes.
 It records the overtaken-stop query counts for each trial, because the number of replies can change with scheduling.
 One extra trial forces the authenticated continuation to reach the frontend before an invalidated query reply.
 It requires a fresh running reply before the fixture sends FINISH.
@@ -48,6 +48,9 @@ It requires a fresh running reply before the fixture sends FINISH.
 | Original job | The target stops itself. The frontend suspends after a fresh query. | Restored caller attributes, background target resumption, new dimensions and one admission. |
 | Overtaken stop | A real continuation resumes the target before the frontend receives the historical stop. | A fresh query reports running. The supervisor observes no frontend suspension. |
 | Nested shell | Typed Ctrl-Z stops an owned nested target. Typed `fg` resumes it. | A query reports unknown during nested ownership and running after Bash regains the terminal. Bash and the frontend never stop. |
+| Lost caller | The supervisor closes the terminal, kills the frontend, types Ctrl-C or sends `SIGTERM` while the target works. | With `continue`, the target finishes after a closed terminal and a killed frontend, also when it was paused. In all other cases it ends early. |
+
+The lost-caller cases run once each. The target writes to its terminal all the time and finishes with exit 0.
 
 All cases require actual owner reaping and the journal's revision-two verified outcome.
 Exit 13 produces a verified failure phase. It is the fixture's expected command result.

@@ -156,8 +156,7 @@ private struct Probe {
         let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16)
         let limits = try CBORLimits(maxBytes: 8192, maxDepth: 16, maxItems: 1024)
         let rawArguments = [Data("true".utf8), Data(), Data([0xff, 0x0a, 0x80])]
-        let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: ptyMode ? .pty : .pipes,
-            defaultDisconnectBehavior: .terminate, limits: limits)
+        let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: ptyMode ? .pty : .pipes, limits: limits)
         let directory = try CommandFrontendInvocation.currentDirectory()
         let path = getenv("PATH").map { Data(bytes: $0, count: strlen($0)) } ?? Data()
         let template = try invocation.submission(directory: directory,
@@ -188,7 +187,7 @@ private struct Probe {
                     try require(submission.arguments == rawArguments && submission.requestedTargetUID == 1234 &&
                         submission.executablePath == Data("/usr/bin/true".utf8) && submission.directoryPath == Data("/private/tmp".utf8) &&
                         submission.environmentAdditions == [.init(name: Data("RAW".utf8), value: Data([0xfe, 0x22]))] &&
-                        submission.ioMode == (ptyMode ? .pty : .pipes) && submission.disconnectBehavior == .terminate,
+                        submission.ioMode == (ptyMode ? .pty : .pipes) && submission.disconnectBehavior == .continueRunning,
                         "raw claims changed")
                     let digest = Data(SHA256.hash(data: submission.canonicalBytes))
                     if attempt == 0 {
@@ -365,7 +364,7 @@ private struct Probe {
         try runtime.attach(session: session, terminal: terminal)
         var result: CommandFrontendExit, messages: [String] = []
         do {
-            result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
+            result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime, disconnect: invocation.disconnectBehavior,
                 controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds) { messages.append($0) }
             try require(!failureMode, "connection failure was lost")
         } catch Failure.connectionFailed {

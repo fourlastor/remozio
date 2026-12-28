@@ -95,6 +95,58 @@ static bool target_resumed(const char *path) {
         value.st_size == 14 && read(descriptor, bytes, sizeof(bytes)) == 14 && !strcmp(bytes, "TARGET_RESUMED");
     close(descriptor); return result;
 }
+/* Ends the caller of a started command in the way that the mode names. The authority checks what the command did. */
+static int lose_caller(const char *mode, const char *target, pid_t child, int *master, int *status, bool *reaped) {
+    const char *marker = getenv("REMOZIO_FIXTURE_RESUME_MARKER");
+    uint64_t deadline = now() + 15000;
+    bool type = !strcmp(mode, "lost-closed-shell-working"), prompt = type || !strcmp(mode, "lost-closed-shell-prompt");
+    int matched = 0;
+    while (marker && !cancelled && (prompt || !target_resumed(marker)) && now() < deadline) {
+        char output[256]; ssize_t count = read(*master, output, sizeof(output));
+        for (ssize_t index = 0; prompt && index < count; index++) {
+            /* The text can arrive in pieces. */
+            matched = output[index] == "TEST>"[matched] ? matched + 1 : output[index] == 'T';
+            if (matched == 5) prompt = false;
+        }
+        if (type && !prompt) {
+            /* The shell ignores the end of input, so only a hangup at its next prompt can end it. */
+            char line[2048]; int length = snprintf(line, sizeof(line), "IGNOREEOF=100; '%s' lost '%s'\n", target, marker);
+            if (length < 0 || (size_t)length >= sizeof(line) || write(*master, line, (size_t)length) != length) return 95;
+            type = false;
+        }
+        if (waitpid(child, status, WNOHANG) == child) { *reaped = true; return 89; }
+        usleep(1000);
+    }
+    if (!marker || prompt || !target_resumed(marker)) return 90;
+    bool paused = !strncmp(mode, "lost-paused-", 12), suspended = false;
+    while (paused && !suspended && !cancelled && now() < deadline) {
+        char output[256]; (void)read(*master, output, sizeof(output));
+        if (waitpid(child, status, WNOHANG | WUNTRACED) == child) {
+            if (!WIFSTOPPED(*status)) { *reaped = true; return 89; }
+            suspended = true;
+        }
+        usleep(1000);
+    }
+    if (paused && !suspended) return 94;
+    if (paused || !strncmp(mode, "lost-closed-", 12)) {
+        /* The terminal goes away first. Then the shell, which leads this session, passes the hangup on. */
+        if (signal(SIGHUP, SIG_IGN) == SIG_ERR || close(*master)) return 91;
+        *master = -1;
+        if (kill(-child, SIGHUP) || (paused && kill(-child, SIGCONT))) return 91;
+    } else if (!strncmp(mode, "lost-killed-", 12)) { if (kill(child, SIGKILL)) return 91; }
+    else if (!strncmp(mode, "lost-stopped-", 13)) { if (kill(child, SIGTERM)) return 91; }
+    else if (!strncmp(mode, "lost-interrupt-", 15)) { if (write(*master, "\x03", 1) != 1) return 91; }
+    else return 91;
+    deadline = now() + 10000;
+    while (!cancelled && now() < deadline) {
+        char output[256]; if (*master >= 0) (void)read(*master, output, sizeof(output));
+        pid_t found = waitpid(child, status, WNOHANG);
+        if (found == child) { *reaped = true; return 0; }
+        if (found < 0 && errno != EINTR) return 92;
+        usleep(1000);
+    }
+    return 93;
+}
 int main(int argc, char **argv) {
     if (argc < 3 || geteuid() == 0 || getsid(0) != getpid() || signal(SIGCHLD, SIG_DFL) == SIG_ERR ||
         signal(SIGTERM, cancel) == SIG_ERR) return 64;
@@ -103,6 +155,10 @@ int main(int argc, char **argv) {
         signal(SIGTTOU, SIG_IGN) == SIG_ERR || pipe(report) || pipe(start) ||
         fcntl(master, F_SETFL, O_NONBLOCK) || fcntl(report[0], F_SETFL, O_NONBLOCK)) return 65;
     struct termios original, seen; if (tcgetattr(slave, &original)) return 66;
+    if (argc == 7 && !strcmp(argv[3], "lost-closed-key-terminal")) {
+        struct termios keys = original; keys.c_lflag &= ~(tcflag_t)ICANON;
+        if (tcsetattr(slave, TCSANOW, &keys)) return 66;
+    }
     bool passive = getenv("REMOZIO_FIXTURE_RESUME_MARKER") && argc == 7 &&
         (!strcmp(argv[3], "stale") || !strcmp(argv[3], "nested"));
     pid_t child = fork(); if (child < 0) return 67;
@@ -120,6 +176,12 @@ int main(int argc, char **argv) {
     int error = 0, status = 0; bool reaped = false, stopped = false;
     if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || write(start[1], "F", 1) != 1) error = 71;
     close(start[1]);
+    if (argc == 7 && !strncmp(argv[3], "lost-", 5)) {
+        if (!error) error = lose_caller(argv[3], argv[6], child, &master, &status, &reaped);
+        fprintf(stderr, "Lost caller: mode=%s signal=%d exit=%d\n", argv[3],
+            WIFSIGNALED(status) ? WTERMSIG(status) : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        goto cleanup;
+    }
     if (passive) {
         uint64_t started = now();
         if (!error) error = wait_for_passive_frontend(child, &status, &reaped);
@@ -195,7 +257,8 @@ cleanup:
     }
     /* The last master close hangs up this supervisor's own controlling terminal. */
     if (signal(SIGHUP, SIG_IGN) == SIG_ERR && !error) error = 83;
-    close(master); close(slave); close(report[0]);
+    if (master >= 0) close(master);
+    close(slave); close(report[0]);
     if (error) fprintf(stderr, "Owned frontend job supervisor failed at stage %d\n", error);
     return error ? error : 13;
 }
