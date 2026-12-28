@@ -54,6 +54,6 @@ private fun CoroutineWorker.selection(): Pair<UUID, UUID>? = try {
 private fun CoroutineWorker.retryBounded(app: RemozioApplication, selection: Pair<UUID, UUID>): androidx.work.ListenableWorker.Result {
     val candidate = app.pushClient.tokenCandidate()
     if (candidate?.generation != selection.first || candidate.revision != selection.second) return androidx.work.ListenableWorker.Result.success()
-    return if (runAttemptCount + 1 < app.pushRegistrationWorkSettings.read().maximumAttempts) androidx.work.ListenableWorker.Result.retry()
+    return if (runAttemptCount + 1 < REGISTRATION_MAXIMUM_ATTEMPTS) androidx.work.ListenableWorker.Result.retry()
         else androidx.work.ListenableWorker.Result.failure()
 }

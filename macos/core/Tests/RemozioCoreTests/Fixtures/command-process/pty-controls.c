@@ -50,7 +50,6 @@ int main(int argc, char **argv) {
     pid_t child = fork(); if (child < 0) return 43;
     if (!child) {
         close(ready[1]);
-        if (setpgid(0,0)) _exit(44);
         struct sigaction action = {0}; action.sa_handler = interrupt; sigemptyset(&action.sa_mask);
         if (sigaction(SIGINT,&action,NULL)) _exit(45);
         action.sa_handler = resize; if (sigaction(SIGWINCH,&action,NULL)) _exit(58);
@@ -81,7 +80,8 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     close(ready[0]);
-    if (setpgid(child,child) && errno != EACCES) return 51;
+    /* Only the parent sets the group. If both do, macOS can refuse either call with EPERM. */
+    if (setpgid(child,child)) return 51;
     if (tcsetpgrp(0,child)) return 52;
     if (inject) {
         close(phase[1]); long deadline = milliseconds()+5000;

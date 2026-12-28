@@ -9,6 +9,8 @@ export default defineConfig({
 		name: "remozio-push-relay",
 		compatibilityDate: "2026-11-04",
 		entrypoint,
+		// Cloudflare Access protects one exact address, so the relay must not have a second one.
+		previewUrls: false,
 		env: {
 			// The Android package that may receive messages. Change it only for a build with another package name.
 			ANDROID_PACKAGE: bindings.text("dev.sebastiano.remozio.android"),
@@ -19,6 +21,7 @@ export default defineConfig({
 		},
 		exports: {
 			PushRelayMac: exports.durableObject({ storage: "sqlite" }),
+			RelayMac: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 });

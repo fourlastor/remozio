@@ -38,8 +38,8 @@ class AndroidWakeWorkProbeTest {
     private lateinit var journal: AndroidWakeDemand
     private lateinit var client: PushClientOwner
     private lateinit var demand: ApplicationWakeDemand
+    private lateinit var fetches: StoredWakeFetches
     private lateinit var work: AndroidWakeWork
-    private lateinit var settings: WakeWorkSettings
     private lateinit var record: dev.remozio.phone.enrollment.PhoneEnrollment
     private val statuses = mutableListOf<PushDeliveryStatus>()
     private val generation get() = checkNotNull(client.generation())
@@ -53,7 +53,6 @@ class AndroidWakeWorkProbeTest {
         manager.cancelAllWork().result.get(10, TimeUnit.SECONDS)
         File(context.noBackupFilesDir, "wake-demand").deleteRecursively()
         journal = AndroidWakeDemand.open(context)
-        settings = WakeWorkSettings(context); assertTrue(settings.save(WakeWorkPolicy()))
         var config = StoredPushConfiguration(UUID.randomUUID(),
             FCMClientConfiguration("dev.sebastiano.remozio.android.wakeprobe", "synthetic-project", "12345", "1:12345:android:abcdef", "A" + "x".repeat(38)), true)
         client = PushClientOwner("dev.sebastiano.remozio.android.wakeprobe", object : PushConfigurationStorage {
@@ -65,10 +64,12 @@ class AndroidWakeWorkProbeTest {
         })
         client.restore(); demand = ApplicationWakeDemand(client) { journal }
         val archive = WakeTestArchive(); record = wakeTestRecord(1); archive.activate(record)
-        val fetches = StoredWakeFetches(archive::open, Mutex(), client, demand,
+        fetches = StoredWakeFetches(archive::open, Mutex(), client, demand,
             { error("Scheduling probe cannot open a transport") }, { 1000 }, Dispatchers.Unconfined)
-        work = AndroidWakeWork(context, client, settings, fetches) { _, status -> synchronized(statuses) { statuses += status } }
+        work = scheduler()
     }
+    private fun scheduler(queueLimit: Int = 256) =
+        AndroidWakeWork(context, client, fetches, queueLimit) { _, status -> synchronized(statuses) { statuses += status } }
     @After fun clean() = runBlocking {
         manager.cancelAllWork().result.get(10, TimeUnit.SECONDS)
         withTimeout(10_000) { while (WorkProbeGates.active.isNotEmpty()) delay(10) }
@@ -90,16 +91,16 @@ class AndroidWakeWorkProbeTest {
         assertEquals(listOf(second.id), infos(fetchTag).map { it.id })
         assertEquals(1, demand.pending(generation, setOf(record.enrollmentTag)).size)
     }
-    @Test fun capacityAndSettingsChangesUseTheSameAdmissionOwner() {
-        assertTrue(settings.save(WakeWorkPolicy(ingressLimit = 1)))
+    @Test fun aFullQueueRefusesAHintUntilAJobEnds() {
+        work = scheduler(queueLimit = 1)
         work.accept(generation, wake(1)); work.accept(generation, wake(2))
         assertEquals(1, infos(ingressTag).size); assertEquals(PushDeliveryStatus.CAPACITY_LIMIT, statuses.last())
-        assertTrue(settings.save(WakeWorkPolicy(ingressLimit = 2)))
-        work.accept(generation, wake(2)); assertEquals(2, infos(ingressTag).size)
+        manager.cancelWorkById(infos(ingressTag).single().id).result.get(10, TimeUnit.SECONDS)
+        work.accept(generation, wake(2)); assertEquals(1, infos(ingressTag).size)
         assertEquals(PushDeliveryStatus.QUEUED, statuses.last())
     }
     @Test fun retainedLegacyIngressSharesTheUpgradeCapacityAndSurvivesStartup() = runBlocking {
-        assertTrue(settings.save(WakeWorkPolicy(ingressLimit = 2)))
+        work = scheduler(queueLimit = 2)
         val fields = wake(1).encode()
         val legacy = OneTimeWorkRequestBuilder<FCMWakeWorker>()
             .setInputData(workDataOf(WAKE_GENERATION to generation.toString(),

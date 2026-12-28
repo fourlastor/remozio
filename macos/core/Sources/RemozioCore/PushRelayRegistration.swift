@@ -82,13 +82,23 @@ struct PushRelayRegistration: Sendable {
         }) else { throw EnrollmentJournalError.unavailableEnrollment }
         let (expiry, overflow) = wall.addingReportingOverflow(Self.candidateLifetimeMilliseconds)
         guard !overflow else { throw GatewayAuthorityError.invalidClock }
+        let revision = try nextRevision(scope.phoneID, transaction: tx, wall: wall)
         let r = identity
         let binding = try GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID, relaySenderID: r.relaySenderID,
             lifecycleEpoch: r.lifecycleEpoch, phoneID: scope.phoneID, enrollmentEpoch: scope.enrollmentEpoch,
             candidateID: Self.random(16), tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: Self.random(32),
             enrollmentTag: enrollment.notificationTag)
-        return try GatewayTokenCandidate(binding: binding, revision: 1, operationID: Self.random(16),
+        return try GatewayTokenCandidate(binding: binding, revision: revision, operationID: Self.random(16),
             issuedAtUnixMillis: wall, expiresAtUnixMillis: expiry)
+    }
+
+    /// The phone refuses a different candidate that is not newer than the last one it proved. The clock keeps the revision
+    /// rising after `forget` deletes the row. The stored revision covers a clock that moved back.
+    private func nextRevision(_ phoneID: Data, transaction tx: JournalTransaction, wall: UInt64) throws -> UInt64 {
+        guard let phone = try tx.withPushRelay({ try $0?.phone(phoneID) }) else { return wall }
+        let (next, overflow) = try GatewayTokenCandidate.decode(phone.candidate, limits: limits).revision.addingReportingOverflow(1)
+        guard !overflow else { throw GatewayAuthorityError.capacityExceeded }
+        return max(next, wall)
     }
 
     static func random(_ count: Int) -> Data { SymmetricKey(size: .init(bitCount: count * 8)).withUnsafeBytes { Data($0) } }

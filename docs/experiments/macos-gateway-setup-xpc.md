@@ -1,5 +1,7 @@
 # Gateway setup interface
 
+[PR 1400](https://github.com/rock3r/remozio/pull/1400) removed setup version 6 and this action. This page stays as a record of the experiment.
+
 Version 6 adds the Gateway setup action to the authenticated app setup channel.
 The action contains bounded provider choices, service settings and explicit file-custody consent.
 Descriptions redact the provider inputs. The decoder rejects unknown fields and unsupported versions.

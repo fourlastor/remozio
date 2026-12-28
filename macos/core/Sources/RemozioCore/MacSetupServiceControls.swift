@@ -32,7 +32,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
         SMAppService.daemon(plistName: AdministrativeSetupConfiguration.plistName).status == .requiresApproval
     }
 
-    func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) throws -> AdministrativeSetupChannel {
+    func enrollmentChannel(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false) throws -> AdministrativeSetupChannel {
         var channel: AdministrativeSetupChannel?
         let state = try Self.perform(registering: false) { release in
             guard let component = release.manifest.components.first(where: { $0.role == .setupController }),
@@ -42,8 +42,7 @@ private actor NativeMacSetupServiceDriver: MacSetupServiceDriver {
             let policy = try XPCPeerPolicy(teamID: team, componentIdentifier: component.identifier,
                 approvedCodeDirectoryHashes: [hash], expectedUserID: 0)
             channel = try AdministrativeSetupChannel(serviceName: AdministrativeSetupConfiguration.serviceName,
-                rootPolicy: policy, ownerUID: getuid(), serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, gateway: gateway,
-                gatewayActivation: gatewayActivation, gatewaySettings: gatewaySettings, gatewayOperationTimeoutMilliseconds: gatewayOperationTimeoutMilliseconds, timeoutMilliseconds: 60_000)
+                rootPolicy: policy, ownerUID: getuid(), serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, timeoutMilliseconds: 60_000)
         }
         guard state == .enabled, let channel else { throw SetupRegistrationError.unavailable }
         return channel
@@ -245,8 +244,7 @@ public enum MacAccountSetupConnection {
         try await NativeMacSetupServiceDriver().portableImportChannel(preferRecovery: preferRecovery)
     }
 
-    public static func open(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false, gateway: Bool = false, gatewayActivation: Bool = false, gatewaySettings: Bool = false, gatewayOperationTimeoutMilliseconds: UInt64 = 60_000) async throws -> AdministrativeSetupChannel {
-        try await NativeMacSetupServiceDriver().enrollmentChannel(serviceAccounts: serviceAccounts, runtime: runtime, activation: activation, gateway: gateway,
-            gatewayActivation: gatewayActivation, gatewaySettings: gatewaySettings, gatewayOperationTimeoutMilliseconds: gatewayOperationTimeoutMilliseconds)
+    public static func open(serviceAccounts: Bool = false, runtime: Bool = false, activation: Bool = false) async throws -> AdministrativeSetupChannel {
+        try await NativeMacSetupServiceDriver().enrollmentChannel(serviceAccounts: serviceAccounts, runtime: runtime, activation: activation)
     }
 }

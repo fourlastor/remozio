@@ -7,7 +7,7 @@ internal enum class WakeWorkAdmission { QUEUED, CAPACITY_LIMIT, UNAVAILABLE }
 
 /** One process owner serializes admissions for one work tag. Keep it across provider changes. Completion is not delivery. */
 internal class BoundedWakeWorkAdmission<T>(
-    private var maximumQueued: Int,
+    private val maximumQueued: Int,
     private val pendingCount: () -> Int,
     private val enqueue: (T) -> Future<*>,
     private val timeoutMillis: Long = 1_000,
@@ -16,8 +16,6 @@ internal class BoundedWakeWorkAdmission<T>(
     private var uncertain = 0
 
     init { require(maximumQueued in 1..4096 && timeoutMillis in 1..10_000) }
-
-    @Synchronized fun setMaximumQueued(value: Int) { require(value in 1..4096); maximumQueued = value }
 
     /** Call off the main thread. Uncertain calls reserve capacity until the process ends. */
     @Synchronized fun admit(request: T): WakeWorkAdmission {

@@ -180,10 +180,7 @@ final class GatewayActivationAsyncOwnerTests: XCTestCase {
             { _ = try h.owner.gatewayActivationProgress(callerUID: uid) },
             { _ = try h.owner.activationProgress(callerUID: uid) },
             { _ = try h.owner.enrollment(callerUID: uid) },
-            { _ = try h.owner.resumeActivation(callerUID: uid, expected: foreground) },
-            { _ = try h.owner.prepareGateway(callerUID: uid, expected: expected.setup, prepare: { _, _, _ in
-                XCTFail("Competing setup reached its mutation"); throw Interrupted()
-            }) }
+            { _ = try h.owner.resumeActivation(callerUID: uid, expected: foreground) }
         ]
         for cancelled in [false, true] {
             if cancelled { task.cancel() }

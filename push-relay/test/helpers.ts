@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { vi } from "vitest";
-import { encodeBase64Url } from "../src/protocol.ts";
+import worker from "../src/index.ts";
+import { decodeBase64Url, encodeBase64Url } from "../src/protocol.ts";
 
 export const HOST = "relay.test";
 export const FCM_SEND = "https://fcm.googleapis.com/v1/projects/relay-test/messages:send";
@@ -45,6 +46,8 @@ export interface CallOptions {
 	body?: string;
 	signBody?: string;
 	signature?: string | null;
+	// Whether Cloudflare Access let the request through. The default is true.
+	access?: boolean;
 }
 
 // Signs and sends one request, as a Mac would.
@@ -60,13 +63,109 @@ export async function call(op: string, fields: Record<string, unknown> = {}, opt
 	const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer.privateKey, signed);
 	const headers: Record<string, string> = { "remozio-key": signer.publicKey };
 	if (options.signature !== null) headers["remozio-signature"] = options.signature ?? encodeBase64Url(new Uint8Array(signature));
-	return exports.default.fetch(
+	return deliver(
 		new Request(`https://${HOST}${path}`, {
 			method: options.method ?? "POST",
 			headers,
 			body: options.method === "GET" ? undefined : body,
 		}),
+		options.access,
 	);
+}
+
+// Calls the Worker as Cloudflare does. `ctx.access` exists only for a request that Access let through.
+async function deliver(request: Request, access = true): Promise<Response> {
+	const ctx = { exports, access: access ? { aud: "test" } : undefined } as unknown as ExecutionContext;
+	return worker.fetch(request as Parameters<typeof worker.fetch>[0], env, ctx as Parameters<typeof worker.fetch>[2]);
+}
+
+const CONTROL = "remozio.relay-control.v1";
+const DATA = "remozio.ciphertext.v1";
+
+export async function macFingerprint(name: MacName = "mac"): Promise<string> {
+	return sha256((await mac(name)).publicKey);
+}
+
+export async function sha256(value: string): Promise<string> {
+	return encodeBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", decodeBase64Url(value)!)));
+}
+
+async function upgrade(path: string, protocol: string, headers: Record<string, string>, access?: boolean): Promise<Response> {
+	const all = { upgrade: "websocket", "sec-websocket-protocol": protocol, ...headers };
+	return deliver(new Request(`https://${HOST}${path}`, { headers: all }), access);
+}
+
+export async function macUpgrade(
+	path: "mac" | "mac-connection",
+	fields: Record<string, unknown> = {},
+	options: CallOptions = {},
+): Promise<Response> {
+	const signer = await mac(options.mac ?? "mac");
+	const full = `/v1/relay/${path}`;
+	const body = JSON.stringify({ ts: options.ts ?? Math.floor(Date.now() / 1000), id: options.id ?? bytes(16), ...fields });
+	const signed = new TextEncoder().encode(`remozio-push-relay-v1\n${HOST}\n${options.signPath ?? full}\n${body}`);
+	const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer.privateKey, signed);
+	const headers = {
+		"remozio-key": signer.publicKey,
+		"remozio-request": encodeBase64Url(new TextEncoder().encode(body)),
+		"remozio-signature": encodeBase64Url(new Uint8Array(signature)),
+	};
+	return upgrade(full, path === "mac" ? CONTROL : DATA, headers, options.access);
+}
+
+export interface Phone {
+	handle: string;
+	secret: string;
+	mac?: MacName;
+}
+
+export async function phoneUpgrade(
+	phone: Phone,
+	options: { access?: boolean; protocol?: string; fingerprint?: string } = {},
+): Promise<Response> {
+	const headers = {
+		"remozio-mac": options.fingerprint ?? (await macFingerprint(phone.mac)),
+		"remozio-phone": phone.handle,
+		"remozio-secret": phone.secret,
+	};
+	return upgrade("/v1/relay/phone", options.protocol ?? DATA, headers, options.access);
+}
+
+// The client side of one accepted WebSocket. It keeps everything that arrives, in order.
+export class Socket {
+	private readonly waiting: ((value: string) => void)[] = [];
+	private readonly received: string[] = [];
+	readonly closed: Promise<string>;
+
+	constructor(private readonly socket: WebSocket) {
+		socket.binaryType = "arraybuffer";
+		socket.addEventListener("message", (event) => {
+			const value = typeof event.data === "string" ? event.data : encodeBase64Url(new Uint8Array(event.data as ArrayBuffer));
+			const next = this.waiting.shift();
+			if (next) next(value);
+			else this.received.push(value);
+		});
+		this.closed = new Promise((resolve) => {
+			socket.addEventListener("close", (event) => resolve(`${event.code} ${event.reason}`));
+		});
+		socket.accept();
+	}
+	send(value: string | Uint8Array) {
+		this.socket.send(value);
+	}
+	// The next text message, or the next binary message as base64url.
+	next(): Promise<string> {
+		const value = this.received.shift();
+		return value === undefined ? new Promise((resolve) => this.waiting.push(resolve)) : Promise.resolve(value);
+	}
+	close() {
+		this.socket.close(1000, "done");
+	}
+}
+
+export function socket(response: Response): Socket {
+	if (response.status !== 101 || !response.webSocket) throw new Error(`No connection: ${response.status}`);
+	return new Socket(response.webSocket);
 }
 
 export interface SentMessage {

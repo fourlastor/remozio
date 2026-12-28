@@ -45,7 +45,7 @@ final class PortableSetupImportChannelTests: XCTestCase, @unchecked Sendable {
     }
     func testOldOrMissingHandshakeCannotSendCredentialsAndExistingVersionsRemainSupported() async throws {
         let (_, owner, request) = try request(); defer { try? owner.close() }
-        XCTAssertTrue(Set(UInt64(1)...8).isSubset(of: AdministrativeSetupInterface.supportedVersions))
+        XCTAssertTrue(Set(UInt64(1)...5).isSubset(of: AdministrativeSetupInterface.supportedVersions))
         for version: UInt64 in [0, 8, 10] {
             let driver = Driver(); driver.state.withLock { $0.version = version }
             let channel = PortableSetupImportChannel(driver: driver)
@@ -100,7 +100,7 @@ final class PortableSetupImportChannelTests: XCTestCase, @unchecked Sendable {
         let progress = try await channel.progress(); XCTAssertNil(progress)
         XCTAssertEqual(driver.state.withLock { $0.history }, ["hello", "progress"])
         await channel.close()
-        XCTAssertTrue(Set(UInt64(1)...9).isSubset(of: AdministrativeSetupInterface.supportedVersions))
+        XCTAssertTrue(Set(UInt64(1)...5).union([9]).isSubset(of: AdministrativeSetupInterface.supportedVersions))
     }
     func testVersionNineClientCannotSendRefusalRequestsAndTenBindsTheExactResult() async throws {
         let (_, owner, original) = try request(); defer { try? owner.close() }

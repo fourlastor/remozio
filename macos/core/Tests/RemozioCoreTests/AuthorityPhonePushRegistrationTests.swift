@@ -111,8 +111,8 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
             }
         }
         deinit { owner.close(); try? db.close(); store.close(); try? FileManager.default.removeItem(at: root) }
-        func offer(project: String = "project") throws -> PhonePushRegistrationFrame {
-            try .offer(correlationID: pushID(50), offer: PhonePushTokenOffer(token: "synthetic-token", projectID: project, senderID: "123", packageName: "dev.sebastiano.remozio.android"))
+        func offer(project: String = "project", token: String = "synthetic-token") throws -> PhonePushRegistrationFrame {
+            try .offer(correlationID: pushID(50), offer: PhonePushTokenOffer(token: token, projectID: project, senderID: "123", packageName: "dev.sebastiano.remozio.android"))
         }
         func assertCheckpoint() throws {
             let state = try store.read(); XCTAssertNil(state.pending)
@@ -229,6 +229,19 @@ final class AuthorityPhonePushRegistrationTests: XCTestCase {
         XCTAssertThrowsError(try send(h, provider, proof(good)), "A replayed proof does not activate the phone again")
         XCTAssertEqual(try stored(h)?.state, .active)
         try h.assertCheckpoint()
+    }
+
+    /// The phone keeps the last revision that it proved, and refuses a different candidate that is not newer.
+    func testEveryNewCandidateHasAHigherRevisionThanTheLastOne() throws {
+        let h = try Harness(), provider = try checkedRelay(h)
+        let first = try prepared(send(h, provider, h.offer(), wall: 2000)).revision
+        XCTAssertGreaterThan(first, 1, "Phones already hold revision 1 from earlier builds")
+        let changed = try prepared(send(h, provider, h.offer(token: "changed-token"), wall: 1500)).revision
+        XCTAssertGreaterThan(changed, first, "The clock moved back after the first offer")
+        let row = try XCTUnwrap(stored(h))
+        try h.owner.updatePushRelay { try $0.forget(phoneID: row.phoneID, candidate: row.candidate) }
+        let again = try prepared(send(h, provider, h.offer(token: "changed-token"), wall: 3000)).revision
+        XCTAssertGreaterThan(again, changed, "The Mac no longer has the earlier candidate")
     }
 
     func testCheckpointFailureWithholdsTheProofOutcome() throws {

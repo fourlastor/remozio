@@ -60,7 +60,7 @@ Provider changes cancel suspended fetches through the observed generation. Publi
 Pairing changes invalidate fetch entries before committing trust changes. An older fetch cannot clear replacement demand.
 A failed or uncertain journal owner closes. Reopening reads the durable file without resetting corrupt state.
 
-## Recovery and settings
+## Recovery and limits
 
 Startup installs periodic recovery before attempting immediate reconciliation.
 Recovery covers a journal commit followed by process exit or enqueue failure.
@@ -70,10 +70,8 @@ Startup preserves their pending hints. Their worker checks the current provider 
 
 Ingress and fetch queues have separate admission owners. Each counts persisted work, unfinished enqueue futures and uncertain calls.
 A timed-out enqueue retains capacity until its future finishes. A synchronous uncertain call retains capacity until process restart.
-Changing a queue limit preserves those reservations and existing work.
 
-Advanced settings stay collapsed until opened. They expose both queue limits, attempts per job, initial retry delay, snapshot timeout and recovery interval.
-The defaults are 256 jobs per queue, five attempts, ten seconds initial delay, thirty seconds per snapshot and fifteen minutes between recovery runs.
+The limits are constants in the code. There are no settings for them: 256 jobs per queue, five attempts, ten seconds initial delay, thirty seconds per snapshot and fifteen minutes between recovery runs.
 Snapshot guards do not require validated internet access. The enrolled transport can try the LAN even when Android cannot validate the internet.
 Android may delay work. Attempt exhaustion does not clear the journal; later recovery can schedule another guard.
 These intervals do not change a request's expiry or make a retained request current.

@@ -19,10 +19,10 @@ Weight drift. For the classes that a pull request selected (MODE=selected), or w
 mode), the measured class total, the sum of its per-test durations in these logs, is compared with its weight in
 WEIGHTS. A class more than DRIFT_RATIO over its weight plus DRIFT_MARGIN_SECONDS fails a pull request that does not
 also update WEIGHTS. A class split under "methods" is compared with the sum of the method weights of the tests that
-ran here, since each runner runs only part of it. Pushes to main, the nightly run and manual runs only warn.
+ran here, since a pull request can select only part of it. Pushes to main, the nightly run and manual runs only warn.
 
 Nightly total. On the scheduled run, a warning (never a failure) is printed when the summed per-test time exceeds
-the exceptions file's nightly_total_cap_seconds, scaled to this job's share of the parts.
+the exceptions file's nightly_total_cap_seconds.
 """
 import argparse
 import importlib.util
@@ -157,8 +157,7 @@ def drift_classes(mode, selected_tests, changed, read_text):
     return classes
 
 
-def evaluate(measured, caps, nightly_cap, weights, *, event, mode, selected_tests, changed, read_text, rerun,
-             parts=1):
+def evaluate(measured, caps, nightly_cap, weights, *, event, mode, selected_tests, changed, read_text, rerun):
     """Return (errors, warnings) for one job's measurements. `changed` is None when the changes are unknown."""
     errors = check_limits(measured, caps, rerun)
     warnings = []
@@ -176,9 +175,9 @@ def evaluate(measured, caps, nightly_cap, weights, *, event, mode, selected_test
         # Main and nightly runs report drift for every class, as warnings only.
         warnings += [f'weight drift: {line}' for line in drift(measured, weights, {test_class(t) for t in measured})]
     if event == 'schedule':
-        total, cap = sum(measured.values()), nightly_cap / max(parts, 1)
-        if total > cap:
-            warnings.append(f'macos/core tests took {total:.0f}s in this job, over its {cap:.0f}s share of the '
+        total = sum(measured.values())
+        if total > nightly_cap:
+            warnings.append(f'macos/core tests took {total:.0f}s in this job, over the '
                             f'{nightly_cap:.0f}s nightly cap')
     return errors, warnings
 
@@ -243,7 +242,6 @@ def main(argv):
     parser.add_argument('--base', default='', help='the pull request base commit')
     parser.add_argument('--mode', default='full', choices=('full', 'selected'))
     parser.add_argument('--selected-tests', default='')
-    parser.add_argument('--parts', type=int, default=1, help='how many runners share the suite')
     args = parser.parse_args(own)
 
     caps, nightly_cap = load_exceptions(json.loads(args.exceptions.read_text()))
@@ -254,7 +252,7 @@ def main(argv):
     changed = changed_paths(args.base) if args.event == 'pull_request' else []
     errors, warnings = evaluate(measured, caps, nightly_cap, weights, event=args.event, mode=args.mode,
                                 selected_tests=args.selected_tests, changed=changed, read_text=read_text,
-                                rerun=xctest_rerunner(args.package_path, flags), parts=args.parts)
+                                rerun=xctest_rerunner(args.package_path, flags))
     for warning in warnings:
         print(f'::warning::{warning}')
     for error in errors:

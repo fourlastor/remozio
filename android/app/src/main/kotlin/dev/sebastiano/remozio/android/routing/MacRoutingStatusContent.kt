@@ -58,7 +58,6 @@ internal fun rememberRoutingControls(recordID: CborValue.Bytes): MacRoutingContr
     }
     return key(connection) {
         val published by connection.state.collectAsStateWithLifecycle()
-        val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         var tick by remember { mutableLongStateOf(0) }
         var working by remember { mutableStateOf(false) }
@@ -70,8 +69,8 @@ internal fun rememberRoutingControls(recordID: CborValue.Bytes): MacRoutingContr
                 while (isActive) { tick++; delay(1000) }
             }
         }
-        val model = remember(published, policy, tick) {
-            routingDisplay(connection.snapshot(), policy.freshnessSeconds * 1000L, connection.canSetAway())
+        val model = remember(published, tick) {
+            routingDisplay(connection.snapshot(), ROUTING_FRESHNESS_MILLIS, connection.canSetAway())
         }
         MacRoutingControls(model, working, refreshing, incomplete, onSetAway = {
             if (!working && !refreshing && connection.canSetAway()) {
