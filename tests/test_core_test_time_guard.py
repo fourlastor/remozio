@@ -40,10 +40,10 @@ class FakeRerun:
 
 
 def evaluate(times, rerun=None, event='pull_request', mode='selected', selected='', changed=(), files=None,
-             parts=1, nightly_cap=9500.0):
+             nightly_cap=9500.0):
     files = files or {}
     return GUARD.evaluate(times, CAPS, nightly_cap, WEIGHTS, event=event, mode=mode, selected_tests=selected,
-                          changed=list(changed), read_text=files.get, rerun=rerun or FakeRerun(), parts=parts)
+                          changed=list(changed), read_text=files.get, rerun=rerun or FakeRerun())
 
 
 class LogParsingTests(unittest.TestCase):
@@ -234,11 +234,11 @@ class WeightDriftTests(unittest.TestCase):
 
 
 class NightlyTotalTests(unittest.TestCase):
-    def test_the_nightly_run_warns_over_its_share_of_the_cap(self):
+    def test_the_nightly_run_warns_over_the_cap(self):
         times = measured(**{f'TinyTests__test{index}': 15 for index in range(10)})
-        _, warnings = evaluate(times, event='schedule', mode='full', parts=2, nightly_cap=280)
+        _, warnings = evaluate(times, event='schedule', mode='full', nightly_cap=140)
         self.assertTrue(any('nightly cap' in warning for warning in warnings))
-        errors, warnings = evaluate(times, event='schedule', mode='full', parts=1, nightly_cap=280)
+        errors, warnings = evaluate(times, event='schedule', mode='full', nightly_cap=280)
         self.assertEqual(errors, [])
         self.assertFalse(any('nightly cap' in warning for warning in warnings))
 

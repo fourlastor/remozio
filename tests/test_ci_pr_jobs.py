@@ -167,7 +167,7 @@ class JobSelectionTests(unittest.TestCase):
 
     def test_the_workflow_gates_each_selected_job_on_its_output(self):
         text = WORKFLOW.read_text()
-        for name in (*JOBS.JOBS, 'mac_core_mode', 'mac_core_parts', 'mac_core_tests', 'mac_release'):
+        for name in (*JOBS.JOBS, 'mac_core_mode', 'mac_core_tests', 'mac_release'):
             with self.subTest(name=name):
                 self.assertIn(f'{name}: ${{{{ steps.select.outputs.{name} }}}}', text)
         for job in JOBS.JOBS:
@@ -551,7 +551,7 @@ class CoreTestSelectionTests(unittest.TestCase):
                 self.assertEqual(module, 'RemozioCoreTests')
                 self.assertLess(weights[test_class], 10)
                 self.assertTrue((ROOT / f'macos/core/Tests/RemozioCoreTests/{test_class}.swift').is_file())
-        self.assertLess(JOBS.estimate(JOBS.SMOKE_CLASSES, json.loads((ROOT / JOBS.WEIGHTS).read_text())), 60)
+        self.assertLess(sum(weights[name.split('.')[1]] for name in JOBS.SMOKE_CLASSES), 60)
 
     def test_admission_barriers_are_existing_core_sources(self):
         for path in JOBS.ADMISSION_BARRIERS:
@@ -680,18 +680,16 @@ class CoreTestSelectionTests(unittest.TestCase):
             self.assertIn('::warning::', printed.getvalue())
             values = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual({job: values[job] for job in JOBS.JOBS}, {job: 'true' for job in JOBS.JOBS})
-            self.assertEqual((values['mac_core_mode'], values['mac_core_parts'], values['mac_core_tests']),
-                             ('full', '[1, 2]', ''))
+            self.assertEqual((values['mac_core_mode'], values['mac_core_tests']), ('full', ''))
             self.assertEqual(values['mac_release'], 'true')
 
-    def test_all_selects_every_job_and_the_full_suite_on_two_runners(self):
+    def test_all_selects_every_job_and_the_full_suite(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'output'
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(JOBS.main(['--all', '--github-output', str(output)]), 0)
             values = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual(values['mac_core_mode'], 'full')
-            self.assertEqual(values['mac_core_parts'], '[1, 2]')
             self.assertEqual(values['mac_release'], 'true')
             self.assertTrue(all(values[job] == 'true' for job in JOBS.JOBS))
 
