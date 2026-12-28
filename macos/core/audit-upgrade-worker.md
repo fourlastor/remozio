@@ -10,13 +10,13 @@ The cutover crash reached activation-plan decoding through the machine store.
 
 ## Execution and cancellation
 
-`SetupAuditUpgradeWorkExecutor` runs one blocking body at a time on a thread with an explicit 8 MiB stack.
+`SetupMaintenanceWorkExecutor` runs one blocking body at a time on a thread with an explicit 8 MiB stack.
 The setup owner keeps one executor. It starts no thread while it is idle.
 A concurrent request fails. It does not start another body or join a queue.
 A finished or failed body frees the slot before its result returns.
 
 The waiting Swift task uses a cancellation handler.
-The handler cancels an explicit `SetupAuditUpgradeCancellation` token.
+The handler cancels an explicit `SetupMaintenanceCancellation` token.
 The endpoint imports authorization on the exported invocation and passes it to `performAuditUpgradeWork`.
 The setup owner takes the worker's cancellation token from that same authorization.
 Authorization checks the token before and after every rights check.

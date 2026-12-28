@@ -25,7 +25,7 @@ final class SetupRestartRecoveryEndpointTests: XCTestCase, @unchecked Sendable {
             let host: (@Sendable () throws -> Void)?
             if hasHost {
                 host = { [self] in
-                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes)
+                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes)
                     onHost?(); try f.processLease.validate()
                 }
             } else { host = nil }

@@ -80,7 +80,7 @@ final class SetupOrphanRecoveryOperationsTests: XCTestCase, @unchecked Sendable 
             let peer = self.peer
             let ops = try SetupOrphanRecoveryOperations.owned(owner: f.retained.owner, effects: .init(
                 verifyPeer: { peer }, routing: { [self] in route.withLock { $0 } }, checkHost: { [self] in
-                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes)
+                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes)
                     hostChecks.withLock { $0 += 1 }; onHost?(); try f.processLease.validate()
                 }, importAuthorization: { [self] _ in
                     imports.withLock { $0 += 1 }
@@ -120,7 +120,7 @@ final class SetupOrphanRecoveryOperationsTests: XCTestCase, @unchecked Sendable 
         let thread = Thread {
             do {
                 try MachineUpdateReplacementTests.withMaintenanceWriterFixture { writer in
-                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes)
+                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes)
                     let f = try ExplicitStartupFixture(writer, reserveInProcess: window)
                     if !window { f.invocation = try f.retained.invocation(captured: binding) }
                     if let seed { try f.seed(seed) }
@@ -146,7 +146,7 @@ final class SetupOrphanRecoveryOperationsTests: XCTestCase, @unchecked Sendable 
             } catch { outcome.withLock { $0 = .failure(error) } }
             finished.signal()
         }
-        thread.stackSize = SetupAuditUpgradeWorkExecutor.stackBytes
+        thread.stackSize = SetupMaintenanceWorkExecutor.stackBytes
         thread.name = "Remozio orphan recovery fixture"; thread.start()
         guard finished.wait(timeout: .now() + Self.remaining(outerDeadline)) == .success else {
             return XCTFail("Fixture did not return within its operation and setup deadlines")
@@ -467,7 +467,7 @@ final class SetupOrphanRecoveryOperationsTests: XCTestCase, @unchecked Sendable 
 
     func testOwnerRepublishesAfterBusyExecutorAndFailedCleanup() throws {
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
-        let cleanup = Mutex(0), probe = Mutex<SetupAuditUpgradeWorkExecutor.OwnedAttempts?>(nil)
+        let cleanup = Mutex(0), probe = Mutex<SetupMaintenanceWorkExecutor.OwnedAttempts?>(nil)
         defer { release.signal() }
         try withFixture(seed: .stopped, prepare: { f in
             let owner = f.retained.owner

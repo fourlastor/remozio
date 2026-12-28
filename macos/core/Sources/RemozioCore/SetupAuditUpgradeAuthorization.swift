@@ -9,8 +9,8 @@ final class SetupAuditUpgradeAuthorization: @unchecked Sendable, CustomStringCon
     private let processID = getpid()
     private let lock = NSLock()
     private let verifyRights: () throws -> Void
-    private let cancellation: SetupAuditUpgradeCancellation
-    var cancellationToken: SetupAuditUpgradeCancellation { cancellation }
+    private let cancellation: SetupMaintenanceCancellation
+    var cancellationToken: SetupMaintenanceCancellation { cancellation }
     private let closeRights: () -> Void
     private var closed = false
     var description: String { "SetupAuditUpgradeAuthorization(redacted)" }
@@ -18,7 +18,7 @@ final class SetupAuditUpgradeAuthorization: @unchecked Sendable, CustomStringCon
 
     /// Call on the exported invocation before dispatching work. The endpoint must also bind cancellation to its connection.
     static func open(externalForm: Data, invocation: XPCInvocationGuard,
-                     cancellation: SetupAuditUpgradeCancellation = .init()) throws -> SetupAuditUpgradeAuthorization {
+                     cancellation: SetupMaintenanceCancellation = .init()) throws -> SetupAuditUpgradeAuthorization {
         guard getuid() == 0, geteuid() == 0 else { throw SetupAdministratorAuthorizationError.wrongProcess }
         let peer = try invocation.verifyInvocation()
         guard peer.userID > 0, peer.userID < UInt32.max else { throw SetupAdministratorAuthorizationError.wrongProcess }
@@ -31,7 +31,7 @@ final class SetupAuditUpgradeAuthorization: @unchecked Sendable, CustomStringCon
         do { try value.validate(); return value } catch { value.close(); throw error }
     }
     // Ordinary-owner lifecycle controls cannot import native Root rights or grant admission to a native factory.
-    static func openOwned(callerUID: uid_t = getuid(), cancellation: SetupAuditUpgradeCancellation = .init(), verifyRights: @escaping () throws -> Void,
+    static func openOwned(callerUID: uid_t = getuid(), cancellation: SetupMaintenanceCancellation = .init(), verifyRights: @escaping () throws -> Void,
                           closeRights: @escaping () -> Void = {}) throws -> SetupAuditUpgradeAuthorization {
         guard getuid() > 0, getuid() == geteuid(), callerUID > 0, callerUID < UInt32.max else {
             throw SetupAdministratorAuthorizationError.wrongProcess
@@ -40,7 +40,7 @@ final class SetupAuditUpgradeAuthorization: @unchecked Sendable, CustomStringCon
             verifyRights: verifyRights, closeRights: closeRights)
         do { try value.validate(); return value } catch { value.close(); throw error }
     }
-    private init(callerUID: uid_t, processOwner: uid_t, cancellation: SetupAuditUpgradeCancellation, verifyRights: @escaping () throws -> Void, closeRights: @escaping () -> Void) {
+    private init(callerUID: uid_t, processOwner: uid_t, cancellation: SetupMaintenanceCancellation, verifyRights: @escaping () throws -> Void, closeRights: @escaping () -> Void) {
         self.callerUID = callerUID; self.processOwner = processOwner; self.cancellation = cancellation
         self.verifyRights = verifyRights; self.closeRights = closeRights
     }

@@ -187,7 +187,7 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
             let closing = VoidProbe { try await f.owner.closeWhenIdle() }
             let claim = try f.claim(), actual = try joined(claim)
             XCTAssertTrue(actual.evidence.windowWriteNeverPossible); XCTAssertTrue(actual.evidence.invocationCleanupReturned)
-            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupAuditUpgradeWorkExecutor.stackBytes)
+            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupMaintenanceWorkExecutor.stackBytes)
             XCTAssertEqual(calls.withLock { $0 }, 1); XCTAssertTrue(try actual.releaseIfWindowFree())
             try closing.wait(); let exclusive = try f.installer.acquireExclusive(); exclusive.close()
         }
@@ -633,7 +633,7 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(closing.done.wait(timeout: .now() + 0.05), .timedOut); XCTAssertEqual(closed.withLock { $0 }, 0)
             resume.signal(); try busy.wait(); try closing.wait()
             XCTAssertEqual(closed.withLock { $0 }, 1)
-            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupAuditUpgradeWorkExecutor.stackBytes); f.assertHeld()
+            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupMaintenanceWorkExecutor.stackBytes); f.assertHeld()
         }
     }
     func testRestorationPhaseRetriesBusyOnlyUntilTheOriginalExecutorReturns() throws {
@@ -650,7 +650,7 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(entered.wait(timeout: .now() + 3), .success)
             let waiting = VoidProbe {
                 try await phases.run {
-                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes)
+                    XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes)
                     calls.withLock { $0 += 1 }
                 }
             }
@@ -706,7 +706,7 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
                     closing.signal(); XCTAssertEqual(release.wait(timeout: deadline), .success)
                 })
                 let thread = Thread { cell.value = nil; returned.signal() }
-                thread.stackSize = SetupAuditUpgradeWorkExecutor.stackBytes; thread.start()
+                thread.stackSize = SetupMaintenanceWorkExecutor.stackBytes; thread.start()
                 XCTAssertEqual(closing.wait(timeout: deadline), .success)
                 XCTAssertEqual(signals.withLock { $0 }, 1); f.assertHeld()
                 release.signal(); XCTAssertEqual(returned.wait(timeout: deadline), .success)

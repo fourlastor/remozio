@@ -5,8 +5,8 @@ import XCTest
 @testable import RemozioCore
 
 enum SetupExecutorAdmissionTestPhases {
-    static func owned(executor: SetupAuditUpgradeWorkExecutor,
-        deadline: ContinuousClock.Instant? = nil, cancellation: SetupAuditUpgradeCancellation? = nil) throws
+    static func owned(executor: SetupMaintenanceWorkExecutor,
+        deadline: ContinuousClock.Instant? = nil, cancellation: SetupMaintenanceCancellation? = nil) throws
         -> SetupRetainedInvocationReservation.RestorationPhases {
         let work = try SetupOwnerAsyncWork.fixtureOwned(), reply = try SetupOwnerAsyncWork.fixtureOwned()
         let hold = try SetupAccountOwner.ExecutorAdmission.durableOwned(admission: work.admit(), reply: reply.admit(), activity: nil)
@@ -45,7 +45,7 @@ final class SetupExecutorAdmissionHoldTests: XCTestCase {
             activity = try .init(); installer = try activity.open()
             held = try .durableOwned(admission: work.admit(), reply: reply.admit(), activity: installer.acquireShared())
         }
-        func phases(_ executor: SetupAuditUpgradeWorkExecutor = .init()) throws -> Phases {
+        func phases(_ executor: SetupMaintenanceWorkExecutor = .init()) throws -> Phases {
             try .owned(executor: executor, hold: held)
         }
         func assertHeld() {

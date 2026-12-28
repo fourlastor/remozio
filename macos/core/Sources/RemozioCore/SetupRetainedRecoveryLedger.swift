@@ -16,7 +16,7 @@ final class SetupRetainedRecoveryLedger: @unchecked Sendable, CustomStringConver
     private let process = getpid(), lock = NSLock()
     private var entered = false, stopPossible = false, windowWritePossible = false, sealed = false
     private var closingCleanup = false
-    private let executor: SetupAuditUpgradeWorkExecutor?
+    private let executor: SetupMaintenanceWorkExecutor?
     private var workers: [Worker] = [], workersJoined: Set<UUID> = []
     private var activeLoans: Set<UUID> = [], loansStarted = 0, loansReturned = 0
     private var cleanup: [Cleanup] = [], cleanupRegistered = 0, cleanupReturned = 0
@@ -30,7 +30,7 @@ final class SetupRetainedRecoveryLedger: @unchecked Sendable, CustomStringConver
 
     /// The owning reservation's admission. Synchronous cleanup runs on the executor under a worker hold on it.
     private let hold: SetupAccountOwner.ExecutorAdmission?
-    init(executor: SetupAuditUpgradeWorkExecutor?, hold: SetupAccountOwner.ExecutorAdmission? = nil) {
+    init(executor: SetupMaintenanceWorkExecutor?, hold: SetupAccountOwner.ExecutorAdmission? = nil) {
         self.executor = executor; self.hold = hold
     }
     /// Latch before returning maintenance inputs or window metadata, and before consuming a recapture chain.
