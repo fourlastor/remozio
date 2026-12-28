@@ -231,6 +231,7 @@ struct OrdinarySetupContent: View {
     }
     private func detail(_ row: MacOrdinarySetupControls.Row) -> LocalizedStringKey {
         switch row.state {
+        case .unknown: return "Not checked"
         case .pending: return "Pending"
         case .running:
             if let elapsed = row.elapsedMilliseconds {
@@ -246,6 +247,7 @@ struct OrdinarySetupContent: View {
     }
     private func icon(_ state: MacOrdinarySetupControls.State) -> String {
         switch state {
+        case .unknown: "questionmark.circle"
         case .pending, .running: "circle"
         case .done: "checkmark.circle.fill"
         case .failed, .interrupted: "exclamationmark.circle"

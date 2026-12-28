@@ -99,7 +99,10 @@ public final class MacOrdinarySetupControls {
     public enum Phase: UInt64, CaseIterable, Equatable, Sendable {
         case account = 1, serviceAccounts, runtimeFiles, startServices
     }
-    public enum State: Equatable, Sendable { case pending, running, done, failed, incomplete, interrupted }
+    public enum State: Equatable, Sendable {
+        /// `unknown` means that no saved progress and no run tells the state of the step.
+        case unknown, pending, running, done, failed, incomplete, interrupted
+    }
     public enum Notice: Equatable, Sendable {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
@@ -192,7 +195,7 @@ public final class MacOrdinarySetupControls {
             } else if notice == .authorizationFailed && durable.prefix(Int(phase.rawValue) - 1).allSatisfy({ $0 }) {
                 state = .failed
             } else {
-                state = .pending
+                state = progress.loaded || observed != nil ? .pending : .unknown
             }
             return Row(phase: phase, state: state, elapsedMilliseconds: phase == observed ? observation?.elapsedMilliseconds : nil)
         }
