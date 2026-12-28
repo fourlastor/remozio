@@ -7,7 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /** One coalesced signal retries retained challenges without adding work beyond the queue limit. */
-internal class PushRegistrationReconcileRetry {
+internal class PushRegistrationReconcileRetry(private val onFailure: (Exception) -> Unit = {}) {
     private val signals = Channel<Unit>(Channel.CONFLATED)
 
     fun enqueue(admit: () -> Boolean): Boolean {
@@ -21,7 +21,7 @@ internal class PushRegistrationReconcileRetry {
         while (currentCoroutineContext().isActive) {
             val complete = try { reconcile() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { false }
+            catch (failure: Exception) { onFailure(failure); false }
             if (complete) signals.receive() else delay(10_000)
         }
     }
