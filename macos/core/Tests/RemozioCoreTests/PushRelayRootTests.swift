@@ -753,6 +753,28 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.result(reply(late, 200, #"{"result":"ok","project_id":"p","package":"dev.example.app","relay":"ready"}"#))
         XCTAssertNil(try relay.phoneRelayUpgrade(connection: nil), "An answer of the old address changes nothing")
     }
+    func testARestartedMacAsksUntilTheRelayAnswers() throws {
+        let journal = try journal(), first = relay(journal)
+        try first.start(); try ready(journal, first); first.close()
+
+        let relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try relay.reconcile()
+        let offline = try XCTUnwrap(relay.work().items.first)
+        try relay.reconcile()
+        try relay.result(reply(offline, 0, ""))
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [])
+        clock.advance(PushRelayRoot.failureBackoffMilliseconds)
+        let info = try XCTUnwrap(relay.work().items.first, "The Mac started before its network")
+        XCTAssertEqual(info.request.operation, .info)
+
+        try relay.reconcile()
+        try relay.result(reply(info, 200, #"{"result":"ok","project_id":"p","package":"dev.example.app","relay":"ready"}"#))
+        XCTAssertEqual(try relay.work().phoneRelay, endpoint, "The answer came after the next turn")
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "One answer is enough")
+    }
     /// Checks the signature over the path and returns the signed fields.
     private func signedFields(_ request: URLRequest, path: String) throws -> [String: Any] {
         XCTAssertEqual(request.url?.absoluteString, "wss://relay.example.com" + path)

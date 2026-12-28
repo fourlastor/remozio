@@ -29,7 +29,9 @@ public actor DirectApprovalTransportService {
         self.requestRefreshMilliseconds = requestRefreshMilliseconds
         let feed = try AuthorityTrustFeed(serviceName: authorityServiceName, peerPolicy: authorityPolicy,
             macID: macID, accountID: accountID, timeoutMilliseconds: authorityTimeoutMilliseconds,
-            refreshMilliseconds: refreshMilliseconds, maximumWaiting: maximumWaiting)
+            refreshMilliseconds: refreshMilliseconds,
+            // Relayed phones have their own connections, and all of them can ask Root at the same time.
+            maximumWaiting: phoneRelayPort == nil ? maximumWaiting : min(64, maximumWaiting + maximumConnections))
         self.feed = feed
         useDefaultDelivery = handler == nil
         host = try DirectApprovalTransportHost(macID: macID, accountID: accountID, identity: identity,

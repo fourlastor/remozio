@@ -280,7 +280,11 @@ final class PhoneRelayConnectorTests: XCTestCase, @unchecked Sendable {
         var timing = Self.fast; timing.idle = .milliseconds(300)
         try await withRelay(timing) { _, relay, _ in
             let phone = try relay.phoneArrives()
-            try await until { phone.state.withLock { $0.closed } }
+            // Empty messages carry no data, so they do not keep the connection.
+            try await until {
+                if let connection = phone.state.withLock({ $0.connection }) { Relay.send(.data(Data()), on: connection) }
+                return phone.state.withLock { $0.closed }
+            }
         }
     }
 

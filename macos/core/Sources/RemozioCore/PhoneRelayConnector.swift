@@ -171,8 +171,8 @@ actor PhoneRelayCopy {
             switch try await relay.receive() {
             case .data(let data):
                 guard data.count <= PhoneRelayProtocol.maximumMessageBytes else { return }
-                lastData = .now
                 if data.isEmpty { continue }
+                lastData = .now
                 try await local.send(data)
                 read += data.count
                 // The next message could pass the limit. Each confirmation costs the phone's budget, so do not send more.

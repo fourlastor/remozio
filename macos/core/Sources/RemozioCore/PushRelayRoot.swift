@@ -83,6 +83,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         var accepted: Set<UUID> = []
         /// By phone: a request that the phone may still show has ended, and no later wake has a result yet.
         var recalls: [Data: Recall] = [:]
+        /// Ends with the answer and not with the request, so a lost answer is asked for again.
         var infoRequested = true
         /// The relay whose last `info` answer allowed connections of phones. Root asks again after each start.
         var phoneRelay: PushRelayEndpoint?
@@ -316,7 +317,6 @@ public final class PushRelayRoot: @unchecked Sendable {
                 if !item.attempted, case .wake(_, let phone) = item.kind { item.recall = current.recalls[phone]?.id }
                 item.attempted = true
                 current.items[id] = item
-                if case .info = item.kind { current.infoRequested = false }
                 var fields = item.fields
                 // A push must not outlive its request, also when an earlier attempt failed.
                 if case .wake(let phone, let wake, let enrollment, _) = fields, let expires = item.expiresAt {
@@ -355,7 +355,7 @@ public final class PushRelayRoot: @unchecked Sendable {
             state.withLock {
                 $0.status = .ready(projectID: project, packageName: package)
                 // The owner may have changed the address since this answer.
-                if $0.items[result.workID] != nil { $0.phoneRelay = phoneRelay ? endpoint : nil }
+                if $0.items[result.workID] != nil { $0.phoneRelay = phoneRelay ? endpoint : nil; $0.infoRequested = false }
             }
             done = true
         case (.register(let phone, let candidate), .ok):
