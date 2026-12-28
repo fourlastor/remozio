@@ -194,7 +194,7 @@ private fun AuditOpened(selected: AuditSelection, pane: Boolean, technical: Bool
         else RequestRecordContent(record, selected.scope.label, close, onTechnical)
     }
     if (!pane) Sheet(onClose) { content(onClose) }
-    else DetailPane(stringResource(if (technical || record == null) R.string.audit_details else record.result.word), onClose) { close ->
+    else DetailPane(stringResource(if (technical || record == null) R.string.audit_details else record.result.word), onClose, page = technical) { close ->
         Surface(Modifier.padding(start = Edge, end = Edge, bottom = 24.dp).widthIn(max = 560.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceBright) { content(close) }
     }
 }
