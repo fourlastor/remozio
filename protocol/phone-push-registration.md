@@ -64,7 +64,7 @@ The body is an ordered array with exactly fourteen values:
 | 0–7 | ownerID, macID, accountID, relaySenderID, lifecycleEpoch, phoneID, enrollmentEpoch, candidateID: bytes16 each |
 | 8 | Token digest: bytes32 |
 | 9 | Enrollment routing tag: bytes32 |
-| 10 | Positive candidate revision |
+| 10 | Positive candidate revision; a new candidate has a higher revision than every earlier one for the same enrollment |
 | 11 | Operation ID: bytes16 |
 | 12–13 | Issued and expiry Unix milliseconds; expiry is later than issue |
 
