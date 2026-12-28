@@ -1,14 +1,14 @@
 import Foundation
 import RemozioProtocol
 
-/// LAN scope from the protected Authority pairing configuration.
-public struct PairingLANScope: Equatable, Sendable {
-    public enum AddressFamily: UInt64, Sendable { case ipv4 = 4, ipv6 = 6 }
+/// The interface and address family that Root chose for one pairing window.
+struct PairingLANScope: Equatable, Sendable {
+    enum AddressFamily: UInt64, Sendable { case ipv4 = 4, ipv6 = 6 }
 
-    public let interfaceName: String
-    public let family: AddressFamily
+    let interfaceName: String
+    let family: AddressFamily
 
-    public init(interfaceName: String, family: AddressFamily) throws {
+    init(interfaceName: String, family: AddressFamily) throws {
         let bytes = interfaceName.utf8
         guard (1...15).contains(bytes.count), let first = bytes.first, (97...122).contains(first),
               bytes.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) }) else {

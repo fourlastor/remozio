@@ -33,6 +33,19 @@ struct PairingLANAddressSelection {
         addresses.filter(\.isUsable).map(\.address).min { $0.lexicographicallyPrecedes($1) }
     }
 
+    struct Addresses {
+        var ipv4: [Data] = []
+        var primary: Data?
+        var ipv6: [IPv6Candidate] = []
+
+        func select(_ family: PairingLANScope.AddressFamily) -> Data? {
+            switch family {
+            case .ipv4: PairingLANAddressSelection.ipv4(ipv4, primary: primary)
+            case .ipv6: PairingLANAddressSelection.ipv6(ipv6)
+            }
+        }
+    }
+
     static func contains(_ bound: PairingLANRoute.Address, ipv4: [Data], ipv6: [IPv6Candidate]) -> Bool {
         switch bound {
         case .ipv4(let address):
@@ -96,8 +109,10 @@ struct PairingLANRoute: Sendable {
             return result
         }
         try Task.checkCancellation()
-        let matches = path.availableInterfaces.filter { $0.name == scope.interfaceName && $0.index == Int(index) && $0.type != .loopback }
-        guard matches.count == 1, let interface = matches.first, let address = selectAddress(scope) else {
+        // A path can list the same interface more than once.
+        guard let interface = path.availableInterfaces.first(where: {
+            $0.name == scope.interfaceName && $0.index == Int(index) && $0.type != .loopback
+        }), let address = selectAddress(scope) else {
             throw TransportPairingControlError.unavailableInterface
         }
         let route = Self(scope: scope, interface: interface, index: index, address: address)
@@ -112,29 +127,15 @@ struct PairingLANRoute: Sendable {
     }
 
     private static func selectAddress(_ scope: PairingLANScope) -> Address? {
-        guard let addresses = readAddresses(scope) else { return nil }
-        let selected: Data?
-        switch scope.family {
-        case .ipv4:
-            var primary: Data?
-            if Set(addresses.ipv4).count > 1 {
-                var bytes = [UInt8](repeating: 0, count: 4)
-                if remozio_pairing_ipv4_primary(scope.interfaceName, &bytes) == 0 { primary = Data(bytes) }
-            }
-            selected = PairingLANAddressSelection.ipv4(addresses.ipv4, primary: primary)
-        case .ipv6:
-            selected = PairingLANAddressSelection.ipv6(addresses.ipv6)
-        }
-        return selected.flatMap { Address(family: scope.family, bytes: $0) }
+        readAddresses(scope)?.select(scope.family).flatMap { Address(family: scope.family, bytes: $0) }
     }
 
-    private static func readAddresses(_ scope: PairingLANScope)
-        -> (ipv4: [Data], ipv6: [PairingLANAddressSelection.IPv6Candidate])? {
+    static func readAddresses(_ scope: PairingLANScope) -> PairingLANAddressSelection.Addresses? {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return nil }
         defer { freeifaddrs(first) }
         var cursor = list
-        var ipv4: [Data] = [], ipv6: [PairingLANAddressSelection.IPv6Candidate] = []
+        var result = PairingLANAddressSelection.Addresses()
         while let entry = cursor {
             let info = entry.pointee
             cursor = info.ifa_next
@@ -145,7 +146,7 @@ struct PairingLANRoute: Sendable {
             case (.ipv4, AF_INET):
                 guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
                 let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                ipv4.append(withUnsafeBytes(of: bytes) { Data($0) })
+                result.ipv4.append(withUnsafeBytes(of: bytes) { Data($0) })
             case (.ipv6, AF_INET6):
                 guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
                 let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
@@ -154,10 +155,14 @@ struct PairingLANRoute: Sendable {
                 let status = data.withUnsafeBytes {
                     remozio_pairing_ipv6_flags(scope.interfaceName, $0.bindMemory(to: UInt8.self).baseAddress, &flags)
                 }
-                ipv6.append(.init(address: data, flags: status == 0 ? flags : nil))
+                result.ipv6.append(.init(address: data, flags: status == 0 ? flags : nil))
             default: break
             }
         }
-        return (ipv4, ipv6)
+        if Set(result.ipv4).count > 1 {
+            var bytes = [UInt8](repeating: 0, count: 4)
+            if remozio_pairing_ipv4_primary(scope.interfaceName, &bytes) == 0 { result.primary = Data(bytes) }
+        }
+        return result
     }
 }

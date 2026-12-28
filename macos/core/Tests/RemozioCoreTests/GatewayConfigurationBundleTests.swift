@@ -87,8 +87,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
     }
 
     func testGatewayRenewalPreservesEnabledAndColdDisabledPairingBytes() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        try fixture(pairingPolicy: .v2WithDecisionProof(lanScope: scope)) { foreground, material, inventory in
+        try fixture(pairingPolicy: .v2WithDecisionProof(usesLAN: true)) { foreground, material, inventory in
             let disabledHost = try PairingColdDisableConfiguration(source: foreground.host).target
             let disabled = try foreground.replacingPairingHost(disabledHost)
             for source in [foreground, disabled] {
@@ -99,7 +98,7 @@ final class GatewayConfigurationBundleTests: XCTestCase {
             }
             let stopped = try XCTUnwrap(disabled.host.command.presence.pairing)
             XCTAssertEqual(stopped.v2ActivationEnabled, false)
-            XCTAssertNil(stopped.lanScope)
+            XCTAssertFalse(stopped.usesLAN)
         }
     }
 

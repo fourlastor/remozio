@@ -43,8 +43,8 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
         var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .text(machineDirectory), 2: .bytes(macID),
             3: .bytes(installationID), 4: .bytes(releaseDigest), 5: .bytes(try codePolicy.bytes),
             6: .unsigned(UInt64(maximumConnections)), 7: .unsigned(handshakeTimeoutMilliseconds)]
-        if let scope = pairingPolicy.enabledScope {
-            fields[0] = .unsigned(2); fields[8] = scope
+        if let usesLAN = pairingPolicy.enabledLAN {
+            fields[0] = .unsigned(2); fields[8] = usesLAN
         }
         canonicalBytes = try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
@@ -64,8 +64,8 @@ public struct AdministrativeSetupConfiguration: Sendable, CustomStringConvertibl
         case .unsigned(1) where Set(f.keys) == Set(UInt64(0)...7):
             pairingPolicy = .disabled
         case .unsigned(2) where Set(f.keys) == Set(UInt64(0)...8):
-            guard let scope = f[8] else { throw AdministrativeSetupServiceError.invalidConfiguration }
-            pairingPolicy = try SetupPairingPolicy.decodeEnabledScope(scope)
+            guard let usesLAN = f[8] else { throw AdministrativeSetupServiceError.invalidConfiguration }
+            pairingPolicy = try SetupPairingPolicy.decodeEnabledLAN(usesLAN)
         default: throw AdministrativeSetupServiceError.invalidConfiguration
         }
         let result = try Self(machineDirectory: directory, macID: mac, installationID: installation, releaseDigest: release,

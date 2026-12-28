@@ -251,8 +251,7 @@ final class RuntimeSetupTests: XCTestCase {
     }
 
     func testRootPairingSelectionSurvivesReservationAndPublicationRetry() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        let selections: [SetupPairingPolicy] = [.disabled, .v2WithDecisionProof(lanScope: nil), .v2WithDecisionProof(lanScope: scope)]
+        let selections: [SetupPairingPolicy] = [.disabled, .v2WithDecisionProof(usesLAN: false), .v2WithDecisionProof(usesLAN: true)]
         for selection in selections {
             let f = try fixture(pairingPolicy: selection)
             let retained = try XCTUnwrap(f.machine.accountPreparation(ownerUID: getuid()))
@@ -276,10 +275,10 @@ final class RuntimeSetupTests: XCTestCase {
                 XCTAssertEqual(pairing.canonicalBytes, legacy.canonicalBytes)
                 XCTAssertNil(pairing.v2ActivationEnabled)
                 XCTAssertFalse(pairing.decisionProofRequired)
-            case .v2WithDecisionProof(let scope):
+            case .v2WithDecisionProof(let usesLAN):
                 XCTAssertEqual(pairing.v2ActivationEnabled, true)
                 XCTAssertTrue(pairing.decisionProofRequired)
-                XCTAssertEqual(pairing.lanScope, scope)
+                XCTAssertEqual(pairing.usesLAN, usesLAN)
             }
             XCTAssertTrue(try f.prepare(f.state, writeCommandFile: true).configurationPublished)
             XCTAssertEqual(try published(), before)
