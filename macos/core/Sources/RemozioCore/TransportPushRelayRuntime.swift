@@ -73,12 +73,12 @@ actor TransportPushRelayRuntime {
     /// Opens a fresh Root connection with Transport's own identity for each attempt.
     static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64 = idlePollMilliseconds,
                        verifyCurrent: @escaping @Sendable () throws -> Void,
-                       verifyPolling: (@Sendable () throws -> Void)? = nil,
+                       verifyPolling: (@Sendable () throws -> Void)? = nil, phoneRelayPort: PhoneRelayPort? = nil,
                        report: @escaping @Sendable (PushRelayForwardingStatus) -> Void = { _ in }) throws -> TransportPushRelayRuntime {
         try .init(intervalMilliseconds: intervalMilliseconds, verifyCurrent: verifyCurrent, verifyPolling: verifyPolling, makeAttempt: { verify in
             try transport.requireNativeProcess()
             try verify()
-            return try .native(transport: transport, intervalMilliseconds: intervalMilliseconds)
+            return try .native(transport: transport, intervalMilliseconds: intervalMilliseconds, phoneRelayPort: phoneRelayPort)
         }, report: report)
     }
     /// Owned attempts exercise lifetime races. This constructor does not perform native admission.

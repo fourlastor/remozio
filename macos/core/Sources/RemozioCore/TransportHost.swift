@@ -105,14 +105,16 @@ public final class TransportHost: Sendable {
                 verifyCurrent: scope.validate)
             let activity = try scope.acquireActivity(); controlActivity = activity
             let transport = bootstrap.base.transport
+            let phoneRelayPort = PhoneRelayPort()
             let control = try TransportHostControl(listener: listener, activity: activity, makeForwarder: {
                 try .native(transport: transport, intervalMilliseconds: TransportPushRelayRuntime.idlePollMilliseconds,
-                    verifyCurrent: scope.validate, verifyPolling: scope.validatePolling, report: reportForwarding)
+                    verifyCurrent: scope.validate, verifyPolling: scope.validatePolling, phoneRelayPort: phoneRelayPort,
+                    report: reportForwarding)
             })
             let connector = try RelayConnectorRuntime.native(scope: scope, bootstrap: bootstrap, release: release)
             let host = try TransportSettingsConsumerHost(control: control, lifetime: scope, connector: connector, makeForeground: {
                 try TransportSettingsForegroundRuntime(bootstrap: bootstrap, verifyCurrent: scope.validate,
-                    verifyPolling: scope.validatePolling, report: reportDirect, reportRelay: reportRelay)
+                    verifyPolling: scope.validatePolling, phoneRelayPort: phoneRelayPort, report: reportDirect, reportRelay: reportRelay)
             })
             // Closing starts at once, even while a poll waits. The main loop then fails and the process exits.
             try scope.startAccountTrust(lost: { [weak host] in Task { try? await host?.close() } })

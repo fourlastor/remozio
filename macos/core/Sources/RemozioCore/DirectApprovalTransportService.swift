@@ -21,7 +21,7 @@ public actor DirectApprovalTransportService {
                 maximumConnections: Int = 8, timeoutMilliseconds: UInt64 = 15_000,
                 authorityTimeoutMilliseconds: UInt64 = 5000, refreshMilliseconds: UInt64 = 5000,
                 maximumWaiting: Int = 8, requestDeliveryTimeoutMilliseconds: UInt64 = 30_000,
-                requestRefreshMilliseconds: UInt64 = 5000,
+                requestRefreshMilliseconds: UInt64 = 5000, phoneRelayPort: PhoneRelayPort? = nil,
                 handler: (@Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void)? = nil) throws {
         guard (1...60_000).contains(requestDeliveryTimeoutMilliseconds),
               (1...60_000).contains(requestRefreshMilliseconds) else { throw DirectListenerError.invalidConfiguration }
@@ -29,12 +29,14 @@ public actor DirectApprovalTransportService {
         self.requestRefreshMilliseconds = requestRefreshMilliseconds
         let feed = try AuthorityTrustFeed(serviceName: authorityServiceName, peerPolicy: authorityPolicy,
             macID: macID, accountID: accountID, timeoutMilliseconds: authorityTimeoutMilliseconds,
-            refreshMilliseconds: refreshMilliseconds, maximumWaiting: maximumWaiting)
+            refreshMilliseconds: refreshMilliseconds,
+            // Relayed phones have their own connections, and all of them can ask Root at the same time.
+            maximumWaiting: phoneRelayPort == nil ? maximumWaiting : min(64, maximumWaiting + maximumConnections))
         self.feed = feed
         useDefaultDelivery = handler == nil
         host = try DirectApprovalTransportHost(macID: macID, accountID: accountID, identity: identity,
             binding: binding, maximumConnections: maximumConnections, timeoutMilliseconds: timeoutMilliseconds,
-            validatePeer: { try await feed.validatePeer($0, revision: $1) },
+            phoneRelayPort: phoneRelayPort, validatePeer: { try await feed.validatePeer($0, revision: $1) },
             handler: handler ?? { _, _ in throw DirectHostError.stopped })
     }
 

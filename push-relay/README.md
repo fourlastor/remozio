@@ -107,7 +107,7 @@ In the Android app, open **Settings > Notifications** and import the `google-ser
 
 ## Use the phone on another network
 
-Status: the Mac and phone apps do not use this yet. Those changes follow in issue #1419.
+Status: nobody can use this yet. The Mac keeps a connection to a relay that allows it, but the Mac app cannot send the Access token yet, and the phone app does not connect. Those changes follow in issue #1419.
 
 The phone and the Mac keep their own encrypted connection, and the relay only passes its data. The relay cannot read a request and cannot approve one.
 
@@ -117,9 +117,17 @@ This part works only behind [Cloudflare Access](https://developers.cloudflare.co
 2. Create a self-hosted Access application for the relay's exact address, for example `remozio-push-relay.<your-subdomain>.workers.dev`. Use an address and not the Worker itself, because Access for a whole Worker refuses WebSocket connections.
 3. Give it one policy with the action **Service Auth** that includes this token.
 
-From then on, Access also refuses push requests that do not have the token. The Mac app cannot send the token yet, so **do not turn on Access until the Mac app supports it**.
+A new Access application needs about half a minute until it works everywhere. During this time, some requests can still pass without the token, so do not trust one single check.
 
-**After you lose a phone,** remove it on the Mac, and then make a new service token in Cloudflare and delete the old one. The lost phone cannot reach your Mac anymore, but it still has the old token. With it, somebody could use up the free daily requests of your Cloudflare account, and then push notifications stop too.
+From then on, Access also refuses push requests that do not have the token. Its answer is then status 403 with a web page, not the error format of the relay. The Mac app cannot send the token yet, so **do not turn on Access until the Mac app supports it**.
+
+**After you lose a phone,** do these steps in this order:
+
+1. Remove the phone on the Mac. This also ends the phone's open connections at the relay.
+2. In Cloudflare Zero Trust, **rotate** the service token. You cannot delete a token that an Access policy uses. The token keeps its client ID and gets a new secret. Cloudflare refuses the old secret after about 20 seconds.
+3. Give the new secret to your Mac and your other phones.
+
+After step 1, the lost phone cannot reach your Mac anymore, but it still has the old token. With it, somebody could use up the free daily requests of your Cloudflare account, and then push notifications stop too. Do not rotate the token first: Access would then also refuse the Mac's request to remove the phone, until the Mac has the new secret.
 
 ## Remove a Mac
 

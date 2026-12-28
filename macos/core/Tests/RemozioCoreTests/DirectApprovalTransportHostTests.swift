@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import RemozioProtocol
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
@@ -164,6 +165,44 @@ final class DirectApprovalTransportHostTests: XCTestCase {
         do { try await host.validate(session); XCTFail("Authority denial ignored") } catch { }
         let count = await validator.calls
         XCTAssertEqual(count, 3)
+        await host.close()
+    }
+
+    func testRelayedPhonesHaveTheirOwnListenerThatFollowsTheTrust() async throws {
+        let main = Factory(), relayed = Factory(), port = PhoneRelayPort()
+        let events = Mutex<[@Sendable (DirectListenerEvent) -> Void]>([])
+        let host = DirectApprovalTransportHost(macID: Self.id(1), accountID: Self.id(2),
+            factory: { generation, peers, _, _ in try main.make(generation, peers) },
+            relayedPort: port, relayedFactory: { generation, peers, event, _ in
+                events.withLock { $0.append(event) }
+                return try relayed.make(generation, peers)
+            }, validatePeer: { _, _ in })
+        func waitForPort(_ value: UInt16?) async throws {
+            for _ in 0..<2000 where port.value != value { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(port.value, value)
+        }
+        try await host.replaceTrust(trust()); try await host.start()
+        let first = try XCTUnwrap(relayed.listeners.last)
+        XCTAssertNil(port.value, "Nobody connects before the listener is ready")
+        events.withLock { $0[0] }(.ready(port: 4242))
+        try await waitForPort(4242)
+        _ = try await host.admit(first.peers[0], generation: first.generation)
+
+        try await host.replaceTrust(trust(empty: true))
+        XCTAssertTrue(first.isClosed, "A removed phone loses its relayed connection too")
+        XCTAssertNil(port.value)
+
+        relayed.failNext()
+        try await host.replaceTrust(trust())
+        let starting = await host.state
+        XCTAssertEqual(starting, .starting, "The main listener works without the relayed one")
+
+        try await host.replaceTrust(trust())
+        events.withLock { $0.last }?(.ready(port: 4343))
+        try await waitForPort(4343)
+        events.withLock { $0.last }?(.failed)
+        try await waitForPort(nil)
+        XCTAssertFalse(try XCTUnwrap(main.listeners.last).isClosed)
         await host.close()
     }
 
