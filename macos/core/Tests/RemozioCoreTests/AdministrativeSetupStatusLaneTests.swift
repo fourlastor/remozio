@@ -51,27 +51,6 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         func performPortableImport(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
             record("performPortableImport:authorization:reply:"); reply(Data([1]))
         }
-        func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewaySettingsHelloWithReply:"); reply(1) }
-        func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewaySettingsProgressWithReply:"); reply(Data([1])) }
-        func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("retainGatewaySettings:selection:authorization:reply:"); reply(Data([1]))
-        }
-        func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("resumeGatewaySettings:authorization:reply:"); reply(Data([1]))
-        }
-        func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayActivationHelloWithReply:"); reply(1) }
-        func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayActivationProgressWithReply:"); reply(Data([1])) }
-        func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("activateGateway:settings:authorization:reply:"); reply(Data([1]))
-        }
-        func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayHelloWithReply:"); reply(1) }
-        func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayProgressWithReply:"); reply(Data([1])) }
-        func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("prepareGateway:choices:authorization:reply:"); reply(Data([1]))
-        }
-        func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("resumeGatewayJournal:authorization:reply:"); reply(Data([1]))
-        }
         func activationHello(reply: @escaping @Sendable (UInt64) -> Void) { record("activationHelloWithReply:"); reply(1) }
         func activationProgress(reply: @escaping @Sendable (Data?) -> Void) { record("activationProgressWithReply:"); reply(Data([1])) }
         func activateRuntime(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
@@ -290,7 +269,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
 
     /// Every exported normal selector, keyed by its Objective-C name. Hello selectors are the only ones that may open the lane.
     private static let hellos: Set<String> = ["setupRunHelloWithReply:", "retainedActivationHelloWithReply:", "auditUpgradeHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
-        "gatewaySettingsHelloWithReply:", "gatewayActivationHelloWithReply:", "gatewayHelloWithReply:", "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
+        "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
         "serviceAccountsHelloWithReply:", "enrollmentHelloWithReply:"]
     /// Returns (forwarded, repliedOnce): a nonzero hello or non-nil data reply means the recorder answered.
     nonisolated(unsafe) private static let selectors: [String: (Facade) -> (Bool, Bool)] = {
@@ -321,23 +300,6 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             "portableImportHelloWithReply:": hello { $0.portableImportHello(reply: $1) },
             "portableImportProgressWithReply:": data { $0.portableImportProgress(reply: $1) },
             "performPortableImport:authorization:reply:": data { $0.performPortableImport(bytes, authorization: bytes, reply: $1) },
-            "gatewaySettingsHelloWithReply:": hello { $0.gatewaySettingsHello(reply: $1) },
-            "gatewaySettingsProgressWithReply:": data { $0.gatewaySettingsProgress(reply: $1) },
-            "retainGatewaySettings:selection:authorization:reply:": data {
-                $0.retainGatewaySettings(bytes, selection: bytes, authorization: bytes, reply: $1)
-            },
-            "resumeGatewaySettings:authorization:reply:": data { $0.resumeGatewaySettings(bytes, authorization: bytes, reply: $1) },
-            "gatewayActivationHelloWithReply:": hello { $0.gatewayActivationHello(reply: $1) },
-            "gatewayActivationProgressWithReply:": data { $0.gatewayActivationProgress(reply: $1) },
-            "activateGateway:settings:authorization:reply:": data {
-                $0.activateGateway(bytes, settings: bytes, authorization: bytes, reply: $1)
-            },
-            "gatewayHelloWithReply:": hello { $0.gatewayHello(reply: $1) },
-            "gatewayProgressWithReply:": data { $0.gatewayProgress(reply: $1) },
-            "prepareGateway:choices:authorization:reply:": data {
-                $0.prepareGateway(bytes, choices: bytes, authorization: bytes, reply: $1)
-            },
-            "resumeGatewayJournal:authorization:reply:": data { $0.resumeGatewayJournal(bytes, authorization: bytes, reply: $1) },
             "activationHelloWithReply:": hello { $0.activationHello(reply: $1) },
             "activationProgressWithReply:": data { $0.activationProgress(reply: $1) },
             "activateRuntime:authorization:reply:": data { $0.activateRuntime(bytes, authorization: bytes, reply: $1) },

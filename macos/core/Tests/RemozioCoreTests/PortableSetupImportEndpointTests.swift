@@ -41,7 +41,7 @@ final class PortableSetupImportEndpointTests: XCTestCase, @unchecked Sendable {
         wait(for: [refused], timeout: 2)
     }
     func testAllLegacyHandshakesRefuseRecoveryBeforeRightsOrStorageMutation() throws {
-        for version in 1...9 {
+        for version in [1, 2, 3, 4, 5, 9] {
             let f = try Fixture(); defer { try? f.owner.close() }
             let endpoint = AdministrativeSetupXPCEndpoint(owner: f.owner, verify: { getuid() }, authorize: { _ in XCTFail() }, invalidate: {})
             let reply: @Sendable (UInt64) -> Void = { XCTAssertEqual($0, UInt64(version)) }
@@ -51,9 +51,6 @@ final class PortableSetupImportEndpointTests: XCTestCase, @unchecked Sendable {
             case 3: endpoint.serviceAccountsHello(reply: reply)
             case 4: endpoint.runtimeHello(reply: reply)
             case 5: endpoint.activationHello(reply: reply)
-            case 6: endpoint.gatewayHello(reply: reply)
-            case 7: endpoint.gatewayActivationHello(reply: reply)
-            case 8: endpoint.gatewaySettingsHello(reply: reply)
             default: endpoint.portableImportHello(reply: reply)
             }
             let called = Mutex(false)

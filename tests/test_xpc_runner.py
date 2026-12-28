@@ -21,23 +21,12 @@ class ExperimentTests(unittest.TestCase):
     def test_frame_cases_require_dispatch_only_for_matching_peers(self):
         accepted = subprocess.CompletedProcess([], 0, "accepted", "")
         rejected = subprocess.CompletedProcess([], 3, "rejected:NSCocoaErrorDomain:4102", "")
-        for name in ("gateway-bytes", "gateway-empty", "gateway-nil", "gateway-journal-bytes", "gateway-journal-empty", "gateway-journal-nil", "receipt-bytes", "receipt-empty", "receipt-nil", "frame-bytes", "frame-empty", "frame-nil", "exchange-bytes", "exchange-empty", "exchange-nil", "setup-bytes", "setup-empty", "setup-nil"):
+        for name in ("receipt-bytes", "receipt-empty", "receipt-nil", "frame-bytes", "frame-empty", "frame-nil", "exchange-bytes", "exchange-empty", "exchange-nil", "setup-bytes", "setup-empty", "setup-nil"):
             self.assertTrue(runner.case_matches(name, accepted, 0, True))
             self.assertFalse(runner.case_matches(name, accepted, 0, False))
-        for name in ("gateway-wrong-client", "gateway-wrong-server", "gateway-journal-wrong-client", "gateway-journal-wrong-server", "receipt-wrong-client", "receipt-wrong-server", "frame-wrong-client", "frame-wrong-server", "exchange-wrong-client", "exchange-wrong-server", "setup-wrong-client", "setup-wrong-server"):
+        for name in ("receipt-wrong-client", "receipt-wrong-server", "frame-wrong-client", "frame-wrong-server", "exchange-wrong-client", "exchange-wrong-server", "setup-wrong-client", "setup-wrong-server"):
             self.assertTrue(runner.case_matches(name, rejected, 3, False))
             self.assertFalse(runner.case_matches(name, rejected, 3, True))
-
-    def test_gateway_activation_controls_distinguish_data_dispatch_and_peer_refusal(self):
-        accepted = subprocess.CompletedProcess([], 0, "accepted", "")
-        rejected = subprocess.CompletedProcess([], 3, "rejected:peer", "")
-        for name in ("gateway-activation-bytes", "gateway-activation-empty", "gateway-activation-nil", "gateway-activation-bad-settings", "gateway-activation-bad-auth"):
-            self.assertTrue(runner.case_matches(name, accepted, 0, True))
-            self.assertFalse(runner.case_matches(name, accepted, 0, False))
-        for name in ("gateway-activation-progress", "gateway-activation-wrong-server", "gateway-activation-wrong-client"):
-            result, code = (accepted, 0) if name.endswith("progress") else (rejected, 3)
-            self.assertTrue(runner.case_matches(name, result, code, False))
-            self.assertFalse(runner.case_matches(name, result, code, True))
 
     def test_journal_data_controls_require_observed_native_dispatch(self):
         accepted = subprocess.CompletedProcess([], 0, "accepted", "")
@@ -55,31 +44,9 @@ class ExperimentTests(unittest.TestCase):
 
     def test_setup_progress_has_no_nonce_payload(self):
         accepted = subprocess.CompletedProcess([], 0, "accepted", "")
-        for name in ("setup-progress", "gateway-progress"):
+        for name in ("setup-progress",):
             self.assertTrue(runner.case_matches(name, accepted, 0, False))
             self.assertFalse(runner.case_matches(name, accepted, 0, True))
-
-    def test_settings_payload_refusals_and_progress_dispatch(self):
-        accepted = subprocess.CompletedProcess([], 0, "accepted", "")
-        for name in ("gateway-settings-retain-bytes", "gateway-settings-retain-empty", "gateway-settings-retain-nil",
-                     "gateway-settings-resume-bytes", "gateway-settings-resume-empty", "gateway-settings-resume-nil",
-                     "gateway-settings-retain-bad-selection", "gateway-settings-retain-bad-auth", "gateway-settings-resume-bad-auth"):
-            self.assertTrue(runner.case_matches(name, accepted, 0, True), name)
-            self.assertFalse(runner.case_matches(name, accepted, 0, False), name)
-        self.assertTrue(runner.case_matches("gateway-settings-progress", accepted, 0, False))
-        self.assertFalse(runner.case_matches("gateway-settings-progress", accepted, 0, True))
-
-    def test_settings_peer_refusals_precede_payload_and_exclude_crashes(self):
-        rejected = subprocess.CompletedProcess([], 3, "rejected:peer", "")
-        for name in ("gateway-settings-retain-wrong-server", "gateway-settings-retain-wrong-client",
-                     "gateway-settings-resume-wrong-server", "gateway-settings-resume-wrong-client"):
-            self.assertTrue(runner.case_matches(name, rejected, 3, False), name)
-            self.assertFalse(runner.case_matches(name, rejected, 3, True), name)
-            for code, text in ((4, "timeout"), (-5, "rejected:crash"), (3, "wrong-reply")):
-                result = subprocess.CompletedProcess([], code, text, "")
-                self.assertFalse(runner.case_matches(name, result, 3, False), name)
-
-
 
     def test_crash_and_timeout_are_not_rejections(self):
         for code in (-5, 4):

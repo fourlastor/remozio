@@ -29,5 +29,5 @@ The native entry requires Root, the current signed bundle, an enrolled account a
 
 Owned files, SQLite stores and injected peers test ordering, interruption and generation changes.
 These tests do not prove installed code admission, administrator consent, dedicated account isolation or physical phone delivery.
-[Setup capability 8](macos-settings-app-interface.md) and the [Mac settings action](macos-gateway-settings-app.md) connect this engine to explicit user actions.
+[Setup capability 8](macos-settings-app-interface.md) and the [Mac settings action](macos-gateway-settings-app.md) connected this engine to explicit user actions. [PR 1400](https://github.com/rock3r/remozio/pull/1400) removed both.
 Provider credential continuity and installed service validation remain unproven.

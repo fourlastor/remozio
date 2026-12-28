@@ -9,16 +9,13 @@ public enum AdministrativeSetupInterface {
     public static let serviceAccountsVersion: UInt64 = 3
     public static let runtimeVersion: UInt64 = 4
     public static let activationVersion: UInt64 = 5
-    public static let gatewayVersion: UInt64 = 6
-    public static let gatewayActivationVersion: UInt64 = 7
-    public static let gatewaySettingsVersion: UInt64 = 8
     public static let portableImportVersion: UInt64 = 9
     public static let portableImportRecoveryVersion: UInt64 = 10
     public static let auditUpgradeVersion: UInt64 = 11
     public static let retainedRuntimeVersion: UInt64 = 12
     public static let orphanRecoveryVersion: UInt64 = SetupOrphanRecoveryWire.ipcVersion
     public static let retainedActivationVersion: UInt64 = 14
-    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, gatewayVersion, gatewayActivationVersion, gatewaySettingsVersion, portableImportVersion, portableImportRecoveryVersion, auditUpgradeVersion, orphanRecoveryVersion, retainedActivationVersion]
+    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, portableImportVersion, portableImportRecoveryVersion, auditUpgradeVersion, orphanRecoveryVersion, retainedActivationVersion]
 }
 
 /// Versioned local setup interface. Authenticate the chosen hello before sending an external authorization form.
@@ -31,17 +28,6 @@ public enum AdministrativeSetupInterface {
 }
 
 @objc public protocol AdministrativeSetupXPCProtocol: PortableSetupImportXPCProtocol {
-    func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void)
-    func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void)
-    func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
-    func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
-    func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void)
-    func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void)
-    func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
-    func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void)
-    func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void)
-    func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
-    func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
     func activationHello(reply: @escaping @Sendable (UInt64) -> Void)
     func activationProgress(reply: @escaping @Sendable (Data?) -> Void)
     func activateRuntime(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void)
@@ -91,9 +77,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private var serviceAccountsReady = false
     private var activationReady = false
     private var runtimeReady = false
-    private var gatewayReady = false
-    private var gatewayActivationReady = false
-    private var gatewaySettingsReady = false
     private var portableImportReady = false
     private var portableImportRecoveryReady = false
     private var asynchronousID: UUID?
@@ -529,244 +512,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         } catch { close(); reply(nil) }
     }
 
-    public func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        do {
-            let completed = try operation(handshake: true) { _ in
-                try owner.verifyCurrent(); ready = true; enrollmentReady = true; serviceAccountsReady = true
-                runtimeReady = true; activationReady = true; gatewayReady = true; gatewayActivationReady = true; gatewaySettingsReady = true
-            }
-            defer { completed.activity?.close() }
-            onHandshake(); send { reply(AdministrativeSetupInterface.gatewaySettingsVersion) }
-        } catch { close(); reply(0) }
-    }
-
-    public func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard gatewaySettingsReady else { throw AdministrativeSetupError.unavailable }
-                return try owner.gatewaySettingsProgress(callerUID: uid).map { try $0.bytes } ?? Data()
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-
-    public func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard gatewaySettingsReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                    throw AdministrativeSetupError.invalidConfiguration
-                }
-                let progress = try SetupGatewaySettingsProgress.decode(expected)
-                let selection = try GatewayRuntimeSettingsSelection.decode(selection)
-                guard progress.supportsSettingsChanges, progress.activation.setup.ownerUID == uid, try progress.pending == nil else {
-                    throw AdministrativeSetupError.wrongAccount
-                }
-                try authorize(authorization)
-                return try owner.retainGatewaySettings(callerUID: uid, expected: progress, selection: selection).bytes
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-
-    public func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            // XPC invocation and native rights checks occur synchronously on this exported invocation.
-            // The task captures only the authenticated UID, public progress and release activity.
-            let uid = try verify()
-            let reservation = try lock.withLock { () -> (uid: uid_t, progress: SetupGatewaySettingsProgress, id: UUID, activity: ReleaseActivityToken?, admission: SetupOwnerAsyncWork.Token) in
-                guard !closed, !busy, ready, gatewaySettingsReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                    throw AdministrativeSetupError.unavailable
-                }
-                busy = true
-                let admission: SetupOwnerAsyncWork.Token
-                do { admission = try owner.acquireSetupReplyAdmission() } catch { busy = false; throw error }
-                let activity: ReleaseActivityToken?
-                do { activity = try owner.acquireReleaseActivity() } catch { busy = false; admission.close(); throw error }
-                do {
-                    let progress = try SetupGatewaySettingsProgress.decode(expected)
-                    guard progress.supportsSettingsChanges, progress.activation.setup.ownerUID == uid, try progress.pending != nil else { throw AdministrativeSetupError.wrongAccount }
-                    try authorize(authorization); try activity?.validate()
-                    let id = UUID(); asynchronousID = id
-                    return (uid, progress, id, activity, admission)
-                } catch { busy = false; activity?.close(); admission.close(); throw error }
-            }
-            lock.withLock {
-                guard !closed, asynchronousID == reservation.id else {
-                    reservation.activity?.close(); reservation.admission.close(); busy = false; asynchronousID = nil; return
-                }
-                asynchronousTask = Task { [self, reservation, reply] in
-                    defer {
-                        lock.withLock {
-                            if asynchronousID == reservation.id { asynchronousID = nil; asynchronousTask = nil; busy = false }
-                        }
-                        reservation.activity?.close(); reservation.admission.close()
-                    }
-                    do {
-                        try Task.checkCancellation()
-                        let result = try await owner.resumeGatewaySettings(callerUID: reservation.uid, expected: reservation.progress)
-                        try Task.checkCancellation(); try reservation.activity?.validate()
-                        let bytes = try result.bytes
-                        try reservation.activity?.validate()
-                        finishGatewayOperation(reservation.id, bytes: bytes, failed: false, reply: reply)
-                    } catch { finishGatewayOperation(reservation.id, bytes: nil, failed: true, reply: reply) }
-                }
-            }
-        } catch { close(); reply(nil) }
-    }
-    public func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        do {
-            let completed = try operation(handshake: true) { _ in
-                try owner.verifyCurrent(); ready = true; enrollmentReady = true; serviceAccountsReady = true
-                runtimeReady = true; activationReady = true; gatewayReady = true; gatewayActivationReady = true
-            }
-            defer { completed.activity?.close() }
-            onHandshake(); send { reply(AdministrativeSetupInterface.gatewayActivationVersion) }
-        } catch { close(); reply(0) }
-    }
-    public func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard gatewayActivationReady else { throw AdministrativeSetupError.unavailable }
-                return try owner.gatewayActivationProgress(callerUID: uid).map { try $0.bytes } ?? Data()
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-    public func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        do {
-            let completed = try operation(handshake: true) { _ in
-                try owner.verifyCurrent(); ready = true; enrollmentReady = true; serviceAccountsReady = true
-                runtimeReady = true; activationReady = true; gatewayReady = true
-            }
-            defer { completed.activity?.close() }
-            onHandshake(); send { reply(AdministrativeSetupInterface.gatewayVersion) }
-        } catch { close(); reply(0) }
-    }
-    public func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard gatewayReady else { throw AdministrativeSetupError.unavailable }
-                return try owner.gatewayProgress(callerUID: uid).map { try $0.bytes } ?? Data()
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-    public func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard gatewayReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                    throw AdministrativeSetupError.invalidConfiguration
-                }
-                let progress = try SetupGatewayProgress.decode(expected)
-                guard progress.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
-                let choices = try GatewaySetupPreparationChoices.decode(choices)
-                try authorize(authorization)
-                return try owner.prepareGateway(callerUID: uid, expected: progress, choices: choices).bytes
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-    public func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            // XPC invocation and native rights checks occur synchronously on this exported invocation.
-            // The task captures only the authenticated UID, public progress and release activity.
-            let uid = try verify()
-            let reservation = try lock.withLock { () -> (uid: uid_t, progress: SetupGatewayProgress, id: UUID, activity: ReleaseActivityToken?, admission: SetupOwnerAsyncWork.Token) in
-                guard !closed, !busy, ready, gatewayReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                    throw AdministrativeSetupError.unavailable
-                }
-                busy = true
-                let admission: SetupOwnerAsyncWork.Token
-                do { admission = try owner.acquireSetupReplyAdmission() } catch { busy = false; throw error }
-                let activity: ReleaseActivityToken?
-                do { activity = try owner.acquireReleaseActivity() } catch { busy = false; admission.close(); throw error }
-                do {
-                    let progress = try SetupGatewayProgress.decode(expected)
-                    guard progress.ownerUID == uid, progress.journalIntentDigest != nil else { throw AdministrativeSetupError.wrongAccount }
-                    try authorize(authorization); try activity?.validate()
-                    let id = UUID(); asynchronousID = id
-                    return (uid, progress, id, activity, admission)
-                } catch { busy = false; activity?.close(); admission.close(); throw error }
-            }
-            lock.withLock {
-                guard !closed, asynchronousID == reservation.id else {
-                    reservation.activity?.close(); reservation.admission.close(); busy = false; asynchronousID = nil; return
-                }
-                asynchronousTask = Task { [self, reservation, reply] in
-                    defer {
-                        lock.withLock {
-                            if asynchronousID == reservation.id { asynchronousID = nil; asynchronousTask = nil; busy = false }
-                        }
-                        reservation.activity?.close(); reservation.admission.close()
-                    }
-                    do {
-                        try Task.checkCancellation()
-                        let result = try await owner.resumeGatewayJournal(callerUID: reservation.uid, expected: reservation.progress)
-                        try Task.checkCancellation(); try reservation.activity?.validate()
-                        let bytes = try result.bytes
-                        try reservation.activity?.validate()
-                        finishGatewayOperation(reservation.id, bytes: bytes, failed: false, reply: reply)
-                    } catch { finishGatewayOperation(reservation.id, bytes: nil, failed: true, reply: reply) }
-                }
-            }
-        } catch { close(); reply(nil) }
-    }
-    public func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            // XPC invocation and native rights checks occur synchronously on this exported invocation.
-            // The task captures only the authenticated UID, public progress and release activity.
-            let uid = try verify()
-            let reservation = try lock.withLock { () -> (uid: uid_t, progress: SetupGatewayActivationProgress, settings: GatewayRuntimeActivationSettings, id: UUID, activity: ReleaseActivityToken?, admission: SetupOwnerAsyncWork.Token) in
-                guard !closed, !busy, ready, gatewayActivationReady, authorization.count == MemoryLayout<AuthorizationExternalForm>.size else {
-                    throw AdministrativeSetupError.unavailable
-                }
-                busy = true
-                let admission: SetupOwnerAsyncWork.Token
-                do { admission = try owner.acquireSetupReplyAdmission() } catch { busy = false; throw error }
-                let activity: ReleaseActivityToken?
-                do { activity = try owner.acquireReleaseActivity() } catch { busy = false; admission.close(); throw error }
-                do {
-                    let progress = try SetupGatewayActivationProgress.decode(expected)
-                    let selected = try GatewayRuntimeActivationSettings.decode(settings)
-                    guard progress.setup.ownerUID == uid, progress.setup.journalInitialized else { throw AdministrativeSetupError.wrongAccount }
-                    try authorize(authorization); try activity?.validate()
-                    let id = UUID(); asynchronousID = id
-                    return (uid, progress, selected, id, activity, admission)
-                } catch { busy = false; activity?.close(); admission.close(); throw error }
-            }
-            lock.withLock {
-                guard !closed, asynchronousID == reservation.id else {
-                    reservation.activity?.close(); reservation.admission.close(); busy = false; asynchronousID = nil; return
-                }
-                asynchronousTask = Task { [self, reservation, reply] in
-                    defer {
-                        lock.withLock {
-                            if asynchronousID == reservation.id { asynchronousID = nil; asynchronousTask = nil; busy = false }
-                        }
-                        reservation.activity?.close(); reservation.admission.close()
-                    }
-                    do {
-                        try Task.checkCancellation()
-                        let result = try await owner.resumeGatewayActivation(callerUID: reservation.uid, expected: reservation.progress, settings: reservation.settings)
-                        try Task.checkCancellation(); try reservation.activity?.validate()
-                        let bytes = try result.bytes
-                        try reservation.activity?.validate()
-                        finishGatewayOperation(reservation.id, bytes: bytes, failed: false, reply: reply)
-                    } catch { finishGatewayOperation(reservation.id, bytes: nil, failed: true, reply: reply) }
-                }
-            }
-        } catch { close(); reply(nil) }
-    }
-    private func finishGatewayOperation(_ id: UUID, bytes: Data?, failed: Bool, reply: @Sendable (Data?) -> Void) {
-        let terminate = lock.withLock {
-            guard !closed, asynchronousID == id else { return false }
-            asynchronousID = nil; asynchronousTask = nil; busy = false
-            if failed { closed = true; ready = false }
-            // Admission is released before a successful reply. A subsequent client call cannot race a stale busy flag.
-            reply(bytes); return failed
-        }
-        if terminate { invalidate() }
-    }
     public func hello(reply: @escaping @Sendable (UInt64) -> Void) {
         do {
             let completed = try operation(handshake: true) { _ in try owner.verifyCurrent(); ready = true }

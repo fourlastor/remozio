@@ -150,10 +150,7 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
             { _ = try h.owner.gatewayProgress(callerUID: uid) },
             { _ = try h.owner.activationProgress(callerUID: uid) },
             { _ = try h.owner.enrollment(callerUID: uid) },
-            { _ = try h.owner.resumeActivation(callerUID: uid, expected: activation) },
-            { _ = try h.owner.prepareGateway(callerUID: uid, expected: expected, prepare: { _, _, _ in
-                XCTFail("Competing mutation entered the writer"); throw Interrupted()
-            }) }
+            { _ = try h.owner.resumeActivation(callerUID: uid, expected: activation) }
         ]
         for entered in [beforeStarted, activeStarted] {
             await fulfillment(of: [entered], timeout: 5)
