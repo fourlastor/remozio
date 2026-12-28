@@ -38,7 +38,6 @@ class PushRegistrationWorkProbeActivity : Activity() {
             override fun getSharedPreferences(name: String, mode: Int) =
                 baseContext.getSharedPreferences("$namespace.$name", mode)
         }
-        val policy = PushRegistrationWorkSettings(context)
         val reads = AtomicInteger()
         val records = (1..3).map { CborValue.Bytes(ByteArray(16) { _ -> it.toByte() }) }
         val available = AtomicReference(records)
@@ -55,9 +54,9 @@ class PushRegistrationWorkProbeActivity : Activity() {
             override fun replace(configuration: StoredPushConfiguration) { value = configuration }
         }, driver).also { it.restore() }
         val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        fun scheduler() = AndroidPushRegistrationWork(context, provider, policy, { _, _, tag ->
+        fun scheduler() = AndroidPushRegistrationWork(context, provider, { _, _, tag ->
             check(tag == null); reads.incrementAndGet(); available.get()
-        }, RegistrationHoldingWorker::class.java, namespace)
+        }, RegistrationHoldingWorker::class.java, namespace, queueLimit = 1)
         fun work() = manager.getWorkInfosByTag(attemptTag).get(5, TimeUnit.SECONDS)
         suspend fun await(test: () -> Boolean) = withTimeout(15_000) { while (!test()) delay(50) }
         suspend fun cancelAttempts() {
@@ -70,7 +69,6 @@ class PushRegistrationWorkProbeActivity : Activity() {
                 val laterClock = AndroidPushChallenges.moment(context)
                 check(clock.bootEpoch == laterClock.bootEpoch && laterClock.milliseconds >= clock.milliseconds)
                 controls += "boot-counter-and-elapsed-clock"
-                check(policy.save(PushRegistrationWorkPolicy(queueLimit = 1, maximumConcurrent = 1)))
                 val first = checkNotNull(provider.tokenCandidate())
                 var owner = scheduler()
                 check(!owner.reconcile(first.generation, first.revision))

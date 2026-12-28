@@ -516,26 +516,6 @@
     <string name="fcm_delivery_unavailable">The wake check could not finish. Open a Mac inbox to check pending requests.</string>
     <string name="fcm_delivery_capacity">The wake queue reached its limit. Open a Mac inbox to check pending requests.</string>
     <string name="fcm_delivery_ignored">The last wake finished without a new alert.</string>
-    <string name="wake_work_title">Background request checks</string>
-    <string name="wake_work_reason">A push hint posts a generic alert before a separate, authenticated request check. Failed checks retain their saved demand. Android controls when work runs.</string>
-    <string name="wake_ingress_limit">Maximum queued wake hints</string>
-    <string name="wake_fetch_limit">Maximum queued request checks</string>
-    <string name="wake_attempts">Attempts per job</string>
-    <string name="wake_backoff">Initial retry delay (seconds)</string>
-    <string name="wake_snapshot_timeout">Request check timeout (seconds)</string>
-    <string name="wake_reconcile_interval">Recovery interval (minutes)</string>
-    <string name="wake_setting_range">Enter a value from %1$d to %2$d.</string>
-    <string name="wake_settings_save">Save background settings</string>
-    <string name="wake_settings_defaults">Use default values</string>
-    <string name="wake_settings_saved">Saved. Queue limits, attempt limits and timeouts apply as work runs. Existing jobs keep their retry delay. The recovery interval updates now.</string>
-    <string name="wake_settings_failed">Could not save these settings. Keep your values and try again.</string>
-    <string name="wake_settings_show">Advanced background settings</string>
-    <string name="wake_settings_hide">Hide background settings</string>
-    <string name="registration_work_title">Background registration limits</string>
-    <string name="registration_work_reason">Tune background jobs, parallel Mac attempts and recovery timing. Lower parallel limits affect new attempts.</string>
-    <string name="registration_queue_limit">Maximum unfinished jobs per queue</string>
-    <string name="registration_parallel_limit">Maximum parallel Mac attempts</string>
-    <string name="registration_operation_timeout">Registration timeout (seconds)</string>
     <string name="registration_status_title">Notification setup for each Mac</string>
     <string name="registration_status_reason">Registration status does not show whether a Mac is online or a notification will arrive.</string>
     <string name="registration_provider_pending">Waiting for notification provider setup</string>
@@ -573,28 +553,6 @@
     <plurals name="audit_sync_minutes"><item quantity="one">%d minute ago</item><item quantity="other">%d minutes ago</item></plurals>
     <plurals name="audit_sync_hours"><item quantity="one">%d hour ago</item><item quantity="other">%d hours ago</item></plurals>
     <plurals name="audit_sync_days"><item quantity="one">%d day ago</item><item quantity="other">%d days ago</item></plurals>
-    <string name="audit_settings_title">Audit sync limits</string>
-    <string name="audit_settings_reason">Limit the work in each history sync round. These limits never delete saved history.</string>
-    <string name="audit_settings_saved_values">Saved: %1$s · %2$s</string>
-    <plurals name="audit_settings_saved_responses">
-        <item quantity="one">%d response</item>
-        <item quantity="other">%d responses</item>
-    </plurals>
-    <plurals name="audit_settings_saved_seconds">
-        <item quantity="one">%d second</item>
-        <item quantity="other">%d seconds</item>
-    </plurals>
-    <string name="audit_settings_boundary">Saved limits apply when a round starts or you choose Continue. A running round keeps its original limits.</string>
-    <string name="audit_settings_show">Edit sync limits</string>
-    <string name="audit_settings_hide">Hide sync limits</string>
-    <string name="audit_settings_responses">Responses per round</string>
-    <string name="audit_settings_seconds">Round timeout (seconds)</string>
-    <string name="audit_settings_save">Save sync limits</string>
-    <string name="audit_settings_saving">Saving sync limits…</string>
-    <string name="audit_settings_defaults_hint">Use defaults only changes this draft. Save to apply it to future rounds.</string>
-    <string name="audit_settings_saved">Sync limits saved. Saving does not start a sync.</string>
-    <string name="audit_settings_failed">Could not save sync limits. The saved values above still apply. Try Save again.</string>
-    <string name="audit_settings_preview_notice">Disposable settings preview. No settings are saved and no sync runs.</string>
     <string name="audit_sync_saved_phone_time">%1$s (phone clock)</string>
     <string name="approval_loading">Loading request…</string>
     <string name="approval_load_failed">Can\'t load this request. Check that the phone and the Mac are online.</string>

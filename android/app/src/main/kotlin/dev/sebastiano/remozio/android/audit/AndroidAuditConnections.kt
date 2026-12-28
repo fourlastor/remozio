@@ -20,8 +20,7 @@ internal fun auditEvidenceLimits(maximumBytes: Int) = AuditEvidenceLimits(
 internal fun auditArchiveLimits(maximumBytes: Int) = CborLimits(maximumBytes, 8, 65_536)
 
 /** The factory acquires one cache. It starts no network work until the owner receives an explicit sync request. */
-internal fun androidAuditConnections(context: Context, parent: CoroutineScope, enrollmentAccess: Mutex,
-                                    policy: () -> AuditWorkPolicy): StoredAuditConnections {
+internal fun androidAuditConnections(context: Context, parent: CoroutineScope, enrollmentAccess: Mutex): StoredAuditConnections {
     val app = context.applicationContext
     return StoredAuditConnections(parent,
         openEnrollments = { AndroidEnrollmentStore.openExisting(app, 1024, 16_777_216) },
@@ -36,7 +35,7 @@ internal fun androidAuditConnections(context: Context, parent: CoroutineScope, e
                 }
                 PhoneAuditSyncConnection(record, session,
                     { owner, active, limits -> androidAuditWire(app, owner, active, limits.timeoutMillis) }, current,
-                    { policy().let { AuditRoundLimits(it.responseBudget, it.operationSeconds * 1000L) } })
+                    { AuditRoundLimits(32, 30_000L) })
             } catch (failure: Throwable) { cache.close(); throw failure }
         }, enrollmentAccess = enrollmentAccess)
 }

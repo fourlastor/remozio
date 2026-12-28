@@ -17,14 +17,19 @@ internal const val REGISTRATION_RECORD = "record"
 internal const val REGISTRATION_TAG = "enrollment"
 internal const val REGISTRATION_TRIGGER = "trigger"
 
+internal const val REGISTRATION_MAXIMUM_ATTEMPTS = 5
+internal const val REGISTRATION_TIMEOUT_MILLIS = 30_000L
+private const val REGISTRATION_BACKOFF_SECONDS = 10L
+private const val REGISTRATION_RECONCILE_MINUTES = 15L
+
 /** Work data contains opaque identifiers only. Provider tokens and challenges remain with their private owners. */
 internal class AndroidPushRegistrationWork(
     context: Context,
     private val provider: PushClientOwner,
-    private val settings: PushRegistrationWorkSettings,
     private val records: suspend (UUID, UUID, CborValue.Bytes?) -> List<CborValue.Bytes>,
     private val workerClass: Class<out ListenableWorker> = PushRegistrationWorker::class.java,
     private val namespace: String = "remozio.push.registration",
+    queueLimit: Int = 256,
 ) {
     init { require(namespace.length in 1..128 && namespace.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }) }
     private val app = context.applicationContext
@@ -35,9 +40,9 @@ internal class AndroidPushRegistrationWork(
     private val manager by lazy { WorkManager.getInstance(app) }
     private val retry = PushRegistrationReconcileRetry { logRegistrationFailure("scheduling", it) }
     private val cursor = app.getSharedPreferences("$namespace.cursor.v1", Context.MODE_PRIVATE)
-    private val attempts = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(256,
+    private val attempts = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(queueLimit,
         { count(attemptTag) }, { (name, work) -> manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, work).result })
-    private val ingress = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(256,
+    private val ingress = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(queueLimit,
         { count(ingressTag) }, { (name, work) -> manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, work).result })
 
     /** The provider callback invokes this only after encrypted challenge admission succeeds. */
@@ -53,13 +58,12 @@ internal class AndroidPushRegistrationWork(
     }
     private fun enqueueReconcile(generation: UUID, revision: UUID, tag: CborValue.Bytes?, trigger: String): Boolean = retry.enqueue {
         provider.withCurrentToken(generation, revision) {
-            val policy = settings.read(); ingress.setMaximumQueued(policy.queueLimit)
             val fields = mutableMapOf<String, Any>(REGISTRATION_GENERATION to generation.toString(),
                 REGISTRATION_REVISION to revision.toString(), REGISTRATION_TRIGGER to trigger)
             tag?.let { fields[REGISTRATION_TAG] = it.hex() }
             val request = OneTimeWorkRequestBuilder<PushRegistrationReconcileWorker>()
                 .setInputData(Data.Builder().putAll(fields).build()).addTag(ingressTag).addTag(selectionTag(generation, revision))
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, REGISTRATION_BACKOFF_SECONDS, TimeUnit.SECONDS)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build()
             ingress.admit("$namespace.ingress.$generation.$revision.$trigger" to request) == WakeWorkAdmission.QUEUED
         } ?: true
@@ -80,12 +84,11 @@ internal class AndroidPushRegistrationWork(
             } ?: return@withContext true
             for (recordID in registrationWorkOrder(selectedRecords, after.value)) {
                 val admitted = provider.withCurrentToken(generation, revision) {
-                    val policy = settings.read(); attempts.setMaximumQueued(policy.queueLimit)
                     val request = OneTimeWorkRequest.Builder(workerClass)
                         .setInputData(workDataOf(REGISTRATION_GENERATION to generation.toString(),
                             REGISTRATION_REVISION to revision.toString(), REGISTRATION_RECORD to recordID.hex()))
                         .addTag(attemptTag).addTag(selectionTag(generation, revision))
-                        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS).build()
+                        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, REGISTRATION_BACKOFF_SECONDS, TimeUnit.SECONDS).build()
                     val queued = attempts.admit("$namespace.$generation.$revision.${recordID.hex()}.$trigger" to request)
                     if (queued != WakeWorkAdmission.QUEUED) false
                     else tag != null || cursor.edit().putString("selection", selectionTag(generation, revision))
@@ -99,18 +102,16 @@ internal class AndroidPushRegistrationWork(
 
     /** Restart and provider changes reconcile retained state. Every obsolete collector is fenced again before mutation. */
     fun start(scope: CoroutineScope) = scope.launch(Dispatchers.IO) {
-        combine(provider.generationState, provider.tokenRevisionState, settings.state) { generation, revision, policy ->
-            Triple(generation, revision, policy)
-        }.collectLatest { (generation, revision, policy) ->
+        combine(provider.generationState, provider.tokenRevisionState, ::Pair).collectLatest { (generation, revision) ->
             val sweep = PushRegistrationWorkSweep()
             retry.run {
                 provider.withCurrentTokenOrDisabled(generation, revision) {
                     retireOldWork(generation, revision)
                     if (generation == null || revision == null) manager.cancelUniqueWork(reconcileName).result.get(1, TimeUnit.SECONDS)
                     else {
-                        val request = PeriodicWorkRequestBuilder<PushRegistrationReconcileWorker>(policy.reconcileMinutes.toLong(), TimeUnit.MINUTES)
+                        val request = PeriodicWorkRequestBuilder<PushRegistrationReconcileWorker>(REGISTRATION_RECONCILE_MINUTES, TimeUnit.MINUTES)
                             .setInputData(workDataOf(REGISTRATION_GENERATION to generation.toString(), REGISTRATION_REVISION to revision.toString()))
-                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, policy.backoffSeconds.toLong(), TimeUnit.SECONDS)
+                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, REGISTRATION_BACKOFF_SECONDS, TimeUnit.SECONDS)
                             .addTag(selectionTag(generation, revision)).build()
                         manager.enqueueUniquePeriodicWork(reconcileName, ExistingPeriodicWorkPolicy.UPDATE, request).result.get(1, TimeUnit.SECONDS)
                     }
