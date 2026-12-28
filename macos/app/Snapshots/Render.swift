@@ -95,7 +95,7 @@ struct RenderSetupPreview {
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
-            ("unsupported", [.done, .done, .pending, .pending], .retained, false),
+            ("imported", [.done, .done, .pending, .pending], .retained, false),
             ("done", [.done, .done, .done, .done], nil, false),
         ]
         app.appearance = NSAppearance(named: .aqua)
@@ -111,7 +111,7 @@ struct RenderSetupPreview {
                 canStart: !working && notice != .unavailable && notice != .retained,
                 startBlockedReason: retrying ? "Setup progress is not available yet. Remozio is trying again."
                     : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again."
-                    : notice == .retained ? "This setup cannot continue here. If you started it with a setup file, choose Import setup file… in the Setup menu." : nil,
+                    : notice == .retained ? OrdinarySetupContent.importedSetup : nil,
                 canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})

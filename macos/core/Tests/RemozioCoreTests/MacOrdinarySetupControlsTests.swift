@@ -402,7 +402,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         await model.refresh()
         try await model.start(request(), custodyAccepted: true)
         XCTAssertFalse(model.canStart)
-        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .supportedSetup)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .setupFile)
     }
 
     func testCancelWaitsForTheTerminalResultBeforeEnablingContinue() async throws {
