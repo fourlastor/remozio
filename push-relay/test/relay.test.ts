@@ -32,6 +32,7 @@ describe("operations", () => {
 			result: "ok",
 			project_id: "relay-test",
 			package: "dev.sebastiano.remozio.android",
+			relay: "ready",
 		});
 		expect(google.sent).toEqual([]);
 	});
