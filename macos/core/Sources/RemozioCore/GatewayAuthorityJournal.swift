@@ -248,8 +248,8 @@ final class GatewayAuthorityJournal {
                 case .activation(let activation): binding = activation.binding
                 case .revocation(let revocation):
                     let phone = revocation.binding.phoneID, epoch = revocation.binding.enrollmentEpoch
-                    let enrollment = enrollments.first { $0.approval.phoneID == phone && $0.epoch == epoch }
-                    guard enrollment?.approval.active != true else { return result(.requiresTrustRecovery) }
+                    let retained = try retainedEnrollment(phone: phone, epoch: epoch)
+                    guard retained != .active else { return result(.requiresTrustRecovery) }
                     let signed = try latestRevocation(phone: phone, epoch: epoch, identity: identity)
                     guard try signed != nil || recoveredRevocation(phone: phone, epoch: epoch, identity: identity) != nil else {
                         return result(.requiresTrustRecovery)
@@ -257,7 +257,7 @@ final class GatewayAuthorityJournal {
                     guard try envelope(record.operationID, identity: identity) == nil else { return result(.conflictingLocalHistory) }
                     guard record.canonicalPayload.count <= policy.payloadLimits.maxBytes else { throw GatewayAuthorityError.capacityExceeded }
                     let pair = RevokedEpoch(phone: phone, epoch: epoch)
-                    if enrollment == nil || signed != nil || !firstRevocations.insert(pair).inserted {
+                    if retained == nil || signed != nil || !firstRevocations.insert(pair).inserted {
                         retainedHistoryCount += 1
                     }
                     candidates.append(nil)
@@ -394,7 +394,7 @@ final class GatewayAuthorityJournal {
         var changed = false
         if try latestRevocation(phone: phone, epoch: epoch, identity: identity) == nil,
            try recoveredRevocation(phone: phone, epoch: epoch, identity: identity) == nil {
-            let retained = try hasRetainedEnrollment(phone: phone, epoch: epoch)
+            let retained = try retainedEnrollment(phone: phone, epoch: epoch) != nil
             try requireCapacity(retained ? .firstRecoveredRevocation : .otherRecoveredRevocation)
             try statement("INSERT INTO main.gateway_recovered_revocations_v1 VALUES(?,?,?,?,?)",
                 [phone, epoch, value.operationID, payload, signature]) { try done($0) }
@@ -845,7 +845,7 @@ final class GatewayAuthorityJournal {
             kind: .phoneRevocation, canonicalPayload: payload, payloadLimits: policy.payloadLimits, inputLimits: policy.signingLimits) else {
             throw GatewayAuthorityError.invalidSignature
         }
-        let first = try previous == nil && hasRetainedEnrollment(phone: e.phoneID, epoch: e.epoch)
+        let first = try previous == nil && retainedEnrollment(phone: e.phoneID, epoch: e.epoch) != nil
         try requireCapacity(first ? .firstRevocation : .revocationHistory)
         try statement("INSERT INTO main.gateway_revocations_v1 VALUES(?,?,?,?,?,?,?,?,?)",
             [value.operationID, uint(value.revision), e.phoneID, e.epoch, payload, signature, uuid(run), uint(now.milliseconds), uint(deadline)]) { try done($0) }
@@ -1080,12 +1080,15 @@ final class GatewayAuthorityJournal {
                       WHERE r.phone=e.phone AND r.enrollment=e.epoch)
         """
 
-    private func hasRetainedEnrollment(phone: Data, epoch: Data) throws -> Bool {
-        try statement("SELECT 1 FROM main.approval_enrollments_v1 WHERE phone=? AND epoch=?", [phone, epoch]) {
+    private enum RetainedEnrollment { case active, removed }
+
+    // The capacity counts join this table, so every revocation must be classified from it too.
+    private func retainedEnrollment(phone: Data, epoch: Data) throws -> RetainedEnrollment? {
+        try statement("SELECT active FROM main.approval_enrollments_v1 WHERE phone=? AND epoch=?", [phone, epoch]) {
             let result = step($0)
             switch result {
-            case SQLITE_ROW: return true
-            case SQLITE_DONE: return false
+            case SQLITE_ROW: return sqlite3_column_int64($0, 0) == 0 ? .removed : .active
+            case SQLITE_DONE: return nil
             default: throw JournalDatabaseError.sqliteFailure(result, on: db)
             }
         }
