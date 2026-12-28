@@ -44,7 +44,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
     private var previous: DirectHostState?
 
     init(bootstrap: TransportSettingsConsumerBootstrap, verifyCurrent: @escaping @Sendable () throws -> Void,
-         verifyPolling: (@Sendable () throws -> Void)? = nil,
+         verifyPolling: (@Sendable () throws -> Void)? = nil, phoneRelayPort: PhoneRelayPort? = nil,
          report: @escaping @Sendable (DirectHostState) -> Void,
          reportRelay: @escaping @Sendable (ApprovalRelayCoordinator.Status) -> Void) throws {
         let configuration = bootstrap.base.transport
@@ -61,7 +61,7 @@ actor TransportSettingsForegroundRuntime: OwnedTransportSettingsForeground {
             identity: identity, authorityServiceName: configuration.authorityServiceName, authorityPolicy: configuration.authorityPolicy,
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
-            requestRefreshMilliseconds: configuration.refreshMilliseconds)
+            requestRefreshMilliseconds: configuration.refreshMilliseconds, phoneRelayPort: phoneRelayPort)
         try pairing.holdReceipts(until: service)
         try verifyCurrent()
         self.init(operations: .init(startDirect: { try await service.start() }, startPairing: { try pairing.start() },

@@ -136,7 +136,8 @@ public struct PushRelaySignedRequest: Sendable, Equatable {
 /// What the relay answered. Bodies that do not match the protocol become `.unexpected` with the status only.
 public enum PushRelayReply: Sendable, Equatable {
     case ok
-    case info(projectID: String, package: String)
+    /// `phoneRelay` is true when the host also relays connections of phones and lets this Mac use that.
+    case info(projectID: String, package: String, phoneRelay: Bool = false)
     case sent, unknownPhone, unregistered, wrongProject, phoneLimit
     case retry(afterSeconds: Int?)
     case macNotAllowed, badSignature, badTime, badRequest, relayMisconfigured
@@ -150,7 +151,7 @@ public enum PushRelayReply: Sendable, Equatable {
         case (200, .info):
             guard result == "ok", let project = object?["project_id"] as? String, let package = object?["package"] as? String,
                   (1...128).contains(project.utf8.count), (1...256).contains(package.utf8.count) else { return .unexpected(status: status) }
-            return .info(projectID: project, package: package)
+            return .info(projectID: project, package: package, phoneRelay: object?["relay"] as? String == "ready")
         case (200, .register), (200, .revoke):
             return result == "ok" ? .ok : .unexpected(status: status)
         case (200, .challenge), (200, .wake):
@@ -200,5 +201,12 @@ enum PushRelayBase64URL {
         text = text.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
         while text.hasSuffix("=") { text.removeLast() }
         return text
+    }
+    /// Accepts only the unpadded form that `encode` makes.
+    static func decode(_ text: String) -> Data? {
+        let padded = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            + String(repeating: "=", count: (4 - text.utf8.count % 4) % 4)
+        guard let data = Data(base64Encoded: padded), encode(data) == text else { return nil }
+        return data
     }
 }

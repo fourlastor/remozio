@@ -87,11 +87,12 @@ struct TransportMain {
         let pairingListener = try pairing.map {
             try TransportPairingXPCListener(configuration: $0, identity: identity, installedAuthority: configuration)
         }
+        let phoneRelayPort = PhoneRelayPort()
         let service = try DirectApprovalTransportService(macID: configuration.macID, accountID: configuration.accountID,
             identity: identity, authorityServiceName: configuration.authorityServiceName, authorityPolicy: configuration.authorityPolicy,
             maximumConnections: configuration.maximumConnections, timeoutMilliseconds: configuration.timeoutMilliseconds,
             refreshMilliseconds: configuration.refreshMilliseconds, requestDeliveryTimeoutMilliseconds: configuration.timeoutMilliseconds,
-            requestRefreshMilliseconds: configuration.refreshMilliseconds)
+            requestRefreshMilliseconds: configuration.refreshMilliseconds, phoneRelayPort: phoneRelayPort)
         try pairingListener?.holdReceipts(until: service)
         var pushRelay: Task<Void, Never>?
         do {
@@ -100,7 +101,7 @@ struct TransportMain {
             try termination.checkCancellation()
             try pairingListener?.start()
             try termination.checkCancellation()
-            pushRelay = Task { await forwardPushRelay(configuration) }
+            pushRelay = Task { await forwardPushRelay(configuration, phoneRelayPort: phoneRelayPort) }
             var previous: DirectHostState?
             while true {
                 try termination.checkCancellation()
@@ -125,12 +126,12 @@ struct TransportMain {
     }
     /// Sends the push relay requests that Root signed. It has its own Root connection, so a failure here
     /// never stops direct approvals. A Root without the relay calls stops this loop for good.
-    private static func forwardPushRelay(_ configuration: ApprovalTransportConfiguration) async {
+    private static func forwardPushRelay(_ configuration: ApprovalTransportConfiguration, phoneRelayPort: PhoneRelayPort) async {
         var reported = false
         while !Task.isCancelled {
             do {
                 let forwarder = try PushRelayForwarder(serviceName: configuration.authorityServiceName,
-                    transportUID: configuration.serviceUID, authorityPolicy: configuration.authorityPolicy)
+                    transportUID: configuration.serviceUID, authorityPolicy: configuration.authorityPolicy, phoneRelayPort: phoneRelayPort)
                 try await forwarder.run(intervalMilliseconds: 1000)
             } catch is CancellationError { return }
             catch PushRelayForwarderError.unsupportedVersion {

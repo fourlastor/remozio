@@ -710,6 +710,52 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try PushRelayWorkBatch.decode(Data([0xa0])))
     }
 
+    func testPhonesMayConnectOnlyThroughARelayThatAllowsIt() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        func answer(_ state: String) throws {
+            relay.check(); try relay.reconcile()
+            let info = try XCTUnwrap(relay.work().items.first)
+            try relay.result(reply(info, 200, #"{"result":"ok","project_id":"p","package":"dev.example.app"\#(state)}"#))
+        }
+        try relay.setEndpoint(endpoint)
+        XCTAssertNil(try relay.phoneRelayUpgrade(connection: nil), "The relay did not answer yet")
+        for state in ["", #","relay":"needs_access""#] {
+            try answer(state)
+            XCTAssertNil(try relay.work().phoneRelay)
+            XCTAssertNil(try relay.phoneRelayUpgrade(connection: nil))
+        }
+
+        try answer(#","relay":"ready""#)
+        XCTAssertEqual(try PushRelayWorkBatch.decode(relay.work().encode()).phoneRelay, endpoint)
+        let control = try XCTUnwrap(relay.phoneRelayUpgrade(connection: nil)).urlRequest
+        let phone = try XCTUnwrap(relay.phoneRelayUpgrade(connection: id(7))).urlRequest
+        XCTAssertEqual(try signedFields(control, path: "/v1/relay/mac").keys.sorted(), ["id", "ts"])
+        let fields = try signedFields(phone, path: "/v1/relay/mac-connection")
+        XCTAssertEqual(fields["connection"] as? String, PushRelayBase64URL.encode(id(7)))
+        XCTAssertEqual(fields["ts"] as? Int, Int(clock.wall() / 1000))
+        XCTAssertThrowsError(try relay.phoneRelayUpgrade(connection: id(7, 15)))
+
+        relay.check(); try relay.reconcile()
+        let late = try XCTUnwrap(relay.work().items.first)
+        try relay.setEndpoint(PushRelayEndpoint("https://other.example.com"))
+        XCTAssertNil(try relay.phoneRelayUpgrade(connection: nil), "A new address must answer first")
+        try relay.result(reply(late, 200, #"{"result":"ok","project_id":"p","package":"dev.example.app","relay":"ready"}"#))
+        XCTAssertNil(try relay.phoneRelayUpgrade(connection: nil), "An answer of the old address changes nothing")
+    }
+    /// Checks the signature over the path and returns the signed fields.
+    private func signedFields(_ request: URLRequest, path: String) throws -> [String: Any] {
+        XCTAssertEqual(request.url?.absoluteString, "wss://relay.example.com" + path)
+        func header(_ name: String) throws -> Data {
+            try XCTUnwrap(request.value(forHTTPHeaderField: name).flatMap(PushRelayBase64URL.decode))
+        }
+        let body = try header("Remozio-Request")
+        XCTAssertEqual(try header("Remozio-Key"), signer.publicKey)
+        XCTAssertTrue(signer.key.publicKey.isValidSignature(try P256.Signing.ECDSASignature(rawRepresentation: header("Remozio-Signature")),
+            for: Data("remozio-push-relay-v1\nrelay.example.com\n\(path)\n".utf8) + body))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
     func testControlCallsRoundTrip() throws {
         for request in [PushRelayControlRequest.read, .set("https://relay.example.com"), .clear, .check] {
             XCTAssertEqual(try PushRelayControlRequest.decode(request.encode()), request)

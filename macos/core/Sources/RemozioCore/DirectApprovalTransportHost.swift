@@ -50,6 +50,11 @@ public actor DirectApprovalTransportHost {
     private var authority: AuthorityTrustLease?
     private var trust: DirectApprovalTrust?
     private var listener: (generation: UUID, value: any OwnedDirectListener)?
+    /// Phones that arrive through the relay use their own loopback listener. It has the same trust as the main listener,
+    /// but no pairing recovery, and its own connection budget, so relayed connections cannot use up the local ones.
+    private let relayedPort: PhoneRelayPort?
+    private let relayedFactory: Factory?
+    private var relayedListener: (any OwnedDirectListener)?
     private let retiredListeners = OwnedTaskHandoffRegistry()
     private var enabled = false
     private var closed = false
@@ -58,7 +63,7 @@ public actor DirectApprovalTransportHost {
     /// The identity is transport-only. The validator must contact the protected authority; it must not use a cached allow result.
     public init(macID: Data, accountID: Data, identity: sending SecIdentity,
                 binding: DirectApprovalListener.Binding = .localNetwork, maximumConnections: Int = 8,
-                timeoutMilliseconds: UInt64 = 15_000,
+                timeoutMilliseconds: UInt64 = 15_000, phoneRelayPort: PhoneRelayPort? = nil,
                 validatePeer: @escaping @Sendable (DirectApprovalPeer, UUID) async throws -> Void,
                 handler: @escaping @Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void) throws {
         guard macID.count == 16, accountID.count == 16 else { throw DirectListenerError.invalidConfiguration }
@@ -70,23 +75,32 @@ public actor DirectApprovalTransportHost {
         let updateSupport = phoneUpdateSchedulingSupport
         let deliveryResultSupport = requestDeliveryResultSupport
         let pairingRecovery = pairingRecovery
-        factory = { _, peers, event, handler in
-            let recovery = pairingRecovery.configuration.withLock { $0 }
-            return try DirectApprovalListener(identity: identity, peers: peers, binding: binding,
+        let make = { (peers: [DirectApprovalPeer], binding: DirectApprovalListener.Binding, budget: AuthorityXPCWorkBudget,
+                      recovery: RecoveryConfiguration?, event: @escaping @Sendable (DirectListenerEvent) -> Void,
+                      handler: @escaping @Sendable (DirectApprovalPeer, NegotiatedNetworkChannel) async throws -> Void) in
+            try DirectApprovalListener(identity: identity, peers: peers, binding: binding,
                 maximumConnections: maximumConnections, timeoutMilliseconds: timeoutMilliseconds,
                 enablePhoneRouting: routingSupport.value.withLock { $0 }, enablePhoneAudit: auditSupport.value.withLock { $0 },
                 enablePhoneUpdateScheduling: updateSupport.value.withLock { $0 },
                 enableRequestDeliveryResults: deliveryResultSupport.value.withLock { $0 },
-                event: event, handler: handler, sharedWorkBudget: connectionBudget,
+                event: event, handler: handler, sharedWorkBudget: budget,
                 recoveryMacID: recovery == nil ? nil : macID, sharedRecoveryBudget: recovery?.budget, recovery: recovery?.handler)
         }
+        factory = { _, peers, event, handler in
+            try make(peers, binding, connectionBudget, pairingRecovery.configuration.withLock { $0 }, event, handler)
+        }
+        if let phoneRelayPort {
+            let relayedBudget = try AuthorityXPCWorkBudget(maximum: maximumConnections)
+            relayedFactory = { _, peers, event, handler in try make(peers, .loopback, relayedBudget, nil, event, handler) }
+        } else { relayedFactory = nil }
+        relayedPort = phoneRelayPort
     }
 
-    init(macID: Data, accountID: Data, factory: sending @escaping Factory,
+    init(macID: Data, accountID: Data, factory: sending @escaping Factory, relayedPort: PhoneRelayPort? = nil, relayedFactory: sending Factory? = nil,
          validatePeer: @escaping @Sendable (DirectApprovalPeer, UUID) async throws -> Void,
          handler: @escaping @Sendable (DirectApprovalSession, NegotiatedNetworkChannel) async throws -> Void = { _, _ in }) {
         self.macID = macID; self.accountID = accountID
-        self.factory = factory; self.validatePeer = validatePeer; self.handler = handler
+        self.factory = factory; self.relayedPort = relayedPort; self.relayedFactory = relayedFactory; self.validatePeer = validatePeer; self.handler = handler
         maximumRecoveryConnections = AuthorityTransportConnectionCapacity.maximumListenerRecovery
     }
 
@@ -145,6 +159,11 @@ public actor DirectApprovalTransportHost {
         if let listener {
             let work = retiredListeners.reserve(); listener.value.close()
             work.install(Task { await listener.value.closeAndWait() })
+        }
+        relayedPort?.value = nil
+        if let relayedListener {
+            let work = retiredListeners.reserve(); relayedListener.close()
+            work.install(Task { await relayedListener.closeAndWait() })
         }
     }
 
@@ -218,7 +237,38 @@ public actor DirectApprovalTransportHost {
             })
             listener = (generation, value); state = .starting
             try value.start()
+            openRelayed(trust.peers, generation: generation)
         } catch { invalidate(); state = .failed; throw error }
+    }
+    /// A failure here never affects the main listener. The next trust change tries again.
+    private func openRelayed(_ peers: [DirectApprovalPeer], generation: UUID) {
+        guard let relayedFactory, !peers.isEmpty else { return }
+        let handler = handler
+        do {
+            let value = try relayedFactory(generation, peers, { [weak self] event in
+                Task { await self?.relayedChanged(event, generation: generation) }
+            }, { [weak self] peer, channel in
+                guard let self else { throw DirectHostError.stopped }
+                let session = try await self.admit(peer, generation: generation)
+                try await handler(session, channel)
+            })
+            relayedListener = value
+            try value.start()
+        } catch { closeRelayed() }
+    }
+    private func relayedChanged(_ event: DirectListenerEvent, generation: UUID) {
+        guard enabled, listener?.generation == generation, relayedListener != nil else { return }
+        switch event {
+        case .ready(let port): relayedPort?.value = port
+        case .failed, .stopped: closeRelayed()
+        }
+    }
+    private func closeRelayed() {
+        relayedPort?.value = nil
+        guard let previous = relayedListener else { return }
+        relayedListener = nil
+        let work = retiredListeners.reserve(); previous.close()
+        work.install(Task { await previous.closeAndWait() })
     }
     func changed(_ event: DirectListenerEvent, generation: UUID) {
         guard enabled, listener?.generation == generation else { return }
@@ -228,6 +278,7 @@ public actor DirectApprovalTransportHost {
         }
     }
     private func invalidate() {
+        closeRelayed()
         let previous = listener; listener = nil
         if let previous {
             let work = retiredListeners.reserve(); previous.value.close()

@@ -105,6 +105,7 @@ final class ProbeService: NSObject, ProbeProtocol {
         }
     }
     func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
+    func phoneRelayUpgrade(_ connection: Data, reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
     func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
     func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void) { reply(false) }
     func requestDeliveryVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(1) }

@@ -6,7 +6,11 @@ import XCTest
 final class PushRelayForwarderTests: XCTestCase {
     private final class Root: PushRelayForwarderDriver, Sendable {
         struct State {
-            var version: UInt64 = 1
+            var version: UInt64 = 2
+            /// A slow Root, which fails when two calls overlap, as the real one does.
+            var delay: Duration?
+            var active = false
+            var upgrades: [Data] = []
             var batches: [Data] = []
             var results: [PushRelayWorkResult] = []
             var closed = false
@@ -14,10 +18,21 @@ final class PushRelayForwarderTests: XCTestCase {
         let state = Mutex(State())
         func start(closed: @escaping @Sendable () -> Void) {}
         func invoke(_ call: PushRelayForwarderCall, reply: @escaping @Sendable (PushRelayForwarderResponse) -> Void) {
+            guard let delay = state.withLock({ $0.delay }) else { answer(call, reply: reply); return }
+            guard state.withLock({ let free = !$0.active; $0.active = true; return free }) else { reply(.failed); return }
+            Task {
+                try? await Task.sleep(for: delay)
+                state.withLock { $0.active = false }
+                answer(call, reply: reply)
+            }
+        }
+        private func answer(_ call: PushRelayForwarderCall, reply: @escaping @Sendable (PushRelayForwarderResponse) -> Void) {
             switch call {
             case .hello: reply(.version(1))
             case .version: reply(.version(state.withLock { $0.version }))
             case .work: reply(.work(state.withLock { $0.batches.isEmpty ? try? PushRelayWorkBatch(items: []).encode() : $0.batches.removeFirst() }))
+            case .phoneRelayUpgrade(let connection):
+                state.withLock { $0.upgrades.append(connection) }; reply(.upgrade(Data()))
             case .result(let bytes):
                 do {
                     let result = try PushRelayWorkResult.decode(bytes)
@@ -58,6 +73,21 @@ final class PushRelayForwarderTests: XCTestCase {
         XCTAssertEqual(results.last?.status, 0, "A network failure is reported as no HTTP reply")
         let none = try await forwarder.poll()
         XCTAssertEqual(none, 0)
+        await forwarder.close()
+    }
+
+    func testThePhoneRelayAndThePushesShareOneRootConnection() async throws {
+        let root = Root(), port = PhoneRelayPort()
+        port.value = 1
+        root.state.withLock { $0.delay = .milliseconds(20) }
+        let batch = try PushRelayWorkBatch(items: [], phoneRelay: PushRelayEndpoint("https://relay.example.com")).encode()
+        root.state.withLock { $0.batches = Array(repeating: batch, count: 2000) }
+        let forwarder = PushRelayForwarder(driver: root, send: { _ in throw URLError(.badURL) }, phoneRelayPort: port)
+        try await forwarder.start()
+        // The connector looks for the relay every 5 seconds. Polls go on without a pause until it asked.
+        for _ in 0..<1000 where root.state.withLock({ $0.upgrades.isEmpty }) { _ = try await forwarder.poll() }
+        XCTAssertEqual(root.state.withLock { $0.upgrades }, [Data()], "It asks for the control connection, between two polls")
+        _ = try await forwarder.poll()
         await forwarder.close()
     }
 

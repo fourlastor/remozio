@@ -41,6 +41,9 @@ import RemozioProtocol
     func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void)
     func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void)
     func pushRelayResult(_ result: Data, reply: @escaping @Sendable (Bool) -> Void)
+    /// Root's signature for one WebSocket upgrade at the relay: the control connection when `connection` is empty,
+    /// otherwise the Mac's side of that phone connection. An empty reply means that the relay carries no connections.
+    func phoneRelayUpgrade(_ connection: Data, reply: @escaping @Sendable (Data?) -> Void)
     func trustSnapshot(reply: @escaping @Sendable (Data?) -> Void)
     func validatePeer(_ binding: Data, reply: @escaping @Sendable (Bool) -> Void)
 }

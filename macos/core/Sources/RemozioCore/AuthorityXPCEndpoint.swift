@@ -473,7 +473,7 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
                 try verifyHandshakePolicy()
                 let supported = pushRelay != nil
                 lock.withLock { pushRelayReady = supported }
-                return supported ? UInt64(1) : UInt64(0)
+                return supported ? PushRelayForwarder.version : UInt64(0)
             }
             defer { completed.activity?.close() }
             send { reply(completed.value) }
@@ -501,6 +501,17 @@ public final class AuthorityXPCEndpoint: NSObject, TransportAuthorityXPCProtocol
             defer { completed.activity?.close() }
             send { reply(completed.value) }
         } catch { close(); reply(false) }
+    }
+    public func phoneRelayUpgrade(_ connection: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        do {
+            let completed = try work {
+                try verifyHandshakePolicy()
+                guard lock.withLock({ pushRelayReady }), let pushRelay else { throw AuthorityXPCEndpointError.unavailable }
+                return try pushRelay.phoneRelayUpgrade(connection: connection.isEmpty ? nil : connection)?.encode() ?? Data()
+            }
+            defer { completed.activity?.close() }
+            send { reply(completed.value) }
+        } catch { close(); reply(nil) }
     }
     public func exchangeRequest(_ binding: Data, query: Data, reply: @escaping @Sendable (Data?) -> Void) {
         do {
