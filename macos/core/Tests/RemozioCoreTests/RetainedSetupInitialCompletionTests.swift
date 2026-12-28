@@ -306,8 +306,7 @@ final class RetainedSetupInitialCompletionTests: XCTestCase {
     }
 
     func testRealInitialPublicationThenCompletionPerformsNoFurtherFileWrites() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        try fixture(pairingPolicy: .v2WithDecisionProof(lanScope: scope)) { f, before, current in
+        try fixture(pairingPolicy: .v2WithDecisionProof(usesLAN: true)) { f, before, current in
             let files = try files(f, before, current, seed: false); defer { XCTAssertNoThrow(try files.close()) }
             _ = try MachineUpdateRetainedSetupInitialPublication.prepare(withSelection: { body in
                 try MachineUpdateRetainedSetupInitialSelection.withCurrent(machine: f.machine(), expected: before,
@@ -327,7 +326,7 @@ final class RetainedSetupInitialCompletionTests: XCTestCase {
             let pairing = try XCTUnwrap(AuthorityCommandStartupConfiguration.decode(bytes).presence.pairing)
             XCTAssertEqual(pairing.v2ActivationEnabled, true)
             XCTAssertTrue(pairing.decisionProofRequired)
-            XCTAssertEqual(pairing.lanScope, scope)
+            XCTAssertTrue(pairing.usesLAN)
             XCTAssertEqual(files.publicationCalls, 8); let stamps = try files.stamps(); var commits = 0
             try f.reopen { commits += 1 }; let actual = try snapshot(f), state = State()
             XCTAssertTrue(try complete(f, actual, files, state: state).activation.runtime.state.configurationPublished)

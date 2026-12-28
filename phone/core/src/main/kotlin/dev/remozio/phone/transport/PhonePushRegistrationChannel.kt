@@ -65,7 +65,7 @@ class PhonePushRegistrationChannel private constructor(
             check(used.compareAndSet(false, true))
             return withTimeout(timeoutMillis) { body() }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { throw IOException("Push registration unavailable") }
+        catch (failure: Exception) { throw IOException("Push registration unavailable", failure) }
         finally { close() }
     }
     override fun close() = channel.close()

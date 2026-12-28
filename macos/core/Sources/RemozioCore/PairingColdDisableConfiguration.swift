@@ -32,7 +32,7 @@ struct PairingColdDisableConfiguration {
     static func requirePairingOnlyDifference(derived: AuthorityCommandStartupConfiguration,
         retained: AuthorityCommandStartupConfiguration) throws {
         guard let source = derived.presence.pairing, let disabled = retained.presence.pairing,
-              disabled.v2ActivationEnabled == false, disabled.lanScope == nil,
+              disabled.v2ActivationEnabled == false, !disabled.usesLAN,
               source.transportPublicKey == disabled.transportPublicKey,
               source.decisionProofRequired == disabled.decisionProofRequired else { throw RuntimeActivationError.changedScope }
         do {
@@ -112,7 +112,7 @@ struct PairingColdDisableIntent: Equatable, Sendable {
 
     func requirePairingTarget(_ host: InstalledAuthorityCommandConfiguration) throws {
         try requireAccountScope(host)
-        guard let pairing = host.command.presence.pairing, pairing.v2ActivationEnabled == false, pairing.lanScope == nil,
+        guard let pairing = host.command.presence.pairing, pairing.v2ActivationEnabled == false, !pairing.usesLAN,
               Self.digest(pairing.canonicalBytes) == targetPairing else { throw PairingColdDisableError.changedConfiguration }
     }
 

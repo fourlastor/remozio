@@ -104,7 +104,7 @@ public final class MacOrdinarySetupControls {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs
+        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, recovery
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -154,6 +154,7 @@ public final class MacOrdinarySetupControls {
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
                                         requestIsValid: Bool) -> StartRequirement? {
         if retrying { return .serviceReady }
+        if notice == .retained && !completed { return .recovery }
         guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
@@ -185,7 +186,8 @@ public final class MacOrdinarySetupControls {
                 case .failed: state = .interrupted
                 case nil: state = .pending
                 }
-            } else if let observed, phase.rawValue < observed.rawValue, working {
+            } else if let observed, phase.rawValue < observed.rawValue, working || !progress.loaded {
+                // A run reaches a step only after the ones before it.
                 state = .done
             } else if notice == .authorizationFailed && durable.prefix(Int(phase.rawValue) - 1).allSatisfy({ $0 }) {
                 state = .failed
@@ -270,8 +272,8 @@ public final class MacOrdinarySetupControls {
             case .completed:
                 runCompleted = true
                 notice = nil
-            case .incomplete: notice = completed ? nil : .incomplete
-            case .failed, .revoked, .running: notice = completed ? nil : .interrupted
+            case .incomplete: notice = unfinished(.incomplete)
+            case .failed, .revoked, .running: notice = unfinished(.interrupted)
             case .retainedUnsupported: notice = .retained
             }
         } catch is CancellationError { await driver.close() }
@@ -284,8 +286,13 @@ public final class MacOrdinarySetupControls {
         } catch {
             await driver.close()
             await progress.refresh()
-            notice = completed ? nil : .interrupted
+            notice = unfinished(.interrupted)
         }
+    }
+
+    /// Continue needs the saved progress. Without it, only Refresh helps.
+    private func unfinished(_ reason: Notice) -> Notice? {
+        completed ? nil : progress.loaded ? reason : .unavailable
     }
 
     public func cancel() {

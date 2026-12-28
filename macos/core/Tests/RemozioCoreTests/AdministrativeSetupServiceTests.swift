@@ -79,16 +79,15 @@ final class AdministrativeSetupServiceTests: XCTestCase {
         XCTAssertEqual(fields[0], .unsigned(1))
         XCTAssertEqual(Set(fields.keys), Set(UInt64(0)...7))
         XCTAssertEqual(try AdministrativeSetupConfiguration.decode(disabled.canonicalBytes).pairingPolicy, .disabled)
-        let lan = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        for scope in [nil, lan] as [PairingLANScope?] {
+        for usesLAN in [false, true] {
             let enabled = try AdministrativeSetupConfiguration(machineDirectory: disabled.machineDirectory,
                 macID: mac, installationID: installation, releaseDigest: disabled.releaseDigest, codePolicy: disabled.codePolicy,
-                pairingPolicy: .v2WithDecisionProof(lanScope: scope))
+                pairingPolicy: .v2WithDecisionProof(usesLAN: usesLAN))
             let decoded = try AdministrativeSetupConfiguration.decode(enabled.canonicalBytes)
-            XCTAssertEqual(decoded.pairingPolicy, .v2WithDecisionProof(lanScope: scope))
+            XCTAssertEqual(decoded.pairingPolicy, .v2WithDecisionProof(usesLAN: usesLAN))
             XCTAssertEqual(decoded.canonicalBytes, enabled.canonicalBytes)
         }
-        let incompleteValues: [CBORValue?] = [nil, .boolean(true), .array([.text("en0")])]
+        let incompleteValues: [CBORValue?] = [nil, .null, .array([.text("en0"), .unsigned(4)])]
         for incomplete in incompleteValues {
             var fields = fields; fields[0] = .unsigned(2); fields[8] = incomplete
             let bytes = try DeterministicCBOR.encode(.map(fields), limits: limits)

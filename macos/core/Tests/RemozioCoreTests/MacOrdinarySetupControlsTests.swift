@@ -30,6 +30,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         let failsCapabilityCheck: Bool
         let completion: Readback?
         let loseResult: Bool
+        let losesProgressAfterRun: Bool
         private var results: [SetupRunWire.Outcome]
         private var samples: [SetupPhaseStatus.Observation]
         private var phaseFailure: (any Error)?
@@ -39,7 +40,9 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         private var events = [String]()
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
              completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
-             phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil, progressFailureCount: Int = 1) {
+             phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil, progressFailureCount: Int = 1,
+             losesProgressAfterRun: Bool = false) {
+            self.losesProgressAfterRun = losesProgressAfterRun
             self.progressFailureCount = progressFailureCount
             self.progressFailure = progressFailure
             self.supported = supported
@@ -69,6 +72,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         func result() throws -> SetupRunWire.Outcome {
             events.append("result")
             if let completion { retained = completion }
+            if losesProgressAfterRun { progressFailure = Failure.lostReply; progressFailureCount = 1 }
             if loseResult { throw Failure.lostReply }
             return results.isEmpty ? .failed : results.removeFirst()
         }
@@ -326,6 +330,31 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
             let events = await driver.recorded()
             XCTAssertEqual(events.filter { $0 == "authorize" }.count, 1)
         }
+    }
+
+    func testABrokenRunWithUnreadableProgressAsksForARefreshAndKeepsItsFinishedSteps() async throws {
+        let failed = SetupPhaseStatus.Observation(phase: .prepareRuntimeFiles, state: .failed, elapsedMilliseconds: 400)
+        let model = controls(Driver(results: [.failed], samples: [failed], losesProgressAfterRun: true))
+        await model.refresh()
+        try await model.start(request(), custodyAccepted: true)
+        // Continue is disabled here, so the sheet must not say that Continue resumes.
+        XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.notice, .unavailable)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true),
+            .availableProgress)
+        // The run reached the third step, so the first two are finished.
+        XCTAssertEqual(model.rows.map(\.state), [.done, .done, .interrupted, .pending])
+        await model.refresh()
+        XCTAssertEqual(model.notice, .interrupted)
+        XCTAssertTrue(model.canStart)
+    }
+
+    func testARetainedSetupExplainsWhyStartIsDisabled() async throws {
+        let model = controls(Driver(results: [.retainedUnsupported]))
+        await model.refresh()
+        try await model.start(request(), custodyAccepted: true)
+        XCTAssertFalse(model.canStart)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .recovery)
     }
 
     func testCancelWaitsForTheTerminalResultBeforeEnablingContinue() async throws {
