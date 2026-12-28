@@ -54,10 +54,12 @@ export default {
 	},
 } satisfies ExportedHandler<Env>;
 
+const UPGRADES = new Map([["mac", "control"], ["mac-connection", "mac"], ["phone", "phone"]] as const);
+
 // The three WebSocket upgrades of RELAY-PROTOCOL.md. Nothing reaches the relay object before Access, the Mac's key
 // and the format are checked. The object itself checks the phone's secret.
 async function openRelay(url: URL, request: Request, env: Record<string, unknown>, ctx: ExecutionContext): Promise<Response> {
-	const kind = { mac: "control", "mac-connection": "mac", phone: "phone" }[url.pathname.slice("/v1/relay/".length)];
+	const kind = (UPGRADES as Map<string, "control" | "mac" | "phone">).get(url.pathname.slice("/v1/relay/".length));
 	if (kind === undefined) return refusal(404, "not_found");
 	const op = `relay-${kind}`;
 	if (request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -70,7 +72,7 @@ async function openRelay(url: URL, request: Request, env: Record<string, unknown
 
 	const mac = kind === "phone" ? await phonesMac(env, request.headers.get("remozio-mac")) : await allowedMac(env, request.headers.get("remozio-key"));
 	if (mac === null) return log(op, null, refusal(403, "mac_not_allowed"));
-	const upgrade = kind === "phone" ? phoneUpgrade(request) : await macUpgrade(kind as "control" | "mac", mac, url, request);
+	const upgrade = kind === "phone" ? phoneUpgrade(request) : await macUpgrade(kind, mac, url, request);
 	if (upgrade instanceof Response) return log(op, mac.fingerprint, upgrade);
 
 	const relay = ctx.exports.RelayMac.get(ctx.exports.RelayMac.idFromName(mac.fingerprint));

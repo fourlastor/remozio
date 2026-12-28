@@ -119,6 +119,8 @@ This part works only behind [Cloudflare Access](https://developers.cloudflare.co
 
 From then on, Access also refuses push requests that do not have the token. The Mac app cannot send the token yet, so **do not turn on Access until the Mac app supports it**.
 
+**After you lose a phone,** remove it on the Mac, and then make a new service token in Cloudflare and delete the old one. The lost phone cannot reach your Mac anymore, but it still has the old token. With it, somebody could use up the free daily requests of your Cloudflare account, and then push notifications stop too.
+
 ## Remove a Mac
 
 Delete that Mac's secret. Its requests stop at once, and its open relay connections end at the next message:

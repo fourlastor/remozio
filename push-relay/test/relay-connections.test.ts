@@ -50,6 +50,11 @@ async function connect(phone: Phone, mac: Socket): Promise<{ phone: Socket; mac:
 	return { mac: side, phone: keep(socket(await waiting)) };
 }
 
+// What a side sends after it read data.
+function read(bytes: number): string {
+	return JSON.stringify({ type: "read", bytes });
+}
+
 async function refusal(response: Response): Promise<string> {
 	return `${response.status} ${((await response.json()) as { error: string }).error}`;
 }
@@ -104,6 +109,16 @@ describe("a relayed connection", () => {
 describe("a Mac that is not there", () => {
 	it("is reported at once without a control connection", async () => {
 		expect(await refusal(await phoneUpgrade(await allowed({ mac: "second" })))).toBe("503 mac_offline");
+	});
+
+	it("costs the phone nothing from its daily budget", async () => {
+		const phone = await allowed();
+		// One group of 40 units is left.
+		await runInDurableObject(await object(), (_, state) => {
+			state.storage.sql.exec("INSERT INTO budget (name, day, used) VALUES (?, ?, 124960)", phone.handle, Math.floor(Date.now() / 86_400_000));
+		});
+		for (let i = 0; i < 2; i++) expect(await refusal(await phoneUpgrade(phone))).toBe("503 mac_offline");
+		await connect(phone, await control());
 	});
 
 	it("is reported after 10 seconds when it does not answer", async () => {
@@ -170,6 +185,9 @@ describe("who may connect", () => {
 		const phone = await allowed();
 		expect(await refusal(await phoneUpgrade(phone, { protocol: "chat" }))).toBe("400 bad_request");
 		expect(await refusal(await call("relay/phone", {}, { method: "GET" }))).toBe("426 upgrade_required");
+		for (const path of ["relay/other", "relay/constructor"]) {
+			expect(await refusal(await call(path, {}, { method: "GET" }))).toBe("404 not_found");
+		}
 	});
 });
 
@@ -244,16 +262,39 @@ describe("removing a phone or a Mac", () => {
 });
 
 describe("limits", () => {
-	it("a phone has 4 connections, and gets a place back when one ends", async () => {
+	it("a phone has 4 connections, and a new one takes the place of its oldest", async () => {
 		const mac = await control();
 		const phone = await allowed();
+		const other = await connect(await allowed(), mac);
 		const pairs = [];
-		for (let i = 0; i < 4; i++) pairs.push(await connect(phone, mac));
-		expect(await refusal(await phoneUpgrade(phone))).toBe("429 too_many_connections");
-		await connect(await allowed(), mac);
-		pairs[0]!.phone.close();
-		await pairs[0]!.mac.closed;
+		for (let i = 0; i < 4; i++) {
+			clock.advance(1000);
+			pairs.push(await connect(phone, mac));
+		}
+		clock.advance(1000);
+		pairs.push(await connect(phone, mac));
+		expect(await pairs[0]!.phone.closed).toBe("4000 replaced");
+		expect(await pairs[0]!.mac.closed).toBe("4000 replaced");
+		for (const each of [other, ...pairs.slice(1)]) {
+			const data = bytes(8);
+			each.phone.send(decodeBase64Url(data)!);
+			expect(await each.mac.next()).toBe(data);
+		}
+	});
+
+	it("a phone that gave up while it waited for the Mac does not keep its place", async () => {
+		const mac = await control();
+		const phone = await allowed();
+		const waiting = [];
+		for (let i = 0; i < 4; i++) {
+			waiting.push(phoneUpgrade(phone));
+			await mac.next();
+			clock.advance(1000);
+		}
 		await connect(phone, mac);
+		expect(await refusal(await waiting[0]!)).toBe("409 replaced");
+		await call("revoke", { phone: phone.handle });
+		await Promise.all(waiting);
 	});
 
 	it("a Mac has 16 connections over all its phones", async () => {
@@ -262,7 +303,10 @@ describe("limits", () => {
 			const phone = await allowed();
 			for (let j = 0; j < 4; j++) await connect(phone, mac);
 		}
-		expect(await refusal(await phoneUpgrade(await allowed()))).toBe("429 too_many_connections");
+		const late = await allowed();
+		expect(await refusal(await phoneUpgrade(late))).toBe("429 too_many_connections");
+		opened.find((each) => each !== mac)!.close();
+		await vi.waitFor(async () => connect(late, mac));
 	});
 
 	it("a Mac has 16 phones", async () => {
@@ -290,11 +334,56 @@ describe("limits", () => {
 		for (let i = 0; i < 512; i++) {
 			pair.phone.send(chunk);
 			await pair.mac.next();
+			pair.mac.send(read(chunk.length));
+			await pair.phone.next();
 			pair.mac.send(chunk);
 			await pair.phone.next();
+			pair.phone.send(read(chunk.length));
+			await pair.mac.next();
 		}
 		pair.phone.send(new Uint8Array(1));
 		expect(await pair.phone.closed).toBe("4001 data_limit");
+	});
+
+	it.each(["phone", "mac"] as const)("ends a connection when the %s sends over 1 MiB that the other side did not confirm", async (side) => {
+		const pair = await connect(await allowed(), await control());
+		const from = pair[side], to = pair[side === "phone" ? "mac" : "phone"];
+		const chunk = new Uint8Array(32_768);
+		for (let i = 0; i < 32; i++) from.send(chunk);
+		for (let i = 0; i < 32; i++) await to.next();
+		to.send(read(chunk.length));
+		expect(await from.next()).toBe(read(chunk.length));
+		from.send(chunk);
+		await to.next();
+		// The other direction has its own window.
+		to.send(chunk);
+		await from.next();
+		from.send(new Uint8Array(1));
+		expect(await from.closed).toBe("4003 not_confirmed");
+		expect(await to.closed).toBe("4003 not_confirmed");
+	});
+
+	it("ends a connection that confirms more than it got", async () => {
+		const mac = await control();
+		const phone = await allowed();
+		for (const bytes of [11, -1, 0, 0.5]) {
+			const pair = await connect(phone, mac);
+			pair.phone.send(new Uint8Array(10));
+			await pair.mac.next();
+			pair.mac.send(read(bytes));
+			expect(await pair.phone.closed).toBe(bytes === 11 ? "1008 unexpected_message" : "1003 text_not_allowed");
+		}
+	});
+
+	it("counts confirmations in the daily budget", async () => {
+		const pair = await connect(await allowed(), await control());
+		pair.phone.send(new Uint8Array(100));
+		await pair.mac.next();
+		await runInDurableObject(await object(), (_, state) => {
+			state.storage.sql.exec("UPDATE budget SET used = 125000 WHERE name != 'mac'");
+		});
+		pair.mac.send(read(1));
+		expect(await pair.mac.closed).toBe("4002 daily_limit");
 	});
 
 	it("stops a phone at its daily budget, and lets other phones and the next day go on", async () => {

@@ -10,6 +10,9 @@ export const MAX_PHONE_CONNECTIONS = 4;
 export const MAX_MAC_CONNECTIONS = 16;
 export const MAX_MESSAGE_BYTES = 32_768;
 export const MAX_CONNECTION_BYTES = 32 * 1024 * 1024;
+// Data that the other side did not confirm yet. The relay may have to keep it in memory, and cannot see how much waits.
+// 16 connections with two directions keep at most 32 MiB.
+export const MAX_UNCONFIRMED_BYTES = 1024 * 1024;
 export const PICKUP_SECONDS = 10;
 export const DAILY_UNITS = 1_000_000;
 // Opening a connection costs one group. The messages take further groups, so most messages write nothing to storage.
@@ -33,11 +36,22 @@ export type RelayUpgrade =
 	| { kind: "phone"; phone: string; secret: string };
 
 // What an open socket must remember while the object is not in memory.
-type Attachment = { kind: "control" } | { kind: "mac" | "phone"; connection: string; phone: string; bytes: number; units: number };
-type DataAttachment = Exclude<Attachment, { kind: "control" }>;
+type Attachment = { kind: "control" } | DataAttachment;
+interface DataAttachment {
+	kind: "mac" | "phone";
+	connection: string;
+	phone: string;
+	// When the phone asked for the connection.
+	since: number;
+	// What this side sent, and the part of it that the other side did not confirm.
+	bytes: number;
+	unconfirmed: number;
+	units: number;
+}
 
 interface Waiting {
 	phone: string;
+	since: number;
 	// Connects the phone's socket. The Mac's side is ready then.
 	accept(): void;
 	refuse(response: Response): void;
@@ -118,7 +132,7 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 		if (!waiting) return refusal(404, "unknown_connection");
 		this.waiting.delete(connection);
 		const response = this.join(
-			{ kind: "mac", connection, phone: waiting.phone, bytes: 0, units: 0 },
+			{ kind: "mac", connection, phone: waiting.phone, since: waiting.since, bytes: 0, unconfirmed: 0, units: 0 },
 			[`connection:${connection}`],
 			DATA_PROTOCOL,
 		);
@@ -130,18 +144,26 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 		const hash = encodeBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", decodeBase64Url(secret)!)));
 		// From here to the message to the Mac there is no await, so the limits cannot be raced.
 		if (this.secretHash(phone) !== hash) return refusal(403, "phone_not_allowed");
-		const phones = this.open().map(attachment).flatMap((each) => (each.kind === "phone" ? [each.phone] : []));
-		phones.push(...[...this.waiting.values()].map((each) => each.phone));
-		if (phones.length >= MAX_MAC_CONNECTIONS || phones.filter((each) => each === phone).length >= MAX_PHONE_CONNECTIONS) {
-			return refusal(429, "too_many_connections");
-		}
+		const control = this.open("control")[0];
+		if (!control) return refusal(503, "mac_offline");
+		const places = [
+			...this.open().map(attachment).flatMap((each) => (each.kind === "phone" ? [each] : [])),
+			...[...this.waiting].map(([connection, each]) => ({ connection, phone: each.phone, since: each.since })),
+		];
+		// A phone that lost its network cannot close its connection, so its oldest one gives way.
+		const own = places.filter((each) => each.phone === phone).sort((a, b) => a.since - b.since);
+		const replaced = own.length >= MAX_PHONE_CONNECTIONS ? own[0] : undefined;
+		if (!replaced && places.length >= MAX_MAC_CONNECTIONS) return refusal(429, "too_many_connections");
 		if (!this.takeUnits(phone)) {
 			const wait = DAY_SECONDS - (Math.floor(Date.now() / 1000) % DAY_SECONDS);
 			return refusal(429, "daily_limit", { "retry-after": String(wait) });
 		}
-		const control = this.open("control")[0];
-		if (!control) return refusal(503, "mac_offline");
+		if (replaced) {
+			this.stopWaiting(replaced.connection, refusal(409, "replaced"));
+			this.end(replaced.connection, 4000, "replaced");
+		}
 
+		const since = Date.now();
 		const connection = encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 		return new Promise((resolve) => {
 			const timer = setTimeout(() => {
@@ -150,9 +172,10 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 			}, PICKUP_SECONDS * 1000);
 			this.waiting.set(connection, {
 				phone,
+				since,
 				accept: () => {
 					clearTimeout(timer);
-					const state: Attachment = { kind: "phone", connection, phone, bytes: 0, units: 0 };
+					const state: Attachment = { kind: "phone", connection, phone, since, bytes: 0, unconfirmed: 0, units: 0 };
 					resolve(this.join(state, [`connection:${connection}`, `phone:${phone}`], DATA_PROTOCOL));
 				},
 				refuse: (response) => {
@@ -172,13 +195,21 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 		}
 		const state = attachment(socket);
 		if (state.kind === "control") return socket.close(1008, "unexpected_message");
-		if (typeof message === "string") return this.end(state.connection, 1003, "text_not_allowed");
-		if (message.byteLength > MAX_MESSAGE_BYTES) return this.end(state.connection, 1009, "message_too_large");
+		const confirmed = typeof message === "string" ? confirmedBytes(message) : 0;
+		if (confirmed === null) return this.end(state.connection, 1003, "text_not_allowed");
+		if (typeof message !== "string" && message.byteLength > MAX_MESSAGE_BYTES) return this.end(state.connection, 1009, "message_too_large");
 		const peer = this.open(`connection:${state.connection}`).find((each) => attachment(each).kind !== state.kind);
 		if (!peer) return this.end(state.connection, 1000, "peer_closed");
-		state.bytes += message.byteLength;
-		if (state.bytes + (attachment(peer) as DataAttachment).bytes > MAX_CONNECTION_BYTES) {
-			return this.end(state.connection, 4001, "data_limit");
+		const other = attachment(peer) as DataAttachment;
+		if (typeof message === "string") {
+			if (confirmed > other.unconfirmed) return this.end(state.connection, 1008, "unexpected_message");
+			other.unconfirmed -= confirmed;
+			peer.serializeAttachment(other);
+		} else {
+			state.bytes += message.byteLength;
+			state.unconfirmed += message.byteLength;
+			if (state.bytes + other.bytes > MAX_CONNECTION_BYTES) return this.end(state.connection, 4001, "data_limit");
+			if (state.unconfirmed > MAX_UNCONFIRMED_BYTES) return this.end(state.connection, 4003, "not_confirmed");
 		}
 		if (state.units === 0) {
 			if (!this.takeUnits(state.phone)) return this.end(state.connection, 4002, "daily_limit");
@@ -213,11 +244,14 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 		for (const each of this.open(`connection:${connection}`)) each.close(code, reason);
 	}
 
+	private stopWaiting(connection: string, response: Response): void {
+		this.waiting.get(connection)?.refuse(response);
+		this.waiting.delete(connection);
+	}
+
 	private endPhone(phone: string): void {
 		for (const [connection, waiting] of this.waiting) {
-			if (waiting.phone !== phone) continue;
-			this.waiting.delete(connection);
-			waiting.refuse(refusal(403, "phone_not_allowed"));
+			if (waiting.phone === phone) this.stopWaiting(connection, refusal(403, "phone_not_allowed"));
 		}
 		for (const each of this.open(`phone:${phone}`)) {
 			this.end((attachment(each) as DataAttachment).connection, 1008, "phone_not_allowed");
@@ -278,6 +312,17 @@ export class RelayMac extends DurableObject<Record<string, unknown>> {
 
 export function refusal(status: number, error: string, headers: Record<string, string> = {}): Response {
 	return Response.json({ error }, { status, headers: { "cache-control": "no-store", ...headers } });
+}
+
+// Reads {"type": "read", "bytes": <n>}, the only text on a data connection. Returns null for any other text.
+function confirmedBytes(text: string): number | null {
+	if (text.length > 100) return null;
+	try {
+		const { type, bytes } = JSON.parse(text) as { type?: unknown; bytes?: unknown };
+		return type === "read" && typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+	} catch {
+		return null;
+	}
 }
 
 function attachment(socket: WebSocket): Attachment {

@@ -50,12 +50,24 @@ All three are WebSocket upgrades (`GET`, version 13). The client names one subpr
    ```
 
 3. The Mac opens `/v1/relay/mac-connection` with that `connection`.
-4. The relay accepts both upgrades. From now on it copies each binary message to the other side, unchanged and in order.
+4. The relay accepts both upgrades. From now on it copies each binary message to the other side, unchanged and in order, and passes on the confirmations below.
 5. When one side closes, the relay closes the other.
 
 The phone's upgrade succeeds only when the Mac is there, so the relay never keeps data for an absent Mac.
 
-The Mac sends the text `ping` on the control connection to keep it open, and the relay answers `pong`. The Mac sends nothing else there. Text is not allowed on the other two connections.
+The Mac sends the text `ping` on the control connection to keep it open, and the relay answers `pong`. The Mac sends nothing else there.
+
+### Confirming data
+
+The Mac and the phone tell each other how much they read, so that a slow side does not fill the relay's memory. After a side read data, it sends this text message on the same connection:
+
+```json
+{"type": "read", "bytes": 262144}
+```
+
+`bytes` counts the binary data that it read since its last confirmation. A side must confirm at the latest after 256 KiB. The sender stops at 1 MiB that is not confirmed, and goes on after the next confirmation. Each direction counts for itself. No other text is allowed on these two connections.
+
+The relay ends a connection that breaks these rules. A phone that confirms data without reading it gains nothing from this: before the TLS connection with the phone's key is ready, the Mac sends only the few messages of the handshake.
 
 **Idle connections:** the Mac closes a phone connection that carried no data for 10 minutes. The relay does not measure this.
 
@@ -69,8 +81,9 @@ The Mac sends the text `ping` on the control connection to keep it open, and the
 | 403 | `mac_not_allowed` | The owner did not allow this Mac |
 | 403 | `phone_not_allowed` | Unknown phone or wrong secret. The relay does not say which |
 | 404 | `unknown_connection` | The phone gave up, or the connection was already opened |
+| 409 | `replaced` | The phone waited for the Mac, and a newer connection of the same phone took its place |
 | 426 | `upgrade_required` | Not a WebSocket upgrade |
-| 429 | `too_many_connections` | A limit of open connections is reached |
+| 429 | `too_many_connections` | The Mac has no free connection |
 | 429 | `daily_limit` | The budget of this phone or Mac is used. `Retry-After` gives the seconds until it starts again, at midnight UTC |
 | 503 | `mac_offline` | The Mac has no control connection. It is asleep, off or without a network |
 | 504 | `mac_did_not_answer` | The Mac did not open its side within 10 seconds |
@@ -80,13 +93,14 @@ The Mac sends the text `ping` on the control connection to keep it open, and the
 | Code | Reason | Meaning |
 |---|---|---|
 | 1000 | `peer_closed` | The other side closed |
-| 1003 | `text_not_allowed` | Text on a data connection |
-| 1008 | `unexpected_message` | The Mac sent something else than `ping` on the control connection |
+| 1003 | `text_not_allowed` | Text on a data connection that is not a confirmation |
+| 1008 | `unexpected_message` | The Mac sent something else than `ping` on the control connection, or a side confirmed more than it got |
 | 1008 | `mac_not_allowed`, `phone_not_allowed` | The Mac or the phone was removed, or the phone got a new secret |
 | 1009 | `message_too_large` | More than 32 KiB in one message |
-| 4000 | `replaced` | A new control connection of the same Mac |
+| 4000 | `replaced` | A new control connection of the same Mac, or a new connection of a phone that already had 4 |
 | 4001 | `data_limit` | More than 32 MiB in one connection, both directions together. The phone can connect again |
 | 4002 | `daily_limit` | The budget is used |
+| 4003 | `not_confirmed` | A side sent more than 1 MiB that the other side did not confirm |
 
 ## Limits
 
@@ -95,8 +109,13 @@ The Mac sends the text `ping` on the control connection to keep it open, and the
 | Phones for each Mac | 16 |
 | Open connections for each phone | 4 |
 | Open connections for each Mac | 16 |
+| Unconfirmed data in each direction of a connection | 1 MiB |
 
-**Budget.** One message costs 1 unit, and opening a connection costs 40. Units are taken in groups of 40, so a short connection can cost up to 40 units more than it used. All allowed Macs share 1,000,000 units a day, in equal parts. One phone can use at most a quarter of its Mac's part. On Cloudflare's free plan, this keeps the relay below half of the daily requests, so that it cannot stop the pushes.
+A phone that already has 4 connections gets a new one, and the relay closes its oldest. A phone that lost its network cannot close its connections itself, and must not lock itself out. A connection that still waits for the Mac counts too.
+
+**Budget.** One message costs 1 unit, also a confirmation, and opening a connection costs 40. An attempt while the Mac is offline costs nothing. Units are taken in groups of 40, so a short connection can cost up to 40 units more than it used. All allowed Macs share 1,000,000 units a day, in equal parts. One phone can use at most a quarter of its Mac's part. On Cloudflare's free plan, this keeps relayed data below half of the daily requests, so that it cannot stop the pushes.
+
+The budget does not cover refused upgrades. Each one still uses a request of the host. Anyone who has the Access token, also a phone that was removed, can therefore use up the free daily requests, and then the pushes stop too. Only a new Access token ends this.
 
 ## Cloudflare Access
 
