@@ -140,14 +140,16 @@ struct RenderSetupPreview {
         host.appearance = app.appearance; host.frame = NSRect(origin: .zero, size: host.fittingSize)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host; host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2)); host.displayIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        // The first size can count lines that wrap only before layout, and would leave an empty band.
+        window.setContentSize(host.fittingSize); host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("No bitmap") }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG") }
         try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
-        print(name + ": inert settings; fitting=\(host.fittingSize)")
+        print(name + ": inert state; fitting=\(host.fittingSize)")
     }
-    @MainActor static func renderRecovery(output: URL) throws {
+    @MainActor static func renderRecovery(output: URL, app: NSApplication) throws {
         typealias Status = MacSetupRecoveryControls.StatusSummary
         typealias Attempt = MacSetupRecoveryControls.AttemptSummary
         let cases: [(String, Status, Attempt)] = [
@@ -156,33 +158,12 @@ struct RenderSetupPreview {
         ]
         for (name, status, attempt) in cases {
             for dark in [false, true] {
-                let view = SetupRecoveryContent(status: status, attempt: attempt, canRestore: name == "restore",
-                    canCheckProgress: attempt == .pending || attempt == .unconfirmed,
-                    canStopTracking: attempt == .unconfirmed,
-                    onRefresh: {}, onRestore: {}, onProgress: {}, onStopTracking: {}, onClose: {})
                 // The panel's native group box requires an AppKit view hierarchy for capture.
-                let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let host = NSHostingView(rootView: view.background(.background)
-                    .environment(\.colorScheme, dark ? .dark : .light))
-                host.appearance = appearance
-                host.frame = NSRect(x: 0, y: 0, width: 500, height: 320)
-                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.appearance = appearance
-                window.contentView = host
-                defer { window.contentView = nil }
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-                host.displayIfNeeded()
-                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                host.cacheDisplay(in: host.bounds, to: bitmap)
-                guard let png = bitmap.representation(using: .png, properties: [:]) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                let filename = "recovery-" + name + (dark ? "-dark.png" : "-light.png")
-                try png.write(to: output.appendingPathComponent(filename))
-                print(filename + " rendered from an inert recovery state")
+                try render("recovery-" + name, dark: dark, output: output, app: app,
+                    SetupRecoveryContent(status: status, attempt: attempt, canRestore: name == "restore",
+                        canCheckProgress: attempt == .pending || attempt == .unconfirmed,
+                        canStopTracking: attempt == .unconfirmed,
+                        onRefresh: {}, onRestore: {}, onProgress: {}, onStopTracking: {}, onClose: {}))
             }
         }
     }
@@ -268,7 +249,7 @@ struct RenderSetupPreview {
             return
         }
         if mode.isEmpty { try renderMainWindow(output: output, app: app) }
-        try renderRecovery(output: output)
+        try renderRecovery(output: output, app: app)
         if mode.first == "--recovery-only" { return }
         try renderOrdinarySetup(output: output, app: app)
         let defaults = try SharedSetupDefaults(
