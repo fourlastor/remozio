@@ -14,14 +14,14 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         let services: SetupServiceAccountProgress
         let runtime: SetupRuntimeProgress
         let activation: SetupActivationProgress
-        init() throws {
+        init(jobsRegistered: Bool = true) throws {
             let f = try RuntimeActivationFixture()
             let services = ServiceAccountPlanStorage.State(plan: f.services, complete: true)
             let runtime = try f.machine.runtimePreparation(accountID: f.account.accountID)
             account = try .init(f.account)
             self.services = try .init(account: f.account, state: services)
             self.runtime = try .init(account: f.account, services: services, state: runtime)
-            activation = try .init(account: f.account, runtime: runtime, state: .init(plan: f.plan, jobsRegistered: true))
+            activation = try .init(account: f.account, runtime: runtime, state: .init(plan: f.plan, jobsRegistered: jobsRegistered))
         }
     }
 
@@ -41,7 +41,8 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         init(supported: Bool = true, results: [SetupRunWire.Outcome] = [], samples: [SetupPhaseStatus.Observation] = [],
              completion: Readback? = nil, loseResult: Bool = false, failsCapabilityCheck: Bool = false,
              phaseFailure: (any Error)? = nil, progressFailure: (any Error)? = nil, progressFailureCount: Int = 1,
-             losesProgressAfterRun: Bool = false) {
+             losesProgressAfterRun: Bool = false, saved: Readback? = nil) {
+            retained = saved
             self.losesProgressAfterRun = losesProgressAfterRun
             self.progressFailureCount = progressFailureCount
             self.progressFailure = progressFailure
@@ -77,6 +78,7 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
             return results.isEmpty ? .failed : results.removeFirst()
         }
         func recorded() -> [String] { events }
+        func loseProgress() { progressFailure = Failure.lostReply; progressFailureCount = 1 }
         func progress() throws -> SetupAccountEnrollmentProgress? {
             events.append("protected")
             if let failure = progressFailure, progressFailureCount > 0 { progressFailureCount -= 1; throw failure }
@@ -360,12 +362,82 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         XCTAssertTrue(model.canStart)
     }
 
+    func testOnlyASavedSetupThatStoppedHalfwayIsUnfinished() async throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
+        let halfway = try Readback(jobsRegistered: false)
+        let cases: [(String, Driver, Bool)] = [
+            ("stopped halfway", Driver(saved: halfway), true),
+            ("never started", Driver(), false),
+            ("completed", Driver(saved: try Readback()), false),
+        ]
+        for (name, driver, expected) in cases {
+            let model = controls(driver)
+            XCTAssertFalse(model.hasUnfinishedSetup, name)
+            await model.refresh()
+            XCTAssertEqual(model.hasUnfinishedSetup, expected, name)
+            let events = await driver.recorded()
+            XCTAssertFalse(events.contains("authorize"), name)
+            // A setup that cannot be read may have finished, so nothing says that it did not.
+            await driver.loseProgress()
+            await model.refresh()
+            XCTAssertFalse(model.hasUnfinishedSetup, name)
+        }
+    }
+
+    /// The setup service answers one status request at a time, so it can refuse the read of the main window.
+    func testTheMainWindowReadsAgainAfterARefusedRead() async throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
+        let driver = Driver(saved: try Readback(jobsRegistered: false))
+        await driver.loseProgress()
+        let waits = AsyncStream<Void>.makeStream(), next = AsyncStream<Void>.makeStream()
+        let model = MacOrdinarySetupControls(driver: driver, progress: MacAccountSetupControls(driver: driver), retryWait: { _ in
+            waits.continuation.yield()
+            var iterator = next.stream.makeAsyncIterator()
+            _ = await iterator.next()
+            try Task.checkCancellation()
+        })
+        let watch = Task { await model.watchUnfinishedSetup(); waits.continuation.finish() }
+        var iterator = waits.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertFalse(model.hasUnfinishedSetup)
+        next.continuation.yield()
+        _ = await iterator.next()
+        XCTAssertTrue(model.hasUnfinishedSetup)
+        watch.cancel()
+        next.continuation.yield()
+        await watch.value
+    }
+
+    func testASetupThatAnotherCopyOfTheAppRunsIsNotUnfinished() async throws {
+        guard getuid() > 0, getuid() == geteuid() else { throw XCTSkip("Owned setup stores") }
+        let waiting = AsyncStream<Void>.makeStream(), next = AsyncStream<Void>.makeStream()
+        let driver = Driver(samples: [
+            .init(phase: .startServices, state: .failed, elapsedMilliseconds: 10),
+            .init(phase: .startServices, state: .running, elapsedMilliseconds: 20),
+            .init(phase: .startServices, state: .failed, elapsedMilliseconds: 30),
+        ], saved: try Readback(jobsRegistered: false))
+        let model = controls(driver) {
+            waiting.continuation.yield()
+            var iterator = next.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        await model.refresh()
+        XCTAssertTrue(model.hasUnfinishedSetup)
+        let refresh = Task { await model.refresh() }
+        var iterator = waiting.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertFalse(model.hasUnfinishedSetup)
+        next.continuation.yield()
+        await refresh.value
+        XCTAssertTrue(model.hasUnfinishedSetup)
+    }
+
     func testARetainedSetupExplainsWhyStartIsDisabled() async throws {
         let model = controls(Driver(results: [.retainedUnsupported]))
         await model.refresh()
         try await model.start(request(), custodyAccepted: true)
         XCTAssertFalse(model.canStart)
-        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .recovery)
+        XCTAssertEqual(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true), .setupFile)
     }
 
     func testCancelWaitsForTheTerminalResultBeforeEnablingContinue() async throws {

@@ -3251,7 +3251,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
 
     func testFrontendPipeSelectionWithAvailableTerminalPassesRootCaptureWithoutConsumingStreams() throws {
         let invocation = try CommandFrontendInvocation(arguments: ["remozio", "run", "--pipes", "--", "/usr/bin/true"].map { Data($0.utf8) },
-            defaultIOMode: .pty, defaultDisconnectBehavior: .terminate, limits: assemblyLimits)
+            defaultIOMode: .pty, limits: assemblyLimits)
         var input: [Int32] = [-1, -1], output: [Int32] = [-1, -1], error: [Int32] = [-1, -1]
         XCTAssertEqual(pipe(&input), 0); XCTAssertEqual(pipe(&output), 0); XCTAssertEqual(pipe(&error), 0)
         var master: Int32 = -1, slave: Int32 = -1

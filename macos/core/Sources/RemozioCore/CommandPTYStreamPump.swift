@@ -16,6 +16,7 @@ final class CommandPTYStreamPump {
     private var output: Data?
     private var outputEOF = false
     private var outputEndSent = false
+    private var keyReader = CommandPTYKeyReader()
     private(set) var opened = false
     private(set) var connected = true
 
@@ -123,9 +124,32 @@ final class CommandPTYStreamPump {
     }
     func signalForeground(_ number: Int32) throws { try pty.signalForeground(number) }
     func foregroundGroup() throws -> pid_t? { try pty.foregroundGroup() }
+    /// Without its caller, nobody can press a key for this command. A program that waits for one gets the hangup of
+    /// a closed terminal. Call it on each turn: a shell gets it when its last job ended and the prompt is back.
+    func hangUpKeyReader(at now: AuthorityMoment) {
+        guard opened, !connected, pty.startedWithLines else { return }
+        let group = (try? pty.readsKeys()) == true ? (try? pty.foregroundGroup()) ?? nil : nil
+        if keyReader.shouldHangUp(group, at: now) { try? pty.signalForeground(SIGHUP) }
+    }
     func resize(_ size: winsize) throws { try pty.resize(size) }
     func finishDelivery() { channel.close(); connected = false }
     func close() { channel.close(); pty.close() }
+}
+
+/// Decides when the foreground group of a terminal without a caller waits for single keys, and not only passes through
+/// that mode, as a shell does between two jobs. Each group gets one hangup for each time that it stays in the mode.
+struct CommandPTYKeyReader {
+    static let settledMilliseconds: UInt64 = 1000
+    private var waiting: (group: pid_t, since: AuthorityMoment, done: Bool)?
+    /// `group` is nil while the foreground program reads whole lines.
+    mutating func shouldHangUp(_ group: pid_t?, at now: AuthorityMoment) -> Bool {
+        guard let group else { waiting = nil; return false }
+        guard let current = waiting, current.group == group, current.since.epoch == now.epoch,
+              current.since.milliseconds <= now.milliseconds else { waiting = (group, now, false); return false }
+        guard !current.done, now.milliseconds - current.since.milliseconds >= Self.settledMilliseconds else { return false }
+        waiting?.done = true
+        return true
+    }
 }
 
 /// Retains progress only. Every retry queries the application's current terminal mode and enabled EOF character.

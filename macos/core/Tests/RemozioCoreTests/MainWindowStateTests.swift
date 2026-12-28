@@ -6,8 +6,9 @@ final class MainWindowStateTests: XCTestCase {
     private func state(_ service: MacSetupServiceState? = .enabled, operation: MacSetupServiceOperation? = nil,
                        notice: MacSetupServiceNotice? = nil, configured: Bool? = true,
                        problem: MacServiceProblem? = nil, destination: RequestDestination? = nil,
-                       phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false) -> MainWindowState {
-        .init(service: service, operation: operation, notice: notice, configured: configured, problem: problem, destination: destination,
+                       phones: MainWindowState.Phones? = nil, phonesUnavailable: Bool = false,
+                       unfinishedSetup: Bool = false) -> MainWindowState {
+        .init(service: service, operation: operation, notice: notice, configured: configured, unfinishedSetup: unfinishedSetup, problem: problem, destination: destination,
             phones: phones, phonesUnavailable: phonesUnavailable)
     }
 
@@ -30,6 +31,17 @@ final class MainWindowStateTests: XCTestCase {
         }
         // Coming back to the window reads the setup service again. That must not replace the sentence on screen.
         XCTAssertEqual(state(.notRegistered, operation: .inspecting), .needsSetup)
+    }
+
+    func testASetupThatStoppedHalfwayOffersToFinishIt() {
+        // The services of an unfinished setup never started, so their problems do not matter yet.
+        for (configured, problem): (Bool, MacServiceProblem?) in [(false, nil), (true, nil), (true, .notLoaded(startFailed: false))] {
+            let actual = state(configured: configured, problem: problem, unfinishedSetup: true)
+            XCTAssertEqual(actual, .setupUnfinished)
+            XCTAssertEqual(actual.action, .finishSetup)
+        }
+        XCTAssertEqual(state(.requiresApproval, unfinishedSetup: true), .needsSystemApproval)
+        XCTAssertEqual(state(destination: .phones, phones: .init(usable: 1, needNewPairing: 0), unfinishedSetup: true), .ready(phones: 1))
     }
 
     func testARunningServiceDependsOnlyOnItsPhones() {
