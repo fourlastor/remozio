@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import os
 import shutil
+import signal
 import subprocess
 
 from macos_build_checks import require, run, verify_executable
@@ -23,6 +24,16 @@ def configurations(environment):
     return CONFIGURATIONS[value]
 
 
+def exit_reason(returncode):
+    """subprocess reports a process that a signal ended as the negative signal number."""
+    if returncode >= 0:
+        return f'exit code {returncode}'
+    try:
+        return f'signal {-returncode}, {signal.Signals(-returncode).name}'
+    except ValueError:
+        return f'signal {-returncode}'
+
+
 def check(configuration):
     result = run('xcodebuild', '-project', str(ROOT / 'macos/app/Remozio.xcodeproj'),
                  '-scheme', 'Remozio', '-configuration', configuration,
@@ -30,7 +41,7 @@ def check(configuration):
                  'build', check=False, umask=0o022)
     log = BUILD / f'xcodebuild-{configuration.lower()}.log'
     log.write_text(result.stdout + result.stderr)
-    require(result.returncode == 0, f'Mac app build failed; see {log}')
+    require(result.returncode == 0, f'Mac app build failed ({exit_reason(result.returncode)}); see {log}')
     inspect_built_app(configuration)
 
 
