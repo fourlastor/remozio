@@ -4,7 +4,7 @@ import dev.remozio.protocol.CborValue
 import org.junit.Test
 import kotlin.test.*
 
-class PushRegistrationWorkPolicyTest {
+class PushRegistrationWorkTest {
     private fun id(n: Int) = CborValue.Bytes(ByteArray(16) { n.toByte() })
     @Test fun boundedQueuesAdvancePastTheLastAdmittedMacAndWrapWithoutDroppingAnyRecord() {
         val records = listOf(id(3), id(1), id(2), id(1))
@@ -22,16 +22,6 @@ class PushRegistrationWorkPolicyTest {
         assertNull(registrationIdentifier("ZZ".repeat(16), 16))
         assertNull(registrationIdentifier("AB".repeat(16), 16))
         assertNull(registrationIdentifier("00".repeat(32), 16))
-    }
-    @Test fun settingsAcceptThePlatformMinimumAndBoundedExtremes() {
-        PushRegistrationWorkPolicy(1, 1, 1, 10, 1, 15)
-        PushRegistrationWorkPolicy(4096, 64, 20, 3600, 60, 1440)
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(queueLimit = 0) }
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(maximumConcurrent = 65) }
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(maximumAttempts = 0) }
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(backoffSeconds = 9) }
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(operationSeconds = 61) }
-        assertFailsWith<IllegalArgumentException> { PushRegistrationWorkPolicy(reconcileMinutes = 14) }
     }
     @Test fun staleCollectorsCannotReplaceOrCancelTheNewTokenWorkSelection() {
         val f = PushClientFixture(); f.enable(); f.driver.attempts.single().token("first-token")

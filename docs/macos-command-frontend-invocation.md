@@ -47,9 +47,27 @@ Repeated options use their last value. Repeated environment names also use their
 Environment names are sorted by bytes for canonical encoding.
 Environment values preserve raw bytes and any additional equals signs.
 Only the rationale needs valid UTF-8 because its protocol field is text.
-The parser gets the default I/O mode from its caller. A command continues without its caller unless `--on-disconnect terminate` is there; the value in `frontend.cbor` is not used.
-It does not guess PTY mode from stdin or inherit the process environment.
+The parser gets the default I/O mode from the CLI. A command continues without its caller unless `--on-disconnect terminate` is there.
+It does not inherit the process environment.
 Root still selects the effective target and validates every requested environment addition before approval.
+
+## Terminal mode or pipes
+
+Without `--pty` or `--pipes`, the CLI chooses the mode once, before it sends the request.
+The phone shows the mode that Root will use.
+
+| Input, output and errors of the caller | Mode |
+| --- | --- |
+| All three are the caller's terminal | PTY |
+| At least one is a pipe, a file, closed, or the terminal of another session | Pipes |
+
+For example, `remozio sudo -- cmd > file` and `remozio sudo -- cmd | other` use pipes.
+A coding agent without a terminal also gets pipes.
+If the caller closed one of the three streams, the CLI first opens `/dev/null` in its place. The command then reads an empty input, and its output is dropped.
+An option always wins over this rule. `--pty` without a calling terminal stops with status 78 before the request, and the message suggests `--pipes`.
+The owner made this decision on 28 December 2026. It replaces the explicit PTY mode that the specification asks for.
+
+`frontend.cbor` still contains a default I/O mode and a default disconnect behavior, because its format did not change. The CLI uses neither.
 
 ## Path claims and bounds
 

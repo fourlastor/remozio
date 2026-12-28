@@ -35,7 +35,7 @@ public struct CommandFrontendInvocation: Equatable, Sendable {
     }
 
     /// argv includes the frontend name. Options end at the required --; later bytes belong only to the target.
-    /// Defaults come from caller configuration rather than ambient environment or terminal guesses.
+    /// The I/O mode comes from the caller. The parser itself reads no environment and checks no terminal.
     public init(arguments argv: [Data], defaultIOMode: CommandIOMode, limits: CBORLimits) throws {
         guard !argv.isEmpty, argv.count <= limits.maxItems else { throw CommandFrontendInvocationError.oversized }
         var remaining = limits.maxBytes

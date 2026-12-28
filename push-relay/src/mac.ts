@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ConfigurationError, parseServiceAccount, send, type SendResult } from "./fcm.ts";
-import { decodeBase64, decodeBase64Url, encodeBase64, type RelayRequest } from "./protocol.ts";
+import { decodeBase64, decodeBase64Url, encodeBase64, type PushRequest } from "./protocol.ts";
 
 // Limits. They are constants on purpose: no build has a setting for them.
 export const MAX_PHONES = 16;
@@ -59,7 +59,7 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 		`);
 	}
 
-	async handle(fingerprint: string, request: RelayRequest, nowMs: number): Promise<Reply> {
+	async handle(fingerprint: string, request: PushRequest, nowMs: number): Promise<Reply> {
 		const nowSeconds = Math.floor(nowMs / 1000);
 		this.sql.exec("DELETE FROM seen WHERE at < ?", nowSeconds - SEEN_SECONDS);
 		// A repeated request gets the reply of the first one and changes nothing.
@@ -99,7 +99,7 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 		return reply;
 	}
 
-	private async run(fingerprint: string, request: RelayRequest, nowMs: number, nowSeconds: number): Promise<Reply> {
+	private async run(fingerprint: string, request: PushRequest, nowMs: number, nowSeconds: number): Promise<Reply> {
 		switch (request.op) {
 			// `info` changes nothing and sends nothing, so it uses no budget.
 			case "info": {
@@ -218,7 +218,7 @@ export class PushRelayMac extends DurableObject<MacEnv> {
 	}
 
 	// Fixed windows for the whole Mac. Returns null when the request may go on.
-	private consumeMacLimit(op: Exclude<RelayRequest["op"], "info">, nowSeconds: number): Reply | null {
+	private consumeMacLimit(op: Exclude<PushRequest["op"], "info">, nowSeconds: number): Reply | null {
 		const windows =
 			op === "wake" || op === "challenge"
 				? [

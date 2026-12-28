@@ -40,7 +40,7 @@ static int nested(void) {
     }
     return 77;
 }
-/* Works for a second after its caller is told to go away, and writes to its terminal before it finishes. */
+/* Works for three seconds, writes to its terminal all the time, and then leaves a second marker. */
 static int lost(const char *path, int paused) {
     char finished[1024];
     int count = snprintf(finished, sizeof(finished), "%s.finished", path);

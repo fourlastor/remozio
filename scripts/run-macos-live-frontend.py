@@ -219,7 +219,8 @@ def main():
         cases[mode] = {"trials": TRIALS, "allTrialsMatch": True, "observations": observations[0]}
         if query_counts:
             cases[mode]["queryCountsPerTrial"] = query_counts
-    lost_callers = {mode: invoke(binary, helpers, mode)["targetFinished"] for mode in LOST_CALLERS}
+    for mode in LOST_CALLERS:
+        invoke(binary, helpers, mode)  # Fails unless the target finished or ended early as LOST_CALLERS says.
     stale_unknown_recovery = invoke(binary, helpers, "stale", force_unknown_order=True)
     forced_cleanup = measure_forced_cleanup(binary, helpers)
     if files != source_files():
@@ -232,7 +233,7 @@ def main():
                 "privilegedExecution": False, "biometricsTested": False, "bootstrapDiscoveryTested": False,
                 "credentialOperations": "same-user fixture seams",
                 "cases": cases, "sourceHashes": hashes}
-    evidence["targetFinishedAfterLostCaller"] = lost_callers
+    evidence["targetFinishedAfterLostCaller"] = LOST_CALLERS
     evidence["staleUnknownRecovery"] = stale_unknown_recovery
     evidence["forcedCleanup"] = forced_cleanup
     evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")

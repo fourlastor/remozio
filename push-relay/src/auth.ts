@@ -7,6 +7,7 @@ export interface MacKey {
 	// The SHA-256 of the raw public key, as lowercase hex. It names the Mac's storage and its secret.
 	fingerprint: string;
 	key: CryptoKey;
+	raw: Uint8Array;
 }
 
 // The secret that allows a Mac: MAC_KEY_ followed by the first 16 hex digits of its fingerprint.
@@ -26,7 +27,7 @@ export async function allowedMac(env: Record<string, unknown>, header: string | 
 	if (typeof allowed !== "string" || allowed.trim() !== header) return null;
 	try {
 		const key = await crypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-		return { fingerprint, key };
+		return { fingerprint, key, raw };
 	} catch {
 		return null;
 	}

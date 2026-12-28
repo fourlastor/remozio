@@ -6,8 +6,8 @@ export const MAX_TOKEN_BYTES = 1024;
 export const MAX_CLOCK_SKEW_SECONDS = 120;
 export const MAX_WAKE_TTL_SECONDS = 300;
 
-export type Operation = "info" | "register" | "challenge" | "wake" | "revoke";
-export const OPERATIONS: readonly Operation[] = ["info", "register", "challenge", "wake", "revoke"];
+export type Operation = "info" | "register" | "challenge" | "wake" | "revoke" | "relay-allow";
+export const OPERATIONS: readonly Operation[] = ["info", "register", "challenge", "wake", "revoke", "relay-allow"];
 
 interface Common {
 	ts: number;
@@ -19,7 +19,11 @@ export type RelayRequest =
 	| (Common & { op: "register"; phone: string; token: string })
 	| (Common & { op: "challenge"; phone: string; candidate: string; challenge: string; enrollment: string })
 	| (Common & { op: "wake"; phone: string; wake: string; enrollment: string; ttl: number })
-	| (Common & { op: "revoke"; phone: string });
+	| (Common & { op: "revoke"; phone: string })
+	| (Common & { op: "relay-allow"; phone: string; secret_hash: string });
+
+// What the push object handles.
+export type PushRequest = Exclude<RelayRequest, { op: "relay-allow" }>;
 
 // The fields of each operation, besides `ts` and `id`, with their decoded byte length.
 // A length of 0 marks a field with its own rules.
@@ -29,11 +33,25 @@ const FIELDS: Record<Operation, Record<string, number>> = {
 	challenge: { phone: 32, candidate: 16, challenge: 32, enrollment: 32 },
 	wake: { phone: 32, wake: 32, enrollment: 32, ttl: 0 },
 	revoke: { phone: 32 },
+	"relay-allow": { phone: 32, secret_hash: 32 },
 };
 
 export class BadRequest extends Error {}
 
 export function parseRequest(op: Operation, body: Uint8Array): RelayRequest {
+	const fields = parseSigned(body, FIELDS[op]);
+	if (op === "register") requireToken(fields.token);
+	if (op === "wake") {
+		const ttl = fields.ttl;
+		if (!Number.isSafeInteger(ttl) || (ttl as number) < 1 || (ttl as number) > MAX_WAKE_TTL_SECONDS) {
+			throw new BadRequest("bad ttl");
+		}
+	}
+	return { ...fields, op } as RelayRequest;
+}
+
+// Checks the JSON that a Mac signs: exactly `ts`, `id` and the given fields.
+export function parseSigned<Name extends string>(body: Uint8Array, lengths: Record<Name, number>): Common & Record<Name, unknown> {
 	let value: unknown;
 	try {
 		value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
@@ -44,24 +62,17 @@ export function parseRequest(op: Operation, body: Uint8Array): RelayRequest {
 		throw new BadRequest("body is not an object");
 	}
 	const fields = value as Record<string, unknown>;
-	const expected = ["ts", "id", ...Object.keys(FIELDS[op])];
+	const expected = ["ts", "id", ...Object.keys(lengths)];
 	const keys = Object.keys(fields);
 	if (keys.length !== expected.length || !expected.every((key) => key in fields)) {
 		throw new BadRequest("unexpected fields");
 	}
 	if (!Number.isSafeInteger(fields.ts) || (fields.ts as number) < 0) throw new BadRequest("bad ts");
 	requireBytes(fields.id, 16, "id");
-	for (const [name, length] of Object.entries(FIELDS[op])) {
+	for (const [name, length] of Object.entries<number>(lengths)) {
 		if (length > 0) requireBytes(fields[name], length, name);
 	}
-	if (op === "register") requireToken(fields.token);
-	if (op === "wake") {
-		const ttl = fields.ttl;
-		if (!Number.isSafeInteger(ttl) || (ttl as number) < 1 || (ttl as number) > MAX_WAKE_TTL_SECONDS) {
-			throw new BadRequest("bad ttl");
-		}
-	}
-	return { ...fields, op } as RelayRequest;
+	return fields as unknown as Common & Record<Name, unknown>;
 }
 
 function requireBytes(value: unknown, length: number, name: string): void {

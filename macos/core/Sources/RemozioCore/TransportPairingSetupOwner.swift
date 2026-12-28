@@ -301,10 +301,10 @@ public actor TransportPairingSetupOwner {
                          requiresDecisionProof: Bool = false) async throws -> UInt16 {
         let holder = PairingIdentityHolder(identity)
         let rePair = window.replacement.map { RePairInvitation(invitation: window.invitation, predecessor: $0) }
-        return try await begin(window.invitation, rePair: rePair, v2Factory: { invitation, event, handler in
+        return try await begin(window.invitation, rePair: rePair, v2Factory: { [configuration] invitation, event, handler in
             let listener = try PairingSetupListener(identity: holder.identity, invitation: invitation,
                 binding: lanRoute == nil ? .loopback : .localNetwork, maximumConnections: 4, handshakeTimeoutMilliseconds: 3_000,
-                setupTimeoutMilliseconds: window.lifetimeMilliseconds, v2: ingress, lanRoute: lanRoute, lanBinding: lanBinding,
+                setupTimeoutMilliseconds: configuration.setupTimeoutMilliseconds, v2: ingress, lanRoute: lanRoute, lanBinding: lanBinding,
                 requiresDecisionProof: requiresDecisionProof, event: event, handler: { try await handler($0) })
             return NativePairingIngress(listener: listener)
         })

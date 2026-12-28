@@ -42,21 +42,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import dev.sebastiano.remozio.android.audit.AuditWorkSettingsCard
 import dev.sebastiano.remozio.android.push.AndroidNotificationSetup
 import dev.sebastiano.remozio.android.push.FCMClientSettingsCard
 import dev.sebastiano.remozio.android.push.LocalNotificationResult
 import dev.sebastiano.remozio.android.push.NotificationAccess
 import dev.sebastiano.remozio.android.push.NotificationWarning
 import dev.sebastiano.remozio.android.push.PushRegistrationStatusCard
-import dev.sebastiano.remozio.android.push.PushRegistrationWorkSettingsCard
-import dev.sebastiano.remozio.android.push.WakeWorkSettingsCard
 import dev.sebastiano.remozio.android.push.canTest
 import dev.sebastiano.remozio.android.push.notificationPermissionNeedsSettings
 import dev.sebastiano.remozio.android.push.notificationWarning
 import dev.sebastiano.remozio.android.push.rememberNotificationAccess
 import dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest
-import dev.sebastiano.remozio.android.routing.RoutingWorkSettingsCard
 import dev.sebastiano.remozio.android.transport.LocalNetworkTimeoutCard
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.SubPage
@@ -82,10 +78,6 @@ internal fun SettingsScreen() {
             LocalNetworkTimeoutCard()
             PushRegistrationStatusCard()
             FCMClientSettingsCard()
-            PushRegistrationWorkSettingsCard()
-            WakeWorkSettingsCard()
-            RoutingWorkSettingsCard()
-            AuditWorkSettingsCard()
             DevelopmentTools()
         }
         SettingsPage.UPDATES -> SubPage(stringResource(R.string.app_updates), onBack = { page = null }, maxWidth = SettingsWidth) { UpdateStatusCard() }
