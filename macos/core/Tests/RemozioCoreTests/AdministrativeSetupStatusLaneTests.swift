@@ -61,14 +61,8 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
         }
         func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayActivationHelloWithReply:"); reply(1) }
         func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayActivationProgressWithReply:"); reply(Data([1])) }
-        func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("activateGateway:settings:authorization:reply:"); reply(Data([1]))
-        }
         func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) { record("gatewayHelloWithReply:"); reply(1) }
         func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) { record("gatewayProgressWithReply:"); reply(Data([1])) }
-        func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("prepareGateway:choices:authorization:reply:"); reply(Data([1]))
-        }
         func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
             record("resumeGatewayJournal:authorization:reply:"); reply(Data([1]))
         }
@@ -329,14 +323,8 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             "resumeGatewaySettings:authorization:reply:": data { $0.resumeGatewaySettings(bytes, authorization: bytes, reply: $1) },
             "gatewayActivationHelloWithReply:": hello { $0.gatewayActivationHello(reply: $1) },
             "gatewayActivationProgressWithReply:": data { $0.gatewayActivationProgress(reply: $1) },
-            "activateGateway:settings:authorization:reply:": data {
-                $0.activateGateway(bytes, settings: bytes, authorization: bytes, reply: $1)
-            },
             "gatewayHelloWithReply:": hello { $0.gatewayHello(reply: $1) },
             "gatewayProgressWithReply:": data { $0.gatewayProgress(reply: $1) },
-            "prepareGateway:choices:authorization:reply:": data {
-                $0.prepareGateway(bytes, choices: bytes, authorization: bytes, reply: $1)
-            },
             "resumeGatewayJournal:authorization:reply:": data { $0.resumeGatewayJournal(bytes, authorization: bytes, reply: $1) },
             "activationHelloWithReply:": hello { $0.activationHello(reply: $1) },
             "activationProgressWithReply:": data { $0.activationProgress(reply: $1) },

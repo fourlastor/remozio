@@ -18,8 +18,8 @@ enum SetupClientCall: Sendable {
     case retainedActivation(SetupRetainedActivationClientCall)
     case hello, progress(Data), resume(SetupAccountProgress, Data)
     case gatewaySettingsHello, gatewaySettingsProgress, retainGatewaySettings(SetupGatewaySettingsProgress, GatewayRuntimeSettingsSelection, Data), resumeGatewaySettings(SetupGatewaySettingsProgress, Data)
-    case gatewayActivationHello, gatewayActivationProgress, activateGateway(SetupGatewayActivationProgress, GatewayRuntimeActivationSettings, Data)
-    case gatewayHello, gatewayProgress, prepareGateway(SetupGatewayProgress, GatewaySetupPreparationChoices, Data), resumeGatewayJournal(SetupGatewayProgress, Data)
+    case gatewayActivationHello, gatewayActivationProgress
+    case gatewayHello, gatewayProgress, resumeGatewayJournal(SetupGatewayProgress, Data)
     case activationHello, activationProgress, activateRuntime(SetupActivationProgress, Data)
     case runtimeHello, runtimeProgress, prepareRuntime(SetupRuntimeProgress, Bool, Data)
     case serviceAccountsHello, serviceAccountsProgress, prepareServiceAccounts(SetupServiceAccountProgress, Data)
@@ -88,14 +88,8 @@ private final class NativeSetupClientDriver: SetupClientDriver, @unchecked Senda
             catch { reply(.failed) }
         case .gatewayActivationHello: proxy.gatewayActivationHello { [self] in checked(.version($0), reply: reply) }
         case .gatewayActivationProgress: proxy.gatewayActivationProgress { [self] in checked(.progress($0), reply: reply) }
-        case .activateGateway(let expected, let settings, let form):
-            do { proxy.activateGateway(try expected.bytes, settings: try settings.bytes, authorization: form) { [self] in checked(.progress($0), reply: reply) } }
-            catch { reply(.failed) }
         case .gatewayHello: proxy.gatewayHello { [self] in checked(.version($0), reply: reply) }
         case .gatewayProgress: proxy.gatewayProgress { [self] in checked(.progress($0), reply: reply) }
-        case .prepareGateway(let expected, let choices, let form):
-            do { proxy.prepareGateway(try expected.bytes, choices: try choices.bytes, authorization: form) { [self] in checked(.progress($0), reply: reply) } }
-            catch { reply(.failed) }
         case .resumeGatewayJournal(let expected, let form):
             do { proxy.resumeGatewayJournal(try expected.bytes, authorization: form) { [self] in checked(.progress($0), reply: reply) } }
             catch { reply(.failed) }
@@ -342,16 +336,6 @@ public actor AdministrativeSetupChannel {
         guard gateway, accountID == nil else { throw AdministrativeSetupChannelError.unsupportedVersion }
         return try decodeGateway(await perform(.gatewayProgress), expected: nil)
     }
-    /// Resume the original setup. Completed progress does not apply new settings or provider choices.
-    public func prepareGateway(_ expected: SetupGatewayProgress, choices: GatewaySetupPreparationChoices, authorization: Data) async throws -> SetupGatewayProgress {
-        guard gateway, accountID == nil, expected.ownerUID == ownerUID,
-              choices.fileWakeCustodyAccepted || expected.gatewayMaterialID != nil,
-              authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AdministrativeSetupChannelError.invalidMessage }
-        guard let value = try decodeGateway(await perform(.prepareGateway(expected, choices, authorization)), expected: expected) else {
-            close(); throw AdministrativeSetupChannelError.invalidMessage
-        }
-        return value
-    }
     public func resumeGatewayJournal(_ expected: SetupGatewayProgress, authorization: Data) async throws -> SetupGatewayJournalResult {
         guard gateway, accountID == nil, expected.ownerUID == ownerUID, expected.journalIntentDigest != nil,
               authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AdministrativeSetupChannelError.invalidMessage }
@@ -420,16 +404,6 @@ public actor AdministrativeSetupChannel {
             guard value.activation.setup.ownerUID == ownerUID else { throw AdministrativeSetupChannelError.invalidMessage }
             return value
         } catch { finish(.invalidMessage); throw AdministrativeSetupChannelError.invalidMessage }
-    }
-    public func activateGateway(_ expected: SetupGatewayActivationProgress, settings: GatewayRuntimeActivationSettings,
-                                authorization: Data) async throws -> SetupGatewayActivationProgress {
-        guard gatewayActivation, accountID == nil, expected.setup.ownerUID == ownerUID, expected.setup.journalInitialized,
-              expected.settings == nil || expected.settings == settings,
-              authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AdministrativeSetupChannelError.invalidMessage }
-        guard let value = try decodeGatewayActivation(await perform(.activateGateway(expected, settings, authorization)), expected: expected, settings: settings) else {
-            close(); throw AdministrativeSetupChannelError.invalidMessage
-        }
-        return value
     }
     private func decodeGatewayActivation(_ reply: SetupClientReply, expected: SetupGatewayActivationProgress?,
                                          settings: GatewayRuntimeActivationSettings?) throws -> SetupGatewayActivationProgress? {
@@ -551,7 +525,7 @@ public actor AdministrativeSetupChannel {
         guard call.handshake ? state == .opening : state == .open else { throw AdministrativeSetupChannelError.closed }
         guard pending == nil else { throw AdministrativeSetupChannelError.busy }
         let requestTimeout: UInt64
-        switch call { case .retainedActivation(.perform), .prepareGateway, .resumeGatewayJournal, .activateGateway, .retainGatewaySettings, .resumeGatewaySettings: requestTimeout = gatewayOperationTimeout; default: requestTimeout = timeout }
+        switch call { case .retainedActivation(.perform), .resumeGatewayJournal, .retainGatewaySettings, .resumeGatewaySettings: requestTimeout = gatewayOperationTimeout; default: requestTimeout = timeout }
         let lifetime = lifetime, driver = driver, id = UUID()
         let value = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

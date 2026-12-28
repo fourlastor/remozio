@@ -175,7 +175,6 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
         let expectedMain: Set<String> = [
             "accountEnrollmentProgressWithReply:",
             "accountStorageProgress:reply:",
-            "activateGateway:settings:authorization:reply:",
             "activateRuntime:authorization:reply:",
             "activationHelloWithReply:",
             "activationProgressWithReply:",
@@ -196,7 +195,6 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
             "portableImportProgressWithReply:",
             "portableImportRecoveryHelloWithReply:",
             "portableImportRecoveryWithReply:",
-            "prepareGateway:choices:authorization:reply:",
             "prepareRuntime:fileCustodyAccepted:authorization:reply:",
             "prepareServiceAccounts:authorization:reply:",
             "resumeAccountEnrollment:expectedRevision:authorization:reply:",

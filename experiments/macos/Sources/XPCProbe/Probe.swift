@@ -63,28 +63,9 @@ final class ProbeService: NSObject, ProbeProtocol {
 
     func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) { reply(AdministrativeSetupInterface.gatewayActivationVersion) }
     func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) { reply(Data()) }
-    func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        print("GATEWAY_ACTIVATION_RECEIVED \(String(decoding: expected, as: UTF8.self))")
-        fflush(stdout)
-        guard !settings.isEmpty, authorization == Data("synthetic-no-rights".utf8) else { reply(nil); return }
-        switch String(decoding: settings, as: UTF8.self) {
-        case "gateway-activation-bytes": reply(expected)
-        case "gateway-activation-empty": reply(Data())
-        default: reply(nil)
-        }
-    }
 
     func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) { reply(AdministrativeSetupInterface.gatewayVersion) }
     func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) { reply(Data()) }
-    func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        // Synthetic selector payload only. No provider credential or native authorization form is accepted here.
-        print("GATEWAY_RECEIVED \(String(decoding: expected, as: UTF8.self))"); fflush(stdout)
-        switch String(decoding: choices, as: UTF8.self) {
-        case "gateway-bytes": reply(expected)
-        case "gateway-empty": reply(Data())
-        default: reply(nil)
-        }
-    }
     func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         print("GATEWAY_JOURNAL_RECEIVED \(String(decoding: expected, as: UTF8.self))"); fflush(stdout)
         switch String(decoding: authorization, as: UTF8.self) {
@@ -274,8 +255,8 @@ final class Completion: @unchecked Sendable {
              "activation-progress", "activation-bytes", "activation-empty", "activation-nil",
              "journal-hello", "journal-bytes", "journal-empty", "journal-nil", "journal-server-uid", "journal-client-uid", "journal-wrong-invocation",
              "gateway-settings-progress", "gateway-settings-retain-bytes", "gateway-settings-retain-empty", "gateway-settings-retain-nil", "gateway-settings-resume-bytes", "gateway-settings-resume-empty", "gateway-settings-resume-nil", "gateway-settings-retain-bad-selection", "gateway-settings-retain-bad-auth", "gateway-settings-resume-bad-auth",
-             "gateway-activation-progress", "gateway-activation-bytes", "gateway-activation-empty", "gateway-activation-nil", "gateway-activation-bad-settings", "gateway-activation-bad-auth",
-             "gateway-progress", "gateway-bytes", "gateway-empty", "gateway-nil", "gateway-journal-bytes", "gateway-journal-empty", "gateway-journal-nil":
+             "gateway-activation-progress",
+             "gateway-progress", "gateway-journal-bytes", "gateway-journal-empty", "gateway-journal-nil":
             guard args.count == 4 else { exit(2) }
             let nonce = args[3]
             let completion = Completion()
@@ -376,26 +357,12 @@ final class Completion: @unchecked Sendable {
                 }
             } else if args[0] == "gateway-activation-progress" {
                 proxy.gatewayActivationProgress { @Sendable returned in completion.finish(returned == Data() ? "accepted" : "wrong-reply") }
-            } else if args[0].hasPrefix("gateway-activation-") {
-                let mode = args[0], bytes = Data(nonce.utf8)
-                let expected: Data? = mode == "gateway-activation-bytes" ? bytes : mode == "gateway-activation-empty" ? Data() : nil
-                let settings = mode == "gateway-activation-bad-settings" ? Data() : Data(mode.utf8)
-                let authorization = Data((mode == "gateway-activation-bad-auth" ? "wrong" : "synthetic-no-rights").utf8)
-                proxy.activateGateway(bytes, settings: settings, authorization: authorization) { @Sendable returned in
-                    completion.finish(returned == expected ? "accepted" : "wrong-reply")
-                }
             } else if args[0] == "gateway-progress" {
                 proxy.gatewayProgress { @Sendable returned in completion.finish(returned == Data() ? "accepted" : "wrong-reply") }
             } else if args[0].hasPrefix("gateway-journal-") {
                 let mode = args[0], bytes = Data(nonce.utf8)
                 let expected: Data? = mode == "gateway-journal-bytes" ? bytes : mode == "gateway-journal-empty" ? Data() : nil
                 proxy.resumeGatewayJournal(bytes, authorization: Data(mode.utf8)) { @Sendable returned in
-                    completion.finish(returned == expected ? "accepted" : "wrong-reply")
-                }
-            } else if args[0].hasPrefix("gateway-") {
-                let mode = args[0], bytes = Data(nonce.utf8)
-                let expected: Data? = mode == "gateway-bytes" ? bytes : mode == "gateway-empty" ? Data() : nil
-                proxy.prepareGateway(bytes, choices: Data(mode.utf8), authorization: Data("synthetic-no-rights".utf8)) { @Sendable returned in
                     completion.finish(returned == expected ? "accepted" : "wrong-reply")
                 }
             } else if args[0] == "activation-progress" {

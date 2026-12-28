@@ -436,17 +436,11 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.gatewayActivationProgress(reply: reply) }, refuse: { reply(nil) })
     }
-    func activateGateway(_ expected: Data, settings: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.activateGateway(expected, settings: settings, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
     func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.gatewayHello(reply: reply) }, refuse: { reply(0) })
     }
     func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.gatewayProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func prepareGateway(_ expected: Data, choices: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.prepareGateway(expected, choices: choices, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
     func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.resumeGatewayJournal(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
