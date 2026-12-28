@@ -615,6 +615,105 @@ final class GatewayAuthorityJournalTests: XCTestCase {
         try requireFull([.firstRecoveredRevocation])
     }
 
+    func testMixedRecoveryBatchChargesEachRowToItsOwnClassAtTheLimits() throws {
+        let contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: 1)
+        let current = try storedEnrollment(tag: 6, capabilities: ContractCapabilities(contracts: [contract: []]))
+        let registration = try trust().registration
+        func revocation(phone: UInt8, revision: UInt64) throws -> GatewayAuthorityEnvelope {
+            let r = registration
+            let value = try GatewayPhoneRevocation(binding: GatewayPhoneEpochBinding(ownerID: r.ownerID, macID: r.macID,
+                accountID: r.accountID, gatewayID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, phoneID: id(phone), enrollmentEpoch: id(7)),
+                revision: revision, operationID: id(UInt8(revision % 16) + 100), issuedAtUnixMillis: 1000, expiresAtUnixMillis: 2000)
+            return try GatewayAuthorityEnvelope(kind: 3, operationID: value.operationID, revision: revision,
+                canonicalPayload: value.encode(limits: limits), signature: sign(value), registrationToken: nil)
+        }
+        func delivery(revision: UInt64) throws -> GatewayAuthorityEnvelope {
+            let r = registration, token = "lost-remote-token"
+            let value = try GatewayTokenCandidate(binding: GatewayTokenBinding(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID,
+                relaySenderID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, phoneID: id(6), enrollmentEpoch: id(7), candidateID: id(97),
+                tokenDigest: Data(SHA256.hash(data: Data(token.utf8))), challenge: id(98, count: 32), enrollmentTag: id(6, count: 32)),
+                revision: revision, operationID: id(99), issuedAtUnixMillis: 1000, expiresAtUnixMillis: 2000)
+            return try GatewayAuthorityEnvelope(kind: 1, operationID: value.operationID, revision: revision,
+                canonicalPayload: value.encode(limits: limits), signature: sign(value), registrationToken: token)
+        }
+        // The batch needs one delivery slot, one first-revocation slot and two history slots.
+        let cases: [GatewayAuthorityJournal.CapacityClass?] = [nil, .delivery, .firstRevocation, .revocationHistory]
+        for short in cases {
+            let first = short == .firstRevocation ? 1024 : 1023, history = short == .revocationHistory ? 4095 : 4094
+            let deliveries = short == .delivery ? 2 : 1, local = UInt64(first + history + deliveries)
+            var connection: OpaquePointer?
+            let opened = sqlite3_open(":memory:", &connection)
+            let db = try XCTUnwrap(connection)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(opened, SQLITE_OK)
+            func execute(_ sql: String) throws {
+                let result = sqlite3_exec(db, sql, nil, nil, nil)
+                guard result == SQLITE_OK else { throw JournalDatabaseError.storage(result) }
+            }
+            func hex(_ data: Data) -> String { "x'" + data.map { String(format: "%02x", $0) }.joined() + "'" }
+            func counts() throws -> [Int64] {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM gateway_revocations_v1),(SELECT count(*) FROM gateway_reconciled_controls_v1)",
+                    -1, &stmt, nil) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW else { throw Failure.injected }
+                defer { sqlite3_finalize(stmt) }
+                return [sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1)]
+            }
+            try execute("BEGIN IMMEDIATE")
+            try EnrollmentJournal.createSchema(db)
+            try GatewayAuthorityJournal.createSchema(db)
+            try GatewayAuthorityJournal.createRevocationSchema(db)
+            try GatewayAuthorityJournal.createAcknowledgmentSchema(db)
+            try GatewayAuthorityJournal.createReconciledSchema(db)
+            try GatewayAuthorityJournal.createRecoveredRevocationsSchema(db)
+            try GatewayAuthorityJournal.createTrustRestrictionsSchema(db)
+            let journal = GatewayAuthorityJournal(connection: db, macID: id(2), accountID: id(3), policy: try livePolicy(maximum: 2))
+            try journal.configure(registration)
+            // Phone 8 is a removed phone, phone 6 is the current one, and phone 9 has no enrollment.
+            // Unsigned rows only take space. The newest row is signed because recovery starts from it.
+            let boundary = try revocation(phone: 10, revision: local)
+            try execute("""
+                CREATE TEMP TABLE numbers(i INTEGER PRIMARY KEY);
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<\(first + history - 1))
+                    INSERT INTO numbers SELECT i FROM n;
+                INSERT INTO approval_enrollments_v1
+                    SELECT CAST(printf('%016d',i) AS BLOB),zeroblob(16),0,zeroblob(512) FROM numbers WHERE i<=\(first);
+                INSERT INTO approval_enrollments_v1 VALUES(\(hex(id(8))),\(hex(id(7))),0,zeroblob(512)),(\(hex(id(6))),\(hex(id(7))),1,zeroblob(512));
+                INSERT INTO gateway_revocations_v1
+                    SELECT CAST(printf('%016d',i) AS BLOB),unhex(printf('%016x',i)),CAST(printf('%016d',i) AS BLOB),
+                           zeroblob(16),zeroblob(512),zeroblob(64),zeroblob(16),zeroblob(8),zeroblob(8) FROM numbers;
+                INSERT INTO gateway_outbox_v1
+                    SELECT CAST(printf('%016d',i) AS BLOB),unhex(printf('%016x',i+\(first + history - 1))),1,
+                           zeroblob(16),zeroblob(512),zeroblob(64),NULL FROM numbers WHERE i<=\(deliveries);
+                INSERT INTO gateway_revocations_v1 VALUES(\(hex(boundary.operationID)),unhex(printf('%016x',\(local))),\(hex(id(10))),\(hex(id(7))),
+                    \(hex(boundary.canonicalPayload)),\(hex(boundary.signature)),zeroblob(16),zeroblob(8),unhex(printf('%016x',1000)));
+                UPDATE gateway_authority_v1 SET head=unhex(printf('%016x',\(local)));
+                """)
+            let removed = try revocation(phone: 8, revision: local + 1), duplicate = try revocation(phone: 8, revision: local + 2)
+            let unknown = try revocation(phone: 9, revision: local + 3), lost = try delivery(revision: local + 4)
+            for evidence in [removed, unknown] {
+                _ = try journal.recoverRevocation(payload: evidence.canonicalPayload, signature: evidence.signature, identity: registration)
+            }
+            let evidence = try XCTUnwrap(gatewayEvidence([boundary, removed, duplicate, unknown, lost],
+                enrollments: [10, 8, 8, 9, 6].map { try trust(active: $0 == 6, phone: $0).enrollment }, after: local).1)
+            let before = try counts()
+            func reconcile() throws -> GatewayHistoryRecoveryDisposition {
+                try journal.reconcile(evidence, expectedLocalRevision: local, enrollments: [current], now: moment(120)).disposition
+            }
+            if let short {
+                XCTAssertThrowsError(try reconcile(), "\(short)") { XCTAssertEqual($0 as? GatewayAuthorityError, .capacityExceeded, "\(short)") }
+                XCTAssertEqual(try counts(), before, "\(short)")
+                XCTAssertEqual(try journal.head(registration), local, "\(short)")
+            } else {
+                XCTAssertEqual(try reconcile(), .reconciled)
+                XCTAssertEqual(try counts(), [before[0] + 3, before[1] + 1])
+                XCTAssertEqual(try journal.head(registration), local + 4)
+                for full in [GatewayAuthorityJournal.CapacityClass.delivery, .firstRevocation, .revocationHistory] {
+                    XCTAssertThrowsError(try journal.requireCapacity(full), "\(full)") { XCTAssertEqual($0 as? GatewayAuthorityError, .capacityExceeded) }
+                }
+            }
+        }
+    }
+
     func testRevocationCorruptionRetiresOwner() throws {
         for mutation in ["UPDATE gateway_revocations_v1 SET signature=zeroblob(64)",
                          "UPDATE gateway_revocations_v1 SET payload=x'01'", "UPDATE gateway_revocations_v1 SET phone=zeroblob(16)",
@@ -664,14 +763,18 @@ final class GatewayAuthorityJournalTests: XCTestCase {
         ]), limits: limits), limits: limits)
         let writer = try db.write { try $0.createEpoch(descriptor) }
         onWriter(writer)
-        let value = try StoredApprovalEnrollment(epoch: id(7), notificationTag: id(tag, count: 32),
+        let value = try storedEnrollment(tag: tag, capabilities: capabilities)
+        return try db.write { try $0.addApprovalEnrollment(value, expectedTrustRevision: revision,
+            eventID: id(21), receiptTimeMs: 1000, writer: writer, expectedAuditHead: 0) }
+    }
+
+    private func storedEnrollment(tag: UInt8, capabilities: ContractCapabilities) throws -> StoredApprovalEnrollment {
+        try StoredApprovalEnrollment(epoch: id(7), notificationTag: id(tag, count: 32),
             identityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
             approval: ApprovalEnrollment(phoneID: id(6), active: true, capabilities: capabilities, keys: [
                 EnrolledApprovalKey(id: id(11), keyClass: .biometric, publicKey: P256.Signing.PrivateKey().publicKey.x963Representation),
                 EnrolledApprovalKey(id: id(12), keyClass: .decision, publicKey: P256.Signing.PrivateKey().publicKey.x963Representation),
             ]))
-        return try db.write { try $0.addApprovalEnrollment(value, expectedTrustRevision: revision,
-            eventID: id(21), receiptTimeMs: 1000, writer: writer, expectedAuditHead: 0) }
     }
 
     private func lostDelivery(_ db: JournalDatabase) throws -> [GatewayAuthorityEnvelope] {
@@ -1367,16 +1470,17 @@ final class GatewayAuthorityJournalTests: XCTestCase {
         try await coordinator.shutdown()
     }
 
-    private func gatewayEvidence(_ controls: [GatewayAuthorityEnvelope], after: UInt64? = nil, includeBoundary: Bool = true,
+    private func gatewayEvidence(_ controls: [GatewayAuthorityEnvelope], enrollments: [GatewayPhoneEnrollment]? = nil,
+                                 after: UInt64? = nil, includeBoundary: Bool = true,
                                  maximumRecords: Int = 16, collect: Bool = true, onPage: ((VerifiedGatewayControlHistory) -> Void)? = nil) throws -> (VerifiedGatewayHead, VerifiedGatewayHistory?) {
         let f = try Fixture(), trusted = try trust()
         let gateway = try f.gateway(identity: trusted.registration, limits: limits, epoch: clockEpoch)
         defer { try? gateway.close() }
-        for control in controls {
+        for (index, control) in controls.enumerated() {
             let r = trusted.registration
             let snapshot = try GatewayCandidateTrust(ownerID: r.ownerID, macID: r.macID, accountID: r.accountID,
                 gatewayID: r.gatewayID, lifecycleEpoch: r.lifecycleEpoch, rootPublicKey: r.rootPublicKey,
-                active: true, revision: UUID(), appliedControlRevision: gateway.head(), enrollment: trusted.enrollment)
+                active: true, revision: UUID(), appliedControlRevision: gateway.head(), enrollment: enrollments?[index] ?? trusted.enrollment)
             if control.kind == 1 {
                 _ = try gateway.admitCandidate(canonicalPayload: control.canonicalPayload, signature: control.signature,
                     wireVersion: 1, registrationToken: XCTUnwrap(control.registrationToken), trust: snapshot,
