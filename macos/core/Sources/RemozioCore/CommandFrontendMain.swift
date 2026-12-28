@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RemozioMach
 import RemozioProtocol
 
 public enum CommandFrontendExit {
@@ -44,7 +45,7 @@ public enum CommandFrontendMain {
                 defaultDisconnectBehavior: .terminate, limits: ceiling)
             let selected = try CommandFrontendConfigurationSelection.load(ownerUID: getuid())
             let configuration = selected.configuration
-            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: configuration.defaultIOMode,
+            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: automaticIOMode(),
                 defaultDisconnectBehavior: configuration.defaultDisconnectBehavior, limits: configuration.submissionLimits)
             return try execute(invocation, configuration: configuration, configurationPath: selected.path)
         } catch CommandFrontendLocalError.signal(let number) { return .signal(number) }
@@ -53,7 +54,7 @@ public enum CommandFrontendMain {
             if error == .executableNotFound { log("Executable not found in the supplied PATH."); return .status(127) }
             log(usage); return .status(EX_USAGE)
         } catch CommandFrontendLocalError.noCallingTerminal {
-            log("PTY mode requires a calling terminal. Headless PTY output routing is not configured."); return .status(EX_CONFIG)
+            log("--pty needs a terminal, and this command has none. Use --pipes instead."); return .status(EX_CONFIG)
         } catch let error as CommandCallerReadinessError {
             return readinessExit(error, report: log)
         } catch is CommandFrontendConfigurationError {
@@ -62,6 +63,11 @@ public enum CommandFrontendMain {
             log("The request connection failed. Its execution outcome may be unknown. The command was not retried.")
             return .status(EX_PROTOCOL)
         }
+    }
+
+    /// `--pty` and `--pipes` win over this choice. It happens once, before the request is sent.
+    private static func automaticIOMode() -> CommandIOMode {
+        remozio_frontend_uses_calling_terminal(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO) ? .pty : .pipes
     }
 
     private static func execute(_ invocation: CommandFrontendInvocation, configuration: CommandFrontendConfiguration,

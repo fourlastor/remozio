@@ -5,6 +5,9 @@
 #include <sys/ioctl.h>
 
 typedef struct remozio_frontend_terminal remozio_frontend_terminal_t;
+/* True only when input, output and errors are all the terminal of the caller's session.
+ * A closed descriptor, a file, a pipe or the terminal of another session gives false. */
+bool remozio_frontend_uses_calling_terminal(int input, int output, int error);
 /* Reopens the supplied terminal independently and checks its device and session.
  * No input, terminal attributes, shared descriptor flags or signal handlers change.
  * The caller must serialize this owner and keep its session unchanged. */
