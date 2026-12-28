@@ -109,7 +109,8 @@ static int lose_caller(const char *mode, const char *target, pid_t child, int *m
             if (matched == 5) prompt = false;
         }
         if (type && !prompt) {
-            char line[2048]; int length = snprintf(line, sizeof(line), "'%s' lost '%s'\n", target, marker);
+            /* The shell ignores the end of input, so only a hangup at its next prompt can end it. */
+            char line[2048]; int length = snprintf(line, sizeof(line), "IGNOREEOF=100; '%s' lost '%s'\n", target, marker);
             if (length < 0 || (size_t)length >= sizeof(line) || write(*master, line, (size_t)length) != length) return 95;
             type = false;
         }

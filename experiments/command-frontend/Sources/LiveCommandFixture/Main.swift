@@ -24,7 +24,8 @@ private let mac = Data(repeating: 1, count: 16)
 private let account = Data(repeating: 2, count: 16)
 /// How the caller of a started command goes away, what the command line asked for that case, and what must happen.
 private struct LostCaller {
-    let disconnect: StartedCommandDisconnect, finishes: Bool
+    /// `succeeds` is the recorded result. A shell can finish its work and still end with the hangup.
+    let disconnect: StartedCommandDisconnect, finishes: Bool, succeeds: Bool
     private static let modes: [String: LostCaller] = [
         "lost-closed-continue": .init(disconnect: .continueRunning, finishes: true),
         "lost-paused-continue": .init(disconnect: .continueRunning, finishes: true),
@@ -33,13 +34,15 @@ private struct LostCaller {
         "lost-stopped-continue": .init(disconnect: .continueRunning, finishes: false),
         "lost-closed-key-terminal": .init(disconnect: .continueRunning, finishes: true),
         "lost-closed-shell-prompt": .init(disconnect: .continueRunning, finishes: false),
-        "lost-closed-shell-working": .init(disconnect: .continueRunning, finishes: true),
+        "lost-closed-shell-working": .init(disconnect: .continueRunning, finishes: true, succeeds: false),
         "lost-closed-full-screen": .init(disconnect: .continueRunning, finishes: false),
         "lost-closed-terminate": .init(disconnect: .terminate, finishes: false),
         "lost-killed-terminate": .init(disconnect: .terminate, finishes: false),
     ]
     init?(mode: String) { guard let value = Self.modes[mode] else { return nil }; self = value }
-    private init(disconnect: StartedCommandDisconnect, finishes: Bool) { self.disconnect = disconnect; self.finishes = finishes }
+    private init(disconnect: StartedCommandDisconnect, finishes: Bool, succeeds: Bool? = nil) {
+        self.disconnect = disconnect; self.finishes = finishes; self.succeeds = succeeds ?? finishes
+    }
 }
 private func targetArguments(mode: String, target: String, marker: String) -> [String] {
     if mode == "nested" {
@@ -508,7 +511,7 @@ private struct Probe {
         guard let requestID else { throw Failure.assertion("request absent") }
         let outcome = try journal.withRequests { try $0.historicalOutcome(requestID: requestID) }
         let lost = LostCaller(mode: mode), finished = FileManager.default.fileExists(atPath: marker + ".finished")
-        try require(outcome?.phase == (lost?.finishes == true ? .succeeded : .failed) && outcome?.revision == 2,
+        try require(outcome?.phase == (lost?.succeeds == true ? .succeeded : .failed) && outcome?.revision == 2,
             "durable verified exit outcome: phase=\(String(describing: outcome?.phase)) finished=\(finished)")
         try require(finished == (lost?.finishes ?? false), "finished=\(finished)")
         let frontend = lost != nil ? [:] : try JSONSerialization.jsonObject(with: report)
