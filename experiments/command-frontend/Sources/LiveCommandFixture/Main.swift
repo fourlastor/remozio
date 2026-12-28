@@ -80,6 +80,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
     }
     var executionIOMode: CommandIOMode? { session.executionIOMode }
     var supportsCurrentJobQueries: Bool { session.supportsCurrentJobQueries }
+    var supportsRequestRoute: Bool { session.supportsRequestRoute }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool {
         let sent = try session.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds)
         if sent {

@@ -79,7 +79,7 @@ def main():
     evidence = {"recordedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "runtime": platform.mac_ver()[0], "architecture": platform.machine(),
                 "deploymentTarget": "arm64-apple-macosx26.0", "privilegedExecution": False,
-                "pipes": invoke(binary, "pipes", 13), "signal": invoke(binary, "signal", -signal.SIGINT),
+                "pipes": invoke(binary, "pipes", 13), "route": invoke(binary, "route", 13), "signal": invoke(binary, "signal", -signal.SIGINT),
                 "pty": invoke(binary, "pty", 13), "ptyCleanup": invoke(binary, "pty-cleanup", 13), "ptyFailure": invoke(binary, "pty-failure", os.EX_PROTOCOL),
                 "ptySuspendRetry": invoke(binary, "pty-suspend-retry", 13),
                 "ptyConfirmedJob": invoke(binary, "pty-job", 13, supervisor),

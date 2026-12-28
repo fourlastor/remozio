@@ -197,7 +197,7 @@ public enum CommandCallerReadiness {
             authorityPort: authorityPort, expression: expression, userID: userID, auditSessionID: auditSessionID,
             macID: macID, accountID: accountID, submissionLimits: submissionLimits, configuration: configuration,
             capabilities: currentJobQueries ?
-                (template.ioMode == .pty ? .mappedTerminalCurrentJobExecution : .mappedPipeCurrentJobExecutionControls) :
+                (template.ioMode == .pty ? .mappedTerminalRequestRoute : .mappedPipeRequestRoute) :
                 (template.ioMode == .pty ? .mappedTerminalJobExecution : .mappedPipeJobExecutionControls),
             checkCancellation: checkCancellation, onStatus: onStatus, clock: clock, wait: wait,
             mapped: true, controlTerminalDescriptor: controlTerminalDescriptor, refreshAuthorityRequirement: refreshAuthorityRequirement)

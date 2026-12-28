@@ -60,9 +60,26 @@ flowchart TD
 
 ## Messages on stderr
 
-The CLI writes its own messages to stderr. After the authority admits a command, it writes `Waiting for approval on your phone, for up to 5 minutes.`
+The CLI writes its own messages to stderr. After the authority admits a command, it says where the request waits.
 
 A message must not change the command. The runtime routes `SIGPIPE`, so a write to a pipe without a reader would cancel the command. The CLI therefore skips a message when `poll` reports such a pipe. It also blocks `SIGTTOU` during the write, so that a background job with `tostop` can write its message.
+
+### Where a request goes
+
+Root decides about once a second if new requests go to the phones or stay on this Mac. With wires 12 and 13 it tells the waiting caller the result in a `route` frame (tag 7, one unsigned number). These frames come before `opened`, in the same sequence, and never after it.
+
+| Number | Meaning | Message |
+|---|---|---|
+| 1 | The phones | `Waiting for approval on your phone, for up to 5 minutes.` |
+| 2 | "This Mac" is selected in Remozio | That the request stays on this Mac, why, and how to send it to the phone |
+| 3 | The user is at this Mac | The same, with this reason |
+| 4 | Someone uses this Mac through remote desktop | The same, with this reason |
+| 5 | Remozio cannot tell if the user is at this Mac | The same, with this reason |
+
+- Root sends the first route, and then only a change between the phones and this Mac. The CLI writes a short message for such a change.
+- The CLI waits up to 1.5 seconds for the first route. After that, with an older authority, or for a number that it does not know, it writes the message about the phone.
+- Root sends at most 8 routes for one request, and the caller's queue has 8 extra places for them. A stopped caller can therefore still receive its result. Later changes are not reported.
+- A route is information only. It cannot approve, start or cancel a command.
 
 ## Cooperative local stop
 
@@ -139,6 +156,7 @@ No fixture executes the requested target, registers a service, or accesses an ex
 | Connection cleanup | An injected channel error and restoration failures retain raw settings until cleanup succeeds; the original error survives |
 | Suspension retry | An injected restoration failure preserves the admitted channel; authenticated SIGTSTP and SIGCONT complete before exit |
 | Confirmed target sample | Explicit profile 10 and a fresh query drive actual SIGTSTP; background resume preserves settings; foreground resume sends new dimensions |
+| Request route | Profile 13 sends "this Mac" and then "the phones"; the loop writes the reason once and then the short change message |
 | Cancelled confirmation | Actual SIGWINCH invalidates the first ticket; another nonce-bound query on the original admission permits the eventual observed stop |
 
 The three cleanup regressions failed before their loop fixes and pass afterward.
@@ -146,7 +164,7 @@ Their injected failures wrap a real private terminal lease.
 They do not prove actual foreground-loss scheduling in the composed loop.
 The separate native fixture checks real foreground transitions.
 
-`scripts/run-macos-frontend-composition.py` runs these eight cases within `scripts/check.sh`.
+`scripts/run-macos-frontend-composition.py` runs these cases within `scripts/check.sh`.
 It records runtime, deployment target, native statuses, and observations in `.build/command-frontend/evidence.json`.
 It removes previous success evidence before each run.
 The confirmed-stop supervisor owns and reaps its direct child on success and failure.

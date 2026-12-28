@@ -8,6 +8,7 @@ public enum CommandFrontendRelayError: Error, Equatable {
 
 public enum CommandFrontendRelayObservation {
     case waiting, progress, foregroundRequired, interrupted, suspended
+    case route(CommandRequestRoute?)
     case jobState(VerifiedCommandExecutionJobObservation)
     case currentJob(VerifiedCommandCurrentJobObservation)
     case terminal(VerifiedCommandTerminalResult)
@@ -16,6 +17,7 @@ public enum CommandFrontendRelayObservation {
 protocol CommandFrontendExecutionChannel: AnyObject {
     var executionIOMode: CommandIOMode? { get }
     var supportsCurrentJobQueries: Bool { get }
+    var supportsRequestRoute: Bool { get }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool
     func invalidateCurrentJobQuery()
     func pollStreamEvent(timeoutMilliseconds: UInt32, nonblocking: Bool) throws -> CommandExecutionStreamEvent?
@@ -73,6 +75,7 @@ public final class CommandFrontendRelay {
     public var needsTerminalRestoration: Bool { terminal?.needsRestore ?? false }
     var acceptsControls: Bool { opened && !closed }
     var supportsCurrentJobQueries: Bool { channel.supportsCurrentJobQueries }
+    var supportsRequestRoute: Bool { channel.supportsRequestRoute }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool {
         guard acceptsControls else { return false }
         do { return try channel.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds) }
@@ -169,6 +172,9 @@ public final class CommandFrontendRelay {
         if progressed { return .progress }
         guard let event = try channel.pollStreamEvent(timeoutMilliseconds: timeoutMilliseconds, nonblocking: nonblocking) else { return .waiting }
         switch event {
+        case .route(let route):
+            guard !opened else { throw CommandFrontendRelayError.invalidProgress }
+            return .route(route)
         case .opened:
             guard !opened else { throw CommandFrontendRelayError.invalidProgress }
             opened = true; inputCapacity = mode == .pty ? CommandStreamFrame.inputWindow : 0

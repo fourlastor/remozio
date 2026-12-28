@@ -2332,9 +2332,11 @@ final class MachCommandCallerReceiverTests: XCTestCase {
         var continuity: ContinuityStore?
         init(maximumRequests: Int = 8, checkpointed: Bool = false, owned: Bool = false, ready: Bool = true, commandSchema: UInt64 = 1,
              installReplay: Bool = true, maximumSubmissions: Int = 30, retiredEnrollmentEpoch: UInt8? = nil,
-             commandFilesystem: CommandFilesystemProbePool = .init(), permanentReplay: Bool = false,
+             commandFilesystem: CommandFilesystemProbePool = .init(), permanentReplay: Bool = false, routed: Bool = false,
              replayCapacityDiagnostics: ReplayCapacityDiagnostics = .init()) throws {
             limits = try CBORLimits(maxBytes: 8192, maxDepth: 16, maxItems: 1024)
+            let routing = try routed ? RoutingJournalPolicy(clockEpoch: clock, challengeLifetimeMillis: 30_000, maximumOperations: 8,
+                payloadLimits: limits, signingLimits: limits) : nil
             contract = try RequestContract(requestKind: .command, wireVersion: 1, schemaVersion: commandSchema)
             guard let canonical = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw MachCommandCallerError.unavailable }
             defer { free(canonical) }
@@ -2348,7 +2350,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
             let mac = Data(repeating: 1, count: 16), account = Data(repeating: 2, count: 16), epoch = Data(repeating: 3, count: 16)
             db = try JournalDatabase(lease: ProtectedJournalLease(anchor: root.path, relativeDirectory: "store", owner: getuid()),
                 macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                maximumConsumptions: 30, busyMilliseconds: 100, initialize: true, maximumCommandSubmissions: maximumSubmissions)
+                maximumConsumptions: 30, busyMilliseconds: 100, initialize: true, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
             if installReplay {
                 let policy = try AuthorityCodePolicy(entries: [AuthorityCodeEntry(role: .commandFrontend, teamID: "TEAMID1234",
                     identifier: "dev.remozio.test.frontend", installedGeneration: 1, minimumGeneration: 1,
@@ -2416,7 +2418,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
                     let storage = try AuthorityStorage(openJournal: {
                         try JournalDatabase(lease: ProtectedJournalLease(anchor: anchor, relativeDirectory: "store", owner: getuid()),
                             macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                            maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, maximumCommandSubmissions: maximumSubmissions)
+                            maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
                     }, openContinuity: { _ in
                         try ContinuityStore(lease: ProtectedContinuityLease(anchor: anchor, relativeDirectory: "continuity", owner: getuid()),
                             macID: mac, accountID: account, initialize: nil)
@@ -2437,7 +2439,7 @@ final class MachCommandCallerReceiverTests: XCTestCase {
                     try db.close()
                     let ownedDatabase = try JournalDatabase(lease: ProtectedJournalLease(anchor: root.path, relativeDirectory: "store", owner: getuid()),
                         macID: mac, accountID: account, recordLimits: limits, descriptorLimits: limits, decisionLimits: limits,
-                        maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, maximumCommandSubmissions: maximumSubmissions)
+                        maximumConsumptions: 30, busyMilliseconds: 100, initialize: false, routingPolicy: routing, maximumCommandSubmissions: maximumSubmissions)
                     let ownedDescriptor = try AuditEpochDescriptor.decode(DeterministicCBOR.encode(.map([
                         0: .unsigned(1), 1: .bytes(mac), 2: .bytes(account), 3: .bytes(Data(repeating: 4, count: 16)),
                         4: .unsigned(1), 5: .unsigned(1), 6: .null, 7: .null, 8: .null,
@@ -6807,6 +6809,7 @@ extension MachCommandCallerReceiverTests {
         while exit == nil {
             if let event = try session.pollStreamEvent(timeoutMilliseconds: 1000) {
                 switch event {
+                case .route: XCTFail("A historical profile must not report a route")
                 case .output(let bytes): XCTAssertFalse(ended); receivedBytes.append(bytes)
                 case .outputEnded: ended = true; try Self.waitQueued { try session.acknowledgeOutput() }
                 case .inputCapacity(let capacity): XCTAssertEqual(capacity, 32768)
@@ -8889,6 +8892,7 @@ extension MachCommandCallerReceiverTests {
         let deadline = Date().addingTimeInterval(10)
         while final == nil {
             switch try relay.advance(timeoutMilliseconds: 1000) {
+            case .route: XCTFail("A historical profile must not report a route")
             case .terminal(let value): final = value
             case .jobState(let job):
                 sawJob = true; XCTAssertEqual(job.revision, 1)
@@ -10392,9 +10396,9 @@ extension MachCommandCallerReceiverTests {
     }
 
     @MainActor func testSignedCommandNoticeSchedulesMappedNativeExecutionOnceAfterHandlerFailure() async throws {
-        for wire: UInt64 in [10, 11] {
+        for wire: UInt64 in [10, 11, 12, 13] {
             for failAfterPreparation in [false, true] {
-                let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3)
+                let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3, routed: true)
                 let journal = try XCTUnwrap(fixture.authority), launcher = try dispatchLauncher(fixture)
                 let admissionPort = try Endpoint(), terminal = try Endpoint(), null = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC)
                 XCTAssertGreaterThanOrEqual(null, 0); defer { _ = Darwin.close(null) }
@@ -10402,8 +10406,10 @@ extension MachCommandCallerReceiverTests {
                 let (command, submission, profile) = try ownerMappedCommand(admission: admissionPort, terminal: terminal,
                     input: null, output: null, error: null, path: "/bin/sh",
                     arguments: [Data("sh".utf8), Data("-c".utf8), Data("printf once >> \"$1\"; exit 7".utf8),
-                        Data("sh".utf8), Data(marker.path.utf8)], wire: wire, ioMode: wire == 10 ? .pty : .pipes)
+                        Data("sh".utf8), Data(marker.path.utf8)], wire: wire, ioMode: wire % 2 == 0 ? .pty : .pipes)
                 let request = try admitOwnedCommand(command, fixture: fixture)
+                let root = try RouteFixture(fixture); defer { root.close() }
+                try root.turn(.localMac, .active); try root.turn(.phones, .manualAway)
                 let admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
                 guard case .admitted(let admitted) = admission.outcome else { return XCTFail("The exact mapped request must be admitted") }
                 let binding = CommandStreamBinding(profile: profile, submission: submission.binding,
@@ -10427,7 +10433,7 @@ extension MachCommandCallerReceiverTests {
                 XCTAssertEqual(notices.withLock { $0.count }, 1)
                 let receive = try receiver(terminal, maximum: 8192)
                 var control: MachCommandAuthorityPort?, sequence = CommandStreamReceiveSequence(direction: .toFrontend)
-                var acknowledged = false, result: VerifiedCommandTerminalResult?
+                var acknowledged = false, routes: [UInt64] = [], result: VerifiedCommandTerminalResult?
                 defer { control?.close() }
                 let deadline = Date().addingTimeInterval(5)
                 while result == nil {
@@ -10438,6 +10444,7 @@ extension MachCommandCallerReceiverTests {
                         let frame = try CommandStreamFrame.decode(reply.payload, binding: binding, direction: .toFrontend)
                         try sequence.accept(frame)
                         switch frame.body {
+                        case .route(let number): routes.append(number); XCTAssertNil(carried)
                         case .opened: control = try XCTUnwrap(carried).takeControlRight()
                         case .outputEnd:
                             let acknowledgment = try CommandStreamFrame(sequence: 0, body: .outputDrained).encode(binding: binding)
@@ -10451,7 +10458,8 @@ extension MachCommandCallerReceiverTests {
                         result = try CommandTerminalResultPayload.decode(reply.payload, profile: profile, original: submission, admission: admission)
                     }
                 }
-                XCTAssertEqual(result?.outcome, .exited(7)); XCTAssertEqual(acknowledged, wire == 10)
+                XCTAssertEqual(result?.outcome, .exited(7)); XCTAssertEqual(acknowledged, wire % 2 == 0)
+                XCTAssertEqual(routes, wire >= 12 ? [3, 1] : [])
                 try awaitDispatchCleanup(journal)
                 XCTAssertEqual(try Data(contentsOf: marker), Data("once".utf8))
                 XCTAssertEqual(try journal.withRequests { try $0.historicalOutcome(requestID: request.requestID) }?.revision, 2)
@@ -10832,5 +10840,92 @@ extension MachCommandCallerReceiverTests {
         XCTAssertEqual(after.requests.commandCaptures, 0); XCTAssertEqual(after.requests.liveRequests, 0)
         XCTAssertEqual(try ownerTerminal(terminal, submission: submission,
             admission: admission).outcome, .cancelledBeforeStart)
+    }
+}
+
+// Where a waiting request goes, from the turn that decides it to the original caller.
+extension MachCommandCallerReceiverTests {
+    private final class RouteFixture {
+        private struct Signer: PushRelaySigning {
+            let publicKey = Data(repeating: 4, count: 65)
+            func sign(_ input: Data) throws -> Data { Data(count: 64) }
+        }
+        private let routing = OSAllocatedUnfairLock(initialState: PresenceRouting(destination: .phones, reason: .manualAway, detectionLimited: false))
+        private let push: PushRelayRoot
+        init(_ fixture: CommandRequestFixture) throws {
+            func id(_ value: UInt8) -> Data { Data(repeating: value, count: 16) }
+            let identity = try PushRelayBindingIdentity(ownerID: id(20), macID: id(1), accountID: id(2), relaySenderID: id(23),
+                lifecycleEpoch: id(22))
+            let clock = fixture.clock
+            push = PushRelayRoot(journal: try XCTUnwrap(fixture.authority), signer: Signer(), registration: PushRelayRegistration(identity: identity),
+                clock: { AuthorityMoment(epoch: clock, milliseconds: 110) }, wall: { 1000 },
+                routing: { [routing] _, _, _ in routing.withLock { $0 } })
+            try push.start()
+        }
+        func turn(_ destination: RequestDestination, _ reason: PresenceReason) throws {
+            routing.withLock { $0 = PresenceRouting(destination: destination, reason: reason, detectionLimited: false) }
+            try push.reconcile()
+        }
+        func close() { push.close() }
+    }
+
+    func testAWaitingCallerLearnsWhereItsRequestGoesAndStillGetsItsResult() throws {
+        for (wire, supported): (UInt64, Bool) in [(12, true), (13, true), (10, false), (11, false)] {
+            let fixture = try CommandRequestFixture(checkpointed: true, owned: true, commandSchema: 3, routed: true)
+            // The caller's own port, with the queue that it uses for this version.
+            let version = CommandHandshakeProfile(wireVersion: wire, submissionSchemaVersion: 1, inputCarrierVersion: 5,
+                callerBinding: Data(count: 16), macID: Data(count: 16), accountID: Data(count: 16))
+            let port = try MachCommandPrivateReplyPort(queueLimit: version.terminalQueueLimit); defer { port.close() }
+            let admissionPort = try Endpoint(), terminal = try Endpoint(borrowingSendRight: port.port)
+            let null = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC); defer { _ = Darwin.close(null) }
+            let (command, submission, profile) = try ownerMappedCommand(admission: admissionPort, terminal: terminal,
+                input: null, output: null, error: null, wire: wire, ioMode: wire % 2 == 0 ? .pty : .pipes)
+            let request = try admitOwnedCommand(command, fixture: fixture)
+            let admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
+            guard case .admitted(let admitted) = admission.outcome else { return XCTFail("The request must be admitted") }
+            let binding = CommandStreamBinding(profile: profile, submission: submission.binding,
+                submissionDigest: admission.submissionDigest, request: admitted)
+            let receive = try receiver(terminal, maximum: 8192)
+            var sequence = CommandStreamReceiveSequence(direction: .toFrontend)
+            func routes() throws -> [CommandStreamFrame.Body] {
+                var result: [CommandStreamFrame.Body] = []
+                while true {
+                    do {
+                        guard case .stream(let reply, let right) = try receive.receiveExecutionEvent(timeoutMilliseconds: 5000, nonblocking: true) else {
+                            XCTFail("Unexpected result"); return result
+                        }
+                        defer { reply.caller.close(); right?.close() }
+                        let frame = try CommandStreamFrame.decode(reply.payload, binding: binding, direction: .toFrontend)
+                        try sequence.accept(frame); result.append(frame.body)
+                    } catch MachCommandCallerError.timeout { return result }
+                }
+            }
+            let root = try RouteFixture(fixture); defer { root.close() }
+            try root.turn(.localMac, .manualPresent)
+            XCTAssertEqual(try routes(), supported ? [.route(2)] : [])
+            // Another reason for the same place is no news.
+            try root.turn(.localMac, .active)
+            XCTAssertEqual(try routes(), [])
+            try root.turn(.phones, .manualAway)
+            try root.turn(.phones, .idle)
+            try root.turn(.localMac, .remoteDesktop)
+            XCTAssertEqual(try routes(), supported ? [.route(1), .route(4)] : [])
+            // A stopped caller reads nothing. Its result must still arrive after all the changes.
+            for _ in 0..<10 { try root.turn(.phones, .manualAway); try root.turn(.localMac, .manualPresent) }
+            let now = fixture.now(120)
+            _ = try XCTUnwrap(fixture.authority).withRequests {
+                try $0.retirePending(requestID: request.requestID, reason: .cancelled, now: now, receiptTimeMs: nil)
+            }
+            var result: VerifiedCommandTerminalResult?
+            while result == nil {
+                switch try receive.receiveExecutionEvent(timeoutMilliseconds: 1000) {
+                case .stream(let reply, let right): reply.caller.close(); right?.close()
+                case .terminal(let reply):
+                    defer { reply.caller.close() }
+                    result = try CommandTerminalResultPayload.decode(reply.payload, profile: profile, original: submission, admission: admission)
+                }
+            }
+            XCTAssertEqual(result?.outcome, .cancelledBeforeStart)
+        }
     }
 }

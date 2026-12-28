@@ -73,6 +73,7 @@ private final class FailedChannel: CommandFrontendExecutionChannel {
     init(_ session: RetainedCommandExecutionSession) { self.session = session }
     var executionIOMode: CommandIOMode? { session.executionIOMode }
     var supportsCurrentJobQueries: Bool { session.supportsCurrentJobQueries }
+    var supportsRequestRoute: Bool { session.supportsRequestRoute }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool { try session.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds) }
     func invalidateCurrentJobQuery() { session.invalidateCurrentJobQuery() }
     func pollStreamEvent(timeoutMilliseconds: UInt32, nonblocking: Bool) throws -> CommandExecutionStreamEvent? {
@@ -121,9 +122,9 @@ private struct Probe {
             let limits = try CBORLimits(maxBytes: 8192, maxDepth: 16, maxItems: 1024)
             var arguments = try CommandFrontendInvocation.copyArguments(count: CommandLine.argc, vector: CommandLine.unsafeArgv, limits: limits)
             guard arguments.count > 2, let mode = String(data: arguments[1], encoding: .utf8),
-                  ["pipes", "signal", "pty", "pty-cleanup", "pty-failure", "pty-suspend-retry", "pty-job", "pty-job-retry"].contains(mode) else { exit(EX_USAGE) }
+                  ["pipes", "route", "signal", "pty", "pty-cleanup", "pty-failure", "pty-suspend-retry", "pty-job", "pty-job-retry"].contains(mode) else { exit(EX_USAGE) }
             arguments.remove(at: 1)
-            try run(arguments: arguments, signalMode: mode == "signal", ptyMode: mode.hasPrefix("pty"), cleanupMode: mode == "pty-cleanup", failureMode: mode == "pty-failure", suspendRetryMode: mode == "pty-suspend-retry", jobMode: mode.hasPrefix("pty-job"), jobRetryMode: mode == "pty-job-retry").finish()
+            try run(arguments: arguments, signalMode: mode == "signal", ptyMode: mode.hasPrefix("pty"), cleanupMode: mode == "pty-cleanup", failureMode: mode == "pty-failure", suspendRetryMode: mode == "pty-suspend-retry", jobMode: mode.hasPrefix("pty-job"), jobRetryMode: mode == "pty-job-retry", routeMode: mode == "route").finish()
         }
         catch { fputs("Composed frontend fixture failed: \(error)\n", stderr); exit(EX_SOFTWARE) }
     }
@@ -137,7 +138,7 @@ private struct Probe {
         }
         return "cdhash H\"" + hash.map { String(format: "%02x", $0) }.joined() + "\""
     }
-    private static func run(arguments: [Data], signalMode: Bool, ptyMode: Bool, cleanupMode: Bool, failureMode: Bool, suspendRetryMode: Bool, jobMode: Bool, jobRetryMode: Bool) throws -> CommandFrontendExit {
+    private static func run(arguments: [Data], signalMode: Bool, ptyMode: Bool, cleanupMode: Bool, failureMode: Bool, suspendRetryMode: Bool, jobMode: Bool, jobRetryMode: Bool, routeMode: Bool) throws -> CommandFrontendExit {
         var cleanupFailed = false
         let runtime = CommandFrontendRuntime(reportCleanupFailure: { _ in cleanupFailed = true })
         defer { try? runtime.close() }
@@ -176,7 +177,7 @@ private struct Probe {
                 // One verified busy refusal proves the frontend takes a fresh handshake without replaying an admitted request.
                 for attempt in 0..<2 {
                     let handshake = try RetainedCommandHandshake(hello: receiver.receiveHello(timeoutMilliseconds: 5000),
-                        capabilities: jobMode ? .mappedTerminalCurrentJobExecution :
+                        capabilities: routeMode ? .mappedPipeRequestRoute : jobMode ? .mappedTerminalCurrentJobExecution :
                             ptyMode ? .mappedTerminalJobExecution : .mappedPipeJobExecutionControls, macID: mac, accountID: account,
                         expression: expression, userID: user, auditSessionID: nil)
                     defer { handshake.close() }
@@ -211,6 +212,11 @@ private struct Probe {
                     defer { stream.close() }
                     try receipt.sendAdmissionReply(CommandAdmissionResultPayload(profile: handshake.profile,
                         submission: submission.binding, submissionDigest: digest, outcome: .admitted(request)).canonicalBytes)
+                    if routeMode {
+                        // The person selects "My phones" while the request waits.
+                        try queued { try stream.send(.route(2)) }
+                        try queued { try stream.send(.route(1)) }
+                    }
                     try queued { try stream.send(.opened) }
                     usleep(100000)
                     if ptyMode {
@@ -283,7 +289,7 @@ private struct Probe {
                             }
                             try require(Date() < deadline, "signal deadline"); usleep(1000)
                         }
-                    } else {
+                    } else if !routeMode {
                         try queued { try stream.send(.jobState(.init(revision: 1,
                             state: .stopped(signal: UInt32(SIGTSTP), rawStopCode: UInt32(CLD_STOPPED), tracing: .untraced)))) }
                         try queued { try stream.send(.jobState(.init(revision: 2, state: .continued))) }
@@ -346,7 +352,7 @@ private struct Probe {
         let response = try CommandCallerReadiness.submitMappedIO(template, inputDescriptor: input[0], outputDescriptor: output,
             errorDescriptor: output, controlTerminalDescriptor: ptyMode ? slave : nil, authorityPort: { lookups += 1; return port },
             expression: expression, userID: user, auditSessionID: nil, macID: mac, accountID: account,
-            submissionLimits: limits, configuration: configuration, currentJobQueries: jobMode)
+            submissionLimits: limits, configuration: configuration, currentJobQueries: jobMode || routeMode)
         guard case .admitted(let session) = response else { throw Failure.assertion("admission") }
         defer { session.close() }
         let cleanupProbe = (cleanupMode || failureMode || suspendRetryMode) ? terminal.map { InterruptedCleanupTerminal($0, failureBeforeResult: failureMode, suspendRetry: suspendRetryMode) } : nil
@@ -357,10 +363,10 @@ private struct Probe {
         else { relay = try terminal.map { try CommandFrontendRelay(session: session, terminal: $0) } ?? CommandFrontendRelay(pipeSession: session) }
         defer { try? relay.close() }
         try runtime.attach(session: session, terminal: terminal)
-        var result: CommandFrontendExit
+        var result: CommandFrontendExit, messages: [String] = []
         do {
             result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
-                controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)
+                controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds) { messages.append($0) }
             try require(!failureMode, "connection failure was lost")
         } catch Failure.connectionFailed {
             try require(failureMode && !relay.needsTerminalRestoration && relay.terminalResult == nil,
@@ -369,6 +375,9 @@ private struct Probe {
                 "connection cleanup did not retry")
             result = .status(EX_PROTOCOL)
         }
+        try require(messages.last == (routeMode ? "Waiting for approval on your phone." :
+            "Waiting for approval on your phone, for up to 5 minutes."), "last wait message")
+        try require(messages.count == (routeMode ? 2 : 1), "wait messages")
         try require(!cleanupMode || cleanupProbe?.failures == 1, "cleanup failure was not exercised")
         try require(!suspendRetryMode || cleanupProbe?.restorationFailures == 1 && cleanupProbe?.failures == 0,
             "suspend restoration retry was not exercised")
