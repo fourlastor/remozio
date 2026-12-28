@@ -418,33 +418,6 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
     func performPortableImport(_ request: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
         normal({ $0.performPortableImport(request, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
     }
-    func gatewaySettingsHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewaySettingsHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewaySettingsProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewaySettingsProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func retainGatewaySettings(_ expected: Data, selection: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.retainGatewaySettings(expected, selection: selection, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func resumeGatewaySettings(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.resumeGatewaySettings(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
-    func gatewayActivationHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewayActivationHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewayActivationProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewayActivationProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func gatewayHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.gatewayHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func gatewayProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.gatewayProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func resumeGatewayJournal(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.resumeGatewayJournal(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
     func activationHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.activationHello(reply: reply) }, refuse: { reply(0) })
     }

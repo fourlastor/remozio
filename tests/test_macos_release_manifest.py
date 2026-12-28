@@ -524,7 +524,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
     def test_account_enrollment_advertises_the_new_handshake_and_explicit_storage_upgrade(self):
         by_role = {role: {item[0]: item for item in MANIFEST.declarations(role)} for role, *_ in MANIFEST.COMPONENTS}
         for role in (1, 8):
-            self.assertEqual((by_role[role]['setup.local-ipc'][1], by_role[role]['setup.local-ipc'][2]), (list(range(1, 12)) + [13, 14], list(range(1, 12)) + [13, 14]))
+            self.assertEqual((by_role[role]['setup.local-ipc'][1], by_role[role]['setup.local-ipc'][2]), ([1, 2, 3, 4, 5, 9, 10, 11, 13, 14], [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]))
         self.assertEqual(by_role[8]['authority.installation-preparation'][1], list(range(1, 30)))
         self.assertEqual(by_role[8]['authority.installation-preparation'][3], {24: 25, 28: 29})
         for role in (4, 5, 6, 11, 12):
@@ -705,14 +705,14 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         for role, *_ in MANIFEST.COMPONENTS:
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             if role in (1, 8):
-                self.assertEqual(declarations['setup.local-ipc'], MANIFEST.format_declaration('setup.local-ipc', list(range(1, 12)) + [13, 14]))
+                self.assertEqual(declarations['setup.local-ipc'], MANIFEST.format_declaration('setup.local-ipc', [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]))
                 self.assertEqual(declarations['setup.audit-upgrade-progress'],
                                  MANIFEST.format_declaration('setup.audit-upgrade-progress', [1]))
             else:
                 self.assertNotIn('setup.local-ipc', declarations)
 
     def test_recovery_capability_thirteen_keeps_preparation_twelve_unexported(self):
-        expected = list(range(1, 12)) + [13, 14]
+        expected = [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]
         for role, *_ in MANIFEST.COMPONENTS:
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             activation = ('setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result')
