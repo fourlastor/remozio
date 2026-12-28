@@ -36,6 +36,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import dev.sebastiano.remozio.android.routing.ROUTING_FRESHNESS_MILLIS
+import dev.sebastiano.remozio.android.routing.ROUTING_REFRESH_MILLIS
 import dev.sebastiano.remozio.android.CoarseElapsedText
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.RemozioApplication
@@ -99,7 +101,6 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
         val scheduling = selected.scheduling
         val publishedProgress by progress.state.collectAsStateWithLifecycle()
         val publishedScheduling by scheduling.state.collectAsStateWithLifecycle()
-        val policy by app.routingWorkSettings.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         var tick by remember { mutableLongStateOf(0) }
         var working by remember { mutableStateOf(false) }
@@ -110,7 +111,7 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
             send = { status, action -> app.scheduleMacUpdate(scheduling, status, action).await() }) }
         LaunchedEffect(watch, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { watch.run { app.routingWorkSettings.read().refreshSeconds * 1000L } }
+                launch { watch.run { ROUTING_REFRESH_MILLIS } }
                 // Eligibility follows freshness every second. Displayed ages change at most once a minute.
                 while (isActive) { tick++; delay(1000) }
             }
@@ -120,7 +121,7 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
         val displayedProgress = progressSnapshot.observation
         val displayedScheduling = schedulingSnapshot.observation
         val model = macUpdateDisplay(progress.record, progressSnapshot, schedulingSnapshot,
-            policy.freshnessSeconds * 1000L,
+            ROUTING_FRESHNESS_MILLIS,
             canSchedule = safeEligibility { displayedScheduling?.let(scheduling::canSchedule) == true },
             canOffer = { action -> safeEligibility { displayedProgress != null && displayedScheduling != null &&
                 progress.canOffer(displayedProgress, displayedScheduling, action) } })

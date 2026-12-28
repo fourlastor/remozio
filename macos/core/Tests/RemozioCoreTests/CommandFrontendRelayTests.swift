@@ -55,6 +55,7 @@ final class FrontendRelayTestTerminal: CommandFrontendTerminalIO {
 private final class FrontendRelayTestChannel: CommandFrontendExecutionChannel {
     var executionIOMode: CommandIOMode? = .pty
     var supportsCurrentJobQueries = false
+    var supportsRequestRoute = false
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool { throw MachCommandHandshakeError.incompatible }
     func invalidateCurrentJobQuery() {}
     var events: [CommandExecutionStreamEvent] = []

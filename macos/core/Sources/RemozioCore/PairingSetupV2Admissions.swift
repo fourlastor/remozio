@@ -76,9 +76,11 @@ struct PairingSetupV2Admissions {
             return false
         }
         pending.remove(at: index)
-        if closeAdmission { admissionClosed = true }
+        if closeAdmission { self.closeAdmission() }
         return true
     }
+
+    mutating func closeAdmission() { admissionClosed = true }
 
     mutating func expire(_ id: UUID, at now: ContinuousClock.Instant) -> Bool {
         guard let index = pending.firstIndex(where: { $0.id == id && now >= $0.deadline }) else { return false }

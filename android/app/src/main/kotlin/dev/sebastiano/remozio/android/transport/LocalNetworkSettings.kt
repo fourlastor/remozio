@@ -43,7 +43,7 @@ internal fun LocalNetworkTimeoutCard() {
         val spokenValue = pluralStringResource(R.plurals.lan_timeout_seconds, seconds, seconds)
         Slider(modifier = Modifier.semantics { contentDescription = sliderLabel; stateDescription = spokenValue },
             state = slider, onValueChange = { slider.value = it },
-            enabled = preferences != null, onValueChangeFinished = { preferences?.setTimeoutSeconds(seconds) })
+            enabled = preferences != null, onValueChangeFinished = { preferences?.setTimeoutSeconds(slider.value.roundToInt()) })
         Text(stringResource(R.string.lan_timeout_next_connection))
     }
 }

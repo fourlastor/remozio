@@ -46,8 +46,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             return "Allow private-file storage for the transport TLS key to continue."
         case .validTargetUIDs:
             return "Enter valid target UIDs to continue."
-        case .recovery:
-            return "This setup needs recovery. Choose Setup recovery… in the Setup menu."
+        case .setupFile:
+            return OrdinarySetupContent.importedSetup
         case nil:
             return nil
         }
@@ -99,6 +99,9 @@ struct OrdinarySetupSheet<Legacy: View>: View {
 }
 
 struct OrdinarySetupContent: View {
+    /// The setup service refuses to continue only an account that has a saved import.
+    static let importedSetup: LocalizedStringKey = "This setup started with a setup file. To continue, open the same file with Import setup file… in the Setup menu."
+
     let ownerName: String
     let ownerUID: UInt32
     let savedTargets: Set<UInt32>?
@@ -231,6 +234,7 @@ struct OrdinarySetupContent: View {
     }
     private func detail(_ row: MacOrdinarySetupControls.Row) -> LocalizedStringKey {
         switch row.state {
+        case .unknown: return "Not checked"
         case .pending: return "Pending"
         case .running:
             if let elapsed = row.elapsedMilliseconds {
@@ -246,6 +250,7 @@ struct OrdinarySetupContent: View {
     }
     private func icon(_ state: MacOrdinarySetupControls.State) -> String {
         switch state {
+        case .unknown: "questionmark.circle"
         case .pending, .running: "circle"
         case .done: "checkmark.circle.fill"
         case .failed, .interrupted: "exclamationmark.circle"

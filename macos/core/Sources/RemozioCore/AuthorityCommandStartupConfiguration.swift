@@ -32,10 +32,10 @@ public struct AuthorityCommandStartupConfiguration: Sendable, CustomStringConver
     public var macID: Data { presence.presence.macID }
     public var accountID: Data { presence.presence.accountID }
     public var callerUID: UInt32 { presence.presence.ownerUID }
-    /// Both implemented profiles retain mapped stdio and current-job semantics. Historical profiles are not advertised.
+    /// All these profiles retain mapped stdio and current-job semantics. Historical profiles are not advertised.
     public var capabilities: CommandHandshakeCapabilities { get throws {
-        let terminal = CommandHandshakeCapabilities.mappedTerminalCurrentJobExecution
-        let pipes = CommandHandshakeCapabilities.mappedPipeCurrentJobExecutionControls
+        let terminal = CommandHandshakeCapabilities.mappedTerminalRequestRoute
+        let pipes = CommandHandshakeCapabilities.mappedPipeRequestRoute
         return try .init(wireVersions: terminal.wireVersions.union(pipes.wireVersions),
             submissionSchemaVersions: terminal.submissionSchemaVersions.intersection(pipes.submissionSchemaVersions),
             inputCarrierVersions: terminal.inputCarrierVersions.intersection(pipes.inputCarrierVersions))

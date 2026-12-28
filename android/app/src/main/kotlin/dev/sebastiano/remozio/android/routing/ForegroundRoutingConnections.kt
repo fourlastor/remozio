@@ -18,6 +18,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal const val ROUTING_REFRESH_MILLIS = 10_000L
+internal const val ROUTING_FRESHNESS_MILLIS = 30_000L
+internal const val ROUTING_TIMEOUT_MILLIS = 30_000L
+
 internal sealed interface ForegroundRoutingState {
     data object Stopped : ForegroundRoutingState
     data object Loading : ForegroundRoutingState

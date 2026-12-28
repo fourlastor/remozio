@@ -349,15 +349,20 @@ final class AuthorityPairingProofLinkTests: XCTestCase, @unchecked Sendable {
         try await exerciseTransportOwner(rejectPublication: true)
     }
 
-    private func exerciseTransportOwner(rejectPublication: Bool) async throws {
+    func testTransportOwnerKeepsAProvedPhoneAfterTheCodeExpires() async throws {
+        try await exerciseTransportOwner(rejectPublication: false, waitPastCode: true)
+    }
+
+    private func exerciseTransportOwner(rejectPublication: Bool, waitPastCode: Bool = false) async throws {
         let authority = P256.Signing.PrivateKey(), transport = P256.Signing.PrivateKey()
         let macID = Data(repeating: 1, count: 16), accountID = Data(repeating: 2, count: 16)
         let invitation = try PairingInvitation(macID: macID, accountID: accountID, label: "Proof fixture",
             authorityPublicKey: authority.publicKey.x963Representation,
             transportPublicKey: transport.publicKey.x963Representation, minimumEnvelopeVersion: 1)
         let full = try PairingInvitationV2(invitation: invitation, windowID: Data(repeating: 5, count: 16),
-            secret: Data(repeating: 6, count: 32), lifetimeMilliseconds: 15_000)
+            secret: Data(repeating: 6, count: 32), lifetimeMilliseconds: waitPastCode ? 2_000 : 15_000)
         let clock = try AuthorityClock(), id = UUID()
+        let afterCode = ContinuousClock.now.advanced(by: .milliseconds(2_500))
         let window = try AuthorityPairingV2Window(invitation: full, predecessor: nil, started: clock.now(), authorityOwner: id)
         let bound = Mutex<AuthorityPairingProofReservations?>(nil)
         let fixture = try Fixture(bindReservations: { windowID, link in
@@ -411,6 +416,12 @@ final class AuthorityPairingProofLinkTests: XCTestCase, @unchecked Sendable {
         let phone: Task<Void, Error>?
         if rejectPublication {
             phone = Task { try await AndroidPairingMacLoopbackTests.pairNativeClient(port: port, invitation: full) }
+        } else if waitPastCode {
+            phone = Task { try await AndroidPairingMacLoopbackTests.pairNativeClient(port: port, invitation: full) }
+            try await ContinuousClock().sleep(until: afterCode)
+            let candidates = try? await owner.snapshot().candidates
+            XCTAssertEqual(candidates?.count, 1, "The end of the code ended a phone that had proved it")
+            fixture.links.close()
         } else {
             phone = nil
             fixture.links.close()
@@ -581,7 +592,7 @@ final class AuthorityPairingProofLinkTests: XCTestCase, @unchecked Sendable {
         await listener.closeAndWait()
         XCTAssertEqual(served.withLock { $0 }, 1)
         let drainedAt = try clock.now()
-        XCTAssertLessThan(drainedAt.milliseconds, window.deadline)
+        XCTAssertLessThan(drainedAt.milliseconds, window.codeDeadline)
         XCTAssertThrowsError(try window.export(at: drainedAt))
         // The listener joins its tasks. The Authority receives XPC invalidation asynchronously.
         await fulfillment(of: [authorityRetired], timeout: 3)

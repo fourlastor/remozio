@@ -99,12 +99,15 @@ public final class MacOrdinarySetupControls {
     public enum Phase: UInt64, CaseIterable, Equatable, Sendable {
         case account = 1, serviceAccounts, runtimeFiles, startServices
     }
-    public enum State: Equatable, Sendable { case pending, running, done, failed, incomplete, interrupted }
+    public enum State: Equatable, Sendable {
+        /// `unknown` means that no saved progress and no run tells the state of the step.
+        case unknown, pending, running, done, failed, incomplete, interrupted
+    }
     public enum Notice: Equatable, Sendable {
         case authorizing, running, stopping, cancelled, authorizationFailed, interrupted, incomplete, retained, unavailable
     }
     public enum StartRequirement: Equatable, Sendable {
-        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, recovery
+        case serviceReady, availableProgress, commandPolicyAndFileCustody, commandPolicy, fileCustody, validTargetUIDs, setupFile
     }
     public struct Row: Identifiable, Equatable, Sendable {
         public let phase: Phase
@@ -154,7 +157,7 @@ public final class MacOrdinarySetupControls {
     public func missingStartRequirement(policyAccepted: Bool, custodyAccepted: Bool,
                                         requestIsValid: Bool) -> StartRequirement? {
         if retrying { return .serviceReady }
-        if notice == .retained && !completed { return .recovery }
+        if notice == .retained && !completed { return .setupFile }
         guard canStart else { return needsRefreshToStart ? .availableProgress : nil }
         switch (policyAccepted, custodyAccepted) {
         case (false, false): return .commandPolicyAndFileCustody
@@ -163,9 +166,13 @@ public final class MacOrdinarySetupControls {
         case (true, true): return requestIsValid ? nil : .validTargetUIDs
         }
     }
-    /// Only a successful refresh can enable Start. A retained setup needs recovery instead.
+    /// Only a successful refresh can enable Start. Setup cannot continue a retained setup.
     private var needsRefreshToStart: Bool {
         mode == .compound && !working && !completed && notice != .retained && (notice == .unavailable || !progress.loaded)
+    }
+    /// Setup saved its progress and then stopped. Another copy of the app can still be running it.
+    public var hasUnfinishedSetup: Bool {
+        progress.loaded && progress.progress != nil && !completed && observation?.state != .running
     }
     public var isContinuing: Bool {
         progress.progress != nil || notice == .interrupted || notice == .incomplete
@@ -192,7 +199,7 @@ public final class MacOrdinarySetupControls {
             } else if notice == .authorizationFailed && durable.prefix(Int(phase.rawValue) - 1).allSatisfy({ $0 }) {
                 state = .failed
             } else {
-                state = .pending
+                state = progress.loaded || observed != nil ? .pending : .unknown
             }
             return Row(phase: phase, state: state, elapsedMilliseconds: phase == observed ? observation?.elapsedMilliseconds : nil)
         }
@@ -208,6 +215,17 @@ public final class MacOrdinarySetupControls {
             retrying = true
             do { try await retryWait(delay) } catch { return }
             await refresh()
+        }
+    }
+
+    /// Reads progress for the main window until the task is cancelled or the setup needs no attention.
+    /// Another copy of the app can continue the setup, so an unfinished setup is read again.
+    /// So is one that could not be read: the setup service can refuse a read while it answers another one.
+    public func watchUnfinishedSetup() async {
+        while !Task.isCancelled {
+            await load()
+            guard hasUnfinishedSetup || notice == .unavailable else { return }
+            do { try await retryWait(.seconds(10)) } catch { return }
         }
     }
 

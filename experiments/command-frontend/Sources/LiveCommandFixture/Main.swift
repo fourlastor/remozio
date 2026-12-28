@@ -80,6 +80,7 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
     }
     var executionIOMode: CommandIOMode? { session.executionIOMode }
     var supportsCurrentJobQueries: Bool { session.supportsCurrentJobQueries }
+    var supportsRequestRoute: Bool { session.supportsRequestRoute }
     func requestCurrentJob(timeoutMilliseconds: UInt32) throws -> Bool {
         let sent = try session.requestCurrentJob(timeoutMilliseconds: timeoutMilliseconds)
         if sent {
@@ -139,7 +140,8 @@ private final class ObservedChannel: CommandFrontendExecutionChannel {
                 try typeBytes(Data([0x1a]))
             } else if nestedPhase == 4, case .running = observation.state {
                 runningQueries += 1; nestedPhase = 5
-                try typeBytes(Data("fg\n".utf8))
+                // Name the job: one that stops before Bash has recorded it never becomes the current job.
+                try typeBytes(Data("fg %1\n".utf8))
             } else { throw Failure.assertion("unexpected actual nested job state") }
         }
         if case .output(let bytes)? = event {

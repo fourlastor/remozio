@@ -11,6 +11,7 @@ extension MainWindowState {
         case .needsSetup: String(localized: "Not set up yet")
         case .settingUp: String(localized: "Starting the setup…")
         case .setupFailed: String(localized: "The setup could not start")
+        case .setupUnfinished: String(localized: "Setup did not finish")
         case .needsSystemApproval: String(localized: "Allow Remozio in System Settings")
         case .setupUnavailable: String(localized: "Could not check this Mac")
         case .notRunning, .services(.notLoaded(startFailed: false)): String(localized: "Remozio is not running")
@@ -35,6 +36,7 @@ extension MainWindowState {
         case .needsReinstallation: String(localized: "Install it again with its package.")
         case .needsSetup: String(localized: "Set up Remozio to start.")
         case .setupFailed: String(localized: "Try again.")
+        case .setupUnfinished: String(localized: "Finish it to start Remozio.")
         case .needsSystemApproval: String(localized: "macOS needs your permission before the setup can continue.")
         case .setupUnavailable: String(localized: "Try again.")
         case .notRunning: String(localized: "You cannot approve commands now. Check the setup.")
@@ -64,6 +66,7 @@ extension MainWindowState.Action {
     var title: LocalizedStringKey {
         switch self {
         case .setUp: "Set up…"
+        case .finishSetup: "Finish setup…"
         case .openSystemSettings: "Open System Settings…"
         case .tryAgain: "Try again"
         case .checkSetup: "Check the setup…"
@@ -113,7 +116,7 @@ struct MainWindowContent: View {
 @MainActor @Observable
 final class MainWindowSheets {
     enum Sheet: String, Identifiable {
-        case pairing, pairedPhones, setup, auditHistory, recovery, importSetup
+        case pairing, pairedPhones, setup, importSetup
         var id: Self { self }
     }
 
@@ -147,8 +150,6 @@ struct MainWindowMenuItems: View {
         if groups.contains(.setup) {
             item("Set up command approvals…", .setup, enabled: setupEnabled)
             item("Import setup file…", .importSetup, enabled: true)
-            item("Audit history setup…", .auditHistory, enabled: setupEnabled)
-            item("Setup recovery…", .recovery, enabled: setupEnabled)
         }
     }
 

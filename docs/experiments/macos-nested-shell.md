@@ -34,7 +34,7 @@ The probe reads and writes only its private terminal. It never changes the user'
 | Nested job | `/bin/sleep` becomes the foreground group in the monitor's session |
 | Suspend | The nested job stops; Bash returns to its foreground prompt |
 | Ownership | The monitor remains alive; no accepted record reports the Bash target as stopped |
-| Resume | `fg` restores the original nested foreground group |
+| Resume | `fg %1` restores the original nested foreground group |
 | Interrupt | The private terminal interrupts that job; Bash observes status 130 |
 | Finish | Bash exits with status 7; independent exec/exit evidence and actual waits agree |
 

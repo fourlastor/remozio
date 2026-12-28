@@ -32,6 +32,8 @@ public struct VerifiedCommandCurrentJobObservation: Equatable, Sendable {
 
 /// Ordered stream observations grant no execution or retry permission.
 public enum CommandExecutionStreamEvent {
+    /// Before `opened`: where the waiting request goes. Nil is a route that this version does not know.
+    case route(CommandRequestRoute?)
     case opened, output(Data), outputEnded, inputCapacity(Int)
     case terminal(VerifiedCommandTerminalResult)
     case jobState(VerifiedCommandExecutionJobObservation)
@@ -46,6 +48,7 @@ public final class RetainedCommandExecutionSession {
     public static let maximumInputChunk = CommandStreamFrame.maximumChunk
     public let admission: VerifiedCommandAdmissionResult
     public var supportsCurrentJobQueries: Bool { handshake.profile.supportsCurrentJob }
+    public var supportsRequestRoute: Bool { handshake.profile.supportsRequestRoute }
     /// The authenticated profile determines local relay routing. Unsupported legacy profiles return nil.
     public var executionIOMode: CommandIOMode? {
         if handshake.profile.supportsStreamingExecution { return .pty }
@@ -162,6 +165,7 @@ public final class RetainedCommandExecutionSession {
                 guard (frame.body == .opened) == (right != nil) else { throw CommandStreamError.malformed }
                 let observation: CommandExecutionStreamEvent
                 switch frame.body {
+                case .route(let number): observation = .route(CommandRequestRoute(rawValue: number))
                 case .opened:
                     guard let right else { throw CommandStreamError.malformed }
                     control = try right.takeControlRight()
@@ -197,7 +201,7 @@ public final class RetainedCommandExecutionSession {
                 let result = try CommandTerminalResultPayload.decode(reply.payload, profile: handshake.profile,
                     original: original, admission: admission)
                 _ = try remaining()
-                if incoming.next == 0 {
+                if !incoming.opened {
                     guard !result.outputInterrupted else { throw CommandStreamError.closed }
                     switch result.outcome {
                     case .exited, .signalled: throw CommandStreamError.closed
@@ -313,7 +317,7 @@ public enum MachCommandIOClient {
         do {
             let admissionEndpoint = try MachCommandPrivateReplyPort()
             defer { admissionEndpoint.close() }
-            let terminalEndpoint = try MachCommandPrivateReplyPort(queueLimit: handshake.profile.supportsExecutionControls ? 4 : nil)
+            let terminalEndpoint = try MachCommandPrivateReplyPort(queueLimit: handshake.profile.terminalQueueLimit)
             guard handshake.profile.supportsExecutionChannels, handshake.profile.supportsMappedLayout == mapped,
                   !mapped || submission.ioMode == (handshake.profile.supportsStreamingExecution ? .pty : .pipes),
                   submission.schemaVersion == handshake.profile.submissionSchemaVersion,

@@ -144,6 +144,7 @@ final class SampleModel {
             main = .notRunning
         case .progress:
             approved = true; setupNotice = .unavailable; main = .needsSetup
+            phases = Array(repeating: .unknown, count: 4)
         case .service:
             finishSetup(); main = .services(.notLoaded(startFailed: false))
             presence = .init(detail: "Remozio is not running on this Mac.")
@@ -230,7 +231,10 @@ final class SampleModel {
     func refreshSetup() {
         guard setupNotice == .unavailable, !setupWorking else { return }
         setupWorking = true
-        launch { [self] in await wait(1); setupWorking = false; setupNotice = nil }
+        launch { [self] in
+            await wait(1); setupWorking = false; setupNotice = nil
+            phases = Array(repeating: .pending, count: 4)
+        }
     }
 
     func startSetup() {

@@ -167,7 +167,7 @@ class JobSelectionTests(unittest.TestCase):
 
     def test_the_workflow_gates_each_selected_job_on_its_output(self):
         text = WORKFLOW.read_text()
-        for name in (*JOBS.JOBS, 'mac_core_mode', 'mac_core_parts', 'mac_core_tests', 'mac_release'):
+        for name in (*JOBS.JOBS, 'mac_core_mode', 'mac_core_tests', 'mac_release'):
             with self.subTest(name=name):
                 self.assertIn(f'{name}: ${{{{ steps.select.outputs.{name} }}}}', text)
         for job in JOBS.JOBS:
@@ -217,12 +217,31 @@ class JobSelectionTests(unittest.TestCase):
                                    'cache-cleanup': MAIN_OR_NIGHTLY}[name], body)
                     self.assertNotRegex(body, r'gradlew|check\.sh|xcodebuild|swift (build|test)')
 
+    def test_cache_prepare_compares_with_the_last_main_run_that_ran(self):
+        _, steps = self.job_steps(WORKFLOW.read_text(), 'cache-prepare')
+        step = next(step for step in steps if step.startswith('name: Compare the Mac cache settings'))
+        script = step.split('        run: |\n', 1)[1]
+        # A run that a newer push replaced has the conclusion "cancelled", and it never saved or deleted an entry.
+        self.assertIn('select(.conclusion == "success" or .conclusion == "failure")', script)
+        cases = [('a run that ran', 'echo last', 'last'), ('no such run', 'true', 'before'), ('no answer', 'exit 1', 'before')]
+        for name, answer, base in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, 'log')
+                for tool, body in (('gh', answer), ('git', 'true'), ('python3', f'echo "$@" > "{log}"')):
+                    stub = Path(directory, tool)
+                    stub.write_text(f'#!/bin/sh\n{body}\n')
+                    stub.chmod(0o755)
+                subprocess.run(['bash', '-eo', 'pipefail', '-c', script], check=True, capture_output=True, env={
+                    'PATH': f'{directory}:/usr/bin:/bin', 'BEFORE': 'before', 'GITHUB_REPOSITORY': 'owner/name',
+                    'GITHUB_OUTPUT': str(Path(directory, 'output'))})
+                self.assertIn(f'settings-changed --base {base} ', log.read_text())
+
     def test_cache_prepare_deletes_mac_generations_before_the_mac_jobs_run(self):
         text = WORKFLOW.read_text()
         body, steps = self.job_steps(text, 'cache-prepare')
         self.assertIn('runs-on: ubuntu-latest', body)
         self.assertIn("    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}\n", body)
-        self.assertIn('scripts/ci-build-cache.py settings-changed --base "$BEFORE"', body)
+        self.assertIn('scripts/ci-build-cache.py settings-changed --base "$BASE"', body)
         delete = next(step for step in steps if step.startswith("name: Delete main's superseded Mac cache entries"))
         self.assertIn("if: steps.settings.outputs.changed == 'true'", delete)
         self.assertIn('continue-on-error: true', delete)
@@ -551,7 +570,7 @@ class CoreTestSelectionTests(unittest.TestCase):
                 self.assertEqual(module, 'RemozioCoreTests')
                 self.assertLess(weights[test_class], 10)
                 self.assertTrue((ROOT / f'macos/core/Tests/RemozioCoreTests/{test_class}.swift').is_file())
-        self.assertLess(JOBS.estimate(JOBS.SMOKE_CLASSES, json.loads((ROOT / JOBS.WEIGHTS).read_text())), 60)
+        self.assertLess(sum(weights[name.split('.')[1]] for name in JOBS.SMOKE_CLASSES), 60)
 
     def test_admission_barriers_are_existing_core_sources(self):
         for path in JOBS.ADMISSION_BARRIERS:
@@ -680,18 +699,16 @@ class CoreTestSelectionTests(unittest.TestCase):
             self.assertIn('::warning::', printed.getvalue())
             values = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual({job: values[job] for job in JOBS.JOBS}, {job: 'true' for job in JOBS.JOBS})
-            self.assertEqual((values['mac_core_mode'], values['mac_core_parts'], values['mac_core_tests']),
-                             ('full', '[1, 2]', ''))
+            self.assertEqual((values['mac_core_mode'], values['mac_core_tests']), ('full', ''))
             self.assertEqual(values['mac_release'], 'true')
 
-    def test_all_selects_every_job_and_the_full_suite_on_two_runners(self):
+    def test_all_selects_every_job_and_the_full_suite(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'output'
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(JOBS.main(['--all', '--github-output', str(output)]), 0)
             values = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual(values['mac_core_mode'], 'full')
-            self.assertEqual(values['mac_core_parts'], '[1, 2]')
             self.assertEqual(values['mac_release'], 'true')
             self.assertTrue(all(values[job] == 'true' for job in JOBS.JOBS))
 

@@ -136,13 +136,12 @@ class XCTestShardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SHARDS.chosen_shards(6, False, [-1])
 
-    def test_the_two_mac_core_parts_run_every_shard_of_six_exactly_once(self):
+    def test_one_mac_core_job_runs_every_shard(self):
         workflow = (ROOT / '.github/workflows/checks.yml').read_text()
-        self.assertIn('first=$(( (PART - 1) * 3 ))', workflow)
-        self.assertIn('set -- --shards 6 --index "$first" --index "$((first + 1))" --index "$((first + 2))"', workflow)
-        self.assertIn("fromJSON(needs.changes.outputs.mac_core_parts || '[1, 2]')", workflow)
-        indices = [first + offset for part in (1, 2) for first in [(part - 1) * 3] for offset in range(3)]
-        self.assertEqual(sorted(indices), list(range(6)))
+        job = workflow[workflow.index('\n  mac-core:\n'):workflow.index('\n  mac-interop:\n')]
+        self.assertNotIn('matrix', job)
+        self.assertIn('--shards 3 --concurrent', job)
+        self.assertNotIn('--index', job)
 
     def test_only_narrows_the_selection_and_rejects_unlisted_names(self):
         tests = SHARDS.listed_tests(LISTING)

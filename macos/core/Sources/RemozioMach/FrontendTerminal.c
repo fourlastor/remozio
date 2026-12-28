@@ -18,6 +18,24 @@ struct remozio_frontend_terminal {
     bool active;
 };
 
+bool remozio_frontend_uses_calling_terminal(int input, int output, int error) {
+    pid_t session = getsid(0);
+    // tcgetsid fails for anything that is not the terminal of this session.
+    return session > 0 && tcgetsid(input) == session && tcgetsid(output) == session && tcgetsid(error) == session;
+}
+
+int remozio_frontend_fill_closed_streams(void) {
+    for (int stream = STDIN_FILENO; stream <= STDERR_FILENO; stream++) {
+        if (fcntl(stream, F_GETFD) >= 0) continue;
+        if (errno != EBADF) return errno;
+        // The lower numbers are in use by now, so the system gives this one.
+        int opened = open("/dev/null", stream == STDIN_FILENO ? O_RDONLY : O_WRONLY);
+        if (opened < 0) return errno;
+        if (opened != stream) { close(opened); return EBADF; }
+    }
+    return 0;
+}
+
 int remozio_frontend_terminal_descriptor(remozio_frontend_terminal_t *terminal, int *output) {
     if (!terminal || !output) return EINVAL;
     if (getpid() != terminal->process) return EPERM;

@@ -253,6 +253,38 @@ final class AuthorityPairingProofClientTests: XCTestCase, @unchecked Sendable {
         try await expiredNativeCandidate(duringVerification: false, holdCompletionUntilPeerVerifies: true)
     }
 
+    func testNativeListenerKeepsAProvedPhoneAfterTheCodeExpiresAndAcceptsNoOther() async throws {
+        let replies = try Replies()
+        replies.holdRegistration.withLock { $0 = false }
+        let client = try await replies.client(closes: CloseCount())
+        defer { client.close() }
+        let fixture = try TransportPairingFixture()
+        let invitation = try PairingInvitationV2(invitation: fixture.invitation, windowID: Data(repeating: 2, count: 16),
+            secret: Data(repeating: 3, count: 32), lifetimeMilliseconds: 2_000)
+        let proved = XCTestExpectation(description: "The phone proved that it read the code")
+        let chosen = AsyncStream<Void>.makeStream()
+        defer { chosen.continuation.finish() }
+        let (listener, port) = try await listen(fixture, invitation: invitation, client: client) { session in
+            proved.fulfill()
+            for await _ in chosen.stream {}
+            try await Self.serveNativePairing(session, fixture: fixture)
+        }
+        let codeEnd = ContinuousClock.now.advanced(by: .milliseconds(2_300))
+        let phone = Task { try await AndroidPairingMacLoopbackTests.pairNativeClient(port: port, invitation: invitation) }
+        await fulfillment(of: [proved], timeout: 2)
+        try await ContinuousClock().sleep(until: codeEnd)
+        do {
+            try await AndroidPairingMacLoopbackTests.pairNativeClient(port: port, invitation: invitation, afterChallenge: {
+                XCTFail("The listener accepted a phone after the code expired")
+            })
+            XCTFail("A phone paired with an expired code")
+        } catch {}
+        chosen.continuation.finish()
+        let result = await phone.result
+        await listener.closeAndWait()
+        try result.get()
+    }
+
     private func expiredNativeCandidate(duringVerification: Bool, holdCompletionUntilPeerVerifies: Bool = false) async throws {
         let replies = try Replies()
         replies.holdRegistration.withLock { $0 = !duringVerification }
@@ -405,7 +437,7 @@ final class AuthorityPairingProofClientTests: XCTestCase, @unchecked Sendable {
         let ingress = PairingSetupV2Ingress(windowID: invitation.windowID, lifetimeMilliseconds: invitation.lifetimeMilliseconds, authority: client)
         let listener = try PairingSetupListener(identity: AuthorityJournalSchema19MigrationTests.fixtureIdentity(fixture.macTransport),
             invitation: fixture.invitation, binding: .loopback, maximumConnections: 4, handshakeTimeoutMilliseconds: 3_000,
-            setupTimeoutMilliseconds: invitation.lifetimeMilliseconds, v2: ingress, proofTime: proofTime,
+            setupTimeoutMilliseconds: 300_000, v2: ingress, proofTime: proofTime,
             registrationLane: registrationLane, event: { event in
                 if case .ready(let port) = event { ready.continuation.yield(port) }
                 ready.continuation.finish()

@@ -1,5 +1,7 @@
 # Prepare and register the Gateway runtime
 
+[PR 1400](https://github.com/rock3r/remozio/pull/1400) removed the separate activation call, setup version 7. The setup file import activates the Gateway through its own steps.
+
 The authenticated setup channel can retain a Gateway activation plan and resume its protected stages. The plan binds the completed journal intent, original foreground runtime, public role records, service configuration and exact job manifest.
 
 ```mermaid

@@ -37,10 +37,10 @@ def check(name, bucket):
 
 
 def small_selection(**changes):
-    """The checks of a pull request that changed one core test class: one Mac core runner, other jobs skipped."""
+    """The checks of a pull request that changed one core test class: other jobs skipped."""
     checks = {
         'Select jobs': 'pass', 'Python checks': 'pass', 'Mac build': 'pass', 'Mac experiments': 'pass',
-        'Mac core tests (1)': 'pass', 'Mac interoperability': 'pass', 'Linux Swift protocol': 'skipping',
+        'Mac core tests': 'pass', 'Mac interoperability': 'pass', 'Linux Swift protocol': 'skipping',
         'Kotlin protocol': 'skipping', 'Android build': 'skipping', 'iOS build': 'skipping',
         'Prune superseded main caches': 'skipping', 'Selected checks': 'pass',
     }
@@ -57,16 +57,18 @@ class WatcherConfigTests(unittest.TestCase):
     def test_a_healthy_selective_run_is_ready(self):
         with remozio_config():
             self.assertTrue(ready(small_selection()))
-            # The full suite on two runners, and a skipped Mac core tests job under either name GitHub may give it.
-            self.assertTrue(ready(small_selection(**{'Mac core tests (2)': 'pass'})))
-            for name in ('Mac core tests', 'Mac core tests ()', 'Mac core tests (${{ matrix.part }})'):
+            self.assertTrue(ready(small_selection(**{'Mac core tests': 'skipping'})))
+            # A pull request whose checks ran before the full suite moved to one job (#737) keeps the old job names.
+            self.assertTrue(ready(small_selection(
+                **{'Mac core tests': None, 'Mac core tests (1)': 'pass', 'Mac core tests (2)': 'pass'})))
+            for name in ('Mac core tests ()', 'Mac core tests (${{ matrix.part }})'):
                 with self.subTest(name=name):
-                    self.assertTrue(ready(small_selection(**{'Mac core tests (1)': None, name: 'skipping'})))
+                    self.assertTrue(ready(small_selection(**{'Mac core tests': None, name: 'skipping'})))
 
     def test_a_failed_or_missing_check_that_should_have_run_blocks(self):
         with remozio_config():
             # A selected job that fails.
-            self.assertFalse(ready(small_selection(**{'Mac core tests (1)': 'fail', 'Selected checks': 'fail'})))
+            self.assertFalse(ready(small_selection(**{'Mac core tests': 'fail', 'Selected checks': 'fail'})))
             # A selected job that was skipped: the skip itself is tolerated by name, but Selected checks fails.
             self.assertFalse(ready(small_selection(**{'Mac build': 'skipping', 'Selected checks': 'fail'})))
             # The gate or the selection never reported.
@@ -102,7 +104,7 @@ class WatcherConfigTests(unittest.TestCase):
         skipped = set(config['expected_skipped_checks'])
         for name in selective:
             with self.subTest(name=name):
-                self.assertTrue(name in skipped or name.replace(' (${{ matrix.part }})', '') in skipped)
+                self.assertIn(name, skipped)
 
     def test_the_gate_needs_every_selected_job(self):
         needs = re.search(r'^  selected-checks:\n(?:    .*\n)*?    needs: \[(.*)\]', WORKFLOW, re.MULTILINE)[1]

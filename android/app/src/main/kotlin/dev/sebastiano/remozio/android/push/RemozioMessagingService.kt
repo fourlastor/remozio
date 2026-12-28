@@ -123,7 +123,7 @@ private fun CoroutineWorker.retryBounded(app: RemozioApplication): androidx.work
     val generation = generation()
     if (generation != null && app.pushClient.generation() != generation) return androidx.work.ListenableWorker.Result.success()
     generation?.let { report(app, it, PushDeliveryStatus.UNAVAILABLE) }
-    return if (runAttemptCount + 1 < app.wakeWorkSettings.read().maximumAttempts) androidx.work.ListenableWorker.Result.retry()
+    return if (runAttemptCount + 1 < WAKE_MAXIMUM_ATTEMPTS) androidx.work.ListenableWorker.Result.retry()
         else androidx.work.ListenableWorker.Result.failure()
 }
 

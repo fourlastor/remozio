@@ -38,15 +38,14 @@ static bool same(const struct termios *a, const struct termios *b) {
         (a->c_lflag & ~PENDIN) == (b->c_lflag & ~PENDIN) && a->c_ispeed == b->c_ispeed &&
         a->c_ospeed == b->c_ospeed && !memcmp(a->c_cc, b->c_cc, sizeof(a->c_cc));
 }
-enum worker_setup_step { set_process_group, install_input_handler, install_output_handler, unblock_tty_signals, receive_start };
-enum { inject_setpgid_failure = 4, setpgid_failure_status = 10 };
+enum worker_setup_step { install_input_handler, install_output_handler, unblock_tty_signals, receive_start };
+enum { inject_setup_failure = 4 };
 struct worker_setup_failure {
     enum worker_setup_step step;
     int status, error_number;
 };
 static const char *setup_step_name(enum worker_setup_step step) {
     switch (step) {
-        case set_process_group: return "setpgid";
         case install_input_handler: return "sigaction(SIGTTIN)";
         case install_output_handler: return "sigaction(SIGTTOU)";
         case unblock_tty_signals: return "sigprocmask";
@@ -61,9 +60,6 @@ static int report_setup_failure(int fd, enum worker_setup_step step, int status,
     return status;
 }
 static int worker(int slave, int command, int report, int setup_fd, int control) {
-    if (control != inject_setpgid_failure && setpgid(0, 0)) {
-        return report_setup_failure(setup_fd, set_process_group, setpgid_failure_status, errno);
-    }
     struct sigaction action = {0}; action.sa_handler = route; sigemptyset(&action.sa_mask);
     if (sigaction(SIGTTIN, &action, NULL)) return report_setup_failure(setup_fd, install_input_handler, 11, errno);
     if (sigaction(SIGTTOU, &action, NULL)) return report_setup_failure(setup_fd, install_output_handler, 11, errno);
@@ -73,10 +69,7 @@ static int worker(int slave, int command, int report, int setup_fd, int control)
     ssize_t received;
     do { received = read(command, &byte, 1); } while (received < 0 && errno == EINTR);
     if (received != 1) return report_setup_failure(setup_fd, receive_start, 13, received < 0 ? errno : 0);
-    /* Wait for foreground setup only when injecting the process group error. */
-    if (control == inject_setpgid_failure) {
-        return report_setup_failure(setup_fd, set_process_group, setpgid_failure_status, EPERM);
-    }
+    if (control == inject_setup_failure) return report_setup_failure(setup_fd, install_input_handler, 11, EINVAL);
     close(setup_fd);
     if (control == 1) { close(report); usleep(20000); return 87; }
     if (control == 2) {
@@ -161,7 +154,8 @@ static int supervise(int slave, int diagnostics_fd, int setup_fd, int control, s
     close(setup_fd); close(command[0]); close(report[1]);
     int error = 0, status = 0; char byte = 'S'; bool owned = true;
     d->phase = 1;
-    if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || transfer(command[1], &byte, true)) error = 33;
+    /* Only the parent sets the group. If both do, macOS can refuse either call with EPERM. */
+    if (setpgid(child, child) || tcsetpgrp(slave, child) || transfer(command[1], &byte, true)) error = 33;
     if (!error) d->phase = 2;
     if (!error && receive_report(report[0], 'R', d)) error = 34;
     if (!error && (tcsetpgrp(slave, getpgrp()) || transfer(command[1], &byte, true))) error = 35;
@@ -197,7 +191,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--worker-exit-before-ready")) control = 1;
     else if (argc == 2 && !strcmp(argv[1], "--worker-signal-before-ready")) control = 2;
     else if (argc == 2 && !strcmp(argv[1], "--worker-invalid-ready")) control = 3;
-    else if (argc == 2 && !strcmp(argv[1], "--worker-setpgid-failure")) control = inject_setpgid_failure;
+    else if (argc == 2 && !strcmp(argv[1], "--worker-setup-failure")) control = inject_setup_failure;
     else if (argc != 1) return 2;
     if (getuid() == 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR) return 2;
     int master, slave; if (openpty(&master, &slave, NULL, NULL, NULL)) return 3;

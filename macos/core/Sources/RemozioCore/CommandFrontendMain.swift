@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RemozioMach
 import RemozioProtocol
 
 public enum CommandFrontendExit {
@@ -33,6 +34,7 @@ public enum CommandFrontendMain {
 
     /// Borrows the actual process argv.
     public static func run(count: Int32, vector: UnsafePointer<UnsafeMutablePointer<CChar>?>) -> CommandFrontendExit {
+        guard remozio_frontend_fill_closed_streams() == 0 else { return .status(EX_OSERR) }
         do {
             let ceiling = try CBORLimits(maxBytes: Int(UInt32.max) - 1024, maxDepth: 64, maxItems: Int(Int32.max))
             let arguments = try CommandFrontendInvocation.copyArguments(count: count, vector: vector, limits: ceiling)
@@ -44,7 +46,7 @@ public enum CommandFrontendMain {
                 defaultDisconnectBehavior: .terminate, limits: ceiling)
             let selected = try CommandFrontendConfigurationSelection.load(ownerUID: getuid())
             let configuration = selected.configuration
-            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: configuration.defaultIOMode,
+            let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: automaticIOMode(),
                 defaultDisconnectBehavior: configuration.defaultDisconnectBehavior, limits: configuration.submissionLimits)
             return try execute(invocation, configuration: configuration, configurationPath: selected.path)
         } catch CommandFrontendLocalError.signal(let number) { return .signal(number) }
@@ -53,7 +55,7 @@ public enum CommandFrontendMain {
             if error == .executableNotFound { log("Executable not found in the supplied PATH."); return .status(127) }
             log(usage); return .status(EX_USAGE)
         } catch CommandFrontendLocalError.noCallingTerminal {
-            log("PTY mode requires a calling terminal. Headless PTY output routing is not configured."); return .status(EX_CONFIG)
+            log("--pty needs a terminal, and this command has none. Use --pipes instead."); return .status(EX_CONFIG)
         } catch let error as CommandCallerReadinessError {
             return readinessExit(error, report: log)
         } catch is CommandFrontendConfigurationError {
@@ -62,6 +64,11 @@ public enum CommandFrontendMain {
             log("The request connection failed. Its execution outcome may be unknown. The command was not retried.")
             return .status(EX_PROTOCOL)
         }
+    }
+
+    /// `--pty` and `--pipes` win over this choice. It happens once, before the request is sent.
+    private static func automaticIOMode() -> CommandIOMode {
+        remozio_frontend_uses_calling_terminal(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO) ? .pty : .pipes
     }
 
     private static func execute(_ invocation: CommandFrontendInvocation, configuration: CommandFrontendConfiguration,
@@ -113,7 +120,6 @@ public enum CommandFrontendMain {
                 ?? CommandFrontendRelay(pipeSession: session)
             defer { do { try relay.close() } catch { report(EIO) } }
             try runtime.attach(session: session, terminal: terminal)
-            log(approvalWaitMessage)
             let outcome = try runLoop(relay: relay, runtime: runtime,
                 controlTimeoutMilliseconds: configuration.readiness.controlTimeoutMilliseconds)
             // Restore while returning signal routes are still installed, before publishing the native result.
@@ -123,8 +129,10 @@ public enum CommandFrontendMain {
     }
 
     static func runLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                        controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
-        do { return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds) }
+                        controlTimeoutMilliseconds: UInt32, report: (String) -> Void = log) throws -> CommandFrontendExit {
+        do {
+            return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds, report: report)
+        }
         catch {
             let original = error
             do { try restoreAfterFailure(relay: relay, runtime: runtime) }
@@ -145,9 +153,14 @@ public enum CommandFrontendMain {
     }
 
     private static func driveLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                                  controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
+                                  controlTimeoutMilliseconds: UInt32, report: (String) -> Void) throws -> CommandFrontendExit {
         var pending: CommandFrontendSignals = []
         let clock = try AuthorityClock()
+        // The CLI cannot read the protected lifetime. Every installation uses this default.
+        var text = CommandRouteText(lifetimeMilliseconds: AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds)
+        let firstRouteDeadline = try clock.now().milliseconds
+            + CommandRouteText.firstRouteMilliseconds
+        if !relay.supportsRequestRoute, let line = text.withoutRoute() { report(line) }
         var candidateRevision: UInt64?, mirroredRevision: UInt64 = 0
         var query: (ticket: UInt64, deadline: UInt64)?
         var confirmation: (revision: UInt64, ticket: UInt64, deadline: UInt64)?
@@ -219,6 +232,9 @@ public enum CommandFrontendMain {
             switch try relay.advance(timeoutMilliseconds: controlTimeoutMilliseconds, nonblocking: true) {
             case .terminal(let result): return terminalExit(result)
             case .progress, .interrupted: continue
+            case .route(let route):
+                if let line = text.update(route) { report(line) }
+                continue
             case .jobState(let value):
                 if relay.supportsCurrentJobQueries {
                     switch value.state {
@@ -243,6 +259,12 @@ public enum CommandFrontendMain {
                 continue
             case .waiting, .foregroundRequired, .suspended: break
             }
+            var firstRouteWait: Int64?
+            if text.isWaitingForFirstRoute, !relay.acceptsControls {
+                let now = try clock.now().milliseconds
+                if now < firstRouteDeadline { firstRouteWait = Int64(firstRouteDeadline - now) }
+                else if let line = text.withoutRoute() { report(line) }
+            }
             let interests = relay.waitInterests
             let retry = interests.controlRetry || !pending.intersection([.interrupt, .terminate, .hangup, .quit, .brokenPipe, .continued, .suspend]).isEmpty
             let milliseconds: Int64
@@ -250,7 +272,8 @@ public enum CommandFrontendMain {
             else if retry { milliseconds = Int64(controlRetryMilliseconds) }
             else if interests.foregroundRetry || candidateRevision != nil { milliseconds = Int64(foregroundRetryMilliseconds) }
             else { milliseconds = -1 }
-            try runtime.wait(interests: interests, milliseconds: milliseconds)
+            try runtime.wait(interests: interests,
+                milliseconds: firstRouteWait.map { milliseconds < 0 ? $0 : min($0, milliseconds) } ?? milliseconds)
         }
     }
     private static func terminatingSignal(_ signals: CommandFrontendSignals) -> Int32? {
@@ -296,10 +319,6 @@ public enum CommandFrontendMain {
             return busy.label + ". Waiting before a fresh submission."
         }
     }
-
-    /// The CLI cannot read the protected value. Every installation uses this default.
-    static let approvalWaitMessage = "Waiting for approval on your phone, for up to "
-        + "\(AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds / 60_000) minutes."
 
     static func readinessExit(_ error: CommandCallerReadinessError,
                               report: (String) -> Void) -> CommandFrontendExit {

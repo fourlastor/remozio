@@ -33,7 +33,7 @@ final class CommandMonitorTests: XCTestCase {
         try compiler.run(); compiler.waitUntilExit(); XCTAssertEqual(compiler.terminationStatus, 0)
         guard compiler.terminationStatus == 0 else { throw CocoaError(.executableNotLoadable) }
     }
-    private func run(_ mode: String, programMode: String = "wait", budget: UInt32 = 5000, large: Bool = false, missing: Bool = false, launcherName: String? = nil, terminal: Bool = false) throws {
+    private func run(_ mode: String, programMode: String = "wait", budget: UInt32 = 5000, large: Bool = false, missing: Bool = false, launcherName: String? = nil, terminal: Bool = false, monitor: URL? = nil) throws {
         var launchChild = child!
         if let launcherName { launchChild = directory.appendingPathComponent(launcherName); try FileManager.default.copyItem(at: child, to: launchChild) }
         let arguments = [Data([0xff]), Data(), Data([0xfe]), Data(programMode.utf8)]
@@ -50,7 +50,7 @@ final class CommandMonitorTests: XCTestCase {
         frame.append(body)
         let file = directory.appendingPathComponent("frame.bin"); try frame.write(to: file)
         let process = Process(); process.executableURL = driver; process.currentDirectoryURL = directory
-        process.arguments = [monitor.path, launchChild.path, file.path, mode]
+        process.arguments = [(monitor ?? self.monitor).path, launchChild.path, file.path, mode]
         let output = Pipe(); process.standardOutput = output
         try process.run(); process.waitUntilExit()
         let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -81,4 +81,35 @@ final class CommandMonitorTests: XCTestCase {
     func testStalledLauncherIsCancelledAndReaped() throws { try run("stalled_child", budget: 100, launcherName: "stalled-child") }
     func testMalformedLauncherStatusIsCancelledAndReaped() throws { try run("malformed_child", launcherName: "malformed-child") }
     func testExecFailureRetainsFailureAndActualLauncherWaitStatus() throws { try run("exec_failure", missing: true) }
+    func testExecFailureDuringCancellationIsReported() throws {
+        let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let native = core.appendingPathComponent("Sources/RemozioMach")
+        let wrapper = directory.appendingPathComponent("held-monitor.c"), held = directory.appendingPathComponent("held-monitor")
+        // The target stays stopped until the cancellation. It then fails to execute and exits before the signal.
+        try """
+        #include "RemozioCommandProcess.h"
+        #include <signal.h>
+        #include <sys/wait.h>
+        static pid_t held_target;
+        static int release_held(remozio_command_process_t *process) {
+            remozio_command_process_observation_t observed;
+            (void)remozio_command_process_poll(process, &observed);
+            held_target = observed.pid;
+            (void)kill(held_target, SIGSTOP);
+            return remozio_command_process_release(process);
+        }
+        static int cancel_after_exit(remozio_command_process_t *process) {
+            siginfo_t info;
+            (void)kill(held_target, SIGCONT);
+            (void)waitid(P_PID, (id_t)held_target, &info, WEXITED | WNOWAIT);
+            return remozio_command_process_cancel(process);
+        }
+        #define remozio_command_process_release release_held
+        #define remozio_command_process_cancel cancel_after_exit
+        #include "fixture-monitor.c"
+        """.write(to: wrapper, atomically: false, encoding: .utf8)
+        try compile([wrapper] + ["CommandProcess.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
+                    native: native, output: held)
+        try run("cancelled_exec_failure", missing: true, monitor: held)
+    }
 }
