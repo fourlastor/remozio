@@ -31,6 +31,10 @@ private struct LostCaller {
         "lost-killed-continue": .init(disconnect: .continueRunning, finishes: true),
         "lost-interrupt-continue": .init(disconnect: .continueRunning, finishes: false),
         "lost-stopped-continue": .init(disconnect: .continueRunning, finishes: false),
+        "lost-closed-key-terminal": .init(disconnect: .continueRunning, finishes: true),
+        "lost-closed-shell-prompt": .init(disconnect: .continueRunning, finishes: false),
+        "lost-closed-shell-working": .init(disconnect: .continueRunning, finishes: true),
+        "lost-closed-full-screen": .init(disconnect: .continueRunning, finishes: false),
         "lost-closed-terminate": .init(disconnect: .terminate, finishes: false),
         "lost-killed-terminate": .init(disconnect: .terminate, finishes: false),
     ]
@@ -41,6 +45,15 @@ private func targetArguments(mode: String, target: String, marker: String) -> [S
     if mode == "nested" {
         return [target, "--noprofile", "--norc", "-i", "-c",
             "stty -echo; printf '\\nREADY_MARKER\\n'; exec /bin/bash --noprofile --norc -i"]
+    }
+    switch mode {
+    case "lost-closed-shell-prompt":
+        return [target, "-c", "printf TARGET_RESUMED > '\(marker)'; PS1='TEST> ' exec /bin/bash --noprofile --norc -i"]
+    // The supervisor types the command, so the shell runs it as a job of its own.
+    case "lost-closed-shell-working": return [target, "--noprofile", "--norc", "-i"]
+    case "lost-closed-full-screen":
+        return [target, "-c", "printf TARGET_RESUMED > '\(marker)'; TERM=vt100 exec /usr/bin/less /etc/services"]
+    default: break
     }
     return [target, LostCaller(mode: mode) == nil ? mode : mode == "lost-paused-continue" ? "paused" : "lost", marker]
 }

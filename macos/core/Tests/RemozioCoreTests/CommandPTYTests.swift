@@ -214,6 +214,22 @@ extension CommandPTYTests {
             XCTAssertEqual(poll(&ready, 1, 10), 0)
         }
     }
+    func testAKeyReaderIsHungUpOnlyAfterItStaysAndOnceForEachStay() {
+        let epoch = UUID()
+        var reader = CommandPTYKeyReader()
+        func look(_ group: pid_t?, _ milliseconds: UInt64) -> Bool {
+            reader.shouldHangUp(group, at: .init(epoch: epoch, milliseconds: milliseconds))
+        }
+        XCTAssertFalse(look(10, 0)); XCTAssertFalse(look(10, 900))
+        XCTAssertFalse(look(nil, 950), "The shell started its next job")
+        XCTAssertFalse(look(10, 960)); XCTAssertFalse(look(10, 1959), "The time starts again")
+        XCTAssertTrue(look(10, 1960))
+        XCTAssertFalse(look(10, 60_000), "A program that ignores the hangup gets no second one")
+        XCTAssertFalse(look(20, 60_010), "The editor ended and its shell is in front")
+        XCTAssertTrue(look(20, 61_010))
+        XCTAssertFalse(look(nil, 61_020)); XCTAssertFalse(look(20, 61_030))
+        XCTAssertTrue(look(20, 62_030), "A shell that stayed returns to its prompt")
+    }
     func testPrivateForegroundSignalRejectsInvalidNumbersAndClosedOwnership() throws {
         let pty = try RetainedCommandPTY()
         for value in [Int32(0), -1, NSIG] {

@@ -96,15 +96,27 @@ static bool target_resumed(const char *path) {
     close(descriptor); return result;
 }
 /* Ends the caller of a started command in the way that the mode names. The authority checks what the command did. */
-static int lose_caller(const char *mode, pid_t child, int *master, int *status, bool *reaped) {
+static int lose_caller(const char *mode, const char *target, pid_t child, int *master, int *status, bool *reaped) {
     const char *marker = getenv("REMOZIO_FIXTURE_RESUME_MARKER");
     uint64_t deadline = now() + 15000;
-    while (marker && !cancelled && !target_resumed(marker) && now() < deadline) {
-        char output[256]; (void)read(*master, output, sizeof(output));
+    bool type = !strcmp(mode, "lost-closed-shell-working"), prompt = type || !strcmp(mode, "lost-closed-shell-prompt");
+    int matched = 0;
+    while (marker && !cancelled && (prompt || !target_resumed(marker)) && now() < deadline) {
+        char output[256]; ssize_t count = read(*master, output, sizeof(output));
+        for (ssize_t index = 0; prompt && index < count; index++) {
+            /* The text can arrive in pieces. */
+            matched = output[index] == "TEST>"[matched] ? matched + 1 : output[index] == 'T';
+            if (matched == 5) prompt = false;
+        }
+        if (type && !prompt) {
+            char line[2048]; int length = snprintf(line, sizeof(line), "'%s' lost '%s'\n", target, marker);
+            if (length < 0 || (size_t)length >= sizeof(line) || write(*master, line, (size_t)length) != length) return 95;
+            type = false;
+        }
         if (waitpid(child, status, WNOHANG) == child) { *reaped = true; return 89; }
         usleep(1000);
     }
-    if (!marker || !target_resumed(marker)) return 90;
+    if (!marker || prompt || !target_resumed(marker)) return 90;
     bool paused = !strncmp(mode, "lost-paused-", 12), suspended = false;
     while (paused && !suspended && !cancelled && now() < deadline) {
         char output[256]; (void)read(*master, output, sizeof(output));
@@ -142,6 +154,10 @@ int main(int argc, char **argv) {
         signal(SIGTTOU, SIG_IGN) == SIG_ERR || pipe(report) || pipe(start) ||
         fcntl(master, F_SETFL, O_NONBLOCK) || fcntl(report[0], F_SETFL, O_NONBLOCK)) return 65;
     struct termios original, seen; if (tcgetattr(slave, &original)) return 66;
+    if (argc == 7 && !strcmp(argv[3], "lost-closed-key-terminal")) {
+        struct termios keys = original; keys.c_lflag &= ~(tcflag_t)ICANON;
+        if (tcsetattr(slave, TCSANOW, &keys)) return 66;
+    }
     bool passive = getenv("REMOZIO_FIXTURE_RESUME_MARKER") && argc == 7 &&
         (!strcmp(argv[3], "stale") || !strcmp(argv[3], "nested"));
     pid_t child = fork(); if (child < 0) return 67;
@@ -160,7 +176,7 @@ int main(int argc, char **argv) {
     if ((setpgid(child, child) && errno != EACCES) || tcsetpgrp(slave, child) || write(start[1], "F", 1) != 1) error = 71;
     close(start[1]);
     if (argc == 7 && !strncmp(argv[3], "lost-", 5)) {
-        if (!error) error = lose_caller(argv[3], child, &master, &status, &reaped);
+        if (!error) error = lose_caller(argv[3], argv[6], child, &master, &status, &reaped);
         fprintf(stderr, "Lost caller: mode=%s signal=%d exit=%d\n", argv[3],
             WIFSIGNALED(status) ? WTERMSIG(status) : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         goto cleanup;

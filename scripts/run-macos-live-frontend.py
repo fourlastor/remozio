@@ -22,7 +22,9 @@ TRIALS = 3
 # How the caller of a started command goes away, what it asked for that case, and if the command finishes.
 LOST_CALLERS = {"lost-closed-continue": True, "lost-paused-continue": True, "lost-killed-continue": True,
                 "lost-interrupt-continue": False,
-                "lost-stopped-continue": False, "lost-closed-terminate": False, "lost-killed-terminate": False}
+                "lost-stopped-continue": False, "lost-closed-key-terminal": True,
+                "lost-closed-shell-prompt": False, "lost-closed-shell-working": True,
+                "lost-closed-full-screen": False, "lost-closed-terminate": False, "lost-killed-terminate": False}
 
 
 def build():
@@ -64,7 +66,7 @@ def invoke(binary, helpers, mode, *, stop_barrier=None, timeouts=None, on_forced
         raise ValueError("The continuation-order regression requires stale mode")
     if timeouts is None:
         timeouts = (180, 20) if mode in {"stale", "nested"} else (60, 20)
-    target = "/bin/bash" if mode == "nested" else str(helpers["target"])
+    target = "/bin/bash" if mode in {"nested", "lost-closed-shell-prompt", "lost-closed-shell-working", "lost-closed-full-screen"} else str(helpers["target"])
     environment = {"PATH": "/usr/bin:/bin"}
     if force_unknown_order:
         environment["REMOZIO_FIXTURE_STALE_UNKNOWN_ORDER"] = "1"

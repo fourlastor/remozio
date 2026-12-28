@@ -251,6 +251,9 @@ final class CommandExecution {
                     pump.detach()
                     continueOrCancelWithoutCaller()
                 }
+                if releaseSucceeded, targetActive, resources.capture.disconnectBehavior == .continueRunning, let now = try? clock() {
+                    pump.hangUpKeyReader(at: now)
+                }
             }
         }
         if let pipeControls, let validation {
