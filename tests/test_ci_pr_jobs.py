@@ -217,12 +217,31 @@ class JobSelectionTests(unittest.TestCase):
                                    'cache-cleanup': MAIN_OR_NIGHTLY}[name], body)
                     self.assertNotRegex(body, r'gradlew|check\.sh|xcodebuild|swift (build|test)')
 
+    def test_cache_prepare_compares_with_the_last_main_run_that_ran(self):
+        _, steps = self.job_steps(WORKFLOW.read_text(), 'cache-prepare')
+        step = next(step for step in steps if step.startswith('name: Compare the Mac cache settings'))
+        script = step.split('        run: |\n', 1)[1]
+        # A run that a newer push replaced has the conclusion "cancelled", and it never saved or deleted an entry.
+        self.assertIn('select(.conclusion == "success" or .conclusion == "failure")', script)
+        cases = [('a run that ran', 'echo last', 'last'), ('no such run', 'true', 'before'), ('no answer', 'exit 1', 'before')]
+        for name, answer, base in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, 'log')
+                for tool, body in (('gh', answer), ('git', 'true'), ('python3', f'echo "$@" > "{log}"')):
+                    stub = Path(directory, tool)
+                    stub.write_text(f'#!/bin/sh\n{body}\n')
+                    stub.chmod(0o755)
+                subprocess.run(['bash', '-eo', 'pipefail', '-c', script], check=True, capture_output=True, env={
+                    'PATH': f'{directory}:/usr/bin:/bin', 'BEFORE': 'before', 'GITHUB_REPOSITORY': 'owner/name',
+                    'GITHUB_OUTPUT': str(Path(directory, 'output'))})
+                self.assertIn(f'settings-changed --base {base} ', log.read_text())
+
     def test_cache_prepare_deletes_mac_generations_before_the_mac_jobs_run(self):
         text = WORKFLOW.read_text()
         body, steps = self.job_steps(text, 'cache-prepare')
         self.assertIn('runs-on: ubuntu-latest', body)
         self.assertIn("    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}\n", body)
-        self.assertIn('scripts/ci-build-cache.py settings-changed --base "$BEFORE"', body)
+        self.assertIn('scripts/ci-build-cache.py settings-changed --base "$BASE"', body)
         delete = next(step for step in steps if step.startswith("name: Delete main's superseded Mac cache entries"))
         self.assertIn("if: steps.settings.outputs.changed == 'true'", delete)
         self.assertIn('continue-on-error: true', delete)

@@ -173,7 +173,7 @@ jobs:
     name: Free the budget for a new Mac cache generation
     # The only job besides cache-cleanup with actions: write, and it runs no repository build or test code. A Mac job
     # saves a new generation only when it restored no usable entry, mostly when its identity changed. Two
-    # generations exceed the 10 GB budget, so this deletes main's Mac entries first when this push changed the
+    # generations exceed the 10 GB budget, so this deletes main's Mac entries first when main changed the
     # settings half of the identity or the file set in a way that forces a cold build (scripts/ci-build-cache.py
     # settings-changed). The toolchain half is known only on the Mac runner: a runner image or Xcode change is not
     # seen here, so that push can overflow the budget once before cache-cleanup prunes.
@@ -186,13 +186,20 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Compare the Mac cache settings with the previous main commit
+      - name: Compare the Mac cache settings with the last main run that ran
         id: settings
         env:
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || echo "::warning::Could not fetch $BEFORE; treating the settings as changed."
-          python3 scripts/ci-build-cache.py settings-changed --base "$BEFORE" --github-output "$GITHUB_OUTPUT"
+          # A newer push replaces a waiting run before it starts, so the previous push may never have run.
+          LAST=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow checks.yml --branch main --event push \
+            --status completed --limit 50 --json headSha,conclusion \
+            --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][0].headSha // empty') || LAST=
+          BASE=${LAST:-$BEFORE}
+          echo "Comparing with $BASE"
+          git fetch --quiet --no-tags --depth=1 origin "$BASE" || echo "::warning::Could not fetch $BASE; treating the settings as changed."
+          python3 scripts/ci-build-cache.py settings-changed --base "$BASE" --github-output "$GITHUB_OUTPUT"
       - name: Delete main's superseded Mac cache entries
         if: steps.settings.outputs.changed == 'true'
         continue-on-error: true
