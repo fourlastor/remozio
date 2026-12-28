@@ -132,7 +132,8 @@ int main(int argc, char **argv) {
             if (state.monitor_reaped || (state.status.latest.flags & REMOZIO_MONITOR_STOPPED)) {
                 failure = 9; goto cleanup;
             }
-            if (send_input(pty, "fg\n")) { failure = 10; goto cleanup; }
+            /* A job that stops before Bash has recorded it never becomes the current job, so name it. */
+            if (send_input(pty, "fg %1\n")) { failure = 10; goto cleanup; }
             phase = 4;
         } else if (phase == 4 && group == foreground) {
             nested_resume = true;
