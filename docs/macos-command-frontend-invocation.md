@@ -63,6 +63,7 @@ The phone shows the mode that Root will use.
 
 For example, `remozio sudo -- cmd > file` and `remozio sudo -- cmd | other` use pipes.
 A coding agent without a terminal also gets pipes.
+If the caller closed one of the three streams, the CLI first opens `/dev/null` in its place. The command then reads an empty input, and its output is dropped.
 An option always wins over this rule. `--pty` without a calling terminal stops with status 78 before the request, and the message suggests `--pipes`.
 The owner made this decision on 28 December 2026. It replaces the explicit PTY mode that the specification asks for.
 

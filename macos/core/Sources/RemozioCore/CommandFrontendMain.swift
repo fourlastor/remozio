@@ -34,6 +34,7 @@ public enum CommandFrontendMain {
 
     /// Borrows the actual process argv.
     public static func run(count: Int32, vector: UnsafePointer<UnsafeMutablePointer<CChar>?>) -> CommandFrontendExit {
+        guard remozio_frontend_fill_closed_streams() == 0 else { return .status(EX_OSERR) }
         do {
             let ceiling = try CBORLimits(maxBytes: Int(UInt32.max) - 1024, maxDepth: 64, maxItems: Int(Int32.max))
             let arguments = try CommandFrontendInvocation.copyArguments(count: count, vector: vector, limits: ceiling)
