@@ -53,6 +53,7 @@ import dev.sebastiano.remozio.android.push.notificationPermissionNeedsSettings
 import dev.sebastiano.remozio.android.push.notificationWarning
 import dev.sebastiano.remozio.android.push.rememberNotificationAccess
 import dev.sebastiano.remozio.android.push.rememberNotificationPermissionRequest
+import dev.sebastiano.remozio.android.transport.LocalNetworkTimeoutCard
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.SubPage
 import dev.sebastiano.remozio.android.ui.activity
@@ -74,6 +75,7 @@ internal fun SettingsScreen() {
     var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
     when (page) {
         SettingsPage.ADVANCED -> SubPage(stringResource(R.string.settings_advanced), onBack = { page = null }, maxWidth = SettingsWidth) {
+            LocalNetworkTimeoutCard()
             PushRegistrationStatusCard()
             FCMClientSettingsCard()
             DevelopmentTools()

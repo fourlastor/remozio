@@ -13,7 +13,7 @@ import dev.sebastiano.remozio.android.transport.AndroidTransportKeyCreation
 import dev.sebastiano.remozio.android.transport.AndroidTransportLeaves
 import dev.sebastiano.remozio.android.transport.TRANSPORT_LEAF_LIFETIME_DAYS
 import dev.sebastiano.remozio.android.transport.CreatedTransportIdentity
-import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
+import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidPairingRoutes
 import dev.remozio.phone.enrollment.*
 import dev.remozio.pairing.PairingSetupChannel
@@ -171,6 +171,7 @@ internal class AndroidPairingAttempt(
             claim(checkNotNull(biometricKey)), rePair?.predecessor, phoneName(application()))
         active()
         val keys = arrayOf<javax.net.ssl.KeyManager>(checkNotNull(identity).identity.keyManager)
+        val timeout = LocalNetworkSettings(application()).timeoutSeconds() * 1000L
         stage.set(PairingConnectStage.DISCOVERY)
         val routes = androidPairingRoutes(application(), selected, v2).map { route ->
             ApprovalCarrierRoute { parent ->
@@ -181,8 +182,8 @@ internal class AndroidPairingAttempt(
             }
         }
         val opened = awaitPairingRoute {
-            if (v2 == null) authenticatePairingRoutes(scope, routes, keys, selected, proposal, DIRECT_TIMEOUT_MILLIS)
-            else authenticatePairingV2Routes(scope, routes, keys, v2, proposal, DIRECT_TIMEOUT_MILLIS, AndroidInvitationExporter,
+            if (v2 == null) authenticatePairingRoutes(scope, routes, keys, selected, proposal, timeout)
+            else authenticatePairingV2Routes(scope, routes, keys, v2, proposal, timeout, AndroidInvitationExporter,
                 offerDecisionProof = offerDecisionProof)
         }
         stage.set(PairingConnectStage.TRANSCRIPT)

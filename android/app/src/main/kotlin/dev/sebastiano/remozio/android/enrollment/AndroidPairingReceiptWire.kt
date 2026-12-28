@@ -3,7 +3,7 @@ package dev.sebastiano.remozio.android.enrollment
 import android.content.Context
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
+import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
@@ -29,7 +29,7 @@ internal suspend fun androidPairingReceiptWire(context: Context, parent: Corouti
             onRouteFailure = ::logRouteFailure)
         val relay = enrollment.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
         channel = connector.connect(parent, androidDirectRoutes(context, enrollment.macID.copyBytes()), relay,
-            directTimeoutMillis = DIRECT_TIMEOUT_MILLIS)
+            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
         return AndroidPairingReceiptWire(PairingReceiptChannel.bind(record, channel), identity)
     } catch (failure: Throwable) {
         withContext(NonCancellable) {

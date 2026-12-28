@@ -11,7 +11,7 @@ import dev.remozio.protocol.PairingRecoveryFrame
 import dev.remozio.protocol.PairingInvitationV2
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
+import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import java.io.IOException
 import javax.net.ssl.SSLEngine
@@ -44,7 +44,7 @@ internal suspend fun androidRePairRecoveryWire(context: Context, parent: Corouti
         currentCoroutineContext().ensureActive()
         val heldIdentity = AndroidTransportIdentities.load(context, enrollment.transportKey)
         identity = heldIdentity
-        val directMillis = recoveryDirectBudget(DIRECT_TIMEOUT_MILLIS, attemptMillis)
+        val directMillis = recoveryDirectBudget(LocalNetworkSettings(context).timeoutSeconds() * 1_000L, attemptMillis)
         val channel = PairingRecoveryChannel.connect(parent, androidDirectRoutes(context, enrollment.macID.copyBytes()), relay,
             directMillis, heldIdentity.keyManager, enrollment.transportPublicKey.copyBytes(), transcript, AndroidRecoveryExporter,
             { check(access.lease.isCurrent()) }, ::requireRelayCurrent)
@@ -62,8 +62,8 @@ internal suspend fun androidRePairRecoveryWire(context: Context, parent: Corouti
     }
 }
 
-internal fun recoveryDirectBudget(directMillis: Long, attemptMillis: Long): Long =
-    minOf(directMillis, (attemptMillis / 2).coerceAtLeast(1))
+internal fun recoveryDirectBudget(settingMillis: Long, attemptMillis: Long): Long =
+    minOf(settingMillis, (attemptMillis / 2).coerceAtLeast(1))
 
 internal object AndroidRecoveryExporter : PairingRecoveryTLSProvider {
     override fun configure(engine: SSLEngine) = configurePairingExporter(engine)

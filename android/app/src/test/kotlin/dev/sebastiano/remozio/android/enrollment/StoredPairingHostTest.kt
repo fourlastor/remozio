@@ -843,9 +843,9 @@ class StoredPairingHostTest {
     }
 
     @Test fun directDiscoveryReservesHalfOfTheAttemptForRelay() {
-        assertEquals(4_000L, recoveryDirectBudget(directMillis = 10_000, attemptMillis = 8_000))
-        assertEquals(1_500L, recoveryDirectBudget(directMillis = 10_000, attemptMillis = 3_000))
-        assertEquals(1_000L, recoveryDirectBudget(directMillis = 1_000, attemptMillis = 8_000))
+        assertEquals(4_000L, recoveryDirectBudget(settingMillis = 10_000, attemptMillis = 8_000))
+        assertEquals(1_500L, recoveryDirectBudget(settingMillis = 10_000, attemptMillis = 3_000))
+        assertEquals(1_000L, recoveryDirectBudget(settingMillis = 1_000, attemptMillis = 8_000))
     }
 
     @Test fun recoveryAttemptStopsAtEightSecondsAndLastAttemptUsesTheRemainingBudget() = runTest {

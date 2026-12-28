@@ -22,9 +22,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 
-/** The time for discovery and authentication on the local network. Then the relay takes over. */
-internal const val DIRECT_TIMEOUT_MILLIS = 3_000L
-
 /** Names and addresses are untrusted hints. The channel connector verifies the enrolled keys on every attempt. */
 internal fun androidDirectRoutes(context: Context, macID: ByteArray): Flow<ApprovalCarrierRoute> {
     require(macID.size == 16)
