@@ -272,11 +272,12 @@ final class CommandExecution {
         if observation.monitor_ownership_lost { return .terminal(.unknown) }
         if observation.monitor_reaped {
             guard observation.status_closed || observation.protocol_failed else { return released ? .running : .preparing }
-            let checkErrno = remozio_child_executable_check_errno(observation.status.failure_error)
+            // The target exited and the kernel never reported an exec, so a failure of the monitor cannot hide a run.
             if releaseSucceeded, !monitorPollFailed, observation.status_closed, !observation.protocol_failed,
                observation.target_kernel_registered, observation.target_exit_observed, !observation.target_exec_observed,
-               observation.status.reaped, observation.status.target_release_attempted, checkErrno != 0 {
-                if !loggedExecutableRejection {
+               observation.status.reaped, observation.status.target_release_attempted {
+                let checkErrno = remozio_child_executable_check_errno(observation.status.failure_error)
+                if checkErrno != 0, !loggedExecutableRejection {
                     loggedExecutableRejection = true
                     let id = LowercaseHexadecimal.encode(resources.request.requestID)
                     Self.dispatchAudit.notice("Command executable changed or no longer valid before exec request=\(id, privacy: .public) errno=\(checkErrno)")
