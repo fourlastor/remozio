@@ -265,7 +265,6 @@
   "MacPortableSetupImportDriverTests": 0.557,
   "MacPortableSetupImportFlowTests": 2.025,
   "MacSetupRecoveryChannelTests": 0.002,
-  "MacSetupRecoveryControlsTests": 0.008,
   "MacSetupServiceControlsTests": 0.004,
   "MachCommandCallerReceiverTests": 214.174,
   "MachineBootstrapTests": 0.294,

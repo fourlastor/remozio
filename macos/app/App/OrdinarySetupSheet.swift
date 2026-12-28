@@ -46,8 +46,8 @@ struct OrdinarySetupSheet<Legacy: View>: View {
             return "Allow private-file storage for the transport TLS key to continue."
         case .validTargetUIDs:
             return "Enter valid target UIDs to continue."
-        case .recovery:
-            return "This setup needs recovery. Choose Setup recovery… in the Setup menu."
+        case .supportedSetup:
+            return "This setup cannot continue here. If you started it with a setup file, choose Import setup file… in the Setup menu."
         case nil:
             return nil
         }

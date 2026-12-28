@@ -31,7 +31,7 @@ struct RemozioApp: App {
 
     var body: some Scene {
         Window("Remozio", id: "main") {
-            MainWindow(presence: presence, setup: setup, recovery: applicationDelegate.recovery, sheets: sheets)
+            MainWindow(presence: presence, setup: setup, sheets: sheets)
                 .task { presence.start() }
                 .windowFullScreenBehavior(.disabled)
         }
@@ -70,40 +70,18 @@ struct RemozioApp: App {
 
 @MainActor
 final class RemozioApplicationDelegate: NSObject, NSApplicationDelegate {
-    private enum Termination { case idle, closingRecovery, uninstallCompleted }
-
-    let recovery = MacSetupRecoveryControls()
-    private var termination = Termination.idle
-
-    var allowsPreferenceWrites: Bool { termination != .uninstallCompleted }
+    private(set) var allowsPreferenceWrites = true
 
     func terminateAfterUninstall(preferencesDomain: String?) {
-        let replyPending = termination == .closingRecovery
-        termination = .uninstallCompleted
+        allowsPreferenceWrites = false
         if let preferencesDomain {
             UserDefaults.standard.removePersistentDomain(forName: preferencesDomain)
         }
-        if replyPending {
-            NSApp.reply(toApplicationShouldTerminate: true)
-        } else {
-            NSApp.terminate(nil)
-        }
+        NSApp.terminate(nil)
     }
 
     /// By default, an app with one main window quits when that window closes. The menu bar entry must stay.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if termination == .uninstallCompleted { return .terminateNow }
-        guard termination == .idle else { return .terminateLater }
-        termination = .closingRecovery
-        Task {
-            await recovery.close()
-            guard termination == .closingRecovery else { return }
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
-    }
 }
 
 private struct MainWindowCommands: Commands {
@@ -127,11 +105,11 @@ private struct MainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
     let presence: PresenceControls
     let setup: MacSetupServiceControls
-    let recovery: MacSetupRecoveryControls
     @Bindable var sheets: MainWindowSheets
     @State private var rePairControls = MacPairingControls()
     @State private var setupChecked = false
     @State private var services = MacServiceControls()
+    @State private var savedSetup = MacOrdinarySetupControls()
     @State private var phones: PairedPhoneSnapshot?
     @State private var phonesUnavailable = false
 
@@ -182,12 +160,24 @@ private struct MainWindow: View {
                     do { try await Task.sleep(for: .seconds(settled ? 30 : 5)) } catch { return }
                 }
             }
+            .onChange(of: sheets.current) { closed, _ in
+                // Setup or import may have finished the setup, so what the window read before does not count any more.
+                if closed != nil { savedSetup = .init() }
+            }
+            .task(id: readsSavedSetup) {
+                guard readsSavedSetup else { return }
+                while !Task.isCancelled {
+                    await savedSetup.load()
+                    // Another copy of the app can continue the setup, so read again while this window offers to finish it.
+                    guard savedSetup.hasUnfinishedSetup else { return }
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                }
+            }
             .sheet(item: $sheets.current) { sheet in
                 switch sheet {
                 case .pairing: PairingSheet()
                 case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
                 case .setup: OrdinarySetupSheet { AccountSetupSheet() }
-                case .recovery: SetupRecoverySheet(controls: recovery)
                 case .importSetup:
                     SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
                 }
@@ -196,7 +186,7 @@ private struct MainWindow: View {
 
     private var state: MainWindowState {
         .init(service: setupChecked ? setup.state : nil, operation: setup.operation, notice: setup.notice,
-            configured: presence.checked ? presence.configured : nil, problem: services.problem,
+            configured: presence.checked ? presence.configured : nil, unfinishedSetup: savedSetup.hasUnfinishedSetup, problem: services.problem,
             destination: presence.status?.routing.destination,
             phones: phones.map { .init($0) }, phonesUnavailable: phonesUnavailable)
     }
@@ -217,7 +207,7 @@ private struct MainWindow: View {
             setup.openSettings()
             PermissionGuide.shared.show(.background) { setup.state == .enabled && services.problem != .turnedOff }
         case .tryAgain: Task { await refreshSetup() }
-        case .checkSetup: sheets.open(.setup)
+        case .finishSetup, .checkSetup: sheets.open(.setup)
         case .startServices: Task { await services.start() }
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)
@@ -233,6 +223,11 @@ private struct MainWindow: View {
     private var phonesBinding: AuthorityPresenceBinding? {
         guard scenePhase == .active, sheets.current == nil else { return nil }
         return presence.status?.binding
+    }
+
+    /// A running approval service proves that the setup finished.
+    private var readsSavedSetup: Bool {
+        scenePhase == .active && sheets.current == nil && setup.state == .enabled && presence.checked && presence.status == nil
     }
 
     private struct ServicesReading: Equatable { let authorityAnswers: Bool }

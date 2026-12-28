@@ -9,7 +9,7 @@ import SwiftUI
 struct RenderSetupPreview {
     @MainActor static func renderMainWindow(output: URL, app: NSApplication) throws {
         let states: [(String, MainWindowState, Bool)] = [
-            ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false),
+            ("checking", .checking, false), ("needs-installation", .needsInstallation, false), ("needs-setup", .needsSetup, false), ("setup-unfinished", .setupUnfinished, false),
             ("system-approval", .needsSystemApproval, false), ("not-running", .notRunning, false), ("no-phone", .noPhone, false),
             ("new-pairing", .needsNewPairing, false), ("ready", .ready(phones: 1, name: "Pixel 11 Pro"), false),
             ("ready-unnamed", .ready(phones: 1), false), ("ready-late", .ready(phones: 2), true),
@@ -85,46 +85,6 @@ struct RenderSetupPreview {
         try png.write(to: output.appendingPathComponent(name + ".png")); window.contentView = nil
         print(name + ": inert settings; fitting=\(host.fittingSize)")
     }
-    @MainActor static func renderRecovery(output: URL) throws {
-        typealias Status = MacSetupRecoveryControls.StatusSummary
-        typealias Attempt = MacSetupRecoveryControls.AttemptSummary
-        let cases: [(String, Status, Attempt)] = [
-            ("unavailable", .unavailable, .idle), ("no-action", .noAction, .idle), ("busy", .busy, .idle),
-            ("restore", .restoreAvailable, .idle), ("pending", .busy, .pending), ("unconfirmed", .unread, .unconfirmed)
-        ]
-        for (name, status, attempt) in cases {
-            for dark in [false, true] {
-                let view = SetupRecoveryContent(status: status, attempt: attempt, canRestore: name == "restore",
-                    canCheckProgress: attempt == .pending || attempt == .unconfirmed,
-                    canStopTracking: attempt == .unconfirmed,
-                    onRefresh: {}, onRestore: {}, onProgress: {}, onStopTracking: {}, onClose: {})
-                // The panel's native group box requires an AppKit view hierarchy for capture.
-                let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let host = NSHostingView(rootView: view.background(.background)
-                    .environment(\.colorScheme, dark ? .dark : .light))
-                host.appearance = appearance
-                host.frame = NSRect(x: 0, y: 0, width: 500, height: 320)
-                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.appearance = appearance
-                window.contentView = host
-                defer { window.contentView = nil }
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-                host.displayIfNeeded()
-                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                host.cacheDisplay(in: host.bounds, to: bitmap)
-                guard let png = bitmap.representation(using: .png, properties: [:]) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                let filename = "recovery-" + name + (dark ? "-dark.png" : "-light.png")
-                try png.write(to: output.appendingPathComponent(filename))
-                print(filename + " rendered from an inert recovery state")
-            }
-        }
-    }
-
     @MainActor static func renderOrdinarySetup(output: URL, app: NSApplication) throws {
         typealias State = MacOrdinarySetupControls.State
         typealias Notice = MacOrdinarySetupControls.Notice
@@ -135,7 +95,7 @@ struct RenderSetupPreview {
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
-            ("recovery", [.done, .done, .pending, .pending], .retained, false),
+            ("unsupported", [.done, .done, .pending, .pending], .retained, false),
             ("done", [.done, .done, .done, .done], nil, false),
         ]
         app.appearance = NSAppearance(named: .aqua)
@@ -151,7 +111,7 @@ struct RenderSetupPreview {
                 canStart: !working && notice != .unavailable && notice != .retained,
                 startBlockedReason: retrying ? "Setup progress is not available yet. Remozio is trying again."
                     : notice == .unavailable ? "Setup progress is unavailable. Refresh to try again."
-                    : notice == .retained ? "This setup needs recovery. Choose Setup recovery… in the Setup menu." : nil,
+                    : notice == .retained ? "This setup cannot continue here. If you started it with a setup file, choose Import setup file… in the Setup menu." : nil,
                 canCancel: working, canClose: !working, targets: .constant("0"),
                 policyAccepted: .constant(true), custodyAccepted: .constant(true),
                 onRefresh: {}, onStart: {}, onCancel: {}, onClose: {})
@@ -182,8 +142,8 @@ struct RenderSetupPreview {
     @MainActor static func main() throws {
         if SampleMode.isRequested(bundleIdentifier: Bundle.main.bundleIdentifier) { return SampleApp.main() }
         let mode = CommandLine.arguments.dropFirst(2)
-        guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--recovery-only"]) || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) || mode.elementsEqual(["--settings-only"]) else {
-            fatalError("Supply a snapshot output directory and optional --recovery-only, --ordinary-setup-only, --main-window-only or --settings-only")
+        guard CommandLine.arguments.count >= 2, mode.isEmpty || mode.elementsEqual(["--ordinary-setup-only"]) || mode.elementsEqual(["--main-window-only"]) || mode.elementsEqual(["--settings-only"]) else {
+            fatalError("Supply a snapshot output directory and optional --ordinary-setup-only, --main-window-only or --settings-only")
         }
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -202,8 +162,6 @@ struct RenderSetupPreview {
             return
         }
         if mode.isEmpty { try renderMainWindow(output: output, app: app) }
-        try renderRecovery(output: output)
-        if mode.first == "--recovery-only" { return }
         try renderOrdinarySetup(output: output, app: app)
         let defaults = try SharedSetupDefaults(
             presence: PresenceConfiguration(observationLifetimeMilliseconds: 5000, unavailableGraceMilliseconds: 1000),

@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class LookTests: XCTestCase {
-    private let states: [MainWindowState] = [.checking, .needsInstallation, .needsReinstallation, .needsSetup, .settingUp, .setupFailed,
+    private let states: [MainWindowState] = [.checking, .needsInstallation, .needsReinstallation, .needsSetup, .settingUp, .setupFailed, .setupUnfinished,
         .needsSystemApproval, .setupUnavailable, .notRunning,
         .services(.conflicting), .services(.turnedOff), .services(.notLoaded(startFailed: false)), .services(.notLoaded(startFailed: true)),
         .services(.keepsStopping(.code(78))), .services(.keepsStopping(nil)), .services(.notAnswering), .services(.starting),
