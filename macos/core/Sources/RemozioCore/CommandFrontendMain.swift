@@ -40,12 +40,11 @@ public enum CommandFrontendMain {
                 log(usage); return .status(EX_OK)
             }
             // Validate syntax before reading setup or touching any stream. Actual defaults are applied below.
-            _ = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: .pty,
-                defaultDisconnectBehavior: .terminate, limits: ceiling)
+            _ = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: .pty, limits: ceiling)
             let selected = try CommandFrontendConfigurationSelection.load(ownerUID: getuid())
             let configuration = selected.configuration
             let invocation = try CommandFrontendInvocation(arguments: arguments, defaultIOMode: configuration.defaultIOMode,
-                defaultDisconnectBehavior: configuration.defaultDisconnectBehavior, limits: configuration.submissionLimits)
+                limits: configuration.submissionLimits)
             return try execute(invocation, configuration: configuration, configurationPath: selected.path)
         } catch CommandFrontendLocalError.signal(let number) { return .signal(number) }
         catch let error as CommandFrontendInvocationError {
@@ -113,7 +112,7 @@ public enum CommandFrontendMain {
                 ?? CommandFrontendRelay(pipeSession: session)
             defer { do { try relay.close() } catch { report(EIO) } }
             try runtime.attach(session: session, terminal: terminal)
-            let outcome = try runLoop(relay: relay, runtime: runtime,
+            let outcome = try runLoop(relay: relay, runtime: runtime, disconnect: invocation.disconnectBehavior,
                 controlTimeoutMilliseconds: configuration.readiness.controlTimeoutMilliseconds)
             // Restore while returning signal routes are still installed, before publishing the native result.
             try relay.close(); try runtime.close()
@@ -121,10 +120,11 @@ public enum CommandFrontendMain {
         }
     }
 
-    static func runLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
+    static func runLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime, disconnect: StartedCommandDisconnect,
                         controlTimeoutMilliseconds: UInt32, report: (String) -> Void = log) throws -> CommandFrontendExit {
         do {
-            return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds, report: report)
+            return try driveLoop(relay: relay, runtime: runtime, disconnect: disconnect,
+                controlTimeoutMilliseconds: controlTimeoutMilliseconds, report: report)
         }
         catch {
             let original = error
@@ -145,7 +145,7 @@ public enum CommandFrontendMain {
         }
     }
 
-    private static func driveLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
+    private static func driveLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime, disconnect: StartedCommandDisconnect,
                                   controlTimeoutMilliseconds: UInt32, report: (String) -> Void) throws -> CommandFrontendExit {
         var pending: CommandFrontendSignals = []
         let clock = try AuthorityClock()
@@ -176,8 +176,15 @@ public enum CommandFrontendMain {
                     throw CommandFrontendLocalError.signal(number)
                 }
                 if relay.acceptsControls {
+                    // A closed terminal ends only the command line. Root then treats it as any other lost caller.
+                    // A stop that the user already asked for goes first.
+                    if disconnect == .continueRunning, pending.contains(.hangup),
+                       pending.isDisjoint(with: [.interrupt, .terminate, .quit]) {
+                        throw CommandFrontendLocalError.signal(SIGHUP)
+                    }
                     for (flag, number): (CommandFrontendSignals, Int32) in [(.interrupt, SIGINT), (.terminate, SIGTERM),
                         (.hangup, SIGHUP), (.quit, SIGQUIT), (.brokenPipe, SIGPIPE), (.continued, SIGCONT)] {
+                        if flag == .hangup && disconnect == .continueRunning { continue }
                         if pending.contains(flag), try relay.forwardSignal(UInt32(number)) { pending.remove(flag) }
                     }
                 }

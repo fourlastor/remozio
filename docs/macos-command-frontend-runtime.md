@@ -81,6 +81,25 @@ Root decides about once a second if new requests go to the phones or stay on thi
 - Root sends at most 8 routes for one request, and the caller's queue has 8 extra places for them. A stopped caller can therefore still receive its result. Later changes are not reported.
 - A route is information only. It cannot approve, start or cancel a command.
 
+## When the caller goes away
+
+An approved command that has started continues when its caller goes away. `--on-disconnect terminate` changes this for one command.
+
+| What happens | `continue` (default) | `terminate` |
+|---|---|---|
+| The caller is killed or crashes | The command continues | Root ends the command |
+| The terminal closes (`SIGHUP`) | The CLI exits and does not forward the signal. The command continues | The CLI forwards the signal, as before |
+| The caller goes away while the command is paused (Ctrl-Z) | Root resumes the command | Root ends the command |
+| Ctrl-C or `SIGTERM` | The command gets the signal | The same |
+| The caller goes away before the command starts | The command does not run | The same |
+
+Root records the real result when the command ends, so the phone and History show it. A command never runs twice.
+
+The output has nowhere to go after the caller is gone:
+
+- **Terminal mode:** Root reads the output and drops it. When the terminal closes, the command can also get an end of input.
+- **Pipes:** the command writes directly into the caller's pipe. When nobody reads that pipe, the next write fails, and that ends most programs. Issue [#1439](https://github.com/rock3r/remozio/issues/1439) tracks this. Output to a file continues.
+
 ## Cooperative local stop
 
 ```mermaid

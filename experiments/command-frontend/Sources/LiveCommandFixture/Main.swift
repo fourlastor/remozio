@@ -22,12 +22,27 @@ private func traceStale(_ mode: String, _ phase: @autoclosure () -> String) {
 
 private let mac = Data(repeating: 1, count: 16)
 private let account = Data(repeating: 2, count: 16)
+/// How the caller of a started command goes away, what the command line asked for that case, and what must happen.
+private struct LostCaller {
+    let disconnect: StartedCommandDisconnect, finishes: Bool
+    private static let modes: [String: LostCaller] = [
+        "lost-closed-continue": .init(disconnect: .continueRunning, finishes: true),
+        "lost-paused-continue": .init(disconnect: .continueRunning, finishes: true),
+        "lost-killed-continue": .init(disconnect: .continueRunning, finishes: true),
+        "lost-interrupt-continue": .init(disconnect: .continueRunning, finishes: false),
+        "lost-stopped-continue": .init(disconnect: .continueRunning, finishes: false),
+        "lost-closed-terminate": .init(disconnect: .terminate, finishes: false),
+        "lost-killed-terminate": .init(disconnect: .terminate, finishes: false),
+    ]
+    init?(mode: String) { guard let value = Self.modes[mode] else { return nil }; self = value }
+    private init(disconnect: StartedCommandDisconnect, finishes: Bool) { self.disconnect = disconnect; self.finishes = finishes }
+}
 private func targetArguments(mode: String, target: String, marker: String) -> [String] {
     if mode == "nested" {
         return [target, "--noprofile", "--norc", "-i", "-c",
             "stty -echo; printf '\\nREADY_MARKER\\n'; exec /bin/bash --noprofile --norc -i"]
     }
-    return [target, mode, marker]
+    return [target, LostCaller(mode: mode) == nil ? mode : mode == "lost-paused-continue" ? "paused" : "lost", marker]
 }
 
 private func signingIdentity() throws -> (String, Data) {
@@ -243,11 +258,11 @@ private struct Probe {
             guard arguments.count >= 2 else { throw Failure.assertion("role") }
             switch arguments[1] {
             case "frontend":
-                try require(arguments.count == 6 && ["job", "stale", "nested"].contains(arguments[2]), "frontend arguments")
+                try require(arguments.count == 6 && (["job", "stale", "nested"].contains(arguments[2]) || LostCaller(mode: arguments[2]) != nil), "frontend arguments")
                 let result = try frontend(mode: arguments[2], target: arguments[3], marker: arguments[4], nestedTarget: arguments[5])
                 result.finish()
             case "authority":
-                try require(arguments.count == 8 && ["job", "stale", "nested"].contains(arguments[2]), "authority arguments")
+                try require(arguments.count == 8 && (["job", "stale", "nested"].contains(arguments[2]) || LostCaller(mode: arguments[2]) != nil), "authority arguments")
                 try authority(mode: arguments[2], supervisor: arguments[3], monitor: arguments[4], child: arguments[5],
                     target: arguments[6], nestedTarget: arguments[7])
             default: throw Failure.assertion("role")
@@ -266,7 +281,10 @@ private struct Probe {
         try runtime.checkReady()
         var master: Int32 = -1, slave: Int32 = -1
         try require(remozio_fixture_adopt_tty(&master, &slave) == 0, "owned frontend terminal")
-        defer { _ = Darwin.close(master); _ = Darwin.close(slave) }
+        let lost = LostCaller(mode: mode)
+        // The supervisor closes the terminal, so it must have the only master.
+        if lost != nil { _ = Darwin.close(master); master = -1 }
+        defer { if master >= 0 { _ = Darwin.close(master) }; _ = Darwin.close(slave) }
         guard let reportText = getenv("REMOZIO_FIXTURE_JOB_REPORT"), let report = Int32(String(cString: reportText)),
               (3...1024).contains(report), fcntl(report, F_GETFD) >= 0 else { throw Failure.assertion("owned report descriptor") }
         defer { _ = Darwin.close(report) }
@@ -277,9 +295,10 @@ private struct Probe {
         defer { _ = mach_port_deallocate(mach_task_self_, port) }
         let limits = try CBORLimits(maxBytes: 16384, maxDepth: 16, maxItems: 2048)
         let (expression, _) = try signingIdentity()
-        let invocation = try CommandFrontendInvocation(arguments: (["remozio", "run", "--uid", String(geteuid()), "--"] +
+        let invocation = try CommandFrontendInvocation(arguments: (["remozio", "run", "--uid", String(geteuid()),
+            "--on-disconnect", lost?.disconnect == .continueRunning ? "continue" : "terminate", "--"] +
             targetArguments(mode: mode, target: target, marker: marker)).map { Data($0.utf8) },
-            defaultIOMode: .pty, defaultDisconnectBehavior: .terminate, limits: limits)
+            defaultIOMode: .pty, limits: limits)
         let directory = try CommandFrontendInvocation.currentDirectory()
         let template = try invocation.submission(directory: directory, executablePath: Data(target.utf8),
             binding: .init(id: Data(repeating: 9, count: 16), nonce: Data(repeating: 8, count: 32), callerBinding: Data(repeating: 7, count: 16)),
@@ -293,11 +312,19 @@ private struct Probe {
         guard case .admitted(let session) = response else { throw Failure.assertion("admission") }
         traceStale(mode, "frontend admission verified")
         defer { session.close() }
+        if lost != nil {
+            let relay = try CommandFrontendRelay(session: session, terminal: terminal)
+            defer { try? relay.close() }
+            try runtime.attach(session: session, terminal: terminal)
+            // Any exit is a lost caller here. The authority checks what the command does after it.
+            return (try? CommandFrontendMain.runLoop(relay: relay, runtime: runtime, disconnect: invocation.disconnectBehavior,
+                controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)) ?? .status(EX_PROTOCOL)
+        }
         let observed = ObservedChannel(session, report: report, mode: mode, keyboard: master, nestedTarget: nestedTarget, marker: marker)
         let relay = try CommandFrontendRelay(channel: observed, terminal: terminal)
         defer { try? relay.close() }
         try runtime.attach(session: session, terminal: terminal)
-        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime,
+        let result = try CommandFrontendMain.runLoop(relay: relay, runtime: runtime, disconnect: invocation.disconnectBehavior,
             controlTimeoutMilliseconds: configuration.controlTimeoutMilliseconds)
         traceStale(mode, "frontend loop returned")
         try relay.close(); try runtime.close()
@@ -467,11 +494,14 @@ private struct Probe {
             "supervisor status=\(status), admissions=\(admitted), request=\(requestID != nil), reportBytes=\(report.count)")
         guard let requestID else { throw Failure.assertion("request absent") }
         let outcome = try journal.withRequests { try $0.historicalOutcome(requestID: requestID) }
-        try require(outcome?.phase == .failed && outcome?.revision == 2, "durable verified exit outcome")
-        let frontend = try JSONSerialization.jsonObject(with: report)
+        let lost = LostCaller(mode: mode), finished = FileManager.default.fileExists(atPath: marker + ".finished")
+        try require(outcome?.phase == (lost?.finishes == true ? .succeeded : .failed) && outcome?.revision == 2,
+            "durable verified exit outcome: phase=\(String(describing: outcome?.phase)) finished=\(finished)")
+        try require(finished == (lost?.finishes ?? false), "finished=\(finished)")
+        let frontend = lost != nil ? [:] : try JSONSerialization.jsonObject(with: report)
         let evidence: [String: Any] = ["separateAuthorityAndFrontend": true, "oneOriginalAdmission": admitted == 1,
             "actualMonitorAndTargetReaped": journal.activeCommandCount == 0, "nativeSupervisorStatus": status,
-            "durableVerifiedOutcome": outcome?.revision == 2,
+            "durableVerifiedOutcome": outcome?.revision == 2, "targetFinished": finished,
             "frontend": frontend]
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys]))
     }

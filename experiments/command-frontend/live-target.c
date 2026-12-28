@@ -40,11 +40,29 @@ static int nested(void) {
     }
     return 77;
 }
+/* Works for a second after its caller is told to go away, and writes to its terminal before it finishes. */
+static int lost(const char *path, int paused) {
+    char finished[1024];
+    int count = snprintf(finished, sizeof(finished), "%s.finished", path);
+    if (count < 0 || (size_t)count >= sizeof(finished)) return 78;
+    int marker = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (marker < 0 || write(marker, "TARGET_RESUMED", 14) != 14 || close(marker)) return 79;
+    if (paused && raise(SIGTSTP)) return 82;
+    unsigned long long deadline = milliseconds() + 3000;
+    while (milliseconds() < deadline) {
+        if (write(STDOUT_FILENO, "WORKING\n", 8) != 8) return 80;
+        usleep(100000);
+    }
+    marker = open(finished, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    return marker < 0 || close(marker) ? 81 : 0;
+}
 int main(int argc, char **argv) {
-    if (argc != 3 || (strcmp(argv[1], "job") && strcmp(argv[1], "stale") && strcmp(argv[1], "nested")) || argv[2][0] != '/' || geteuid() == 0 ||
+    if (argc != 3 || (strcmp(argv[1], "job") && strcmp(argv[1], "stale") && strcmp(argv[1], "nested") && strcmp(argv[1], "lost") && strcmp(argv[1], "paused")) || argv[2][0] != '/' || geteuid() == 0 ||
         getpgrp() != getpid() || getsid(0) != getsid(getppid()) || getsid(0) == getpid() ||
         !isatty(STDIN_FILENO) || tcgetpgrp(STDIN_FILENO) != getpgrp()) return 64;
     if (!strcmp(argv[1], "nested")) return nested();
+    if (!strcmp(argv[1], "lost")) return lost(argv[2], 0);
+    if (!strcmp(argv[1], "paused")) return lost(argv[2], 1);
     if (raise(SIGTSTP)) return 65;
     int marker = open(argv[2], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (marker < 0 || write(marker, "TARGET_RESUMED", 14) != 14 || close(marker)) return 69;

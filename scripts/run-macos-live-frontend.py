@@ -19,6 +19,10 @@ PACKAGE = ROOT / "experiments/command-frontend"
 NATIVE = ROOT / "macos/core/Sources/RemozioMach"
 BUILD = ROOT / ".build/live-command-frontend"
 TRIALS = 3
+# How the caller of a started command goes away, what it asked for that case, and if the command finishes.
+LOST_CALLERS = {"lost-closed-continue": True, "lost-paused-continue": True, "lost-killed-continue": True,
+                "lost-interrupt-continue": False,
+                "lost-stopped-continue": False, "lost-closed-terminate": False, "lost-killed-terminate": False}
 
 
 def build():
@@ -132,6 +136,10 @@ def validate_observations(output, mode, *, force_unknown_order=False):
     for field in ["separateAuthorityAndFrontend", "actualMonitorAndTargetReaped", "durableVerifiedOutcome"]:
         if observations.get(field) is not True:
             raise RuntimeError(f"Missing live ownership evidence: {field}")
+    if mode in LOST_CALLERS:
+        if observations.get("targetFinished") is not LOST_CALLERS[mode]:
+            raise RuntimeError(f"Wrong result after the caller went away: {observations!r}")
+        return observations
     frontend = observations["frontend"]
     if frontend.get("frontendCleanupCompleted") is not True:
         raise RuntimeError("Frontend cleanup was not verified")
@@ -211,6 +219,7 @@ def main():
         cases[mode] = {"trials": TRIALS, "allTrialsMatch": True, "observations": observations[0]}
         if query_counts:
             cases[mode]["queryCountsPerTrial"] = query_counts
+    lost_callers = {mode: invoke(binary, helpers, mode)["targetFinished"] for mode in LOST_CALLERS}
     stale_unknown_recovery = invoke(binary, helpers, "stale", force_unknown_order=True)
     forced_cleanup = measure_forced_cleanup(binary, helpers)
     if files != source_files():
@@ -223,6 +232,7 @@ def main():
                 "privilegedExecution": False, "biometricsTested": False, "bootstrapDiscoveryTested": False,
                 "credentialOperations": "same-user fixture seams",
                 "cases": cases, "sourceHashes": hashes}
+    evidence["targetFinishedAfterLostCaller"] = lost_callers
     evidence["staleUnknownRecovery"] = stale_unknown_recovery
     evidence["forcedCleanup"] = forced_cleanup
     evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")

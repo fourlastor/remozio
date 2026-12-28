@@ -9,9 +9,8 @@ final class CommandFrontendInvocationTests: XCTestCase {
     private func limits(bytes: Int = 8192, items: Int = 1024) throws -> CBORLimits {
         try CBORLimits(maxBytes: bytes, maxDepth: 16, maxItems: items)
     }
-    private func parse(_ values: [Data], mode: CommandIOMode = .pipes,
-                       disconnect: StartedCommandDisconnect = .terminate) throws -> CommandFrontendInvocation {
-        try .init(arguments: values, defaultIOMode: mode, defaultDisconnectBehavior: disconnect, limits: limits())
+    private func parse(_ values: [Data], mode: CommandIOMode = .pipes) throws -> CommandFrontendInvocation {
+        try .init(arguments: values, defaultIOMode: mode, limits: limits())
     }
     private func argv(_ values: [String]) -> [Data] { values.map(bytes) }
     private func copied(_ values: [Data], limits: CBORLimits? = nil) throws -> [Data] {
@@ -56,7 +55,7 @@ final class CommandFrontendInvocationTests: XCTestCase {
     func testExplicitOptionsPreserveRawEnvironmentAndLastRequestedValues() throws {
         let raw = argv(["remozio", "run", "--pty", "--pipes", "--uid", "4294967295", "--env", "Z=old", "--env", "EMPTY=", "--env"])
             + [bytes("RAW=") + Data([0xff, 0x0a, 0x3d])]
-            + argv(["--env", "Z=new=value", "--on-disconnect", "continue", "--reason", "caller supplied\nreason", "--", "tool"])
+            + argv(["--env", "Z=new=value", "--on-disconnect", "terminate", "--on-disconnect", "continue", "--reason", "caller supplied\nreason", "--", "tool"])
         let invocation = try parse(raw)
         XCTAssertEqual(invocation.requestedTargetUID, UInt32.max); XCTAssertEqual(invocation.ioMode, .pipes)
         XCTAssertEqual(invocation.disconnectBehavior, .continueRunning)
@@ -65,12 +64,11 @@ final class CommandFrontendInvocationTests: XCTestCase {
             .init(name: bytes("EMPTY"), value: Data()), .init(name: bytes("RAW"), value: Data([0xff, 0x0a, 0x3d])),
             .init(name: bytes("Z"), value: bytes("new=value"))])
     }
-    func testDefaultsComeFromSettingsAndCanBeOverridden() throws {
+    func testACommandContinuesWithoutItsCallerUnlessTheRequestSaysOtherwise() throws {
         let base = argv(["remozio", "run", "--", "tool"])
-        let invocation = try parse(base, mode: .pty, disconnect: .continueRunning)
+        let invocation = try parse(base, mode: .pty)
         XCTAssertEqual(invocation.ioMode, .pty); XCTAssertEqual(invocation.disconnectBehavior, .continueRunning)
-        let overridden = try parse(argv(["remozio", "run", "--pipes", "--on-disconnect", "terminate", "--", "tool"]),
-                                   mode: .pty, disconnect: .continueRunning)
+        let overridden = try parse(argv(["remozio", "run", "--pipes", "--on-disconnect", "terminate", "--", "tool"]), mode: .pty)
         XCTAssertEqual(overridden.ioMode, .pipes); XCTAssertEqual(overridden.disconnectBehavior, .terminate)
     }
     func testUIDOverflowSignsAndNonDigitsAreRejected() throws {
@@ -120,7 +118,7 @@ final class CommandFrontendInvocationTests: XCTestCase {
         }
         XCTAssertThrowsError(try copied(raw, limits: limits(items: 5)))
         XCTAssertThrowsError(try CommandFrontendInvocation(arguments: raw, defaultIOMode: .pipes,
-            defaultDisconnectBehavior: .terminate, limits: limits(bytes: 12)))
+            limits: limits(bytes: 12)))
         XCTAssertThrowsError(try parse(argv(["r", "run", "--", "t"]) + [Data([1, 0, 2])])) {
             XCTAssertEqual($0 as? CommandFrontendInvocationError, .invalidArguments)
         }

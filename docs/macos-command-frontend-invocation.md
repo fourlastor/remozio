@@ -39,15 +39,15 @@ An explicit `remozio sudo -- /bin/sh -c 'cmd > file'` instead includes the redir
 | `--pipes` | Separate stdin, stdout and stderr |
 | `--uid DECIMAL` | Requested target UID; the default is zero |
 | `--env NAME=VALUE` | Explicit environment addition; an empty value is valid |
-| `--on-disconnect terminate` | Attached command lifetime |
-| `--on-disconnect continue` | Explicit continuation after disconnect |
+| `--on-disconnect continue` | A started command continues when its caller goes away; this is the default |
+| `--on-disconnect terminate` | A started command ends when its caller goes away |
 | `--reason TEXT` | Unverified caller rationale |
 
 Repeated options use their last value. Repeated environment names also use their last value.
 Environment names are sorted by bytes for canonical encoding.
 Environment values preserve raw bytes and any additional equals signs.
 Only the rationale needs valid UTF-8 because its protocol field is text.
-The parser gets default I/O and disconnect behavior from configuration.
+The parser gets the default I/O mode from its caller. A command continues without its caller unless `--on-disconnect terminate` is there; the value in `frontend.cbor` is not used.
 It does not guess PTY mode from stdin or inherit the process environment.
 Root still selects the effective target and validates every requested environment addition before approval.
 

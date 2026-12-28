@@ -36,8 +36,7 @@ public struct CommandFrontendInvocation: Equatable, Sendable {
 
     /// argv includes the frontend name. Options end at the required --; later bytes belong only to the target.
     /// Defaults come from caller configuration rather than ambient environment or terminal guesses.
-    public init(arguments argv: [Data], defaultIOMode: CommandIOMode, defaultDisconnectBehavior: StartedCommandDisconnect,
-                limits: CBORLimits) throws {
+    public init(arguments argv: [Data], defaultIOMode: CommandIOMode, limits: CBORLimits) throws {
         guard !argv.isEmpty, argv.count <= limits.maxItems else { throw CommandFrontendInvocationError.oversized }
         var remaining = limits.maxBytes
         for value in argv {
@@ -49,7 +48,8 @@ public struct CommandFrontendInvocation: Equatable, Sendable {
         func bytes(_ text: String) -> Data { Data(text.utf8) }
         guard argv[1] == bytes("run") || argv[1] == bytes("sudo") else { throw CommandFrontendInvocationError.unknownCommand }
         var index = 2, uid: UInt32 = 0, environment: [Data: Data] = [:]
-        var mode = defaultIOMode, disconnect = defaultDisconnectBehavior, rationale: String?
+        // An approved command continues when its caller goes away, unless this request says otherwise.
+        var mode = defaultIOMode, disconnect = StartedCommandDisconnect.continueRunning, rationale: String?
         func nextValue() throws -> Data {
             index += 1
             guard index < argv.count, argv[index] != bytes("--") else { throw CommandFrontendInvocationError.missingOptionValue }

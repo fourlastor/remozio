@@ -176,6 +176,11 @@ final class CommandExecution {
         if targetActive { try? pump?.signalForeground(SIGKILL) }
         _ = remozio_command_monitor_cancel(monitor)
     }
+    /// Only the caller could resume a paused command, so a command that continues without its caller is resumed here.
+    private func continueOrCancelWithoutCaller() {
+        if !released || resources.capture.disconnectBehavior == .terminate { cancelOwned() }
+        else { try? applyControl(.signal(UInt32(SIGCONT))) }
+    }
     private func applyControl(_ body: CommandStreamFrame.Body) throws {
         guard monitorOwned, let monitor else { return }
         switch body {
@@ -244,7 +249,7 @@ final class CommandExecution {
                         currentJob: { try self.queryCurrentJob() })
                 } catch {
                     pump.detach()
-                    if !released || resources.capture.disconnectBehavior == .terminate { cancelOwned() }
+                    continueOrCancelWithoutCaller()
                 }
             }
         }
@@ -265,7 +270,7 @@ final class CommandExecution {
                         currentJob: { try self.queryCurrentJob() })
                 } catch {
                     pipeControls.detach()
-                    if !released || resources.capture.disconnectBehavior == .terminate { cancelOwned() }
+                    continueOrCancelWithoutCaller()
                 }
             }
         }
