@@ -188,7 +188,8 @@ public final class MacOrdinarySetupControls {
                 case .failed: state = .interrupted
                 case nil: state = .pending
                 }
-            } else if let observed, phase.rawValue < observed.rawValue, working {
+            } else if let observed, phase.rawValue < observed.rawValue, working || !progress.loaded {
+                // A run reaches a step only after the ones before it.
                 state = .done
             } else if notice == .authorizationFailed && durable.prefix(Int(phase.rawValue) - 1).allSatisfy({ $0 }) {
                 state = .failed

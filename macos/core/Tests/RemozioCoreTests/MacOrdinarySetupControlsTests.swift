@@ -170,6 +170,14 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
         }
     }
 
+    func testAFinishedRunKeepsItsStepsDoneWhenProgressCannotBeRead() async {
+        let finished = SetupPhaseStatus.Observation(phase: .startServices, state: .completed, elapsedMilliseconds: 400)
+        let model = controls(Driver(samples: [finished], progressFailure: AdministrativeSetupChannelError.closed))
+        await model.refresh()
+        XCTAssertEqual(model.notice, .unavailable)
+        XCTAssertEqual(model.rows.map(\.state), [.done, .done, .done, .done])
+    }
+
     private func loading(_ driver: Driver, wait: @escaping @Sendable (Duration) async throws -> Void) -> MacOrdinarySetupControls {
         .init(driver: driver, progress: MacAccountSetupControls(driver: driver), pause: {}, retryWait: wait)
     }
