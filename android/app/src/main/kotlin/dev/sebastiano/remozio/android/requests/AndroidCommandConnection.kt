@@ -6,7 +6,7 @@ import androidx.annotation.WorkerThread
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
+import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
@@ -55,7 +55,7 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
                     onRouteFailure = ::logRouteFailure)
                 val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { parent -> RelayConnector().connect(parent, credential) } }
                 channel = connector.connect(scope, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-                    directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+                    directTimeoutMillis = DIRECT_TIMEOUT_MILLIS)
                 return if (snapshot) NativeSnapshotWire(CommandSnapshotReceiver.bind(enrollment, channel,
                     e.phoneID.copyBytes(), e.epoch.copyBytes(), PendingRequestSnapshotFrame.MAXIMUM_FRAMES,
                     PendingRequestSnapshotFrame.MAXIMUM_SNAPSHOT_BYTES, RequestElapsedClock::now), identity)

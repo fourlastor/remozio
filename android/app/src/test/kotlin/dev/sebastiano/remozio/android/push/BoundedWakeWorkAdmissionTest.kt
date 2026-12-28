@@ -103,18 +103,4 @@ class BoundedWakeWorkAdmissionTest {
         assertEquals(WakeWorkAdmission.CAPACITY_LIMIT, owner.admit(33))
         assertEquals(listOf(11, 22), seen)
     }
-
-    @Test fun resizingKeepsUncertainReservationsAndExistingQueueCounts() {
-        var queued = 0
-        val pending = java.util.concurrent.CompletableFuture<Unit>()
-        val owner = BoundedWakeWorkAdmission<Unit>(2, { queued }, { pending }, 1)
-        assertEquals(WakeWorkAdmission.UNAVAILABLE, owner.admit(Unit))
-        owner.setMaximumQueued(1)
-        assertEquals(WakeWorkAdmission.CAPACITY_LIMIT, owner.admit(Unit))
-        pending.complete(Unit); queued = 1
-        assertEquals(WakeWorkAdmission.CAPACITY_LIMIT, owner.admit(Unit))
-        queued = 0
-        assertEquals(WakeWorkAdmission.QUEUED, owner.admit(Unit))
-    }
-
 }

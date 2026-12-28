@@ -4,7 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
+import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
@@ -39,7 +39,7 @@ internal suspend fun androidRoutingWire(context: Context, parent: CoroutineScope
             onRouteFailure = ::logRouteFailure)
         val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
         channel = connector.connect(parent, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            directTimeoutMillis = DIRECT_TIMEOUT_MILLIS)
         return AndroidRoutingWire(PhoneRoutingChannel.bind(record, channel, SystemClock::elapsedRealtimeNanos, timeoutMillis), identity)
     } catch (failure: Throwable) {
         withContext(NonCancellable) { try { channel?.closeAndJoin() } finally { identity?.close() } }

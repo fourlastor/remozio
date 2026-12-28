@@ -15,7 +15,6 @@ import dev.sebastiano.remozio.android.push.PushDeliveryReports
 import dev.remozio.phone.requests.ElapsedInstant
 import dev.sebastiano.remozio.android.audit.androidStoredAuditReader
 import dev.sebastiano.remozio.android.audit.androidAuditConnections
-import dev.sebastiano.remozio.android.audit.AuditWorkSettings
 import dev.sebastiano.remozio.android.audit.ForegroundAuditConnections
 import dev.sebastiano.remozio.android.enrollment.AndroidPairingAttempt
 import dev.sebastiano.remozio.android.enrollment.AndroidEnrollmentStore
@@ -70,33 +69,30 @@ class RemozioApplication : Application() {
     internal val pushChallenges by lazy {
         ApplicationPushChallenges(pushClient, { AndroidPushChallenges.moment(this) }) { AndroidPushChallenges.open(this) }
     }
-    internal val pushRegistrationWorkSettings by lazy { PushRegistrationWorkSettings(this) }
     private val pushProofs by lazy { ApplicationPushProofs(pushClient) { AndroidPushProofs.open(this) } }
     internal val pushRegistrations by lazy {
         StoredPushRegistrations(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, pushChallenges, pushProofs,
-            { parent, record -> androidPushRecoveryWire(this, parent, record, pushRegistrationWorkSettings.read().operationSeconds * 1000L) },
-            { parent, record -> androidPushProofWire(this, parent, record, pushRegistrationWorkSettings.read().operationSeconds * 1000L) },
-            { pushRegistrationWorkSettings.read().operationSeconds * 1000L }, maximumConcurrent = 64,
-            concurrencyLimit = { pushRegistrationWorkSettings.read().maximumConcurrent },
+            { parent, record -> androidPushRecoveryWire(this, parent, record, REGISTRATION_TIMEOUT_MILLIS) },
+            { parent, record -> androidPushProofWire(this, parent, record, REGISTRATION_TIMEOUT_MILLIS) },
+            { REGISTRATION_TIMEOUT_MILLIS },
         )
     }
     internal val pushRegistrationWork by lazy {
-        AndroidPushRegistrationWork(this, pushClient, pushRegistrationWorkSettings, pushRegistrations::records)
+        AndroidPushRegistrationWork(this, pushClient, pushRegistrations::records)
     }
-    internal val wakeWorkSettings by lazy { WakeWorkSettings(this) }
     private val wakeDemand by lazy { ApplicationWakeDemand(pushClient) { AndroidWakeDemand.open(this) } }
     internal val wakeFetches by lazy {
         StoredWakeFetches(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             enrollmentAccess, pushClient, wakeDemand, { commands.acquire(it) },
-            { wakeWorkSettings.read().snapshotSeconds * 1000L }, onComplete = {
+            { WAKE_SNAPSHOT_MILLIS }, onComplete = {
                 try { commandNotifications.removeLeftovers(it) } finally { wakeHints.finished(it.record.enrollment.recordID) }
             },
         )
     }
-    internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeWorkSettings, wakeFetches) { generation, status ->
+    internal val wakeWork by lazy { AndroidWakeWork(this, pushClient, wakeFetches) { generation, status ->
         pushClient.withCurrent(generation) { pushDelivery.record(generation, status) }
     } }
     /** The only one that posts and removes, so the widget learns of each change. */
@@ -116,7 +112,7 @@ class RemozioApplication : Application() {
             enrollmentAccess,
             ask = { target ->
                 commands.acquire(target.recordID).askStatus(target.requestID, target.digest,
-                    wakeWorkSettings.read().snapshotSeconds * 1000L)
+                    WAKE_SNAPSHOT_MILLIS)
             },
             jobs = AndroidMissedRequestWork(this, scope),
             notices = AndroidMissedNotices(this, notificationPublisher),
@@ -136,7 +132,7 @@ class RemozioApplication : Application() {
             onDenied = { target ->
                 try { missedRequests.settle(target) } finally { notificationPublisher.cancelRequest(target) }
             },
-            askTimeoutMillis = { wakeWorkSettings.read().snapshotSeconds * 1000L },
+            askTimeoutMillis = { WAKE_SNAPSHOT_MILLIS },
             clock = RequestElapsedClock::now, boot = { AndroidMissedRequestWork.bootCount(this) })
     }
     internal val wakeHints by lazy {
@@ -197,24 +193,23 @@ class RemozioApplication : Application() {
         )
     }
     internal val foregroundCommands by lazy { ForegroundCommandConnections(acquireActive = commands::acquireActive) }
-    internal val routingWorkSettings by lazy { RoutingWorkSettings(this) }
     internal val routing by lazy {
         StoredRoutingConnections(
             { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
             { record, current -> MacRoutingConnection(record,
-                open = { parent, active -> androidRoutingWire(this, parent, active, routingWorkSettings.read().operationSeconds * 1000L) },
+                open = { parent, active -> androidRoutingWire(this, parent, active, ROUTING_TIMEOUT_MILLIS) },
                 loadSigner = { active ->
                     val identity = AndroidDecisionIdentities.load(active)
                     object : RoutingDecisionSigner {
                         override fun sign(challenge: PhoneRoutingChallenge) = identity.signRoutingAway(challenge)
                         override fun close() = identity.close()
                     }
-                }, current = current, freshnessMillis = { routingWorkSettings.read().freshnessSeconds * 1000L },
-                timeoutMillis = { routingWorkSettings.read().operationSeconds * 1000L }) }, enrollmentAccess,
+                }, current = current, freshnessMillis = { ROUTING_FRESHNESS_MILLIS },
+                timeoutMillis = { ROUTING_TIMEOUT_MILLIS }) }, enrollmentAccess,
         )
     }
     internal val macModels by lazy { dev.sebastiano.remozio.android.routing.MacModels(this) }
-    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels) { routingWorkSettings.read().refreshSeconds * 1000L } }
+    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels) { ROUTING_REFRESH_MILLIS } }
 
     /** The application owns explicit routing work across navigation and activity replacement. */
     internal fun setRoutingAway(connection: MacRoutingConnection): kotlinx.coroutines.Deferred<Boolean> =
@@ -225,14 +220,14 @@ class RemozioApplication : Application() {
 
     internal val macUpdateScheduling by lazy {
         androidMacUpdateSchedulingConnections(this, enrollmentAccess,
-            freshnessMillis = { routingWorkSettings.read().freshnessSeconds * 1000L },
-            timeoutMillis = { routingWorkSettings.read().operationSeconds * 1000L })
+            freshnessMillis = { ROUTING_FRESHNESS_MILLIS },
+            timeoutMillis = { ROUTING_TIMEOUT_MILLIS })
     }
 
     internal val macUpdateProgress by lazy {
         androidMacUpdateProgressConnections(this, enrollmentAccess,
-            freshnessMillis = { routingWorkSettings.read().freshnessSeconds * 1000L },
-            timeoutMillis = { routingWorkSettings.read().operationSeconds * 1000L })
+            freshnessMillis = { ROUTING_FRESHNESS_MILLIS },
+            timeoutMillis = { ROUTING_TIMEOUT_MILLIS })
     }
 
     internal fun refreshMacUpdateProgress(connection: MacUpdateProgressConnection): kotlinx.coroutines.Deferred<Boolean> =
@@ -295,8 +290,7 @@ class RemozioApplication : Application() {
         attempt.close()
         return scope.async { runCatching { attempt.closeAndJoin() } }
     }
-    internal val auditWorkSettings by lazy { AuditWorkSettings(this) }
-    internal val auditConnections by lazy { androidAuditConnections(this, scope, enrollmentAccess, auditWorkSettings::read) }
+    internal val auditConnections by lazy { androidAuditConnections(this, scope, enrollmentAccess) }
     internal val foregroundAudits by lazy { ForegroundAuditConnections(auditConnections::activeRecords, auditConnections::acquire,
         recordedRequestChanges(foregroundCommands.state.mapNotNull { (it as? ForegroundCommandState.Ready)?.owners }, RequestElapsedClock::now)) }
     internal val audits by lazy { androidStoredAuditReader(this, enrollmentAccess, auditConnections::readSnapshot) }

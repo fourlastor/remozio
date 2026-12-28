@@ -4,7 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
+import dev.sebastiano.remozio.android.transport.DIRECT_TIMEOUT_MILLIS
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.audit.AuditExchange
@@ -35,7 +35,7 @@ internal suspend fun androidAuditWire(context: Context, parent: CoroutineScope, 
             onRouteFailure = ::logRouteFailure)
         val relay = enrollment.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
         channel = connector.connect(parent, androidDirectRoutes(context, enrollment.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+            directTimeoutMillis = DIRECT_TIMEOUT_MILLIS)
         return AndroidAuditWire(PhoneAuditChannel.bind(record, channel,
             { ElapsedInstant(1, SystemClock.elapsedRealtime().toULong()) }, timeoutMillis), identity)
     } catch (failure: Throwable) {

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 
 internal enum class PushRegistrationOutcome { ROOT_STATE, WAITING_FOR_CHALLENGE, RECOVERY_REQUIRED, RETRY, INCOMPATIBLE, OBSOLETE }
@@ -45,7 +46,6 @@ internal class StoredPushRegistrations(
     private val timeoutMillis: () -> Long,
     maximumConcurrent: Int = 4,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val concurrencyLimit: () -> Int = { maximumConcurrent },
 ) {
     private class Entry(val record: StoredPhoneEnrollment) {
         val operation = Mutex()
@@ -57,7 +57,7 @@ internal class StoredPushRegistrations(
     private class CurrentValue<T>(val value: T)
     private class Matched(val ticket: PendingPushChallengeTicket, val challenge: PushData.TokenChallenge)
     private val entries = mutableMapOf<CborValue.Bytes, Entry>()
-    private val slots = PushRegistrationSlots(maximumConcurrent, concurrencyLimit)
+    private val slots = Semaphore(maximumConcurrent)
     private val reports = MutableStateFlow<Map<CborValue.Bytes, PushRegistrationStatus>>(emptyMap())
     val status = reports.asStateFlow()
 
@@ -87,7 +87,7 @@ internal class StoredPushRegistrations(
         if (selected == null) return@withContext result(PushRegistrationOutcome.OBSOLETE)
         val entry = selected.entry; val candidate = selected.candidate
         if (!entry.operation.tryLock()) return@withContext failed(PushRegistrationStage.QUEUE, "Busy")
-        val admitted = try { slots.tryAcquire() } catch (_: Exception) { false }
+        val admitted = slots.tryAcquire()
         if (!admitted) { entry.operation.unlock(); return@withContext failed(PushRegistrationStage.QUEUE, "Busy") }
         var stage = PushRegistrationStage.ENROLLMENT
         try {
@@ -222,16 +222,4 @@ internal class StoredPushRegistrations(
     private fun result(outcome: PushRegistrationOutcome) = PushRegistrationRun(outcome)
     private fun failed(stage: PushRegistrationStage, error: String, outcome: PushRegistrationOutcome = PushRegistrationOutcome.RETRY,
                        root: PhonePushRecoveryResult.Current? = null) = PushRegistrationRun(outcome, root, PushRegistrationProblem(stage, error))
-}
-
-/** A lower limit affects new attempts. Existing owners keep their slots until cleanup finishes. */
-private class PushRegistrationSlots(private val maximum: Int, private val limit: () -> Int) {
-    private var running = 0
-    init { require(maximum in 1..64) }
-    @Synchronized fun tryAcquire(): Boolean {
-        val selected = limit(); require(selected in 1..maximum)
-        if (running >= selected) return false
-        running++; return true
-    }
-    @Synchronized fun release() { check(running > 0); running-- }
 }
