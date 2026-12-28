@@ -89,7 +89,7 @@ public actor DirectApprovalTransportHost {
         factory = { _, peers, event, handler in
             try make(peers, binding, connectionBudget, pairingRecovery.configuration.withLock { $0 }, event, handler)
         }
-        if let phoneRelayPort {
+        if phoneRelayPort != nil {
             let relayedBudget = try AuthorityXPCWorkBudget(maximum: maximumConnections)
             relayedFactory = { _, peers, event, handler in try make(peers, .loopback, relayedBudget, nil, event, handler) }
         } else { relayedFactory = nil }
