@@ -108,7 +108,7 @@ Local experiments used macOS 27.0.1 with an arm64 macOS 26 deployment target. Th
 The Swift owner checks both helper roles, preserves the durable dispatch transition, and retains the monitor through actual cleanup.
 A changed monitor role prevents release while the unchanged frontend role keeps its original token.
 Known command results require independent target exec and exit, a valid bound target wait report, and a successful actual monitor wait.
-A released observation failure remains unknown. It does not automatically kill the target, and authenticated owned controls remain available.
+A released observation failure remains unknown, unless the target exited and was reaped without an observed exec. It does not automatically kill the target, and authenticated owned controls remain available.
 
 Required later work includes protected installation, host-service wiring, policy selection and the command frontend.
 Privileged cross-user execution, nested terminal foreground behavior and external debugger attach/detach remain platform gates.
