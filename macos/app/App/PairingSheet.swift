@@ -446,6 +446,7 @@ struct PairingSheetContent: View {
                     .disabled(working)
             }
             if state.phones.isEmpty { Text("Waiting for your phone…").foregroundStyle(.primary) }
+            if let seconds = state.remainingSeconds { Text("Expires in \(seconds) seconds").font(.callout).foregroundStyle(.primary) }
         case .authorizing:
             ProgressView("Waiting for macOS authorization…")
             Text("An administrator must allow a new phone.").foregroundStyle(.primary)

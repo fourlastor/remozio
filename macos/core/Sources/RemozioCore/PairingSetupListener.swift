@@ -99,6 +99,7 @@ public final class PairingSetupListener: @unchecked Sendable {
     private var started = false
     private var closed = false
     private var ready = false
+    private var codeExpired = false
     public convenience init(identity: SecIdentity, invitation: PairingInvitation,
                 binding: DirectApprovalListener.Binding = .localNetwork, maximumConnections: Int = 2,
                 handshakeTimeoutMilliseconds: UInt64 = 15_000, setupTimeoutMilliseconds: UInt64 = 300_000,
@@ -203,7 +204,7 @@ public final class PairingSetupListener: @unchecked Sendable {
                 let deadline = beforeSample.advanced(by: .milliseconds(Int64(lifetime)))
                 expiry = Task { [weak self] in
                     do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-                    self?.close()
+                    self?.expireCode()
                 }
             }
             started = true; listener.start(queue: queue)
@@ -260,7 +261,7 @@ public final class PairingSetupListener: @unchecked Sendable {
                 guard let lanServiceName else { finish(.failed); return }
                 advertisement.start(name: lanServiceName, index: lanRoute.index, port: port.rawValue, address: lanRoute.address,
                                     isCurrent: { [weak self] in
-                    guard let self, self.lanRemainingLifetime() != nil, lanRoute.isCurrent, let current = lanRoute.liveSubnet else { return false }
+                    guard let self, lanRoute.isCurrent, let current = lanRoute.liveSubnet else { return false }
                     return current == self.peerSubnet
                 }) { [weak self] event in
                     switch event {
@@ -441,6 +442,18 @@ public final class PairingSetupListener: @unchecked Sendable {
         if let advertisement { queue.async { advertisement.withdraw() } }
     }
 
+    /// Accept no other phone. One that Root is still checking has its proof limit, and a proved one stays until Root,
+    /// the app or the setup limit ends it.
+    private func expireCode() {
+        let idle = lock.withLock { () -> Bool in
+            codeExpired = true
+            v2Admissions.closeAdmission()
+            return slots.isEmpty
+        }
+        if idle { close() }
+        else if let advertisement { queue.async { advertisement.withdraw() } }
+    }
+
     private func expireProof(_ id: UUID) {
         let expired: Slot? = lock.withLock {
             guard v2Admissions.expire(id, at: ContinuousClock.now) else { return nil }
@@ -461,11 +474,13 @@ public final class PairingSetupListener: @unchecked Sendable {
     private func cancel(_ slot: Slot) { slot.channel.abort(); slot.task?.cancel() }
 
     private func release(_ id: UUID) {
-        lock.withLock {
+        let finished = lock.withLock { () -> Bool in
             (slots[id] ?? retired[id])?.proofTimer?.cancel()
             slots[id] = nil; retired[id] = nil
             v2Admissions.remove(id)
+            return codeExpired && slots.isEmpty
         }
+        if finished { close() }
     }
 
     private func finish(_ result: DirectListenerEvent) {

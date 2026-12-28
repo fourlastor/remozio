@@ -74,7 +74,8 @@ Sequences are assigned when a record enters this retained output slot. Coalescin
 
 A failure keeps its first errno and prevents further release. Preparation, protocol and channel failures start owned cancellation.
 An observation failure after target release retains the target without killing it. The monitor still collects its actual wait result.
-Authenticated private signals remain available while the original leader stays owned. Root records an unknown outcome for this observation failure.
+Authenticated private signals remain available while the original leader stays owned. Root records an unknown outcome for this observation failure,
+unless its own kernel events and the reported reap prove that the target exited without an exec. That command failed before start.
 A preparation failure with a spawned target still retains the target's final wait result.
 A broken status pipe does not skip target cleanup. Unexpected wait ownership loss remains a failure with no invented final wait result.
 The monitor never signals a borrowed PID after reaping or ownership loss.

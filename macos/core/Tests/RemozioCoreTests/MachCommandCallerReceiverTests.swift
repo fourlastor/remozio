@@ -5690,7 +5690,8 @@ extension MachCommandCallerReceiverTests {
         guard probe.terminationReason == .exit, probe.terminationStatus == 91 else { throw CocoaError(.executableNotLoadable) }
         return path.path
     }
-    private func dispatchMonitor(_ fixture: CommandRequestFixture) throws -> String {
+    /// The first call for a fixture compiles the monitor. `fault` is C code that goes before the product source.
+    @discardableResult private func dispatchMonitor(_ fixture: CommandRequestFixture, fault: String = "") throws -> String {
         let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let native = core.appendingPathComponent("Sources/RemozioMach"), path = fixture.root.appendingPathComponent("fixture-monitor")
         if FileManager.default.fileExists(atPath: path.path) { return path.path }
@@ -5702,6 +5703,7 @@ extension MachCommandCallerReceiverTests {
         static uid_t fixture_root_uid(void) { return 0; }
         #define getuid fixture_root_uid
         #define geteuid fixture_root_uid
+        \(fault)
         #include "\(product.path)"
         """.write(to: wrapper, atomically: false, encoding: .utf8)
         let compiler = Process(); compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -6040,6 +6042,47 @@ extension MachCommandCallerReceiverTests {
         let id = test.request.requestID
         let outcome = try authority.withRequests { try $0.historicalOutcome(requestID: id) }
         XCTAssertEqual(outcome?.phase, .cancelled)
+    }
+
+    /// The file passes the check before execve. Only execve finds that the interpreter does not exist.
+    private func scriptWithoutInterpreter() throws -> URL {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("#!/nonexistent/remozio-interpreter\n".utf8).write(to: script)
+        XCTAssertEqual(chmod(script.path, 0o755), 0)
+        return script
+    }
+
+    func testNativeDispatchKeepsAnExecFailureUnknownWithoutACompleteMonitorReport() throws {
+        let script = try scriptWithoutInterpreter()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let faults = [
+            "the target is never reported as reaped": "_exit(70);",
+            "the status channel breaks after the report": "if (!error) (void)write(5, bytes, REMOZIO_MONITOR_RECORD_BYTES);",
+        ]
+        for (name, fault) in faults {
+            let test = try nativeDispatchFixture(path: script.path)
+            try dispatchMonitor(test.fixture, fault: """
+            #include "RemozioCommandMonitorProtocol.h"
+            static int faulty_encode(const remozio_monitor_record_t *record, unsigned char *bytes) {
+                int error = remozio_monitor_record_encode(record, bytes);
+                if (record->tag == REMOZIO_MONITOR_TARGET_REAPED) { \(fault) }
+                return error;
+            }
+            #define remozio_monitor_record_encode faulty_encode
+            """)
+            try beginDispatch(test.fixture, request: test.request, launcher: test.launcher)
+            try awaitDispatchCleanup(test.authority)
+            XCTAssertEqual(try nativeDispatchOutcome(test), .unknown, name)
+        }
+    }
+
+    func testNativeDispatchReportsAFileThatCannotExecuteAsFailedBeforeStart() throws {
+        let script = try scriptWithoutInterpreter()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let test = try nativeDispatchFixture(path: script.path)
+        try beginDispatch(test.fixture, request: test.request, launcher: test.launcher)
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try nativeDispatchOutcome(test), .failedBeforeStart)
     }
 
     func testNativeDispatchRejectsExecutableSymlinkRetargetedAfterAdmission() throws {

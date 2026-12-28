@@ -33,9 +33,10 @@ int main(int argc, char **argv) {
     bool bad_control = !strcmp(mode, "bad_control"), partial_control = !strcmp(mode, "partial_control"), replay = !strcmp(mode, "replayed_control");
     bool typed = !strcmp(mode, "typed_resume"), terminal = typed || !strcmp(mode, "pty_stop_resume");
     bool blocked_status = !strcmp(mode, "blocked_status"), broken_status = !strcmp(mode, "broken_status"), after_exec_cancel = !strcmp(mode, "cancel_after_exec");
-    bool closed_release = !strcmp(mode, "closed_release");
+    bool closed_release = !strcmp(mode, "closed_release"), cancelled_exec_failure = !strcmp(mode, "cancelled_exec_failure");
+    bool exec_failure = cancelled_exec_failure || !strcmp(mode, "exec_failure");
     bool stalled_config = !strcmp(mode, "stalled_configuration"), partial_config = !strcmp(mode, "partial_configuration"), malformed = !strcmp(mode, "malformed_configuration");
-    bool expected_failure = before || bad_release || bad_control || partial_control || replay || stalled_config || partial_config || malformed || broken_status || !strcmp(mode, "exec_failure") || !strcmp(mode, "stalled_child") || !strcmp(mode, "malformed_child");
+    bool expected_failure = before || bad_release || bad_control || partial_control || replay || stalled_config || partial_config || malformed || broken_status || exec_failure || !strcmp(mode, "stalled_child") || !strcmp(mode, "malformed_child");
     FILE *file = fopen(argv[3], "rb"); if (!file) return 2;
     fseek(file, 0, SEEK_END); long length = ftell(file); rewind(file);
     if (length < 40 || length > 8 * 1024 * 1024) { fclose(file); return 2; }
@@ -138,7 +139,7 @@ int main(int argc, char **argv) {
                 } else if (record.tag == REMOZIO_MONITOR_JOB_STATE && (record.flags & REMOZIO_MONITOR_STOPPED) && !stop_handled) {
                     stop_seen = true; stop_handled = true;
                     if (record.detail != (uint32_t)(typed ? SIGTSTP : SIGSTOP) || !(record.flags & REMOZIO_MONITOR_TRACING_KNOWN) || (record.flags & REMOZIO_MONITOR_TRACED)) { failure = 18; goto cleanup; }
-                    if (stopped_cancel) { if (send_control(control[1], REMOZIO_MONITOR_CANCEL, 0, 1, false, false)) { failure = 19; goto cleanup; } }
+                    if (stopped_cancel || cancelled_exec_failure) { if (send_control(control[1], REMOZIO_MONITOR_CANCEL, 0, 1, false, false)) { failure = 19; goto cleanup; } }
                     else if (replay) {
                         if (send_control(control[1], REMOZIO_MONITOR_SIGNAL, SIGCONT, 2, false, false) || send_control(control[1], REMOZIO_MONITOR_SIGNAL, SIGTERM, 2, false, false)) { failure = 19; goto cleanup; }
                     } else if (send_control(control[1], REMOZIO_MONITOR_SIGNAL, SIGCONT, 1, false, false)) { failure = 19; goto cleanup; }
@@ -171,13 +172,13 @@ int main(int argc, char **argv) {
     }
     if (!monitor_reaped || !status_closed || !WIFEXITED(monitor_status) || WEXITSTATUS(monitor_status) != (expected_failure ? 70 : 0)) { failure = 26; goto cleanup; }
     if (!broken_status && (stream.failed != expected_failure || (stream.latest.target_pid != 0 && !stream.reaped))) { failure = 27; goto cleanup; }
-    if ((normal_stop || terminal || stopped_cancel || replay) && !stop_seen) { failure = 28; goto cleanup; }
+    if ((normal_stop || terminal || stopped_cancel || cancelled_exec_failure || replay) && !stop_seen) { failure = 28; goto cleanup; }
     if (!broken_status && stream.reaped) {
         int actual = (int)stream.latest.detail;
         if (stopped_cancel || prepared_cancel || release_eof || closed_release || bad_release || bad_control || partial_control || replay || after_exec_cancel || blocked_status || !strcmp(mode,"stalled_child") || !strcmp(mode,"malformed_child")) {
             if (!(WIFSIGNALED(actual) && WTERMSIG(actual) == SIGKILL) && !(WIFEXITED(actual) && WEXITSTATUS(actual) == 70)) { failure = 29; goto cleanup; }
         } else if (typed) { if (!WIFSIGNALED(actual) || WTERMSIG(actual) != SIGTERM) { failure = 29; goto cleanup; } }
-        else if (!strcmp(mode,"exec_failure")) { if (!WIFEXITED(actual) || WEXITSTATUS(actual) != 70) { failure = 29; goto cleanup; } }
+        else if (exec_failure) { if (!WIFEXITED(actual) || WEXITSTATUS(actual) != 70) { failure = 29; goto cleanup; } }
         else if (!WIFEXITED(actual) || WEXITSTATUS(actual) != 7) { failure = 29; goto cleanup; }
     }
     if (events >= 0 && (!exit_seen || (exec_seen != (normal_stop || terminal || stopped_cancel || replay || after_exec_cancel || !strcmp(mode,"output"))))) { failure = 30; goto cleanup; }

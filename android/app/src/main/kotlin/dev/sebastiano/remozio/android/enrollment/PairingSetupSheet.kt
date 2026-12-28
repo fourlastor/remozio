@@ -529,7 +529,11 @@ private fun pairingStatus(state: PairingScreenState) = when (state.phase) {
     PairingPhase.RECOVERY_PENDING -> R.string.pairing_repair_pending
     PairingPhase.EXPIRED -> R.string.pairing_setup_expired
     PairingPhase.CLOSING -> R.string.pairing_setup_closing
-    else -> if (state.mayHaveSavedSetup) R.string.pairing_setup_incomplete else R.string.pairing_setup_failed
+    else -> when {
+        state.mayHaveSavedSetup -> R.string.pairing_setup_incomplete
+        state.macDidNotConfirm -> R.string.pairing_setup_not_confirmed
+        else -> R.string.pairing_setup_failed
+    }
 }
 
 /** The Mac has the app sign only when the pairing is done. */

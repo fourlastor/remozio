@@ -270,6 +270,8 @@ int main(int argc, char **argv) {
             if (monitor.target) {
                 error = remozio_command_process_cancel(monitor.target); if (error) fail(&monitor, error);
                 (void)remozio_command_process_poll(monitor.target, &monitor.observed);
+                /* The start can fail while the cancellation arrives. Keep that error before the terminal record. */
+                if (monitor.observed.preparation_failed) observe_failure(&monitor, monitor.observed.preparation_error);
             }
             if (!monitor.observed.prepared && !monitor.failure) fail(&monitor, ECANCELED);
         }
