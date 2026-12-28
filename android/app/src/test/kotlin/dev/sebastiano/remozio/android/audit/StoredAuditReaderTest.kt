@@ -73,9 +73,11 @@ class StoredAuditReaderTest {
             fun proof(reason: AuditReason): CborValue.Fields {
                 val events = (1..(ends?.size ?: 2)).map { sequence ->
                     val end = ends?.get(sequence - 1)
+                    val category = categories?.get(sequence - 1) ?: AuditCategory.COMMAND
+                    val pairing = category == AuditCategory.ENROLLMENT
                     AuditEventMetadata(id(sequence + 30), record.macID.copyBytes(), record.accountID.copyBytes(), id(50),
-                        sequence.toULong(), id(if (end == null) 60 else 60 + sequence), (3000 - sequence * 1000).toULong(), null,
-                        AuditEventKind.REQUEST_CREATED, categories?.get(sequence - 1) ?: AuditCategory.COMMAND, null, null, AuditAuthentication.SYSTEM,
+                        sequence.toULong(), if (pairing) null else id(if (end == null) 60 else 60 + sequence), (3000 - sequence * 1000).toULong(), null,
+                        if (pairing) AuditEventKind.ENROLLMENT_ADDED else AuditEventKind.REQUEST_CREATED, category, null, null, AuditAuthentication.SYSTEM,
                         end?.first ?: AuditOutcome.PENDING, end?.second ?: reason, null, null).encode(bound)
                 }
                 val body = DeterministicCbor.encode(CborValue.Fields(mapOf(
@@ -167,15 +169,16 @@ class StoredAuditReaderTest {
     @Test fun aRequestTypeSelectsItsRequestsAndTheHistoryNamesTheTypesThatItHas() = runBlocking {
         val f = Fixture(); f.add(1).populate(
             ends = listOf(AuditOutcome.NO_DISPATCH to AuditReason.USER_DECLINED, AuditOutcome.NO_DISPATCH to AuditReason.USER_DECLINED,
-                AuditOutcome.PENDING to AuditReason.NONE),
-            categories = listOf(AuditCategory.LITTLE_SNITCH, AuditCategory.COMMAND, AuditCategory.COMMAND))
+                AuditOutcome.PENDING to AuditReason.NONE, AuditOutcome.ACCEPTED to AuditReason.NONE),
+            categories = listOf(AuditCategory.LITTLE_SNITCH, AuditCategory.COMMAND, AuditCategory.COMMAND, AuditCategory.ENROLLMENT))
         suspend fun read(category: AuditCategory?, outcome: Int? = null) = assertIs<StoredAuditState.Ready>(f.reader().read(category = category, outcome = outcome))
         fun StoredAuditState.Ready.listed() = assertIs<CachedAuditContent.Loaded>(scopes.single().archives.single().content)
             .history.chains.single().epochs.single().records.map { it.sequence }
         assertEquals(listOf(3uL, 2uL), read(AuditCategory.COMMAND).listed())
         assertEquals(listOf(1uL), read(AuditCategory.LITTLE_SNITCH).listed())
         assertEquals(listOf(2uL), read(AuditCategory.COMMAND, R.string.status_declined).listed())
-        // The other types stay available while one is selected.
+        assertEquals(listOf(4uL, 3uL, 2uL, 1uL), read(null).listed())
+        // The other types stay available while one is selected. A pairing is not a request.
         assertEquals(listOf(AuditCategory.COMMAND, AuditCategory.LITTLE_SNITCH), read(AuditCategory.LITTLE_SNITCH).categories)
         f.enrollment.close()
     }

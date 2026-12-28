@@ -53,9 +53,9 @@ internal sealed interface StoredAuditState {
     class Ready(macs: List<AuditMacOption>, scopes: List<CachedAuditScope>) : StoredAuditState {
         val macs: List<AuditMacOption> = Collections.unmodifiableList(macs.toList())
         val scopes: List<CachedAuditScope> = Collections.unmodifiableList(scopes.toList())
-        /** The request types in the saved history, also those that a filter hides. */
+        /** The request types in the saved history, also those that a filter hides. Pairing and routing records have no request. */
         val categories: List<AuditCategory> = scopes.flatMap { it.archives }.mapNotNull { it.content as? CachedAuditContent.Loaded }
-            .flatMap { it.snapshot.epochs }.flatMapTo(sortedSetOf()) { epoch -> epoch.records.map { it.category } }.toList()
+            .flatMap { it.snapshot.epochs }.flatMapTo(sortedSetOf()) { epoch -> epoch.records.filter { it.requestID != null }.map { it.category } }.toList()
         override fun toString() = "StoredAuditState.Ready(redacted)"
     }
 }
