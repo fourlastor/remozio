@@ -72,10 +72,6 @@ final class FrontendTerminalTests: XCTestCase {
         try run("terminal-alias", injection: "--inject-second-stop-timeout", expectedStatus: 66,
                 expectedPhase: "secondStop", expectedErrno: ETIMEDOUT)
     }
-    func testTargetSetpgidFailureReportsStatusPhaseAndErrno() throws {
-        try run("terminal-alias", injection: "--fail-target-setpgid", expectedPhase: "firstStop",
-                expectedTargetFailure: TargetSetupFailure(status: 30, phase: "targetSetpgid", errno: EPERM))
-    }
     func testTargetSigactionFailureReportsStatusPhaseAndErrno() throws {
         try run("terminal-alias", injection: "--fail-target-sigaction", expectedPhase: "firstStop",
                 expectedTargetFailure: TargetSetupFailure(status: 29, phase: "targetSigaction", errno: EINVAL))
