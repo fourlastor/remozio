@@ -11,7 +11,7 @@ Nor does the slow-test exceptions file (SLOW_TESTS), which scripts/core-test-tim
 Python checks validate its names, and the next run that executes a listed test applies it.
 
 macos/core tests. The Mac core tests job runs in one of two modes.
-- full: every class except the app-dependent ones, in six shards on two runners. A pull request gets this mode when it
+- full: every class except the app-dependent ones, in three concurrent shards. A pull request gets this mode when it
   changes a path that runs every job, a Package.swift or Package.resolved file, a file under macos/core/Tests that is
   not Swift (fixtures), Swift code under macos/core/Tests outside an XCTestCase class that other files share (shared
   test support), a test class that such shared support names, or a file that a core test reads from outside
@@ -24,8 +24,7 @@ macos/core tests. The Mac core tests job runs in one of two modes.
   fileprivate top-level declaration in a test file, or to one that no other file names, selects every class of
   that file. A change to the
   macos/core, protocol/swift or host sources adds the fixed SMOKE_CLASSES. Import, blank and comment lines select
-  nothing. A change to the Gradle build alone runs only the smoke classes. A selection estimated above
-  TWO_RUNNER_SECONDS runs on two runners.
+  nothing. A change to the Gradle build alone runs only the smoke classes.
 
 Pushes to main, the nightly run and manual runs select every job and the full mode (--all), so the nightly run of the
 full matrix catches an input or a test that the rules here miss. Every mode still builds every macos/core test.
@@ -109,9 +108,6 @@ SWIFT_PACKAGE_FILES = ('Package.swift', 'Package.resolved')
 CORE_TESTS = 'macos/core/Tests/'
 # The Gradle build runs every job, but no Swift build reads it, so it runs the macos/core smoke classes only.
 GRADLE_BUILD = ('gradle/', 'gradlew', 'gradlew.bat', 'gradle.properties', 'build.gradle.kts', 'settings.gradle.kts')
-# A selection that the weights file estimates above this many seconds runs in six shards on two runners, as the full
-# suite does. One runner would take about a third of it after the build; two take about a sixth.
-TWO_RUNNER_SECONDS = 600.0
 CORE_SOURCES = ('macos/core/', 'protocol/swift/', 'host/')
 # Shared admission barriers. Tests far from these files depend on them (#1151 broke audit upgrade tests through
 # them), so a change to one runs the full suite.
@@ -526,22 +522,6 @@ def core_test_plan(paths, base, merge_commit):
     return 'selected', sorted(names)
 
 
-def estimate(names, document):
-    """Seconds that the selected names take by the weights file; an unknown test counts as the median class."""
-    weights, methods = document['weights'], document.get('methods', {})
-    known = sorted(weights.values())
-    default = known[len(known) // 2] if known else 1.0
-    total = 0.0
-    for name in names:
-        test_class, _, method = name.partition('.')[2].partition('/')
-        if not method:
-            table = methods.get(test_class)
-            total += sum(table.values()) if table else weights.get(test_class, default)
-        else:
-            total += methods.get(test_class, {}).get(method, default)
-    return total
-
-
 def merge_parents(merge_commit):
     parents = git('rev-list', '--parents', '-n', '1', merge_commit).split()[1:]
     if len(parents) != 2:
@@ -621,10 +601,7 @@ def main(argv):
                   flush=True)
             selected, mode, tests, release = set(JOBS), 'full', [], True
     outputs = {job: 'true' if job in selected else 'false' for job in JOBS}
-    two_runners = mode == 'full' or estimate(tests, json.loads((ROOT / WEIGHTS).read_text())) > TWO_RUNNER_SECONDS
     outputs['mac_core_mode'] = mode
-    # Two parts run shards 0-2 and 3-5 of six, one per runner; one part runs three shards on one runner.
-    outputs['mac_core_parts'] = '[1, 2]' if two_runners else '[1]'
     outputs['mac_core_tests'] = ','.join(tests)
     outputs['mac_release'] = 'true' if release else 'false'
     lines = [f'{name}={value}' for name, value in outputs.items()]
