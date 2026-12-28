@@ -99,7 +99,7 @@ public final class MacOrdinarySetupControls {
     public enum Phase: UInt64, CaseIterable, Equatable, Sendable {
         case account = 1, serviceAccounts, runtimeFiles, startServices
     }
-    public enum State: Equatable, Sendable { 
+    public enum State: Equatable, Sendable {
         /// `unknown` means that no saved progress and no run tells the state of the step.
         case unknown, pending, running, done, failed, incomplete, interrupted
     }
