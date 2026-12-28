@@ -1,5 +1,7 @@
 # Configure push delivery in the Mac app
 
+[PR 1400](https://github.com/rock3r/remozio/pull/1400) removed this sheet and the calls it used. This page stays as a record of the experiment.
+
 The Settings window opens one focused push setup sheet. Refresh reads saved progress without starting an operation or requesting administrator rights.
 The sheet exposes provider import, explicit custody consent, storage preparation, activation and live settings changes.
 Advanced delivery and wake fields remain available. They never extend an approval request’s expiry.

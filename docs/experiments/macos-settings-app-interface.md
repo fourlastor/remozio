@@ -1,5 +1,7 @@
 # Admit an explicit app settings change
 
+[PR 1400](https://github.com/rock3r/remozio/pull/1400) removed setup capability 8 and these calls. This page stays as a record of the experiment.
+
 Setup IPC capability 8 adds settings progress, retention and resume calls. Capabilities 1 through 7 keep their existing calls.
 The app authenticates the pinned Root peer before sending administrator authorization.
 Reading progress never requests administrator rights or starts a transition.

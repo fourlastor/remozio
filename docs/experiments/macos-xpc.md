@@ -118,6 +118,8 @@ A separate cache disables the shared dependency cache. It does not change pinned
 
 ## Settings selectors in capability 8
 
+[PR 1400](https://github.com/rock3r/remozio/pull/1400) removed these selectors and their experiment cases. This section stays as a record of the experiment.
+
 The extension keeps all 81 preceding cases and adds 14 synthetic cases.
 Every new client negotiates `gatewaySettingsHello` and requires capability 8 before another call.
 The progress case reads an empty Data reply without a nonce payload.
