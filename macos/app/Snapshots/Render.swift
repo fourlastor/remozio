@@ -124,6 +124,9 @@ struct RenderSetupPreview {
                     UninstallSettingsSection(terminate: { _ in })
                 }.settingsWindow())
             }
+            for (label, permission, allowed) in [("background", MacPermission.background, false), ("disk", .fullDiskAccess, false), ("done", .background, true)] {
+                try render("guide-" + label, dark: dark, output: output, app: app, PermissionGuideCard(permission: permission, allowed: allowed, close: {}))
+            }
             for (label, display, url) in sheets {
                 try render("settings-relay-" + label, dark: dark, output: output, app: app,
                     PushRelaySheet(display: display, url: .constant(url), send: { _ in }, close: {}))
