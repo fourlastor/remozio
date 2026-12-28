@@ -33,7 +33,7 @@ internal class AndroidPushRegistrationWork(
     private val selectionPrefix = "$namespace.selection."
     private val reconcileName = "$namespace.reconcile.v1"
     private val manager by lazy { WorkManager.getInstance(app) }
-    private val retry = PushRegistrationReconcileRetry()
+    private val retry = PushRegistrationReconcileRetry { logRegistrationFailure("scheduling", it) }
     private val cursor = app.getSharedPreferences("$namespace.cursor.v1", Context.MODE_PRIVATE)
     private val attempts = BoundedWakeWorkAdmission<Pair<String, OneTimeWorkRequest>>(256,
         { count(attemptTag) }, { (name, work) -> manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, work).result })

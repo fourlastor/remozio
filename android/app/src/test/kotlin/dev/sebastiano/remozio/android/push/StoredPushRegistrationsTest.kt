@@ -5,6 +5,7 @@ import dev.remozio.phone.push.*
 import dev.remozio.phone.transport.PhonePushRecoveryResult
 import dev.remozio.protocol.*
 import java.io.IOException
+import java.net.ConnectException
 import java.security.MessageDigest
 import java.util.UUID
 import javax.crypto.KeyGenerator
@@ -73,6 +74,7 @@ class StoredPushRegistrationsTest {
         var proofCloses = 0
         var onRecover: suspend (StoredPhoneEnrollment, PhonePushTokenOffer) -> PhonePushRecoveryResult = { r, o -> current(metadata(r, o.token)) }
         var onProof: suspend () -> PhonePushRegistrationOutcome = { PhonePushRegistrationOutcome.PROOF_COMMITTED }
+        var onOpenRecovery: suspend () -> Unit = {}
         var onOpenProof: suspend () -> Unit = {}
         var onCloseProof: suspend () -> Unit = {}
         private fun unlocked() { check(mutex.tryLock()); mutex.unlock(); check(!Thread.holdsLock(client.owner)) }
@@ -80,7 +82,7 @@ class StoredPushRegistrationsTest {
         var concurrentLimit = 4
         val runner = StoredPushRegistrations({ enrollmentOpens++; archive.open() }, mutex, client.owner, challenges, proofs,
             openRecovery = { _, record ->
-                unlocked()
+                unlocked(); onOpenRecovery()
                 object : PushRecoveryWire {
                     override suspend fun recover(offer: PhonePushTokenOffer): PhonePushRecoveryResult { unlocked(); recoveries++; return onRecover(record, offer) }
                     override fun close() = Unit
@@ -126,6 +128,24 @@ class StoredPushRegistrationsTest {
         assertEquals(1, f.proofCalls); assertEquals(1, f.proofStorage.writes)
         f.onRecover = { r, o -> current(metadata(r, o.token), PhonePushRecoveryPhase.PROOF_COMMITTED) }
         assertEquals(PushRegistrationOutcome.ROOT_STATE, f.run().outcome); assertEquals(1, f.proofCalls)
+    }
+    @Test fun aFailedAttemptNamesItsStageAndErrorWithoutTheMessage() = runTest {
+        suspend fun problem(prepare: Fixture.() -> Unit): String {
+            val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.prepare()
+            // Coroutines can repeat a type here, because they copy an exception to add its stack trace.
+            return f.run().problem.toString().replace(Regex("(\\w+)( < \\1)+"), "$1")
+        }
+        assertEquals("RECOVERY_CONNECTION: ConnectException", problem { onOpenRecovery = { throw ConnectException("192.0.2.7") } })
+        assertEquals("RECOVERY: IOException < IllegalArgumentException",
+            problem { onRecover = { _, _ -> throw IOException("private", IllegalArgumentException("private")) } })
+        assertEquals("RECOVERY: UNAVAILABLE",
+            problem { onRecover = { _, _ -> PhonePushRecoveryResult.Failure(PhonePushRecoveryFailure.UNAVAILABLE) } })
+        assertEquals("RECOVERY: TimeoutCancellationException", problem { onRecover = { _, _ -> awaitCancellation() } })
+        assertEquals("PROOF_CONNECTION: ConnectException", problem { onOpenProof = { throw ConnectException("192.0.2.7") } })
+        assertEquals("PROOF_CLAIM: PhonePushProofUnavailable", problem { proofStorage.fails = true })
+        assertEquals("PROOF: IOException", problem { onProof = { throw IOException("private") } })
+        assertEquals("PROOF: EXPIRED", problem { onProof = { PhonePushRegistrationOutcome.EXPIRED } })
+        assertEquals("QUEUE: Busy", problem { concurrentLimit = 0 })
     }
     @Test fun aFreshRootCandidateAllowsAnotherProofWithoutReplacingTheEnrollment() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler)); f.admitted(); f.onProof = { throw IOException("uncertain") }

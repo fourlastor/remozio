@@ -1,9 +1,11 @@
 package dev.sebastiano.remozio.android.push
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import dev.sebastiano.remozio.android.RemozioApplication
+import dev.remozio.phone.transport.failureTypes
 import dev.remozio.protocol.PhonePushRecoveryPhase
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -15,14 +17,17 @@ class PushRegistrationWorker(context: Context, parameters: WorkerParameters) : C
         val app = applicationContext as RemozioApplication
         return try {
             val result = app.pushRegistrations.run(record, selection.first, selection.second)
+            val phase = result.root?.state?.phase
+            if (phase != PhonePushRecoveryPhase.MAPPING_OBSERVED && result.outcome != PushRegistrationOutcome.OBSOLETE)
+                Log.w(LOG_TAG, "Push registration ${result.outcome.name} at ${result.problem ?: phase}")
             when (result.outcome) {
                 PushRegistrationOutcome.OBSOLETE, PushRegistrationOutcome.INCOMPATIBLE -> Result.success()
-                PushRegistrationOutcome.ROOT_STATE -> if (result.root?.state?.phase == PhonePushRecoveryPhase.MAPPING_OBSERVED)
+                PushRegistrationOutcome.ROOT_STATE -> if (phase == PhonePushRecoveryPhase.MAPPING_OBSERVED)
                     Result.success() else retryBounded(app, selection)
                 else -> retryBounded(app, selection)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { retryBounded(app, selection) }
+        catch (failure: Exception) { logRegistrationFailure("attempt", failure); retryBounded(app, selection) }
     }
 }
 
@@ -38,9 +43,11 @@ class PushRegistrationReconcileWorker(context: Context, parameters: WorkerParame
             if (app.pushRegistrationWork.reconcile(selection.first, selection.second, tag, trigger)) Result.success()
             else retryBounded(app, selection)
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { retryBounded(app, selection) }
+        catch (failure: Exception) { logRegistrationFailure("scheduling", failure); retryBounded(app, selection) }
     }
 }
+internal fun logRegistrationFailure(step: String, failure: Exception) { Log.w(LOG_TAG, "Push registration $step failed: ${failureTypes(failure)}") }
+private const val LOG_TAG = "RemozioPush"
 private fun CoroutineWorker.selection(): Pair<UUID, UUID>? = try {
     UUID.fromString(inputData.getString(REGISTRATION_GENERATION)) to UUID.fromString(inputData.getString(REGISTRATION_REVISION))
 } catch (_: Exception) { null }
