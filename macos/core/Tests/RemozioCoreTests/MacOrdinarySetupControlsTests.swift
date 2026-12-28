@@ -160,9 +160,12 @@ final class MacOrdinarySetupControlsTests: XCTestCase {
                 .availableProgress)
             XCTAssertEqual(model.missingStartRequirement(policyAccepted: false, custodyAccepted: false, requestIsValid: false),
                 .availableProgress)
+            // A finished setup must not look like one that never ran.
+            XCTAssertEqual(model.rows.map(\.state), Array(repeating: .unknown, count: 4))
 
             await model.refresh()
             XCTAssertTrue(model.canStart)
+            XCTAssertEqual(model.rows.map(\.state), Array(repeating: .pending, count: 4))
             XCTAssertNil(model.missingStartRequirement(policyAccepted: true, custodyAccepted: true, requestIsValid: true))
         }
     }

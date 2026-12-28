@@ -192,8 +192,8 @@ struct RenderSetupPreview {
         typealias Notice = MacOrdinarySetupControls.Notice
         let states: [(String, [State], Notice?, Bool)] = [
             ("choices", [.pending, .pending, .pending, .pending], nil, false),
-            ("retrying", [.pending, .pending, .pending, .pending], .unavailable, false),
-            ("unavailable", [.pending, .pending, .pending, .pending], .unavailable, false),
+            ("retrying", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
+            ("unavailable", [.unknown, .unknown, .unknown, .unknown], .unavailable, false),
             ("running", [.done, .done, .running, .pending], .running, true),
             ("incomplete", [.done, .done, .incomplete, .pending], .incomplete, false),
             ("interrupted", [.done, .done, .interrupted, .pending], .interrupted, false),
