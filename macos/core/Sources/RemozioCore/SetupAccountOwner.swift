@@ -85,7 +85,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
     private var ownedHoldEndObserver: (@Sendable () -> Void)?
     private var recoverySignal: (@Sendable () -> Void)?
     private let auditUpgradeCleanup: SetupAuditUpgradeCleanupOwner
-    private let auditUpgradeExecutor = SetupAuditUpgradeWorkExecutor()
+    private let maintenanceExecutor = SetupMaintenanceWorkExecutor()
     private let gatewayJournalOperation: GatewaySetupJournalOperations?
     private let gatewayActivationOperation: GatewaySetupActivationOperations?
     private let gatewaySettingsOperation: GatewaySetupSettingsOperations?
@@ -338,27 +338,27 @@ public final class SetupAccountOwner: @unchecked Sendable {
         observation: SetupMaintenanceRecoverySupervisor.Observation) {
         retainedStatus.publishRecovery(request: request, observation: observation)
     }
-    func observeMaintenanceRecoveryExecutorOwned() throws -> SetupAuditUpgradeWorkExecutor.OwnedAttempts {
+    func observeMaintenanceRecoveryExecutorOwned() throws -> SetupMaintenanceWorkExecutor.OwnedAttempts {
         try RuntimeMaintenanceOwnedControl.require()
-        return try auditUpgradeExecutor.observeAttemptsOwned()
+        return try maintenanceExecutor.observeAttemptsOwned()
     }
     final class MaintenanceRecoveryPhasePermit: @unchecked Sendable {
-        let executor: SetupAuditUpgradeWorkExecutor
+        let executor: SetupMaintenanceWorkExecutor
         let held: ExecutorAdmission
-        fileprivate init(executor: SetupAuditUpgradeWorkExecutor, held: ExecutorAdmission) {
+        fileprivate init(executor: SetupMaintenanceWorkExecutor, held: ExecutorAdmission) {
             self.executor = executor; self.held = held
         }
     }
     /// A permit retains the held scope's admission. Each phase checks that the hold is still live before entry.
     func maintenanceRecoveryPhases(scope: MaintenanceRecoveryScope, until deadline: ContinuousClock.Instant? = nil,
-        cancellation: SetupAuditUpgradeCancellation? = nil,
+        cancellation: SetupMaintenanceCancellation? = nil,
         validate: @escaping @Sendable () throws -> Void = {}) throws -> SetupRetainedInvocationReservation.RestorationPhases {
         try lock.withLock {
             guard getpid() == processID, scope.belongs(to: self), asynchronousWork.permits(scope.held.admission),
                   setupReplyWork.permits(scope.held.reply), scope.held.recordIsHeld else {
                 throw AdministrativeSetupError.unavailable
             }
-            return .maintenanceRecovery(permit: .init(executor: auditUpgradeExecutor, held: scope.held),
+            return .maintenanceRecovery(permit: .init(executor: maintenanceExecutor, held: scope.held),
                 deadline: deadline, cancellation: cancellation, validate: validate)
         }
     }
@@ -480,15 +480,15 @@ public final class SetupAccountOwner: @unchecked Sendable {
             lock.withLock { closeWaiters.removeAll { $0 === waiter } }
         }
         /// Runs one restoration phase under a new phase hold. `BusyBeforeBody` keeps its meaning. Throws `Released`.
-        func runRestorationPhase<Value: Sendable>(on executor: SetupAuditUpgradeWorkExecutor,
-            cancellation: SetupAuditUpgradeCancellation = .init(),
-            _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        func runRestorationPhase<Value: Sendable>(on executor: SetupMaintenanceWorkExecutor,
+            cancellation: SetupMaintenanceCancellation = .init(),
+            _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
             let endWorker = try beginPhase()
             return try await executor.runRestorationPhase(cancellation: cancellation, afterReturn: endWorker, body)
         }
         /// Runs one blocking body under a new phase hold. A busy executor is `unavailable`, as before. Throws `Released`.
-        func run<Value: Sendable>(on executor: SetupAuditUpgradeWorkExecutor,
-            _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        func run<Value: Sendable>(on executor: SetupMaintenanceWorkExecutor,
+            _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
             let endWorker = try beginPhase()
             return try await executor.run(afterReturn: endWorker, body)
         }
@@ -560,11 +560,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
     /// Blocking maintenance uses the cancellation token of the authorization imported on the exported invocation.
     /// Both Setup admissions are taken before the executor starts. The body receives them for its single scope.
     func performAuditUpgradeWork<Value: Sendable>(authorization: SetupAuditUpgradeAuthorization,
-        _ body: @escaping @Sendable (SetupAuditUpgradeCancellation, ExecutorAdmission) throws -> Value) async throws -> Value {
+        _ body: @escaping @Sendable (SetupMaintenanceCancellation, ExecutorAdmission) throws -> Value) async throws -> Value {
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         try Task.checkCancellation(); try authorization.cancellationToken.check()
         let (held, endWorker) = try admitExecutorWork(holdSharedActivity: false)
-        return try await auditUpgradeExecutor.run(cancellation: authorization.cancellationToken,
+        return try await maintenanceExecutor.run(cancellation: authorization.cancellationToken,
             afterReturn: endWorker) { try body($0, held) }
     }
     /// Owned-only fixture. It is a transient executor run like an audit: it takes both Setup admissions and a
@@ -573,7 +573,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         try RuntimeMaintenanceOwnedControl.require()
         guard getpid() == processID else { throw AdministrativeSetupError.unavailable }
         let (_, endWorker) = try admitExecutorWork()
-        return try await auditUpgradeExecutor.run(afterReturn: endWorker) { _ in try body() }
+        return try await maintenanceExecutor.run(afterReturn: endWorker) { _ in try body() }
     }
     /// Owned-only. Calls `observer` each time a hold made by this owner has decided to release, before the activity
     /// and tokens close. The observer can only delay or record; it cannot change a result. Root refuses it.
@@ -814,7 +814,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             guard let record = retainedInvocationReservation else { throw AdministrativeSetupError.unavailable }
             return record.hold
         }
-        try await hold.run(on: auditUpgradeExecutor) { _ in try body() }
+        try await hold.run(on: maintenanceExecutor) { _ in try body() }
     }
 
     /// Exercises the owner admission boundary with a seeded hint. Root cannot release a record through this fixture.
@@ -947,7 +947,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         guard let (release, generation, evidence) = pending else { return .complete }
         withExtendedLifetime(evidence.retiredJoin) {}
         do { try await evidence.joined.value }
-        catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody { return .retryBusy(joinCompleted: false) }
+        catch is SetupMaintenanceWorkExecutor.BusyBeforeBody { return .retryBusy(joinCompleted: false) }
         catch { return .retryJoin }
         guard !Task.isCancelled else { return .complete }
         // After abandonment, observe actual return. A successful unsettled restoration is never another Restore hint.
@@ -956,7 +956,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
         guard !Task.isCancelled else { return .complete }
         do {
-            let row = try await record.hold.runRestorationPhase(on: auditUpgradeExecutor) { _ in
+            let row = try await record.hold.runRestorationPhase(on: maintenanceExecutor) { _ in
                 try self.withMachine(admission: record.admission) { machine in
                     _ = try self.currentInventory(machine)
                     let frame = try machine.runtimeMaintenanceStartupFrame(
@@ -979,7 +979,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 case .retry: return .retryBusy(joinCompleted: true)
                 }
             }
-        } catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+        } catch is SetupMaintenanceWorkExecutor.BusyBeforeBody {
             return .retryBusy(joinCompleted: true)
         } catch JournalLeaseError.busy {
             return .retryBusy(joinCompleted: true)
@@ -1004,7 +1004,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
             do {
                 let activity = try admission.retainActivity()
                 let record = try SetupRetainedInvocationReservation(authenticatedPeer: authenticatedPeer, incarnation: incarnation, admission: admission, reply: reply,
-                    activity: activity, authenticatedOwner: authenticatedOwner, recoveryExecutor: auditUpgradeExecutor,
+                    activity: activity, authenticatedOwner: authenticatedOwner, recoveryExecutor: maintenanceExecutor,
                     hold: .durable(admission: admission, reply: reply, activity: activity, endObserver: ownedHoldEndObserver),
                     recoverySignal: { [weak self] in self?.signalMaintenanceRecovery() },
                     quiescenceSignal: { [weak self] record in self?.publishRetainedQuiescence(record) })
@@ -1028,9 +1028,9 @@ public final class SetupAccountOwner: @unchecked Sendable {
         let admission: SetupOwnerAsyncWork.Token, reply: SetupOwnerAsyncWork.Token
         /// Owns both tokens. The record releases them through this value, never by closing a token.
         let hold: ExecutorAdmission
-        let activity: ReleaseActivityToken?, executor: SetupAuditUpgradeWorkExecutor
+        let activity: ReleaseActivityToken?, executor: SetupMaintenanceWorkExecutor
         fileprivate init(owner: SetupAccountOwner, accountID: Data, accountOwner: LocalAccountIdentity, native: Bool,
-            hold: ExecutorAdmission, activity: ReleaseActivityToken?, executor: SetupAuditUpgradeWorkExecutor) {
+            hold: ExecutorAdmission, activity: ReleaseActivityToken?, executor: SetupMaintenanceWorkExecutor) {
             self.owner = owner; self.accountID = accountID; self.accountOwner = accountOwner; self.native = native
             self.admission = hold.admission; self.reply = hold.reply; self.hold = hold
             self.activity = activity; self.executor = executor
@@ -1128,11 +1128,11 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 case .fresh(_, let endWorker), .reclaim(_, let endWorker): afterReturn = endWorker
                 }
                 do {
-                    return try await auditUpgradeExecutor.runRestorationPhase(afterReturn: afterReturn) { _ in
+                    return try await maintenanceExecutor.runRestorationPhase(afterReturn: afterReturn) { _ in
                         try self.claimRestartRecoveryBlocking(authorization: authorization, processLease: processLease,
                             expectedAccountID: expectedAccountID, native: native, entry: entry)
                     }
-                } catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+                } catch is SetupMaintenanceWorkExecutor.BusyBeforeBody {
                     try await ContinuousClock().sleep(for: .milliseconds(25))
                 } catch is RestartEntryChanged {}
             }
@@ -1178,7 +1178,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
                 // On failure the worker hold still closes both tokens after this body returns.
                 let activity = try held.admission.retainActivity()
                 let permit = RestartPermit(owner: self, accountID: accountID, accountOwner: authorization.currentOwner, native: native,
-                    hold: held, activity: activity, executor: auditUpgradeExecutor)
+                    hold: held, activity: activity, executor: maintenanceExecutor)
                 let created = try SetupRestartRecovery.reserve(permit: permit, authorization: authorization, processLease: processLease)
                 try held.transferToRecord(activity: activity)
                 let retired = restartRecovery; restartRecovery = created.record
@@ -1195,12 +1195,12 @@ public final class SetupAccountOwner: @unchecked Sendable {
     func unregisteredRestartOwned(authorization: SetupRetainedRecoveryAuthorization, processLease: SetupProcessLease,
         accountID: Data) async throws -> SetupRestartRecovery.Claim {
         try RuntimeMaintenanceOwnedControl.require()
-        return try await auditUpgradeExecutor.runRestorationPhase { _ in
+        return try await maintenanceExecutor.runRestorationPhase { _ in
             try authorization.takeForClaim()
             let admission = try SetupOwnerAsyncWork().admit(), reply = try SetupOwnerAsyncWork().admit()
             let permit = RestartPermit(owner: self, accountID: accountID, accountOwner: authorization.currentOwner, native: false,
                 hold: .durable(admission: admission, reply: reply, activity: nil, endObserver: nil), activity: nil,
-                executor: self.auditUpgradeExecutor)
+                executor: self.maintenanceExecutor)
             return try SetupRestartRecovery.reserve(permit: permit, authorization: authorization, processLease: processLease).claim
         }
     }

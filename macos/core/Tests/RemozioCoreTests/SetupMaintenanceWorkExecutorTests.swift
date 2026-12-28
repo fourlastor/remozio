@@ -4,7 +4,7 @@ import Synchronization
 import XCTest
 @testable import RemozioCore
 
-final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
+final class SetupMaintenanceWorkExecutorTests: XCTestCase {
     private struct Refused: Error {}
     private final class ResultBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -22,19 +22,19 @@ final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
     }
     func testThrowingWorkReleasesTheSlotAndTheNextWorkerHasTheRequiredStack() throws {
         try asynchronous {
-            let executor = SetupAuditUpgradeWorkExecutor()
+            let executor = SetupMaintenanceWorkExecutor()
             do { let _: Void = try await executor.run { _ in throw Refused() }; XCTFail("Failed work") }
             catch is Refused {}
             let stack = try await executor.run { _ in
                 XCTAssertEqual(pthread_main_np(), 0)
                 return pthread_get_stacksize_np(pthread_self())
             }
-            XCTAssertGreaterThanOrEqual(stack, SetupAuditUpgradeWorkExecutor.stackBytes)
+            XCTAssertGreaterThanOrEqual(stack, SetupMaintenanceWorkExecutor.stackBytes)
         }
     }
     func testCancelledBeforeAdmissionDoesNotRunTheBodyOrConsumeTheWorkerSlot() throws {
         try asynchronous {
-            let executor = SetupAuditUpgradeWorkExecutor(), cancellation = SetupAuditUpgradeCancellation()
+            let executor = SetupMaintenanceWorkExecutor(), cancellation = SetupMaintenanceCancellation()
             cancellation.cancel()
             do {
                 try await executor.run(cancellation: cancellation) { _ in XCTFail("Cancelled body") }
@@ -45,7 +45,7 @@ final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
         }
     }
     func testConcurrentWorkIsRefusedWithoutStartingAnotherBody() throws {
-        let executor = SetupAuditUpgradeWorkExecutor(), gate = DispatchSemaphore(value: 0)
+        let executor = SetupMaintenanceWorkExecutor(), gate = DispatchSemaphore(value: 0)
         let started = expectation(description: "First worker started"), firstDone = expectation(description: "First worker settled")
         Task.detached {
             do {
@@ -67,7 +67,7 @@ final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
     }
     func testTaskCancellationReachesPreimportedAuthorizationOnTheBlockingWorker() throws {
         let h = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try h.owner(); defer { try? owner.close() }
-        let cancellation = SetupAuditUpgradeCancellation()
+        let cancellation = SetupMaintenanceCancellation()
         let grant = try SetupAuditUpgradeAuthorization.openOwned(cancellation: cancellation, verifyRights: {})
         let gate = DispatchSemaphore(value: 0), started = expectation(description: "Authorized worker started")
         let done = expectation(description: "Cancelled worker settled")
@@ -91,14 +91,14 @@ final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
     }
     func testAfterReturnRunsOnceOnSuccessErrorCancellationAndBusyRefusal() throws {
         try asynchronous {
-            let executor = SetupAuditUpgradeWorkExecutor(), ended = Mutex(0)
+            let executor = SetupMaintenanceWorkExecutor(), ended = Mutex(0)
             let after: @Sendable () -> Void = { ended.withLock { $0 += 1 } }
             let value = try await executor.run(afterReturn: after) { _ in XCTAssertEqual(ended.withLock { $0 }, 0); return 7 }
             XCTAssertEqual(value, 7); XCTAssertEqual(ended.withLock { $0 }, 1)
             do { try await executor.run(afterReturn: after) { _ in throw Refused() }; XCTFail("Expected worker failure") }
             catch is Refused {}
             XCTAssertEqual(ended.withLock { $0 }, 2)
-            let cancelled = SetupAuditUpgradeCancellation(); cancelled.cancel()
+            let cancelled = SetupMaintenanceCancellation(); cancelled.cancel()
             do { try await executor.run(cancellation: cancelled, afterReturn: after) { _ in XCTFail("Cancelled body") }; XCTFail("Expected cancellation") }
             catch is CancellationError {}
             XCTAssertEqual(ended.withLock { $0 }, 3)
@@ -120,7 +120,7 @@ final class SetupAuditUpgradeWorkExecutorTests: XCTestCase {
             catch { XCTAssertEqual(error as? AdministrativeSetupError, .unavailable) }
             XCTAssertEqual(ended.withLock { $0 }, 4)
             do { try await executor.runRestorationPhase(afterReturn: after) { _ in XCTFail("Busy phase body") }; XCTFail("Expected busy phase") }
-            catch { XCTAssertTrue(error is SetupAuditUpgradeWorkExecutor.BusyBeforeBody) }
+            catch { XCTAssertTrue(error is SetupMaintenanceWorkExecutor.BusyBeforeBody) }
             XCTAssertEqual(ended.withLock { $0 }, 5)
             actual.cancel(); XCTAssertEqual(ended.withLock { $0 }, 5)
             resume.signal()

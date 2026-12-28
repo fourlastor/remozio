@@ -223,7 +223,7 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
         let verifyConfiguration: @Sendable () throws -> Void
         private let verifyCaller: @Sendable () throws -> Void
         private let restartAttempt: RestartAttempt?
-        private let cancellation: SetupAuditUpgradeCancellation?
+        private let cancellation: SetupMaintenanceCancellation?
         let inspect: @Sendable (InstalledAccountJobManifest) throws -> RuntimeJobStopSession.Observation
         let observe: @Sendable (InstalledAccountJobManifest, AuthorityCodeEntry, pid_t) throws -> any RuntimeJobExitWitness
         private let read: @Sendable () throws -> Frame
@@ -250,7 +250,7 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
             inspect: @escaping @Sendable (InstalledAccountJobManifest) throws -> RuntimeJobStopSession.Observation,
             observe: @escaping @Sendable (InstalledAccountJobManifest, AuthorityCodeEntry, pid_t) throws -> any RuntimeJobExitWitness,
             verifySetupIdentity: @escaping @Sendable () throws -> Void = {}, restartAttempt: RestartAttempt? = nil,
-            cancellation: SetupAuditUpgradeCancellation? = nil, nativeUnboundFiles: NativeFiles? = nil,
+            cancellation: SetupMaintenanceCancellation? = nil, nativeUnboundFiles: NativeFiles? = nil,
             ownedUnboundWriters: OwnedUnboundWriters? = nil, unboundJoined: SetupRetainedOrphanClaim.Joined? = nil,
             automaticStartup: Bool = false) {
             self.verifySetupIdentity = verifySetupIdentity; self.restartAttempt = restartAttempt
@@ -663,10 +663,10 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
     }
     struct OwnedSupervisorWork: Sendable {
         let phases: SetupRetainedInvocationReservation.RestorationPhases
-        let cancellation: SetupAuditUpgradeCancellation
+        let cancellation: SetupMaintenanceCancellation
         let control: AuthorityMaintenanceXPCClient.OwnedSupervisorPhaseControl?
         let verifyClient: @Sendable () throws -> Void
-        init(phases: SetupRetainedInvocationReservation.RestorationPhases, cancellation: SetupAuditUpgradeCancellation,
+        init(phases: SetupRetainedInvocationReservation.RestorationPhases, cancellation: SetupMaintenanceCancellation,
             control: AuthorityMaintenanceXPCClient.OwnedSupervisorPhaseControl? = nil,
             verifyClient: @escaping @Sendable () throws -> Void = {}) throws {
             try RuntimeMaintenanceOwnedControl.require()
@@ -727,7 +727,7 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
     }
     /// A terminal row grants no recovery owner and does not need the current release's restoration floor.
     static func openForSupervisor(accountID: Data, phases: SetupRetainedInvocationReservation.RestorationPhases,
-        cancellation: SetupAuditUpgradeCancellation, validate: @escaping @Sendable () throws -> Void) throws -> NativeOpening {
+        cancellation: SetupMaintenanceCancellation, validate: @escaping @Sendable () throws -> Void) throws -> NativeOpening {
         let terminal = NativeTerminalCapture()
         if let owner = try open(accountID: accountID, explicit: nil, nativePhases: phases,
             cancellation: cancellation, validate: validate, terminal: terminal) { return .owner(owner) }
@@ -735,7 +735,7 @@ final class RuntimeMaintenanceStartupRecovery: @unchecked Sendable {
     }
     private static func open(accountID: Data, explicit: ExplicitAuthority?,
         nativePhases: SetupRetainedInvocationReservation.RestorationPhases? = nil,
-        cancellation: SetupAuditUpgradeCancellation? = nil,
+        cancellation: SetupMaintenanceCancellation? = nil,
         validate: @escaping @Sendable () throws -> Void = {},
         terminal: NativeTerminalCapture? = nil) throws -> RuntimeMaintenanceStartupRecovery? {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }

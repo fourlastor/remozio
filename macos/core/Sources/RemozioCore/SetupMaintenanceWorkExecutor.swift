@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// One active blocking maintenance worker. Large configuration values must not exhaust the Swift executor's small stack.
-final class SetupAuditUpgradeWorkExecutor: @unchecked Sendable {
+final class SetupMaintenanceWorkExecutor: @unchecked Sendable {
     static let stackBytes = 8 * 1024 * 1024
     private let lock = NSLock()
     private let processID = getpid()
@@ -26,23 +26,23 @@ final class SetupAuditUpgradeWorkExecutor: @unchecked Sendable {
         }
     }
     private let name: String
-    init(name: String = "Remozio audit upgrade") { self.name = name }
+    init(name: String = "Remozio setup maintenance") { self.name = name }
 
     /// Only this executor can mint the retryable result, before it starts any body.
     final class BusyBeforeBody: Error, @unchecked Sendable { fileprivate init() {} }
     /// The hook runs once after the body returns, or before a refusal resumes the caller.
-    func runRestorationPhase<Value: Sendable>(cancellation: SetupAuditUpgradeCancellation = .init(),
+    func runRestorationPhase<Value: Sendable>(cancellation: SetupMaintenanceCancellation = .init(),
         afterReturn: (@Sendable () -> Void)? = nil,
-        _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
         try await execute(cancellation: cancellation, busy: BusyBeforeBody(), afterReturn: afterReturn ?? {}, body)
     }
-    func run<Value: Sendable>(cancellation: SetupAuditUpgradeCancellation = .init(), afterReturn: (@Sendable () -> Void)? = nil,
-                              _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+    func run<Value: Sendable>(cancellation: SetupMaintenanceCancellation = .init(), afterReturn: (@Sendable () -> Void)? = nil,
+                              _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
         try await execute(cancellation: cancellation, busy: AdministrativeSetupError.unavailable, afterReturn: afterReturn ?? {}, body)
     }
-    private func execute<Value: Sendable>(cancellation: SetupAuditUpgradeCancellation, busy: any Error,
+    private func execute<Value: Sendable>(cancellation: SetupMaintenanceCancellation, busy: any Error,
         afterReturn: @escaping @Sendable () -> Void,
-        _ body: @escaping @Sendable (SetupAuditUpgradeCancellation) throws -> Value) async throws -> Value {
+        _ body: @escaping @Sendable (SetupMaintenanceCancellation) throws -> Value) async throws -> Value {
         guard getpid() == processID else { afterReturn(); throw AdministrativeSetupError.unavailable }
         let probe = lock.withLock { ownedAttempts }
         do { try probe?.record() } catch { afterReturn(); throw error }
