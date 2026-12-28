@@ -1,4 +1,4 @@
-"""Pull request selection must run every job and core test that a change can affect, and everything when unsure."""
+"""Pull request and main push selection must run every job and core test that a change can affect, and everything when unsure."""
 import contextlib
 import importlib.util
 import io
@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('ci_pr_jobs', ROOT / 'scripts/ci-pr-jobs.py')
@@ -173,10 +174,39 @@ class JobSelectionTests(unittest.TestCase):
         for job in JOBS.JOBS:
             with self.subTest(job=job):
                 self.assertRegex(text, rf"needs\.changes\.outputs\.{job} == 'true'")
-        gated = re.findall(r"^  ([a-z-]+):\n(?:    .*\n)*?    if: \$\{\{ !cancelled\(\) && \(github\.event_name != "
-                           r"'pull_request' \|\| needs\.changes\.outputs\.", text, re.MULTILINE)
-        self.assertEqual(len(gated), len(JOBS.JOBS))
+        for job, output in JOBS.WORKFLOW_JOBS.items():
+            with self.subTest(gate=job):
+                body, _ = self.job_steps(text, job)
+                condition = re.search(r'^    if: (.*)$', body, re.MULTILINE).group(1)
+                name = f'needs.changes.outputs.{output}'
+                # Only 'true' runs a job on a pull request. Elsewhere only 'false' stops it, so a selection that failed
+                # and has no outputs runs every job.
+                self.assertEqual(condition, f"${{{{ !cancelled() && {name} != 'false' && "
+                                            f"(github.event_name != 'pull_request' || {name} == 'true') }}}}")
 
+    def test_a_main_push_compares_with_the_last_run_that_succeeded(self):
+        body, steps = self.job_steps(WORKFLOW.read_text(), 'changes')
+        self.assertIn('      actions: read', body)
+        step = next(step for step in steps if step.startswith('name: Select the jobs'))
+        script = step.split('        run: |\n', 1)[1]
+        self.assertIn('--branch main --event push \\\n              --status success --limit 1 ', script)
+        self.assertNotIn('failure', script)
+        cases = [('a run', 'push', 'echo abc', 'true', '--main-base abc '), ('no run', 'push', 'true', 'true', '--main-base  '),
+                 ('no answer', 'push', 'exit 1', 'true', '--main-base  '),
+                 ('a commit that cannot be fetched', 'push', 'echo abc', 'exit 1', '--main-base abc '),
+                 ('nightly', 'schedule', 'exit 1', 'exit 1', '--all '), ('manual', 'workflow_dispatch', 'exit 1', 'exit 1', '--all '),
+                 ('pull request', 'pull_request', 'exit 1', 'exit 1', '--merge-commit HEAD ')]
+        for name, event, gh, git, arguments in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, 'log')
+                for tool, line in (('gh', gh), ('git', git), ('python3', f'for a in "$@"; do printf "%s " "$a"; done > "{log}"')):
+                    stub = Path(directory, tool)
+                    stub.write_text(f'#!/bin/sh\n{line}\n')
+                    stub.chmod(0o755)
+                subprocess.run(['bash', '-eo', 'pipefail', '-c', script], check=True, capture_output=True, env={
+                    'PATH': f'{directory}:/usr/bin:/bin', 'GITHUB_EVENT_NAME': event, 'GITHUB_REPOSITORY': 'owner/name',
+                    'GITHUB_OUTPUT': str(Path(directory, 'output'))})
+                self.assertIn(f'ci-pr-jobs.py {arguments}--github-output ', log.read_text())
 
     def job_steps(self, text, job):
         body = re.search(rf'^  {job}:\n((?:(?:    .*)?\n)+?)(?=^  [a-z-]+:\n|\Z)', text, re.MULTILINE).group(1)
@@ -701,6 +731,83 @@ class CoreTestSelectionTests(unittest.TestCase):
             self.assertEqual({job: values[job] for job in JOBS.JOBS}, {job: 'true' for job in JOBS.JOBS})
             self.assertEqual((values['mac_core_mode'], values['mac_core_tests']), ('full', ''))
             self.assertEqual(values['mac_release'], 'true')
+
+    def main_push(self, base):
+        """The outputs, the run summary and the log of the selection for a push of HEAD to main."""
+        with tempfile.TemporaryDirectory() as elsewhere:
+            output, summary = Path(elsewhere, 'output'), Path(elsewhere, 'summary')
+            with unittest.mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(JOBS.main(['--main-base', base, '--github-output', str(output)]), 0)
+            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            return values, summary.read_text(), printed.getvalue()
+
+    def assert_everything_runs(self, values):
+        self.assertEqual({job: values[job] for job in JOBS.JOBS}, {job: 'true' for job in JOBS.JOBS})
+        self.assertEqual((values['mac_core_mode'], values['mac_core_tests'], values['mac_release']), ('full', '', 'true'))
+
+    def test_a_main_push_selects_from_everything_since_the_last_run_that_succeeded(self):
+        with tempfile.TemporaryDirectory() as directory, working_directory(directory):
+            repository = GitRepository(directory)
+
+            def push(path, text='1\n'):
+                repository.write(path, text)
+                repository.commit(path)
+                return repository.git('rev-parse', 'HEAD')
+
+            succeeded = push('README.md')
+            failed = push('macos/core/Sources/A.swift')
+            push('android/A.kt')
+            head = push('docs/a.md')
+
+            # Several merges in one run: the jobs of all of them.
+            values, summary, _ = self.main_push(succeeded)
+            selected = {job for job in JOBS.JOBS if values[job] == 'true'}
+            self.assertEqual(selected, {'mac', 'mac_experiments', 'mac_core', 'mac_interop', 'android'})
+            # A pull request runs only the smoke classes and the Debug app for this change. Main runs everything there.
+            self.assertEqual((values['mac_core_mode'], values['mac_core_tests'], values['mac_release']), ('full', '', 'true'))
+            self.assertIn(succeeded, summary)
+            self.assertIn('Skipped, because none of their inputs changed: linux-protocol, ios, kotlin, push-relay.', summary)
+
+            # An earlier failed run is never the base: with it, the Mac jobs that failed there would not run again.
+            values, _, _ = self.main_push(failed)
+            self.assertEqual({job for job in JOBS.JOBS if values[job] == 'true'}, {'android'})
+
+            # A change that no job reads skips them all; the Python checks have no selection.
+            values, summary, _ = self.main_push(repository.git('rev-parse', 'HEAD^'))
+            self.assertEqual({values[job] for job in JOBS.JOBS}, {'false'})
+            for job in JOBS.WORKFLOW_JOBS:
+                self.assertIn(job, summary)
+
+            # No earlier run, a commit that is not there, the pushed commit itself, and a name in place of a commit.
+            for base in ('', '0' * 40, head, 'main'):
+                with self.subTest(base=base):
+                    values, summary, printed = self.main_push(base)
+                    self.assert_everything_runs(values)
+                    self.assertIn('Every job runs in full: ', summary)
+                    self.assertIn('::warning::', printed)
+
+            # The workflow, the selection itself and shared build inputs run every job, as on a pull request.
+            for path in ('.github/workflows/checks.yml', 'scripts/ci-pr-jobs.py', 'gradle.properties', 'protocol/vectors/a.json'):
+                with self.subTest(path=path):
+                    base = repository.git('rev-parse', 'HEAD')
+                    push(path)
+                    values, summary, _ = self.main_push(base)
+                    self.assert_everything_runs(values)
+                    self.assertIn('Skipped, because none of their inputs changed: none.', summary)
+
+    def test_a_removed_core_test_still_runs_the_full_suite_on_main(self):
+        # On a pull request this selects no test, so the job is skipped. On main a selected job never runs a part.
+        with tempfile.TemporaryDirectory() as directory, working_directory(directory):
+            repository = GitRepository(directory)
+            name = 'macos/core/Tests/RemozioCoreTests/OldTests.swift'
+            repository.write(name, 'import XCTest\n')
+            repository.commit('base')
+            base = repository.git('rev-parse', 'HEAD')
+            repository.git('rm', '--quiet', name)
+            repository.git('commit', '--quiet', '-m', 'remove')
+            values, _, _ = self.main_push(base)
+            self.assertEqual((values['mac_core'], values['mac_core_mode']), ('true', 'full'))
 
     def test_all_selects_every_job_and_the_full_suite(self):
         with tempfile.TemporaryDirectory() as directory:

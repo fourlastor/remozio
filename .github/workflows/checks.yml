@@ -2,8 +2,9 @@ name: Checks
 # Pull requests are a fast sanity check. They run only the jobs whose inputs they change, and the Mac core tests job
 # runs only the macos/core tests that they add or change plus a smoke set (scripts/ci-pr-jobs.py explains the rules).
 # The Mac build job builds the Release app on a pull request only when the pull request changes a Release input.
-# Pushes to main, the nightly run and manual runs run every job and the full suite, so the nightly run of the full
-# matrix catches an input or a test that the selection misses.
+# A push to main runs the jobs whose inputs changed since the last main push run that succeeded, always with the full
+# macos/core suite and both Mac apps. The nightly run and manual runs run every job and the full suite, so the nightly
+# run of the full matrix catches an input or a test that the selection misses.
 on:
   pull_request:
   push:
@@ -20,13 +21,16 @@ concurrency:
   group: checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # Each other job except the Python checks needs this one and runs when its output is 'true' or the event is not a
-  # pull request. Its `!cancelled()` keeps it running on main when this job fails; on a pull request, a failure here
-  # skips the jobs and fails the run.
+  # Each other job except the Python checks needs this one. On a pull request it runs when its output is 'true', so a
+  # failure here skips the jobs and fails the run. On every other event it runs unless its output is 'false', and its
+  # `!cancelled()` keeps it running when this job fails, so a failed selection runs everything on main.
   changes:
     name: Select jobs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read # Finds the last main push run that succeeded.
+      contents: read
     outputs:
       linux: ${{ steps.select.outputs.linux }}
       mac: ${{ steps.select.outputs.mac }}
@@ -47,9 +51,19 @@ jobs:
           fetch-depth: 2
       - name: Select the jobs and macos/core tests that the changed paths need
         id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python3 scripts/ci-pr-jobs.py --merge-commit HEAD --github-output "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            # Only a run that succeeded: a job that failed in the last run must run again, also when nothing in its
+            # inputs changed since. cache-prepare has another base, because a failed run can save cache entries too.
+            BASE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow checks.yml --branch main --event push \
+              --status success --limit 1 --json headSha --jq '.[0].headSha // empty') || BASE=
+            if [ -n "$BASE" ]; then git fetch --quiet --no-tags --depth=1 origin "$BASE" || true; fi
+            # An empty base, or one that was not fetched, selects every job.
+            python3 scripts/ci-pr-jobs.py --main-base "$BASE" --github-output "$GITHUB_OUTPUT"
           else
             python3 scripts/ci-pr-jobs.py --all --github-output "$GITHUB_OUTPUT"
           fi
@@ -63,7 +77,7 @@ jobs:
   linux-protocol:
     name: Linux Swift protocol
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.linux != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true') }}
     runs-on: ubuntu-24.04
     # Ubuntu mirror lookups failed for about an hour on 2026-11-11; with apt retries the
     # packages still arrived, in about 16 minutes instead of under one.
@@ -212,7 +226,7 @@ jobs:
   mac:
     name: Mac build
     needs: [changes, cache-prepare]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.mac == 'true') }}
     runs-on: macos-26
     timeout-minutes: 120
     outputs:
@@ -302,7 +316,7 @@ jobs:
   mac-experiments:
     name: Mac experiments
     needs: [changes, cache-prepare]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_experiments == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac_experiments != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_experiments == 'true') }}
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
@@ -370,7 +384,7 @@ jobs:
   mac-core:
     name: Mac core tests
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_core == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac_core != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_core == 'true') }}
     runs-on: macos-26
     # The full suite takes about 54 minutes: 18 to build the tests without a cache and 36 to run them (#737). 120
     # minutes leaves room for new tests and slow runners; a hung test still ends the job.
@@ -458,7 +472,7 @@ jobs:
   mac-interop:
     name: Mac interoperability
     needs: [changes, cache-prepare]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.mac_interop == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac_interop != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_interop == 'true') }}
     runs-on: macos-26
     timeout-minutes: 20
     outputs:
@@ -556,7 +570,7 @@ jobs:
   ios:
     name: iOS build
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.ios == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.ios != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.ios == 'true') }}
     runs-on: macos-26
     timeout-minutes: 45
     outputs:
@@ -614,7 +628,7 @@ jobs:
   kotlin:
     name: Kotlin protocol
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.kotlin == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.kotlin != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.kotlin == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -661,7 +675,7 @@ jobs:
   android:
     name: Android build
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.android == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.android != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.android == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -710,7 +724,7 @@ jobs:
   push-relay:
     name: Push relay Worker
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.push_relay == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.push_relay != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.push_relay == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
