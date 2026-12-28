@@ -61,17 +61,18 @@ workflow remain sensitive. Workflow edits confined to Linux jobs still start a
 cold compatibility namespace. If a future Mac build consumes an exempt input,
 revisit the table; do not extend it without auditing dependencies.
 
-The third exemption covers the phone sources: regular files with mode 0644 under the
-top-level `android/` and `phone/` directories (`PHONE_ONLY_ROOTS`). Adding or removing
-one keeps the outputs. Before December 2026 it discarded them, and on main it also
-deleted the three Mac entries, although no cached Mac build reads these directories.
+The third exemption covers the phone sources and the push relay Worker: regular files
+with mode 0644 under the top-level `android/`, `phone/` and `push-relay/` directories
+(`NON_MAC_ROOTS`). Adding or removing one keeps the outputs. Before December 2026 it
+discarded them, and on main it also deleted the three Mac entries, although no cached
+Mac build reads these directories.
 A symlink or any other mode there still builds cold, and a package manifest or Xcode
 project there still changes the compatibility settings. A repository test searches
 every Swift package manifest, Xcode project other than the iOS one, and build script,
 and fails when one names these directories, also in a path that Python code puts
 together. If a Mac build starts to read them, remove the exemption.
 
-Documentation, phone sources and the audited Linux inputs remain in the exact content key,
+Documentation, the files under these directories and the audited Linux inputs remain in the exact content key,
 manifest, byte/mode/type checks, timestamp checks and save-stability check. Thus a change can reuse a compatible-prefix
 cache but cannot masquerade as identical input. Even a changed document with its
 old timestamp still triggers the conservative collision fallback. Symlink targets

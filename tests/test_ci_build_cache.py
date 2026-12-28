@@ -17,21 +17,21 @@ SPEC = importlib.util.spec_from_file_location('ci_build_cache', Path(__file__).r
 CACHE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CACHE)
 
-# Scripts that no cached Mac build runs: the phone and iOS builds, the Linux hosts, the Gradle wrapper check and the CI
-# scripts that name every tree. Every other script is searched, so a new Mac script needs no entry here.
+# Scripts that no cached Mac build runs: the phone and iOS builds, the Linux hosts, the push relay Worker, the Gradle
+# wrapper check and the CI scripts that name every tree. Every other script is searched, so a new Mac script needs no entry here.
 NOT_CACHED_MAC_SCRIPTS = re.compile(
-    r'^scripts/(?:prepare-android-.*|build-ios-app\.sh|test-ios-app\.sh|(?:check|run)-linux-.*|check-local\.sh|ci-pr-jobs\.py|'
+    r'^scripts/(?:prepare-android-.*|build-ios-app\.sh|test-ios-app\.sh|(?:check|run)-linux-.*|check-push-relay\.sh|check-local\.sh|ci-pr-jobs\.py|'
     r'ci-build-cache\.py)$')
 
 
-def names_phone_root(text):
-    """Whether a path in the text has a component that is a phone root, such as ../../android/app or "phone"."""
-    roots = '|'.join(CACHE.PHONE_ONLY_ROOTS)
+def names_non_mac_root(text):
+    """Whether a path in the text has a component that is a root without Mac inputs, such as ../../android/app or "phone"."""
+    roots = '|'.join(CACHE.NON_MAC_ROOTS)
     return re.search(rf'(?:^|[\s"\'=:(,/])(?:{roots})(?:/|$)|/(?:{roots})(?=$|["\'\s),;])', text, re.MULTILINE) is not None
 
 
-def python_phone_paths(source):
-    """String constants that can be a path into a phone root. A mapping key or a compared value is not a path."""
+def python_non_mac_paths(source):
+    """String constants that can be a path into a root without Mac inputs. A mapping key or a compared value is not a path."""
     tree = ast.parse(source)
     ignored = set()
     for node in ast.walk(tree):
@@ -42,7 +42,7 @@ def python_phone_paths(source):
         elif isinstance(node, ast.Compare):
             ignored.update(id(value) for value in (node.left, *node.comparators))
     return [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
-            and id(node) not in ignored and names_phone_root(node.value)]
+            and id(node) not in ignored and names_non_mac_root(node.value)]
 
 
 class BuildCacheTests(unittest.TestCase):
@@ -426,8 +426,9 @@ class BuildCacheTests(unittest.TestCase):
         self.assertFalse(result['requires_clean_build'])
         self.assertEqual((result['changed'], result['missing']), (1, 1))
 
-    def test_phone_sources_can_be_added_and_removed_without_discovery(self):
-        for name in ('android/app/src/main/kotlin/New.kt', 'android/app/src/main/res/drawable/ic_new.xml', 'phone/ui/src/New.kt'):
+    def test_phone_and_push_relay_sources_can_be_added_and_removed_without_discovery(self):
+        for name in ('android/app/src/main/kotlin/New.kt', 'android/app/src/main/res/drawable/ic_new.xml', 'phone/ui/src/New.kt',
+                     'push-relay/src/new.ts', 'push-relay/NEW.md'):
             with self.subTest(name=name):
                 path = self.root / name
                 for change in ('add', 'remove'):
@@ -455,6 +456,8 @@ class BuildCacheTests(unittest.TestCase):
                  ('a symlink', lambda: symlink('phone/link.kt')),
                  ('a file named like a root', lambda: self.add('phone')),
                  ('a lookalike root', lambda: self.add('android-tools/New.kt')),
+                 ('a push relay executable', lambda: self.add('push-relay/tool.ts', mode=0o755)),
+                 ('a push relay lookalike', lambda: self.add('push-relay-tools/new.ts')),
                  ('a nested directory', lambda: self.add('experiments/android/New.kt')))
         for label, change in cases:
             with self.subTest(label):
@@ -475,21 +478,21 @@ class BuildCacheTests(unittest.TestCase):
         self.assertTrue(CACHE.restore_inputs(self.root, captured)['requires_clean_build'])
 
     def test_a_package_or_project_in_a_phone_root_changes_the_identity(self):
-        for name in ('android/Package.swift', 'phone/App.xcodeproj/project.pbxproj', 'phone/Base.xcconfig'):
+        for name in ('android/Package.swift', 'phone/App.xcodeproj/project.pbxproj', 'phone/Base.xcconfig', 'push-relay/Package.swift'):
             with self.subTest(name=name):
                 before = CACHE.settings_inventory(CACHE.capture_inputs(self.root))
                 self.add(name)
                 self.assertNotEqual(before, CACHE.settings_inventory(CACHE.capture_inputs(self.root)))
 
     @unittest.skipUnless((CACHE.ROOT / '.git').exists(), 'needs the repository checkout')
-    def test_no_cached_mac_build_reads_the_phone_roots(self):
+    def test_no_cached_mac_build_reads_the_roots_without_mac_inputs(self):
         searched = 0
         for name in CACHE.tracked_paths(CACHE.ROOT):
             path = CACHE.ROOT / name
             if name.startswith('scripts/'):
                 if NOT_CACHED_MAC_SCRIPTS.match(name):
                     continue
-            elif name.startswith(('ios/', 'tests/', '.agents/', *(f'{root}/' for root in CACHE.PHONE_ONLY_ROOTS))) or not (
+            elif name.startswith(('ios/', 'tests/', '.agents/', *(f'{root}/' for root in CACHE.NON_MAC_ROOTS))) or not (
                     Path(name).name == 'Package.swift' or name.endswith(('.xcconfig', '.py', '.sh'))
                     or '.xcodeproj/' in name or '.xcworkspace/' in name):
                 continue
@@ -498,32 +501,33 @@ class BuildCacheTests(unittest.TestCase):
             searched += 1
             with self.subTest(name=name):
                 text = path.read_text()
-                self.assertFalse(python_phone_paths(text) if name.endswith('.py') else names_phone_root(text),
-                                 f'{name} reads a phone root, so scripts/ci-build-cache.py must not ignore its file set')
+                self.assertFalse(python_non_mac_paths(text) if name.endswith('.py') else names_non_mac_root(text),
+                                 f'{name} reads a root without Mac inputs, so scripts/ci-build-cache.py must not ignore its file set')
         self.assertGreater(searched, 40)
-        # A tracked symlink into a phone root would let a package read it without naming it.
+        # A tracked symlink into a root without Mac inputs would let a package read it without naming it.
         for name in CACHE.tracked_paths(CACHE.ROOT):
             path = CACHE.ROOT / name
-            if path.is_symlink() and not name.startswith(('ios/', *(f'{root}/' for root in CACHE.PHONE_ONLY_ROOTS))):
-                self.assertFalse(names_phone_root(os.readlink(path)), name)
+            if path.is_symlink() and not name.startswith(('ios/', *(f'{root}/' for root in CACHE.NON_MAC_ROOTS))):
+                self.assertFalse(names_non_mac_root(os.readlink(path)), name)
 
-    def test_the_phone_root_search_finds_paths_in_every_form(self):
+    def test_the_root_search_finds_paths_in_every_form(self):
         for source in ("ROOT / 'android'", "ROOT / 'phone' / 'ui'", "Path('android/app')", "os.path.join(ROOT, 'phone')",
                        "ROOT.joinpath('android')", "f'{ROOT}/android/app'", "f'{ROOT}/phone'", "run('swift', '../../phone/ui')",
-                       "DIRS = ('macos', 'android')", "ROOT.glob('android/**/*.kt')", "x = {'path': 'android'}"):
+                       "DIRS = ('macos', 'android')", "ROOT.glob('android/**/*.kt')", "x = {'path': 'android'}",
+                       "ROOT / 'push-relay' / 'src'", "f'{ROOT}/push-relay'"):
             with self.subTest(source=source):
-                self.assertTrue(python_phone_paths(source))
+                self.assertTrue(python_non_mac_paths(source))
         for source in ("report['phone'].lower()", "{'phone': 1}", "role == 'phone'", "'phone.routing-frame'",
-                       "':phone-core:test'", "'the phone checks'", "'android-37'"):
+                       "':phone-core:test'", "'the phone checks'", "'android-37'", "'remozio-push-relay-v1'", "'https://push-relay.example.com'"):
             with self.subTest(source=source):
-                self.assertFalse(python_phone_paths(source))
+                self.assertFalse(python_non_mac_paths(source))
         for text in ('.package(path: "../../phone")', 'path = ../../android/app;', '"$(SRCROOT)/../../phone/ui"',
-                     'cp -R android/app "$out"', 'cd "$ROOT/phone"', 'SEARCH = ../phone'):
+                     'cp -R android/app "$out"', 'cd "$ROOT/phone"', 'SEARCH = ../phone', 'cp push-relay/src/protocol.ts "$out"'):
             with self.subTest(text=text):
-                self.assertTrue(names_phone_root(text))
+                self.assertTrue(names_non_mac_root(text))
         for text in ('.target(name: "phone-core")', './gradlew :android-app:lintDebug', 'path = phones/a;'):
             with self.subTest(text=text):
-                self.assertFalse(names_phone_root(text))
+                self.assertFalse(names_non_mac_root(text))
 
     def test_unknown_linux_looking_paths_and_shared_inputs_stay_conservative(self):
         names = ('scripts/run-linux-new-experiment.py',
