@@ -144,11 +144,13 @@ public final class JournalDatabase {
             else { try validateIdentity(macID: macID, accountID: accountID, version: migrateFromVersion) }
             if readOnlyForCutover { try exec("PRAGMA query_only=ON") }
             else { try exec("PRAGMA journal_mode=DELETE") }
+            // Deleted values, such as the relay's Access token, must not stay in the file.
+            try exec("PRAGMA secure_delete=ON")
             try exec("PRAGMA synchronous=EXTRA")
             try exec("PRAGMA fullfsync=ON")
             guard try text("PRAGMA journal_mode") == "delete", try integer("PRAGMA synchronous") == 3,
                   try integer("PRAGMA fullfsync") == 1, try integer("PRAGMA foreign_keys") == 1,
-                  try integer("PRAGMA trusted_schema") == 0 else { throw JournalDatabaseError.invalidConfiguration }
+                  try integer("PRAGMA trusted_schema") == 0, try integer("PRAGMA secure_delete") == 1 else { throw JournalDatabaseError.invalidConfiguration }
             let tables = try AuditJournalTables(connection: connection, macID: macID, accountID: accountID,
                                                  recordLimits: recordLimits, descriptorLimits: descriptorLimits)
             self.tables = tables
@@ -549,7 +551,7 @@ public final class JournalDatabase {
         if format >= AuthorityJournalSchema.recoveryFormat {
             _ = try JournalContinuityDigest.requireCatalog(db, recoveryFormat: true, tier: version,
                 permanentReplay: format == AuthorityJournalSchema.permanentReplayFormat,
-                pushRelay: AuthorityJournalSchema.pushRelayInstalled(on: db))
+                pushRelay: AuthorityJournalSchema.pushRelayTables(on: db))
             try PairingRecoveryStageJournal.validateStorage(on: db)
         } else {
             try statement("""

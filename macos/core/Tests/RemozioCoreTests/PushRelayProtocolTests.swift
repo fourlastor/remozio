@@ -104,6 +104,9 @@ final class PushRelayProtocolTests: XCTestCase {
         XCTAssertEqual(parse(.register, 522, "<html>", retryAfter: nil), .retry(afterSeconds: nil))
         XCTAssertEqual(parse(.info, 500, #"{"error":"internal"}"#), .retry(afterSeconds: nil))
         XCTAssertEqual(parse(.info, 403, #"{"error":"mac_not_allowed"}"#), .macNotAllowed)
+        for (status, body) in [(403, "<!DOCTYPE html><title>Forbidden</title>"), (401, ""), (302, "")] {
+            XCTAssertEqual(parse(.wake, status, body), .accessRefused, "The relay names every refusal and never redirects")
+        }
         XCTAssertEqual(parse(.info, 401, #"{"error":"bad_time"}"#), .badTime)
         XCTAssertEqual(parse(.info, 401, #"{"error":"bad_signature"}"#), .badSignature)
         XCTAssertEqual(parse(.info, 400, "{}"), .badRequest)

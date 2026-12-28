@@ -775,6 +775,167 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try relay.reconcile()
         XCTAssertEqual(try relay.work().items, [], "One answer is enough")
     }
+    private func save(_ relay: PushRelayRoot, secret: String = "secret-one") throws -> PushRelayControlReply {
+        try relay.control(PushRelayControlRequest.decode(PushRelayControlRequest.setAccess(
+            PushRelayAccessToken(clientID: "id.access", clientSecret: secret)).encode()))
+    }
+    private func secret(_ request: URLRequest?) -> String? {
+        guard request?.value(forHTTPHeaderField: "CF-Access-Client-Id") == "id.access" else { return nil }
+        return request?.value(forHTTPHeaderField: "CF-Access-Client-Secret")
+    }
+    private func info(_ relay: PushRelayRoot, line: UInt = #line) throws -> PushRelayWorkItem {
+        try relay.reconcile()
+        let items = try PushRelayWorkBatch.decode(relay.work().encode()).items
+        XCTAssertEqual(items.map(\.request.operation), [.info], line: line)
+        return try XCTUnwrap(items.first, line: line)
+    }
+    private let accessPage = "<!DOCTYPE html><title>Forbidden</title>"
+    private func infoBody(_ state: String) -> String { #"{"result":"ok","project_id":"p","package":"dev.example.app","relay":"\#(state)"}"# }
+
+    func testTheAccessTokenGoesWithEveryRequestAndOnlyToItsOwnRelay() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        XCTAssertThrowsError(try save(relay), "A token needs a relay")
+        try relay.setEndpoint(endpoint)
+        XCTAssertEqual(try save(relay).hasAccessToken, true)
+        let first = try info(relay)
+        XCTAssertEqual(secret(first.request.urlRequest(timeoutSeconds: 1)), "secret-one")
+        XCTAssertNil(first.request.body.range(of: Data("secret-one".utf8)), "The signed body stays as the protocol defines it")
+        try relay.result(reply(first, 200, infoBody("ready")))
+        for connection in [nil, id(7)] {
+            let upgrade = try XCTUnwrap(relay.phoneRelayUpgrade(connection: connection))
+            XCTAssertEqual(try secret(PhoneRelayUpgrade.decode(upgrade.encode()).urlRequest), "secret-one")
+        }
+        try relay.setEndpoint(endpoint)
+        XCTAssertEqual(try relay.control(.read).hasAccessToken, true, "Saving the same address keeps the token")
+
+        try relay.setEndpoint(PushRelayEndpoint("https://other.example.com"))
+        XCTAssertEqual(try relay.control(.read).hasAccessToken, false)
+        XCTAssertNil(try secret(info(relay).request.urlRequest(timeoutSeconds: 1)))
+        try relay.setEndpoint(endpoint)
+        XCTAssertNil(try secret(info(relay).request.urlRequest(timeoutSeconds: 1)), "The old address does not get it back")
+    }
+
+    func testAnAccessRefusalIsRepeatedUntilTheRelayAnswers() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try relay.setEndpoint(endpoint)
+        _ = try save(relay)
+        try relay.result(reply(info(relay), 403, accessPage))
+        XCTAssertEqual(try relay.control(.read).status, .accessRefused, "It is not the relay that refuses this Mac")
+        for seconds in stride(from: 10, through: 120, by: 10) {
+            clock.advance(9_000); try relay.reconcile()
+            XCTAssertEqual(try relay.work().items, [])
+            clock.advance(1_000)
+            try relay.result(reply(info(relay), 200, infoBody("needs_access")))
+            XCTAssertEqual(try relay.control(.read).allowsPhones, false, "\(seconds)")
+        }
+        clock.advance(599_000); try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "After two minutes it asks rarely")
+        clock.advance(1_000)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        let ready = try PushRelayControlReply.decode(relay.control(.read).encode())
+        XCTAssertEqual(ready.status, .ready); XCTAssertTrue(ready.allowsPhones); XCTAssertTrue(ready.hasAccessToken)
+        clock.advance(3_600_000); try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [])
+    }
+
+    func testARemovalThatAccessRefusedGoesOutAfterANewToken() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        _ = try save(relay)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        try offer(journal, phone: 5)
+        try journal.withRequests { try $0.updatePushRelay { try $0.remove(phoneID: id(5)) } }
+        try relay.reconcile()
+        let revoke = try XCTUnwrap(relay.work().items.first)
+        XCTAssertEqual(revoke.request.operation, .revoke)
+        try relay.result(reply(revoke, 403, accessPage))
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [])
+        XCTAssertEqual(relay.status, .accessRefused)
+
+        _ = try save(relay, secret: "secret-two")
+        try relay.reconcile()
+        let again = try relay.work().items
+        XCTAssertEqual(Set(again.map(\.request.operation)), [.info, .revoke])
+        XCTAssertEqual(again.map { secret($0.request.urlRequest(timeoutSeconds: 1)) }, ["secret-two", "secret-two"])
+    }
+
+    func testARemovalThatAccessRefusedGoesOutWhenAccessWorksAgain() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try ready(journal, relay)
+        _ = try save(relay)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        try offer(journal, phone: 5)
+        try journal.withRequests { try $0.updatePushRelay { try $0.remove(phoneID: id(5)) } }
+        try relay.reconcile()
+        try relay.result(reply(XCTUnwrap(relay.work().items.first), 403, accessPage))
+        clock.advance(PushRelayRoot.accessRetryMilliseconds)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        XCTAssertEqual(try relay.work().items.map(\.request.operation), [.revoke])
+    }
+
+    func testAControlConnectionThatDoesNotStayOpenAsksTheRelayAgain() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start(); defer { relay.close() }
+        try relay.setEndpoint(endpoint)
+        _ = try save(relay)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        _ = try relay.phoneRelayUpgrade(connection: nil)
+        _ = try relay.phoneRelayUpgrade(connection: id(7))
+        try relay.reconcile()
+        XCTAssertEqual(try relay.work().items, [], "The first control connection says nothing yet")
+        _ = try relay.phoneRelayUpgrade(connection: nil)
+        try relay.result(reply(info(relay), 403, accessPage))
+        XCTAssertEqual(try relay.control(.read).status, .accessRefused, "Without a push, only this shows that phones cannot connect")
+    }
+
+    func testAMacThatUsesPushAlreadyCanSaveATokenAndRemoveItCompletely() throws {
+        let journal = try journal(), relay = relay(journal)
+        try relay.start()
+        try ready(journal, relay); try offer(journal, phone: 5)
+        relay.close(); try journal.close()
+        let old = try database(initialize: false)
+        XCTAssertNil(try old.read { try $0.withPushRelay { try $0?.settings() } }?.access, "A journal with today's three tables opens")
+        func save(_ secret: String?) throws {
+            try old.write { try $0.updatePushRelay { try $0.setAccess(secret.map { try .init(clientID: "id.access", clientSecret: $0) }) } }
+        }
+        try save("KNOWN-SECRET-1"); try old.close()
+        let file = fixture.root.appendingPathComponent("store/journal.sqlite")
+        XCTAssertNotNil(try Data(contentsOf: file).range(of: Data("KNOWN-SECRET-1".utf8)))
+        let reopened = try database(initialize: false)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.read { try $0.withPushRelay { try $0?.settings() } }?.access,
+            try PushRelayAccessToken(clientID: "id.access", clientSecret: "KNOWN-SECRET-1"))
+        for (secret, gone) in [("KNOWN-SECRET-2" as String?, "KNOWN-SECRET-1"), (nil, "KNOWN-SECRET-2")] {
+            try reopened.write { try $0.updatePushRelay { try $0.setAccess(secret.map { try .init(clientID: "id.access", clientSecret: $0) }) } }
+            XCTAssertNil(try Data(contentsOf: file).range(of: Data(gone.utf8)), "The old value does not stay in the file")
+        }
+        XCTAssertEqual(try reopened.read { try $0.withPushRelay { try $0?.phones() } }?.count, 1)
+    }
+
+    func testTheAccessTokenNeverAppearsInText() throws {
+        let token = try PushRelayAccessToken(clientID: " KNOWN-ID ", clientSecret: "KNOWN-SECRET\n")
+        let request = try PushRelaySignedRequest(endpoint: endpoint, operation: .wake, body: Data("{}".utf8),
+            publicKey: signer.publicKey, signature: Data(count: 64), access: token)
+        let upgrade = try PhoneRelayUpgrade.signed(endpoint: endpoint, access: token, connection: nil, timestamp: 1, id: id(1),
+            publicKey: signer.publicKey, sign: signer.sign)
+        let settings = PushRelaySettings(endpoint: endpoint, projectID: nil, packageName: nil, access: token)
+        let values: [Any] = [token, PushRelayControlRequest.setAccess(token), PushRelayWorkBatch(items: [.init(workID: UUID(), request: request)]), upgrade, settings]
+        for value in values {
+            var text = "\(value) \(String(reflecting: value))"
+            dump(value, to: &text)
+            XCTAssertFalse(text.contains("KNOWN"), "\(type(of: value))")
+        }
+        for bad in ["", "two words", "a\r\nHost: x", "é", String(repeating: "a", count: 257)] {
+            XCTAssertThrowsError(try PushRelayAccessToken(clientID: "id", clientSecret: bad))
+            XCTAssertThrowsError(try PushRelayAccessToken(clientID: bad, clientSecret: "secret"))
+        }
+    }
+
     /// Checks the signature over the path and returns the signed fields.
     private func signedFields(_ request: URLRequest, path: String) throws -> [String: Any] {
         XCTAssertEqual(request.url?.absoluteString, "wss://relay.example.com" + path)
@@ -789,7 +950,7 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
     }
 
     func testControlCallsRoundTrip() throws {
-        for request in [PushRelayControlRequest.read, .set("https://relay.example.com"), .clear, .check] {
+        for request in [PushRelayControlRequest.read, .set("https://relay.example.com"), .clear, .check, .removeAccess] {
             XCTAssertEqual(try PushRelayControlRequest.decode(request.encode()), request)
         }
         let reply = PushRelayControlReply(status: .ready, endpoint: "https://relay.example.com", projectID: "p",

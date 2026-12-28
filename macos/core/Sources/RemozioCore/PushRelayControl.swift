@@ -69,6 +69,8 @@ public enum PushRelayControlRequest: Sendable, Equatable {
     case set(String)
     case clear
     case check
+    case setAccess(PushRelayAccessToken)
+    case removeAccess
 
     public func encode() throws -> Data {
         var fields: [UInt64: CBORValue] = [0: .unsigned(1)]
@@ -77,17 +79,22 @@ public enum PushRelayControlRequest: Sendable, Equatable {
         case .set(let text): fields[1] = .unsigned(1); fields[2] = .text(text)
         case .clear: fields[1] = .unsigned(2)
         case .check: fields[1] = .unsigned(3)
+        case .setAccess(let token):
+            fields[1] = .unsigned(4); fields[2] = .text(token.clientID); fields[3] = .text(token.clientSecret)
+        case .removeAccess: fields[1] = .unsigned(5)
         }
         return try DeterministicCBOR.encode(.map(fields), limits: PushRelayControlReply.limits)
     }
 
-    /// The operation's name for logs. It never includes the URL.
+    /// The operation's name for logs. It never includes the URL or the Access token.
     var diagnosticName: String {
         switch self {
         case .read: "read"
         case .set: "set"
         case .clear: "clear"
         case .check: "check"
+        case .setAccess: "set_access"
+        case .removeAccess: "remove_access"
         }
     }
 
@@ -99,6 +106,10 @@ public enum PushRelayControlRequest: Sendable, Equatable {
         case (1, .text(let text)?) where f.count == 3 && text.utf8.count <= 300: return .set(text)
         case (2, nil) where f.count == 2: return .clear
         case (3, nil) where f.count == 2: return .check
+        case (4, _?) where f.count == 4:
+            guard let token = try PushRelayAccessToken.decode(f[2], f[3]) else { throw PushRelayError.invalidReply }
+            return .setAccess(token)
+        case (5, nil) where f.count == 2: return .removeAccess
         default: throw PushRelayError.invalidReply
         }
     }
@@ -107,24 +118,30 @@ public enum PushRelayControlRequest: Sendable, Equatable {
 /// What Root reports to the app. `invalidURL` answers a `set` with a URL that Root refused; nothing changed.
 public struct PushRelayControlReply: Sendable, Equatable {
     public enum Status: UInt64, Sendable {
-        case notConfigured = 0, checking, ready, macNotAllowed, relayMisconfigured, clockRejected, unreachable, invalidURL, requestRefused
+        case notConfigured = 0, checking, ready, macNotAllowed, relayMisconfigured, clockRejected, unreachable, invalidURL, requestRefused, accessRefused
     }
     public let status: Status
     public let endpoint: String?
     public let projectID: String?
     public let packageName: String?
+    /// An Access token is saved. Root never returns its values.
+    public let hasAccessToken: Bool
+    /// The relay's last answer said that Access protects it and that phones may connect through it.
+    public let allowsPhones: Bool
     /// The Worker secret that allows this Mac. The value is this Mac's public relay key.
     public let allowance: PushRelayMacAllowance
 
-    static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 4096, maxDepth: 1, maxItems: 16) } }
+    static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 4096, maxDepth: 1, maxItems: 32) } }
 
-    public init(status: Status, endpoint: String?, projectID: String?, packageName: String?, allowance: PushRelayMacAllowance) {
+    public init(status: Status, endpoint: String?, projectID: String?, packageName: String?, hasAccessToken: Bool = false,
+                allowsPhones: Bool = false, allowance: PushRelayMacAllowance) {
         self.status = status; self.endpoint = endpoint; self.projectID = projectID; self.packageName = packageName
-        self.allowance = allowance
+        self.hasAccessToken = hasAccessToken; self.allowsPhones = allowsPhones; self.allowance = allowance
     }
 
     public func encode() throws -> Data {
-        var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .unsigned(status.rawValue), 5: .bytes(allowance.publicKey)]
+        var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .unsigned(status.rawValue), 5: .bytes(allowance.publicKey),
+            6: .boolean(hasAccessToken), 7: .boolean(allowsPhones)]
         if let endpoint { fields[2] = .text(endpoint) }
         if let projectID { fields[3] = .text(projectID) }
         if let packageName { fields[4] = .text(packageName) }
@@ -133,8 +150,9 @@ public struct PushRelayControlReply: Sendable, Equatable {
 
     public static func decode(_ bytes: Data) throws -> PushRelayControlReply {
         guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), f[0] == .unsigned(1),
-              Set(f.keys).isSubset(of: [0, 1, 2, 3, 4, 5]),
-              case .unsigned(let raw) = f[1], let status = Status(rawValue: raw), case .bytes(let key) = f[5] else {
+              Set(f.keys).isSubset(of: [0, 1, 2, 3, 4, 5, 6, 7]),
+              case .unsigned(let raw) = f[1], let status = Status(rawValue: raw), case .bytes(let key) = f[5],
+              case .boolean(let hasAccessToken) = f[6], case .boolean(let allowsPhones) = f[7] else {
             throw PushRelayError.invalidReply
         }
         func text(_ key: UInt64) throws -> String? {
@@ -143,6 +161,7 @@ public struct PushRelayControlReply: Sendable, Equatable {
             return string
         }
         return PushRelayControlReply(status: status, endpoint: try text(2), projectID: try text(3), packageName: try text(4),
+            hasAccessToken: hasAccessToken, allowsPhones: allowsPhones,
             allowance: try PushRelayMacAllowance(publicKey: key))
     }
 }
@@ -157,6 +176,8 @@ extension PushRelayRoot {
             if let endpoint = try? PushRelayEndpoint(text) { try setEndpoint(endpoint) } else { refused = true }
         case .clear: try setEndpoint(nil)
         case .check: check()
+        case .setAccess(let token): try setAccess(token)
+        case .removeAccess: try setAccess(nil)
         }
         let settings = try settings()
         let status: PushRelayControlReply.Status = if refused { .invalidURL } else {
@@ -169,10 +190,11 @@ extension PushRelayRoot {
             case (_, .clockRejected): .clockRejected
             case (_, .unreachable): .unreachable
             case (_, .requestRefused): .requestRefused
+            case (_, .accessRefused): .accessRefused
             }
         }
         return PushRelayControlReply(status: status, endpoint: settings?.endpoint.origin, projectID: settings?.projectID,
-            packageName: settings?.packageName, allowance: try PushRelayMacAllowance(publicKey: publicKey))
+            packageName: settings?.packageName, hasAccessToken: settings?.access != nil, allowsPhones: allowsPhones, allowance: try PushRelayMacAllowance(publicKey: publicKey))
     }
 }
 

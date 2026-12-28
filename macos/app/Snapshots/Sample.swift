@@ -190,8 +190,9 @@ final class SampleModel {
     func setLogin(_ enabled: Bool) async { login.state = enabled ? .requiresApproval : .notRegistered }
     func allowLogin() { login.state = .enabled }
 
-    static func relayReply(_ status: PushRelayControlReply.Status, endpoint: String? = nil) -> PushRelayControlReply {
-        .init(status: status, endpoint: endpoint, projectID: nil, packageName: nil,
+    static func relayReply(_ status: PushRelayControlReply.Status, endpoint: String? = nil, token: Bool = false,
+                           allowsPhones: Bool = false) -> PushRelayControlReply {
+        .init(status: status, endpoint: endpoint, projectID: nil, packageName: nil, hasAccessToken: token, allowsPhones: allowsPhones,
             allowance: try! .init(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation))
     }
 
@@ -199,7 +200,9 @@ final class SampleModel {
     func sendRelay(_ request: PushRelayControlRequest) {
         switch request {
         case .set(let address): relay.reply = Self.relayReply(.macNotAllowed, endpoint: address)
-        case .check: relay.reply = Self.relayReply(.ready, endpoint: relay.endpoint)
+        case .check: relay.reply = Self.relayReply(.ready, endpoint: relay.endpoint, token: relay.hasAccessToken, allowsPhones: relay.hasAccessToken)
+        case .setAccess: relay.reply = Self.relayReply(.ready, endpoint: relay.endpoint, token: true)
+        case .removeAccess: relay.reply = Self.relayReply(.ready, endpoint: relay.endpoint)
         case .clear: relay.reply = Self.relayReply(.notConfigured); relayAddress = ""
         case .read: break
         }
