@@ -141,7 +141,7 @@ struct SampleMainWindow: View {
         case .pairedPhones:
             PairedPhonesSheet(openChannel: { model.phones }, expiredRePairs: .init(load: { [] }, discard: { _ in }),
                 rePairSheet: { _, _, title in AnyView(SampleRePair(content: { close in AnyView(pairing(title: title, close: close)) })) })
-        case .auditHistory, .recovery, .importSetup:
+        case .importSetup:
             VStack(alignment: .leading, spacing: 16) {
                 Text("Not in the sample").font(.title2)
                 Text("The installed app has a screen here. The sample leaves it out.")
@@ -171,7 +171,7 @@ struct SampleMainWindow: View {
         case .setUp: Task { if await model.enableSetupService() { sheets.open(.setup) } }
         case .openSystemSettings: model.openSystemSettings()
         case .tryAgain: model.refreshMain()
-        case .checkSetup: sheets.open(.setup)
+        case .finishSetup, .checkSetup: sheets.open(.setup)
         case .startServices: model.startServices()
         case .pairPhone: sheets.open(.pairing)
         case .showPhones: sheets.open(.pairedPhones)
