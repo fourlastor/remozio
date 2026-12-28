@@ -428,7 +428,7 @@
     <string name="pairing_setup_v2_wrong_field">This is a v2 invitation. Use a standard invitation in this field.</string>
     <string name="pairing_setup_lan_denied">Remozio needs access to your local network to find your Mac. Allow it in Android settings, then come back here.</string>
     <string name="pairing_setup_connect">Connect to Mac</string>
-    <string name="pairing_setup_waiting">Your Mac lists it with this ID.</string>
+    <string name="pairing_setup_waiting">Your Mac may ask for an administrator password. It lists this phone with this ID.</string>
     <string name="pairing_setup_choose_title">Choose this phone on your Mac</string>
     <string name="pairing_setup_confirm_title">Confirm the pairing</string>
     <string name="pairing_setup_checking_title">Checking with your Mac</string>
@@ -480,6 +480,7 @@
     <string name="notification_warning_turn_on">Turn on notifications</string>
     <string name="pairing_setup_failed">Could not connect to your Mac or verify it. Check that both devices are on the same network. Then choose Pair a phone on your Mac again.</string>
     <string name="pairing_setup_protection_unavailable">Could not protect the comparison window. Close it and try again.</string>
+    <string name="pairing_setup_not_confirmed">The pairing ended before your Mac confirmed this phone. The time may have run out. Choose Pair a phone on your Mac again to get a new code.</string>
     <string name="pairing_setup_expired">The time ran out. Choose Pair a phone on your Mac again to get a new code.</string>
     <string name="pairing_setup_closing">Closing this setup…</string>
     <string name="pairing_setup_done">Done</string>

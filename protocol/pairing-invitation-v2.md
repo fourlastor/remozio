@@ -16,7 +16,7 @@ Encode a deterministic CBOR map with exactly the following fields. Accept at mos
 | 5 | Null for initial enrollment. For re-pair, the four 16-byte values for Mac ID, account ID, predecessor phone ID, and predecessor epoch |
 | 6 | Window lifetime for display, from 1 to 300,000 milliseconds |
 
-The predecessor Mac and account must match the public invitation. Decoding checks canonical bytes, lengths and the exact set of keys. The Authority controls actual expiry using its elapsed clock. Handle the serialized invitation as a credential. The secret travels in the user’s local QR or copy flow and stays out of network frames and logs.
+The predecessor Mac and account must match the public invitation. Decoding checks canonical bytes, lengths and the exact set of keys. The Authority controls actual expiry using its elapsed clock. This lifetime ends when a phone proves that it read the code. The choice of the phone and the comparison then have their own limits. The transcript gives the phone the end of the comparison. Handle the serialized invitation as a credential. The secret travels in the user’s local QR or copy flow and stays out of network frames and logs.
 
 ## Connection proof
 

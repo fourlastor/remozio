@@ -34,6 +34,8 @@ internal data class PairingScreenState(
     val recoveryRecordID: CborValue.Bytes? = null,
     /** The attempt failed because the phone has no strong biometric enrolled. */
     val biometricNotEnrolled: Boolean = false,
+    /** The phone reached the Mac, but the connection ended before the Mac confirmed this phone. */
+    val macDidNotConfirm: Boolean = false,
     /** The saved pairing that the Mac can still confirm. */
     val unconfirmedRecordID: CborValue.Bytes? = null,
 )
@@ -73,6 +75,7 @@ internal fun PairingScreenState.connectionFailed(
     isRePair: Boolean,
     cleanupSucceeded: Boolean,
     biometricNotEnrolled: Boolean = false,
+    waitedForMac: Boolean = false,
 ): PairingScreenState {
     val phase = when (failure) {
         is RePairAlreadyPending -> PairingPhase.RECOVERY_PENDING
@@ -80,8 +83,9 @@ internal fun PairingScreenState.connectionFailed(
         is MacAlreadyPaired -> if (cleanupSucceeded) PairingPhase.ALREADY_PAIRED else PairingPhase.FAILED
         else -> if (isRePair && cleanupSucceeded) PairingPhase.RE_PAIR_FAILED else PairingPhase.FAILED
     }
-    val missingBiometric = biometricNotEnrolled && (phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED)
-    return copy(phase = phase, mayHaveSavedSetup = !cleanupSucceeded, biometricNotEnrolled = missingBiometric)
+    val failed = phase == PairingPhase.FAILED || phase == PairingPhase.RE_PAIR_FAILED
+    return copy(phase = phase, mayHaveSavedSetup = !cleanupSucceeded, biometricNotEnrolled = biometricNotEnrolled && failed,
+        macDidNotConfirm = waitedForMac && failed && cleanupSucceeded)
 }
 
 /** Retains one setup owner across rotation. Activity and biometric prompts are never retained here. */
@@ -193,6 +197,7 @@ internal class PairingViewModel(private val app: RemozioApplication) : ViewModel
                     mutable.value = mutable.value.connectionFailed(
                         failure, isRePair = rePairSuffix != null, cleanupSucceeded = result.isSuccess,
                         biometricNotEnrolled = missingBiometric,
+                        waitedForMac = owner.connectStage == PairingConnectStage.TRANSCRIPT,
                     )
                 }
             }

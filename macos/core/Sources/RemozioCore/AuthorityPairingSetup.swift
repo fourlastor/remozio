@@ -301,7 +301,9 @@ final class AuthorityPairingSetupAccess: Sendable {
     func stageV2(_ window: AuthorityPairingV2Window, connection: UUID, proposalBytes: Data,
                  authorize: () throws -> Void) throws -> PairingEnrollmentAttempt {
         let proposal = try window.takeProposal(connection: connection, matching: proposalBytes, at: now())
-        return try stage(proposal, proposalBytes: proposalBytes, window: window, authorize: authorize)
+        let attempt = try stage(proposal, proposalBytes: proposalBytes, window: window, authorize: authorize)
+        try window.staged(attempt)
+        return attempt
     }
 
     /// The proposal supplies phone claims only. Root chooses fresh setup identity, challenge, tag, nonce and expiry.

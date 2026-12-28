@@ -30,7 +30,7 @@ sequenceDiagram
 
 Pairing is explicit in Root-private startup configuration. Presence startup schema 1 remains byte-compatible when pairing is absent. Schema 2 requires a strict pairing configuration. Unknown versions, mixed fields and missing configuration fail without fallback.
 
-The pairing configuration pins the existing Mac transport public key and sets an attempt lifetime. The default is 120 seconds. The supported range is 1 through 300000 milliseconds. Provisioning must supply the correct local transport pin; a peer cannot select it.
+The pairing configuration pins the existing Mac transport public key and sets an attempt lifetime. The default is 120 seconds. The supported range is 1 through 300000 milliseconds. In version 2, this lifetime applies to the code and then again to the comparison. Between them, the user has 150 seconds to choose the phone and type the administrator password. Provisioning must supply the correct local transport pin; a peer cannot select it.
 
 The existing app Mach channel and presence selectors remain unchanged. Its optional combined interface adds a separate version 1 pairing handshake. Pairing remains inaccessible to the dedicated transport account and network peers. The connection registry and work budget retain their existing bounds.
 
