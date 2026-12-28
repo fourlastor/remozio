@@ -366,6 +366,8 @@ final class SetupRetainedOrphanClaimTests: XCTestCase, @unchecked Sendable {
             try JoinProbe(XCTUnwrap(first)).waitForFailure(); first?.abandon(); first = nil
             XCTAssertNotNil(old); f.assertHeld()
             let current = try f.claim(), actual = try joined(current)
+            // The worker thread reports its result before it lets go of the failed work, whose error holds the first claim.
+            for _ in 0..<500 where old != nil { usleep(10_000) }
             XCTAssertNil(old); XCTAssertEqual(calls.withLock { $0 }, 2)
             XCTAssertTrue(try actual.releaseIfWindowFree()); try f.assertReleased()
         }
