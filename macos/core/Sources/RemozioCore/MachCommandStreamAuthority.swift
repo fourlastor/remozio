@@ -9,17 +9,19 @@ final class MachCommandStreamAuthority {
     private let endpoint: MachCommandPrivateReplyPort
     private let output: MachCommandAuthorityPort
     private var incoming = CommandStreamReceiveSequence(direction: .toAuthority)
-    private var outgoing = CommandStreamReceiveSequence(direction: .toFrontend)
+    private var outgoing: CommandStreamReceiveSequence
     private var closed = false
     private var observedJob: CommandJobStatePayload?
     private var pendingJob: CommandJobStatePayload?
     private var pendingCurrentJobNonce: Data?
     private(set) var outputDrained = false
 
-    init(binding: CommandStreamBinding, original: RetainedCommandCaller, terminal: MachCommandReplyRight) throws {
+    /// `sent` continues the sequence of the routes that this caller already received.
+    init(binding: CommandStreamBinding, original: RetainedCommandCaller, terminal: MachCommandReplyRight,
+         sent: CommandStreamReceiveSequence = .init(direction: .toFrontend)) throws {
         try binding.validate()
         guard original.retainedAuditBinding != nil else { throw MachCommandHandshakeError.retired }
-        self.binding = binding; self.original = original
+        self.binding = binding; self.original = original; outgoing = sent
         output = try terminal.copyStreamRight()
         endpoint = try MachCommandPrivateReplyPort(queueLimit: 4)
     }
@@ -51,14 +53,14 @@ final class MachCommandStreamAuthority {
         observedJob = value; pendingJob = value
     }
     func flushJobState(checkPolicy: () throws -> Void) throws {
-        guard !closed, outgoing.next > 0, let pendingJob else { return }
+        guard !closed, outgoing.opened, let pendingJob else { return }
         try checkPolicy()
         if try send(.jobState(pendingJob)) { self.pendingJob = nil }
     }
     /// Recompute unsent replies on every attempt. Backpressure must not retain an older stopped confirmation.
     func flushCurrentJob(expression: String, userID: uid_t, auditSessionID: au_asid_t?, checkPolicy: () throws -> Void,
                          currentState: () throws -> CommandCurrentJobState) throws {
-        guard !closed, outgoing.next > 0, let nonce = pendingCurrentJobNonce else { return }
+        guard !closed, outgoing.opened, let nonce = pendingCurrentJobNonce else { return }
         try original.recheck(expression: expression, userID: userID, auditSessionID: auditSessionID)
         try checkPolicy()
         let value = CommandCurrentJobPayload(nonce: nonce, state: try currentState())
@@ -72,7 +74,7 @@ final class MachCommandStreamAuthority {
     }
     /// Internal fixture seam. Product callers supply the protected current code role through the method above.
     func receiveControl(expression: String, userID: uid_t, auditSessionID: au_asid_t?) throws -> CommandStreamFrame.Body? {
-        guard !closed, outgoing.next > 0 else { throw CommandStreamError.closed }
+        guard !closed, outgoing.opened else { throw CommandStreamError.closed }
         try original.recheck(expression: expression, userID: userID, auditSessionID: auditSessionID)
         let receiver = try MachCommandCallerReceiver(receivePort: endpoint.port, expression: expression,
             userID: userID, auditSessionID: auditSessionID, maxPayloadBytes: CommandStreamFrame.maximumBytes)

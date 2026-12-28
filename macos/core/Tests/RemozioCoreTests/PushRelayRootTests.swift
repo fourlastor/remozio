@@ -517,6 +517,16 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try wakes(relay).count, 1)
     }
 
+    /// The terminal of a request that stays on the Mac says to select "My phones". That must bring the waiting request to the phone.
+    func testARequestThatStayedOnTheMacReachesThePhoneAfterMyPhonesIsSelected() throws {
+        let router = Router(), (journal, relay) = try activeRelay(router: router); defer { relay.close() }
+        router.state.withLock { $0.destination = .localMac }
+        _ = try openRequest(journal)
+        XCTAssertTrue(try wakes(relay).isEmpty)
+        router.state.withLock { $0.destination = .phones }
+        XCTAssertEqual(try wakes(relay).count, 1)
+    }
+
     /// Returns the push lifetime of the first attempt and of an attempt after `delay` milliseconds without a result.
     private func wakeLifetimes(request lifetime: UInt64, delay: UInt64) throws -> [Int?] {
         let journal = try journal(enrolled: true), relay = relay(journal)

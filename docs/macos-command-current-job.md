@@ -1,12 +1,13 @@
 # Fresh command job queries
 
-The command channel supports fresh job queries when peers explicitly select local wires 10 or 11.
+The command channel supports fresh job queries when peers explicitly select local wires 10 to 13.
 Wire 10 uses mapped pseudoterminal (PTY) routing.
 Wire 11 keeps separate stdio and private controls.
-Both use submission schema 1 and input carrier 5. Capture schema 3 remains a separate contract.
+Wires 12 and 13 are the same two contracts with [messages about where a request goes](macos-command-frontend-runtime.md#where-a-request-goes).
+All use submission schema 1 and input carrier 5. Capture schema 3 remains a separate contract.
 Historical wires 1 through 9 retain their meanings and reject the new frames.
 The existing mapped caller entry point defaults to wires 8 and 9.
-The packaged CLI explicitly requests wires 10 and 11. It does not fall back after an incompatible offer.
+The packaged CLI requests wires 12 and 13, and also offers 10 and 11 for an older authority. It does not fall back after an incompatible offer.
 
 ## Exchange
 

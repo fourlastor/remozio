@@ -88,7 +88,7 @@ final class AuthorityCommandStartupConfigurationTests: XCTestCase {
         XCTAssertEqual(decoded.canonicalBytes, value.canonicalBytes)
         XCTAssertEqual(decoded.environment.map(\.name), [Data("A".utf8), Data("Z".utf8)])
         XCTAssertEqual(decoded.macID, id(1)); XCTAssertEqual(decoded.accountID, id(2)); XCTAssertEqual(decoded.callerUID, 501)
-        XCTAssertEqual(try decoded.capabilities.wireVersions, [10, 11])
+        XCTAssertEqual(try decoded.capabilities.wireVersions, [10, 11, 12, 13])
         XCTAssertEqual(try decoded.capabilities.submissionSchemaVersions, CommandSubmission.supportedSchemaVersions)
         XCTAssertEqual(AuthorityCommandStartupConfiguration.captureSchemaVersion, 3)
         XCTAssertEqual(decoded.approvalLifetimeMilliseconds, 60_000)

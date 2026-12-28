@@ -32,6 +32,8 @@ struct CommandStreamFrame: Equatable {
     static let inputWindow = 32768
     enum Direction { case toAuthority, toFrontend }
     enum Body: Equatable {
+        /// `route` keeps the raw number, so that a caller can ignore a route that it does not know.
+        case route(UInt64)
         case opened, output(Data), outputEnd, inputCredit(UInt32), jobState(CommandJobStatePayload)
         case input(Data), inputEnd, signal(UInt32), resize(UInt16, UInt16, UInt16, UInt16), cancel, outputDrained
         case currentJob(CommandCurrentJobPayload), queryCurrentJob(Data)
@@ -41,7 +43,7 @@ struct CommandStreamFrame: Equatable {
 
     var direction: Direction {
         switch body {
-        case .opened, .output, .outputEnd, .inputCredit, .jobState, .currentJob: .toFrontend
+        case .route, .opened, .output, .outputEnd, .inputCredit, .jobState, .currentJob: .toFrontend
         case .input, .inputEnd, .signal, .resize, .cancel, .outputDrained, .queryCurrentJob: .toAuthority
         }
     }
@@ -53,11 +55,13 @@ struct CommandStreamFrame: Equatable {
         switch body {
         case .currentJob, .queryCurrentJob:
             guard binding.profile.supportsCurrentJob else { throw CommandStreamError.malformed }
+        case .route:
+            guard binding.profile.supportsRequestRoute else { throw CommandStreamError.malformed }
         default: break
         }
         if binding.profile.supportsPipeExecutionControls {
             switch body {
-            case .opened, .signal, .cancel, .jobState, .currentJob, .queryCurrentJob: break
+            case .route, .opened, .signal, .cancel, .jobState, .currentJob, .queryCurrentJob: break
             default: throw CommandStreamError.malformed
             }
         }
@@ -71,6 +75,7 @@ struct CommandStreamFrame: Equatable {
             tag = 4; value = .unsigned(UInt64(count))
         case .jobState(let observation): tag = 5; value = try observation.fields
         case .currentJob(let observation): tag = 6; value = try observation.fields
+        case .route(let number): tag = 7; value = .unsigned(number)
         case .queryCurrentJob(let nonce):
             guard nonce.count == 32 else { throw CommandStreamError.binding }
             tag = 16; value = .bytes(nonce)
@@ -110,6 +115,9 @@ struct CommandStreamFrame: Equatable {
             body = .inputCredit(UInt32(count))
         case 5: body = .jobState(try CommandJobStatePayload.decode(value))
         case 6: body = .currentJob(try CommandCurrentJobPayload.decode(value))
+        case 7:
+            guard case .unsigned(let number) = value else { throw CommandStreamError.malformed }
+            body = .route(number)
         case 16:
             guard case .bytes(let nonce) = value, nonce.count == 32 else { throw CommandStreamError.binding }
             body = .queryCurrentJob(nonce)
@@ -139,6 +147,8 @@ struct CommandStreamFrame: Equatable {
 struct CommandStreamReceiveSequence {
     private(set) var next: UInt64 = 0
     private(set) var ended = false
+    /// Only routes can come before `opened`, and none after it.
+    private(set) var opened = false
     let direction: CommandStreamFrame.Direction
     func check(_ frame: CommandStreamFrame) throws {
         guard frame.direction == direction, frame.sequence == next, next < UInt64.max else { throw CommandStreamError.sequence }
@@ -150,7 +160,11 @@ struct CommandStreamReceiveSequence {
                 default: throw CommandStreamError.closed
                 }
             }
-            guard (next == 0) == (frame.body == .opened) else { throw CommandStreamError.closed }
+            if case .route = frame.body {
+                guard !opened else { throw CommandStreamError.closed }
+            } else {
+                guard opened != (frame.body == .opened) else { throw CommandStreamError.closed }
+            }
         case .toAuthority:
             if ended, case .input = frame.body { throw CommandStreamError.closed }
             if ended, frame.body == .inputEnd { throw CommandStreamError.closed }
@@ -158,6 +172,7 @@ struct CommandStreamReceiveSequence {
     }
     mutating func accept(_ frame: CommandStreamFrame) throws {
         try check(frame)
+        if frame.body == .opened { opened = true }
         if frame.body == .outputEnd || frame.body == .inputEnd { ended = true }
         next += 1
     }

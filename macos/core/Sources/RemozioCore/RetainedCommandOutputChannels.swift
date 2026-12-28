@@ -59,6 +59,11 @@ final class RetainedCommandOutputChannels {
         guard let result else { throw RetainedCommandOutputError.closed }
         try result.sendTerminalNonblocking(bytes)
     }
+    /// False means that nothing was queued.
+    func queueStreamNonblocking(_ bytes: Data) throws -> Bool {
+        guard !closed, let result else { throw RetainedCommandOutputError.closed }
+        return try result.queueStreamNonblocking(bytes)
+    }
     func recheckStreams() throws {
         guard !closed else { throw RetainedCommandOutputError.closed }
         try output.recheck(); try error.recheck()

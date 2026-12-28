@@ -151,6 +151,7 @@ public final class PushRelayRoot: @unchecked Sendable {
             let turn = try owner.pushRelayTurn(), now = try clock()
             let route = try routing(owner, turn.mode, now)
             let wakes = try owner.reconcileWakePublications(routing: route, now: now, receiptTimeMs: nil, trust: turn.trust)
+            owner.sendCommandRoutes(CommandRequestRoute(route))
             return (turn, wakes, route, now)
         }
         guard let settings = snapshot.settings else {
