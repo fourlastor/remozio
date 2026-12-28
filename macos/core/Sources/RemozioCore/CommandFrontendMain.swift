@@ -120,7 +120,6 @@ public enum CommandFrontendMain {
                 ?? CommandFrontendRelay(pipeSession: session)
             defer { do { try relay.close() } catch { report(EIO) } }
             try runtime.attach(session: session, terminal: terminal)
-            log(approvalWaitMessage)
             let outcome = try runLoop(relay: relay, runtime: runtime,
                 controlTimeoutMilliseconds: configuration.readiness.controlTimeoutMilliseconds)
             // Restore while returning signal routes are still installed, before publishing the native result.
@@ -130,8 +129,10 @@ public enum CommandFrontendMain {
     }
 
     static func runLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                        controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
-        do { return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds) }
+                        controlTimeoutMilliseconds: UInt32, report: (String) -> Void = log) throws -> CommandFrontendExit {
+        do {
+            return try driveLoop(relay: relay, runtime: runtime, controlTimeoutMilliseconds: controlTimeoutMilliseconds, report: report)
+        }
         catch {
             let original = error
             do { try restoreAfterFailure(relay: relay, runtime: runtime) }
@@ -152,9 +153,14 @@ public enum CommandFrontendMain {
     }
 
     private static func driveLoop(relay: CommandFrontendRelay, runtime: CommandFrontendRuntime,
-                                  controlTimeoutMilliseconds: UInt32) throws -> CommandFrontendExit {
+                                  controlTimeoutMilliseconds: UInt32, report: (String) -> Void) throws -> CommandFrontendExit {
         var pending: CommandFrontendSignals = []
         let clock = try AuthorityClock()
+        // The CLI cannot read the protected lifetime. Every installation uses this default.
+        var text = CommandRouteText(lifetimeMilliseconds: AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds)
+        let firstRouteDeadline = try clock.now().milliseconds
+            + CommandRouteText.firstRouteMilliseconds
+        if !relay.supportsRequestRoute, let line = text.withoutRoute() { report(line) }
         var candidateRevision: UInt64?, mirroredRevision: UInt64 = 0
         var query: (ticket: UInt64, deadline: UInt64)?
         var confirmation: (revision: UInt64, ticket: UInt64, deadline: UInt64)?
@@ -226,6 +232,9 @@ public enum CommandFrontendMain {
             switch try relay.advance(timeoutMilliseconds: controlTimeoutMilliseconds, nonblocking: true) {
             case .terminal(let result): return terminalExit(result)
             case .progress, .interrupted: continue
+            case .route(let route):
+                if let line = text.update(route) { report(line) }
+                continue
             case .jobState(let value):
                 if relay.supportsCurrentJobQueries {
                     switch value.state {
@@ -250,6 +259,12 @@ public enum CommandFrontendMain {
                 continue
             case .waiting, .foregroundRequired, .suspended: break
             }
+            var firstRouteWait: Int64?
+            if text.isWaitingForFirstRoute, !relay.acceptsControls {
+                let now = try clock.now().milliseconds
+                if now < firstRouteDeadline { firstRouteWait = Int64(firstRouteDeadline - now) }
+                else if let line = text.withoutRoute() { report(line) }
+            }
             let interests = relay.waitInterests
             let retry = interests.controlRetry || !pending.intersection([.interrupt, .terminate, .hangup, .quit, .brokenPipe, .continued, .suspend]).isEmpty
             let milliseconds: Int64
@@ -257,7 +272,8 @@ public enum CommandFrontendMain {
             else if retry { milliseconds = Int64(controlRetryMilliseconds) }
             else if interests.foregroundRetry || candidateRevision != nil { milliseconds = Int64(foregroundRetryMilliseconds) }
             else { milliseconds = -1 }
-            try runtime.wait(interests: interests, milliseconds: milliseconds)
+            try runtime.wait(interests: interests,
+                milliseconds: firstRouteWait.map { milliseconds < 0 ? $0 : min($0, milliseconds) } ?? milliseconds)
         }
     }
     private static func terminatingSignal(_ signals: CommandFrontendSignals) -> Int32? {
@@ -303,10 +319,6 @@ public enum CommandFrontendMain {
             return busy.label + ". Waiting before a fresh submission."
         }
     }
-
-    /// The CLI cannot read the protected value. Every installation uses this default.
-    static let approvalWaitMessage = "Waiting for approval on your phone, for up to "
-        + "\(AuthorityCommandStartupConfiguration.defaultApprovalLifetimeMilliseconds / 60_000) minutes."
 
     static func readinessExit(_ error: CommandCallerReadinessError,
                               report: (String) -> Void) -> CommandFrontendExit {

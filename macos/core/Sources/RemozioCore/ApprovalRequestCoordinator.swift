@@ -1014,6 +1014,14 @@ public final class ApprovalRequestCoordinator {
         return try wakePublication.snapshot(routing: routing, capacityLimitedRecipients: limited)
     }
 
+    /// Tells each waiting command where its request goes now. A caller that cannot be told loses nothing else.
+    func sendCommandRoutes(_ route: CommandRequestRoute) {
+        for entry in entries.values where entry.state.phase == .queued || entry.state.phase == .presented {
+            guard let command = entry.command, let request = entry.callerRequest else { continue }
+            try? command.sendRoute(route, request: request)
+        }
+    }
+
     /// A gateway acknowledgment may arrive after the request changes. Recheck before exposing an opaque transport hint.
     public func acknowledgeWakeRegistration(_ delivery: PhoneRequestDelivery, routing: PresenceRouting,
                                             now: AuthorityMoment, receiptTimeMs: UInt64?) throws -> Bool {

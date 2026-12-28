@@ -16,6 +16,7 @@ final class RetainedCommandExecutionResources {
     private let terminal: MachCommandReplyRight
     private let profile: CommandHandshakeProfile
     private let submissionDigest: Data
+    private let sentRoutes: CommandStreamReceiveSequence
     private var executionRetired = false
     private var closed = false
     private var terminalAttempted = false
@@ -29,10 +30,11 @@ final class RetainedCommandExecutionResources {
     init(capture: CommandCapture, caller: RetainedCommandCaller, input: RetainedCommandInputDescriptor,
          filesystem: CommandFilesystemCapture, outputs: RetainedCommandOutputChannels, terminal: MachCommandReplyRight,
          profile: CommandHandshakeProfile, submissionDigest: Data, request: CommandAdmittedRequest,
-         controlTerminal: RetainedCommandInputDescriptor? = nil, stdioObservation: RetainedCommandStdioObservation? = nil) {
+         controlTerminal: RetainedCommandInputDescriptor? = nil, stdioObservation: RetainedCommandStdioObservation? = nil,
+         sentRoutes: CommandStreamReceiveSequence = .init(direction: .toFrontend)) {
         self.capture = capture; self.caller = caller; self.input = input; self.filesystem = filesystem
         self.outputs = outputs; self.terminal = terminal; self.profile = profile; self.controlTerminal = controlTerminal; self.stdioObservation = stdioObservation
-        self.submissionDigest = submissionDigest; self.request = request
+        self.submissionDigest = submissionDigest; self.request = request; self.sentRoutes = sentRoutes
     }
     deinit { close() }
     var requiresMappedLayout: Bool { profile.supportsMappedLayout }
@@ -42,7 +44,7 @@ final class RetainedCommandExecutionResources {
     func makeStreamAuthority() throws -> MachCommandStreamAuthority {
         guard profile.supportsExecutionControls, !closed, !executionRetired else { throw CommandExecutionError.unavailable }
         return try MachCommandStreamAuthority(binding: .init(profile: profile, submission: capture.submission,
-            submissionDigest: submissionDigest, request: request), original: caller, terminal: terminal)
+            submissionDigest: submissionDigest, request: request), original: caller, terminal: terminal, sent: sentRoutes)
     }
     var requesterExitObserved: Bool { caller.requesterExitObserved }
 

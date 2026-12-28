@@ -60,6 +60,33 @@ final class CommandStreamFrameTests: XCTestCase {
         try up.accept(.init(sequence: 1, body: .signal(UInt32(SIGINT))))
         try up.accept(.init(sequence: 2, body: .outputDrained))
     }
+    func testRoutesComeOnlyBeforeOpenedAndOnlyWithTheirOwnWires() throws {
+        func mapped(_ wire: UInt64) -> CommandStreamBinding {
+            let old = binding()
+            return .init(profile: .init(wireVersion: wire, submissionSchemaVersion: 1, inputCarrierVersion: 5,
+                callerBinding: old.profile.callerBinding, macID: old.profile.macID, accountID: old.profile.accountID),
+                submission: old.submission, submissionDigest: old.submissionDigest, request: old.request)
+        }
+        let route = CommandStreamFrame(sequence: 0, body: .route(99))
+        for wire: UInt64 in [12, 13] {
+            let bytes = try route.encode(binding: mapped(wire))
+            XCTAssertEqual(try CommandStreamFrame.decode(bytes, binding: mapped(wire), direction: .toFrontend), route)
+            XCTAssertThrowsError(try CommandStreamFrame.decode(bytes, binding: mapped(wire), direction: .toAuthority))
+        }
+        for wire: UInt64 in [10, 11] { XCTAssertThrowsError(try route.encode(binding: mapped(wire))) }
+        var down = CommandStreamReceiveSequence(direction: .toFrontend)
+        try down.accept(route)
+        XCTAssertThrowsError(try down.accept(.init(sequence: 1, body: .output(Data([1])))))
+        try down.accept(.init(sequence: 1, body: .opened))
+        XCTAssertThrowsError(try down.accept(.init(sequence: 2, body: .route(1))))
+        XCTAssertThrowsError(try down.accept(.init(sequence: 2, body: .opened)))
+        // An older authority selects the older wire from the same offer.
+        for (capabilities, wire): (CommandHandshakeCapabilities, UInt64) in [(.mappedTerminalRequestRoute, 10), (.mappedPipeRequestRoute, 11)] {
+            let profile = mapped(wire).profile, offer = try CommandHandshakeOffer(nonce: Data(repeating: 10, count: 32), capabilities: capabilities)
+            XCTAssertEqual(try CommandHandshakeReply.decode(CommandHandshakeReply(nonce: offer.nonce, profile: profile).bytes, offer: offer,
+                macID: profile.macID, accountID: profile.accountID), profile)
+        }
+    }
     func testPipeControlsRequireTheirOwnOfferWithoutChangingLegacyProfiles() throws {
         let selected = binding(wire: 5).profile, nonce = Data(repeating: 10, count: 32)
         let bytes = try CommandHandshakeReply(nonce: nonce, profile: selected).bytes

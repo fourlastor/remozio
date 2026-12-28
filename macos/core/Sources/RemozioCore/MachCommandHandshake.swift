@@ -44,7 +44,13 @@ public struct CommandHandshakeCapabilities: Equatable, Sendable {
     /// Separate stdio controls with nonce-bound current job queries.
     public static let mappedPipeCurrentJobExecutionControls = CommandHandshakeCapabilities(knownWire: [11], submission: CommandSubmission.supportedSchemaVersions,
         input: [UInt64(MachCommandCallerReceiver.mappedIOInputCarrierVersion)])
-    fileprivate static let implemented = CommandHandshakeCapabilities(knownWire: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], submission: CommandSubmission.supportedSchemaVersions,
+    /// The mapped PTY contract, and messages about the route of a waiting request. An older authority selects wire 10.
+    public static let mappedTerminalRequestRoute = CommandHandshakeCapabilities(knownWire: [10, 12], submission: CommandSubmission.supportedSchemaVersions,
+        input: [UInt64(MachCommandCallerReceiver.mappedIOInputCarrierVersion)])
+    /// The separate stdio contract, and messages about the route of a waiting request. An older authority selects wire 11.
+    public static let mappedPipeRequestRoute = CommandHandshakeCapabilities(knownWire: [11, 13], submission: CommandSubmission.supportedSchemaVersions,
+        input: [UInt64(MachCommandCallerReceiver.mappedIOInputCarrierVersion)])
+    fileprivate static let implemented = CommandHandshakeCapabilities(knownWire: Set(1...13), submission: CommandSubmission.supportedSchemaVersions,
         input: [UInt64(MachCommandCallerReceiver.inputCarrierVersion), UInt64(MachCommandCallerReceiver.admissionInputCarrierVersion), UInt64(MachCommandCallerReceiver.ioInputCarrierVersion), UInt64(MachCommandCallerReceiver.mappedIOInputCarrierVersion)])
     private init(knownWire: Set<UInt64>, submission: Set<UInt64>, input: Set<UInt64>) {
         wireVersions = knownWire; submissionSchemaVersions = submission; inputCarrierVersions = input
@@ -117,16 +123,22 @@ public struct CommandHandshakeProfile: Equatable, Sendable {
         return Self(wireVersion: wire, submissionSchemaVersion: submission, inputCarrierVersion: input,
             callerBinding: binding, macID: mac, accountID: account)
     }
-    var supportsMappedLayout: Bool { [8, 9, 10, 11].contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 5 }
+    var supportsMappedLayout: Bool { (8...13).contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 5 }
     var supportsAdmissionResults: Bool { supportsMappedLayout || submissionSchemaVersion == 1 &&
         ((wireVersion == 2 && inputCarrierVersion == 3) || ([3, 4, 5, 6, 7].contains(wireVersion) && inputCarrierVersion == 4)) }
     var supportsExecutionChannels: Bool { supportsMappedLayout || [3, 4, 5, 6, 7].contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 4 }
-    var supportsStreamingExecution: Bool { supportsMappedLayout && [8, 10].contains(wireVersion) ||
+    var supportsStreamingExecution: Bool { supportsMappedLayout && [8, 10, 12].contains(wireVersion) ||
         [4, 6].contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 4 }
-    var supportsPipeExecutionControls: Bool { supportsMappedLayout && [9, 11].contains(wireVersion) ||
+    var supportsPipeExecutionControls: Bool { supportsMappedLayout && [9, 11, 13].contains(wireVersion) ||
         [5, 7].contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 4 }
     var supportsJobState: Bool { supportsMappedLayout || [6, 7].contains(wireVersion) && submissionSchemaVersion == 1 && inputCarrierVersion == 4 }
-    var supportsCurrentJob: Bool { supportsMappedLayout && [10, 11].contains(wireVersion) }
+    var supportsCurrentJob: Bool { supportsMappedLayout && wireVersion >= 10 }
+    var supportsRequestRoute: Bool { supportsMappedLayout && wireVersion >= 12 }
+    /// The messages that can wait for the caller. The routes get their own places, because the final result is sent only once.
+    var terminalQueueLimit: UInt32? {
+        guard supportsExecutionControls else { return nil }
+        return supportsRequestRoute ? 4 + UInt32(CommandRouteMessages.maximum) : 4
+    }
     var supportsExecutionControls: Bool { supportsStreamingExecution || supportsPipeExecutionControls }
     func supported(by capabilities: CommandHandshakeCapabilities) -> Bool {
         let understood = (wireVersion == 1 && submissionSchemaVersion == 1 && [2, 3].contains(inputCarrierVersion)) || supportsAdmissionResults
@@ -204,7 +216,7 @@ public final class RetainedCommandHandshake {
         let inputs = offer.capabilities.inputCarrierVersions.intersection(capabilities.inputCarrierVersions).sorted(by: >)
         let selected = wires.flatMap { wire in inputs.compactMap { input -> (UInt64, UInt64)? in
             (wire == 1 && [2, 3].contains(input)) || (wire == 2 && input == 3) ||
-                ([3, 4, 5, 6, 7].contains(wire) && input == 4) || ([8, 9, 10, 11].contains(wire) && input == 5) ? (wire, input) : nil
+                ([3, 4, 5, 6, 7].contains(wire) && input == 4) || ((8...13).contains(wire) && input == 5) ? (wire, input) : nil
         } }.first
         guard let (wire, input) = selected,
               let submission = offer.capabilities.submissionSchemaVersions.intersection(capabilities.submissionSchemaVersions).max() else {
@@ -413,6 +425,12 @@ final class MachCommandReplyRight {
             if code == MACH_SEND_TIMED_OUT || code == MACH_SEND_INTERRUPTED { return false }
             close(); throw MachCommandCallerError.mach(result)
         } catch { close(); throw error }
+    }
+    /// False means that nothing was queued. The right stays usable for the final result.
+    func queueStreamNonblocking(_ bytes: Data) throws -> Bool {
+        guard port != MACH_PORT_NULL else { throw MachCommandHandshakeError.retired }
+        guard identifier == MachCommandCallerReceiver.terminalReplyMessageID else { throw MachCommandHandshakeError.invalidConfiguration }
+        return try MachCommandWire.sendStream(bytes, destination: port)
     }
     func copyStreamRight() throws -> MachCommandAuthorityPort {
         guard identifier == MachCommandCallerReceiver.terminalReplyMessageID else { throw MachCommandHandshakeError.invalidConfiguration }
