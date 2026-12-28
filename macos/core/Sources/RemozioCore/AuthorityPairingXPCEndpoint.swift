@@ -542,8 +542,9 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
         lock.withLock {
             guard !closed, !busy else { return }
             do {
+                // The attempt goes first: a replacement must record its expiry, and its window ends with it.
+                if let attempt, try access.isExpired(attempt) { closeV2Window(); clearAttempt(); return }
                 if let v2Window { try access.expireV2WindowIfDue(v2Window) }
-                if let attempt, try access.isExpired(attempt) { clearAttempt() }
             } catch {
                 Self.logger.notice("pairing_attempt_dropped reason=\(Self.reason(error), privacy: .public)")
                 closeV2Window()

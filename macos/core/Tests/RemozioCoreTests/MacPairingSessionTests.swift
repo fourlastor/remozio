@@ -582,18 +582,61 @@ final class MacPairingSessionTests: XCTestCase {
         try await assertExpiredBeforeCommit(o)
     }
 
-    func testV2DeadlineIncludesTheOpenCallAndDoesNotRestartAtStaging() async throws {
-        let o = try Owner(elapsedAtV2OpenReply: 100); try await o.start()
-        let opened = await o.session.snapshot()
+    func testV2CodeTimeIncludesTheOpenCall() async throws {
+        let o = try Owner(elapsedAtV2OpenReply: 100)
+        let opened = try await o.session.start(label: "Fixture")
         XCTAssertEqual(opened.remainingMilliseconds, 900)
-        o.clock.setElapsed(800)
-        try await o.select()
-        let staged = await o.session.snapshot()
-        XCTAssertEqual(staged.remainingMilliseconds, 200)
+        await o.transport.removeCandidate()
         o.clock.setElapsed(1000)
-        do { _ = try await o.session.confirmComparison(enteredGroup: o.phoneComparisonGroup()); XCTFail("Extended the v2 window when staging") }
+        do { _ = try await o.session.current(); XCTFail("Kept a code after its time") }
         catch MacPairingSessionError.expired {}
         try await assertExpiredBeforeCommit(o)
+    }
+
+    func testV2AsksForAPhoneOnceMoreWhenTheCodeEnds() async throws {
+        let o = try Owner(elapsedAtV2OpenReply: 100)
+        _ = try await o.session.start(label: "Fixture")
+        o.clock.setElapsed(1000)
+        let snapshot = try await o.session.current()
+        XCTAssertEqual(snapshot.phase, .waitingForPhone)
+        XCTAssertEqual(snapshot.candidates.count, 1)
+    }
+
+    func testV2PasswordHasItsOwnTimeAndTheComparisonStartsAfterIt() async throws {
+        for late in [false, true] {
+            let o = try Owner(elapsedAtV2OpenReply: 100); try await o.start()
+            let found = await o.session.snapshot()
+            XCTAssertEqual(found.remainingMilliseconds, 149_900)
+            await o.admin.holdAuthorization()
+            let selection = Task { @Sendable in try await o.select() }
+            let readyBy = ContinuousClock.now.advanced(by: .seconds(2))
+            while !(await o.admin.isWaiting), ContinuousClock.now < readyBy { try await Task.sleep(for: .milliseconds(5)) }
+            o.clock.setElapsed(late ? 150_000 : 149_999)
+            await o.admin.release()
+            if late {
+                do { try await selection.value; XCTFail("Accepted a password after its time") }
+                catch MacPairingSessionError.expired {}
+                try await assertExpiredBeforeCommit(o)
+            } else {
+                try await selection.value
+                let staged = await o.session.snapshot()
+                XCTAssertEqual(staged.phase, .comparing)
+                XCTAssertEqual(staged.remainingMilliseconds, 1000)
+                await o.session.close()
+            }
+        }
+    }
+
+    func testV2CancelledPasswordDoesNotRestartTheTime() async throws {
+        let o = try Owner(elapsedAtV2OpenReply: 100); try await o.start()
+        await o.admin.cancelAuthorization()
+        o.clock.setElapsed(100_100)
+        do { try await o.select(); XCTFail("Selected without a password") }
+        catch SetupAdministratorAuthorizationError.cancelled {}
+        let waiting = try await o.session.current()
+        XCTAssertEqual(waiting.phase, .waitingForPhone)
+        XCTAssertEqual(waiting.remainingMilliseconds, 49_900)
+        await o.session.close()
     }
 
     func testSignedWindowMayShortenV2DeadlineDespiteLaterWallClockChange() async throws {

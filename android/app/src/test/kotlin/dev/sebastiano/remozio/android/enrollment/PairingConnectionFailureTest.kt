@@ -52,6 +52,17 @@ class PairingConnectionFailureTest {
         assertFalse(connecting.connectionFailed(refusal, isRePair = false, cleanupSucceeded = true).biometricNotEnrolled)
     }
 
+    @Test fun aMacThatStopsWaitingIsNotReportedAsANetworkProblem() {
+        for (isRePair in listOf(false, true)) {
+            val state = connecting.connectionFailed(refusal, isRePair, cleanupSucceeded = true, waitedForMac = true)
+            assertTrue(state.macDidNotConfirm)
+            assertTrue(state.canStartAgain)
+        }
+        assertFalse(connecting.connectionFailed(refusal, isRePair = false, cleanupSucceeded = true).macDidNotConfirm)
+        // A pairing that may be saved keeps its own message.
+        assertFalse(connecting.connectionFailed(refusal, isRePair = true, cleanupSucceeded = false, waitedForMac = true).macDidNotConfirm)
+    }
+
     @Test fun biometricReadinessDistinguishesMissingEnrollment() {
         assertEquals(PairingBiometricReadiness.READY, pairingBiometricReadiness(android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS))
         assertEquals(PairingBiometricReadiness.NOT_ENROLLED,

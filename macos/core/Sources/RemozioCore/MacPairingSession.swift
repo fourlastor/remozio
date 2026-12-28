@@ -119,6 +119,8 @@ public actor MacPairingSession {
     private var selected: TransportPairingCandidate?
     private var transcript: PairingTranscript?
     private var deadline: UInt64?
+    /// In version 2 the choice of the phone has its own time. It starts here, at the last look that found no phone.
+    private var lastLookWithoutPhone: UInt64?
     private var proof: PairingPhoneProof?
     private var busy = false
     private var commitAttempted = false
@@ -219,6 +221,7 @@ public actor MacPairingSession {
                 let result = elapsed.addingReportingOverflow(exported.lifetimeMilliseconds)
                 guard !result.overflow else { throw MacPairingSessionError.expired }
                 deadline = result.partialValue
+                lastLookWithoutPhone = elapsed
                 try checkDeadline()
                 try await v2.listen(.init(id: exported.windowID, invitation: invitation, replacement: exported.replacement,
                                           lifetimeMilliseconds: exported.lifetimeMilliseconds))
@@ -249,9 +252,13 @@ public actor MacPairingSession {
         guard !busy, phase == .waitingForPhone || phase == .comparing || phase == .waitingForBiometric else { return snapshot() }
         busy = true; defer { busy = false }
         do {
-            try checkDeadline()
-            let current = try await transport.current(); try active(); try checkDeadline()
+            // A phone can prove just before the code ends, so look once more before the deadline check.
+            let look = try lastLookWithoutPhone.map { _ in try elapsedMilliseconds() }
+            if look == nil { try checkDeadline() }
+            let current = try await transport.current(); try active()
             candidates = current.candidates.filter { matchesSession($0.proposal) }
+            if let look { try updateChoiceDeadline(look: look) }
+            try checkDeadline()
             if !candidates.isEmpty { invitationV2 = nil }
             if let selected {
                 guard let candidate = candidates.first(where: { $0.id == selected.id }),
@@ -299,7 +306,10 @@ public actor MacPairingSession {
             let remaining = min(context.lifetimeMilliseconds, staged.expiresAtUnixMillis - wall)
             let (end, overflow) = elapsed.addingReportingOverflow(remaining)
             guard !overflow else { throw MacPairingSessionError.expired }
-            selected = actual; transcript = staged; deadline = min(deadline ?? end, end); proof = nil; humanConfirmed = false
+            selected = actual; transcript = staged
+            // Root starts the comparison when it stages the phone. Version 1 has no separate time for the choice.
+            deadline = v2 == nil ? min(deadline ?? end, end) : end
+            proof = nil; humanConfirmed = false
             comparisonMismatches = 0
             try await transport.stage(candidateID: candidateID, transcript: staged); try active(); try checkDeadline()
             phase = .comparing
@@ -411,6 +421,18 @@ public actor MacPairingSession {
     private func active() throws {
         try Task.checkCancellation()
         guard cancellation.ifActive({}) else { throw MacPairingSessionError.closed }
+    }
+    /// Root measures the real limits. This one stops the wait and shows the time that is left.
+    private func updateChoiceDeadline(look: UInt64) throws {
+        guard let previous = lastLookWithoutPhone else { return }
+        guard !candidates.isEmpty else {
+            if let deadline { lastLookWithoutPhone = min(look, deadline) }
+            return
+        }
+        let (end, overflow) = previous.addingReportingOverflow(AuthorityPairingV2Window.choiceMilliseconds)
+        guard !overflow else { throw MacPairingSessionError.expired }
+        deadline = end
+        lastLookWithoutPhone = nil
     }
     private func checkDeadline() throws {
         if try remainingTime() == 0 { throw MacPairingSessionError.expired }

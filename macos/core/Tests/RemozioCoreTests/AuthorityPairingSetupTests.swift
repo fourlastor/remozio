@@ -3198,7 +3198,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             let binding = try bindingV2(invitation, proposal: proposal)
             try endpoint.reservePairingV2(binding)
             if mode == 0 { endpoint.disconnectPairingV2(binding.connection) }
-            if mode == 1 { f.environment.time.value = 1_100 }
+            if mode == 1 { f.environment.time.value += 150_000 }
             let changed = try f.proposal(phone: 10)
             let payload = try mode == 2 ? PairingPhoneProposal(phone: changed.phone, transportKey: changed.transportKey,
                 decisionKey: changed.decisionKey, biometricKey: changed.biometricKey).encode() : proposal.encode()
@@ -3207,6 +3207,87 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(result.value)
             XCTAssertEqual(try f.records(), 0)
         }
+    }
+
+    private func stageV2(_ endpoint: AuthorityPairingXPCEndpoint, _ binding: PairingSetupV2Proof) throws -> PairingTranscript? {
+        let result = Box<Data?>(nil)
+        endpoint.stagePairingV2(try binding.proposal.encode(), connection: binding.connection, authorization: authorization) {
+            result.value = $0
+        }
+        return try result.value.map { try PairingTranscript.decode($0) }
+    }
+
+    private func phoneProposal(_ f: Fixture) throws -> PairingPhoneProposal {
+        let draft = try f.proposal()
+        return try PairingPhoneProposal(phone: draft.phone, transportKey: draft.transportKey,
+            decisionKey: draft.decisionKey, biometricKey: draft.biometricKey)
+    }
+
+    func testV2StepsHaveTheirOwnTimeUntilTheTimeThePhoneShows() throws {
+        for late in [false, true] {
+            let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+            let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+            f.environment.time.value += 110_000
+            try endpoint.reservePairingV2(binding)
+            f.environment.time.value += 149_999
+            endpoint.expireStagedIfNeeded()
+            let transcript = try XCTUnwrap(stageV2(endpoint, binding), "The password used up the time of the code")
+            let shown = transcript.expiresAtUnixMillis - transcript.issuedAtUnixMillis
+            XCTAssertEqual(shown, 120_000)
+            f.environment.time.value += late ? shown : shown - 1
+            if !late { endpoint.expireStagedIfNeeded() }
+            XCTAssertEqual(try commit(endpoint, transcript: transcript, fixture: f) == nil, late)
+        }
+    }
+
+    func testV2WindowRefusesAProofAfterTheTimeOfTheCode() throws {
+        let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+        let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+        f.environment.time.value += 120_000
+        XCTAssertThrowsError(try endpoint.reservePairingV2(binding)) {
+            XCTAssertEqual($0 as? PairingEnrollmentError, .expired)
+        }
+    }
+
+    func testV2StepsFitInTheTimeThatThePhoneKeepsItsConnection() throws {
+        // Up to 10 seconds to find a route and 3 for the proof come before the choice.
+        let configuration = try AuthorityPairingSetupConfiguration(
+            transportPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation)
+        XCTAssertLessThan(13_000 + AuthorityPairingV2Window.choiceMilliseconds + configuration.lifetimeMilliseconds, 290_000)
+    }
+
+    func testAnUpdateStartsWhileTheUserChoosesThePhoneAndRootThenRefusesTheStage() throws {
+        let f = try Fixture(pairingLifetime: 120_000), endpoint = try f.endpoint()
+        let binding = try bindingV2(openV2(endpoint), proposal: phoneProposal(f))
+        try endpoint.reservePairingV2(binding)
+        let update = try f.access.maintenanceAdmission.openConnection(attemptID: Data(repeating: 6, count: 16),
+                                                                      revision: Data(repeating: 7, count: 16))
+        XCTAssertEqual(try update.blockNewStages(matching: update.binding), 0)
+        XCTAssertNil(try stageV2(endpoint, binding))
+        update.close()
+    }
+
+    func testV2ReplacementWithASavedStageClosesItsWindowAtTheSavedDeadline() async throws {
+        let f = try Fixture(pairingLifetime: 120_000), pending = try await revokeSelectionForV2(f)
+        let proposal = try rePairProposal(f, predecessor: pending.predecessor, biometric: .init())
+        let first = try f.endpoint()
+        let lost = try bindingV2(openV2(first, predecessor: pending), proposal: proposal)
+        try first.reservePairingV2(lost)
+        let saved = try XCTUnwrap(stageV2(first, lost))
+        first.close()
+
+        f.environment.time.value += 60_000
+        let second = try f.endpoint(), invitation = try openV2(second, predecessor: pending)
+        let binding = try bindingV2(invitation, proposal: proposal)
+        try second.reservePairingV2(binding)
+        XCTAssertEqual(try stageV2(second, binding)?.setupID, saved.setupID)
+        f.environment.time.value += 59_999
+        second.expireStagedIfNeeded()
+        XCTAssertTrue(second.ownsProofWindow(invitation.windowID))
+        f.environment.time.value += 1
+        second.expireStagedIfNeeded()
+        XCTAssertFalse(second.ownsProofWindow(invitation.windowID))
+        XCTAssertEqual(try f.journal.read { try $0.recoveryStage(setupID: saved.setupID)?.state }, .deadlineElapsed)
     }
 
     private func revokeSelectionForV2(_ f: Fixture) async throws -> PairedPhoneSelection {
