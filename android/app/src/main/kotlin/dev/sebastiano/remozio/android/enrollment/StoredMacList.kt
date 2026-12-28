@@ -1,9 +1,20 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.heading
+import dev.sebastiano.remozio.android.ui.fitsPanes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.Alignment
 import dev.sebastiano.remozio.android.requests.CardAction
+import dev.sebastiano.remozio.android.ui.DetailPane
 import dev.sebastiano.remozio.android.ui.Edge
 import dev.sebastiano.remozio.android.ui.ListRow
 import dev.sebastiano.remozio.android.ui.LocalMacKinds
@@ -99,7 +110,9 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         if (mac.setupIncomplete) MacStatus(MacLink.SETUP, MacRepair(R.string.pairing_check_again) { onCheck(mac) }) else status(mac)
     }
     val scope = rememberCoroutineScope()
-    var opened by remember { mutableStateOf<CborValue.Bytes?>(null) }
+    // Saved, because a new window size starts the activity again.
+    var openedID by rememberSaveable { mutableStateOf<ByteArray?>(null) }
+    val opened = remember(openedID) { openedID?.let { CborValue.Bytes(it) } }
     var removal by remember { mutableStateOf<StoredMac?>(null) }
     var removing by remember { mutableStateOf(false) }
     var removalError by remember { mutableStateOf<Int?>(null) }
@@ -168,39 +181,61 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
         }
         is MacInventoryState.Ready -> {
             val mac = state.macs.singleOrNull { it.recordID == opened }
-            if (mac == null) {
-                MacRows(state.macs, statusOf, routing, onOpen = { removalError = null; opened = it.recordID }, onPair = onPair, pairLabel = pairLabel,
-                    notice = error.takeIf { removalError != null })
-                return
+            val close = { removalError = null; openedID = null }
+            val details: @Composable ColumnScope.(StoredMac, MacRoutingControls, MacStatus) -> Unit = { shown, controls, current ->
+                MacDetails(shown, controls, current, error, update, removable = !(checking && shown.setupIncomplete)) { removal = shown }
             }
-            val controls = routing(mac)
-            val current = statusOf(mac)
-            // The page checks once when it opens. After that the connection keeps its own pace.
-            LaunchedEffect(mac.recordID) { if (!mac.setupIncomplete) controls.onRefresh() }
-            var tried by remember(mac.recordID) { mutableStateOf(false) }
-            SubPage(mac.label, macLine(current.link, controls.model), onBack = { removalError = null; opened = null }) {
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    MacDrawing(LocalMacKinds.current(mac.recordID), macScreen(current.link), 112.dp)
-                    Rule(4.dp)
+            BoxWithConstraints {
+                if (mac != null && !fitsPanes(maxWidth)) {
+                    val controls = routing(mac)
+                    val current = statusOf(mac)
+                    SubPage(mac.label, macLine(current.link, controls.model), onBack = close) { details(mac, controls, current) }
+                } else MacRows(state.macs, statusOf, routing, onOpen = { removalError = null; openedID = it.recordID.copyBytes() }, onPair = onPair, pairLabel = pairLabel,
+                    notice = error.takeIf { removalError != null && mac == null }, open = mac) {
+                    if (mac != null) key(mac.recordID) { DetailPane(mac.label, onClose = close) {
+                        val controls = routing(mac)
+                        val current = statusOf(mac)
+                        // The last line can scroll out from under the button.
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(start = Edge, end = Edge, top = 8.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(mac.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                                Text(macLine(current.link, controls.model), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                details(mac, controls, current)
+                            }
+                        }
+                    } } else if (state.macs.isNotEmpty()) Text(stringResource(R.string.macs_select), Modifier.padding(Edge * 2), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                error()
-                if (mac.setupIncomplete) {
-                    Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
-                } else current.link.missing?.let { Text(stringResource(it)) }
-                // Only after a tap on this page. The attempts that the phone makes by itself stay silent.
-                if (tried && current.link == MacLink.CONNECTING) Text(stringResource(R.string.macs_trying_again), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                current.repair?.let { Button(onClick = { tried = true; it.run() }, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
-                // An expired pairing gets no requests, so where they went does not matter.
-                if (!current.link.broken) {
-                    Panel { RoutingStatusContent(controls, mac.label, reachable = current.link.reaches) }
-                    update(mac)
-                }
-                ListRow(stringResource(when {
-                    !mac.setupIncomplete -> R.string.macs_remove_local
-                    mac.rePair -> R.string.macs_abandon_repair
-                    else -> R.string.macs_discard_setup
-                }), minHeight = 56.dp, titleColor = MaterialTheme.colorScheme.error, enabled = !(checking && mac.setupIncomplete), onClick = { removal = mac })
             }
         }
     }
+}
+
+/** What the phone knows about one Mac and can do with it, on its own page or in the pane beside the list. */
+@Composable
+private fun ColumnScope.MacDetails(mac: StoredMac, controls: MacRoutingControls, current: MacStatus, error: @Composable () -> Unit,
+    update: @Composable (StoredMac) -> Unit, removable: Boolean, onRemove: () -> Unit) {
+    // It checks once when it opens. After that the connection keeps its own pace.
+    LaunchedEffect(mac.recordID) { if (!mac.setupIncomplete) controls.onRefresh() }
+    var tried by remember(mac.recordID) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        MacDrawing(LocalMacKinds.current(mac.recordID), macScreen(current.link), 112.dp)
+        Rule(4.dp)
+    }
+    error()
+    if (mac.setupIncomplete) {
+        Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
+    } else current.link.missing?.let { Text(stringResource(it)) }
+    // Only after a tap on this page. The attempts that the phone makes by itself stay silent.
+    if (tried && current.link == MacLink.CONNECTING) Text(stringResource(R.string.macs_trying_again), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    current.repair?.let { Button(onClick = { tried = true; it.run() }, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }
+    // An expired pairing gets no requests, so where they went does not matter.
+    if (!current.link.broken) {
+        Panel { RoutingStatusContent(controls, mac.label, reachable = current.link.reaches) }
+        update(mac)
+    }
+    ListRow(stringResource(when {
+        !mac.setupIncomplete -> R.string.macs_remove_local
+        mac.rePair -> R.string.macs_abandon_repair
+        else -> R.string.macs_discard_setup
+    }), minHeight = 56.dp, titleColor = MaterialTheme.colorScheme.error, enabled = removable, onClick = onRemove)
 }

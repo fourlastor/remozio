@@ -255,8 +255,6 @@
   "LowercaseHexadecimalTests": 0.001,
   "MacAccountSetupControlsTests": 0.233,
   "MacActivationControlsTests": 0.334,
-  "MacAuditUpgradeControlsTests": 0.008,
-  "MacAuditUpgradeDriverTests": 0.019,
   "MacExpiredRePairControlsTests": 0.003,
   "MacGatewaySettingsActionTests": 2.224,
   "MacGatewaySetupControlsTests": 1.779,

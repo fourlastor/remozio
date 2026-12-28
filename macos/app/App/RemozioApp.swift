@@ -48,7 +48,13 @@ struct RemozioApp: App {
         Settings {
             Form {
                 GeneralSettingsSection(showsMenuBarItem: menuBarVisibility, login: login.display,
-                    setLogin: login.setEnabled, openLoginItems: login.openSettings)
+                    setLogin: login.setEnabled, openLoginItems: {
+                        login.openSettings()
+                        PermissionGuide.shared.show(.background) {
+                            login.refresh()
+                            return login.state == .enabled
+                        }
+                    })
                     .task { login.refresh() }
                     .onAppActivation { login.refresh() }
                 PresenceSettingsSection(display: presence.display, setMode: presence.setMode)
@@ -181,7 +187,6 @@ private struct MainWindow: View {
                 case .pairing: PairingSheet()
                 case .pairedPhones: PairedPhonesSheet(rePairControls: rePairControls)
                 case .setup: OrdinarySetupSheet { AccountSetupSheet() }
-                case .auditHistory: AuditUpgradeSheet()
                 case .recovery: SetupRecoverySheet(controls: recovery)
                 case .importSetup:
                     SetupFilePreview(setup: setup, accountPreparation: { AnyView(AccountSetupSheet(importingSetupFile: true)) })
@@ -208,7 +213,9 @@ private struct MainWindow: View {
                 if setup.state != .enabled { await setup.enable() }
                 if setup.state == .enabled { sheets.open(.setup) }
             }
-        case .openSystemSettings: setup.openSettings()
+        case .openSystemSettings:
+            setup.openSettings()
+            PermissionGuide.shared.show(.background) { setup.state == .enabled && services.problem != .turnedOff }
         case .tryAgain: Task { await refreshSetup() }
         case .checkSetup: sheets.open(.setup)
         case .startServices: Task { await services.start() }

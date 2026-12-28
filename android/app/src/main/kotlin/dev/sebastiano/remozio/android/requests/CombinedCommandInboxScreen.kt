@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -120,8 +121,9 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
     }
     val finished = finishedDays(inbox.finished)
     // The record is a copy, so it stays when its request leaves the list.
-    var record by remember { mutableStateOf<Pair<RequestRecord, String>?>(null) }
-    record?.let { (value, mac) -> RequestRecordSheet(value, mac, onDismiss = { record = null }) }
+    var record by rememberSaveable(stateSaver = FinishedRequest.Saver) { mutableStateOf(null) }
+    var recordMac by rememberSaveable { mutableStateOf("") }
+    record?.let { RequestRecordSheet(it.record(), recordMac, onDismiss = { record = null }) }
     TabPage(stringResource(R.string.nav_requests)) { insets ->
         BoxWithConstraints(Modifier.padding(insets).fillMaxSize()) {
             val twoPanes = maxWidth >= 840.dp && inbox.finished.isNotEmpty()
@@ -129,7 +131,7 @@ internal fun CombinedCommandInboxSurface(state: ForegroundCommandState, onPair: 
                 val macName = commandMacLabel(request.owner, owners)
                 val accountName = accountName(request.owner, owners)
                 CommandRequestRow(request, finished, macName, request.connection.record.enrollment.phoneID, place,
-                    onOpen = { navigation.show(request) }, onRecord = { record = it to listOfNotNull(macName, accountName).joinToString(" · ") },
+                    onOpen = { navigation.show(request) }, onRecord = { record = it; recordMac = listOfNotNull(macName, accountName).joinToString(" · ") },
                     accountName = accountName, denying = isDenying(request, denying), dated = dated)
             }
             val waitingItems: LazyListScope.() -> Unit = {

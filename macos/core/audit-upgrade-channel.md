@@ -1,10 +1,7 @@
 # Audit upgrade app channel
 
 `AuditUpgradeSetupChannel` connects the app to the maintenance endpoint of the setup daemon.
-`MacAccountSetupConnection.openAuditUpgrade` builds it from the verified installed release.
-The factory checks protected placement, signed component identities, release capabilities and enabled setup status.
-Opening a channel does not register or start services.
-The app controls that use this channel are a separate change.
+No app screen uses this channel, because setup gives new accounts the current audit version.
 
 ## Authentication and scope
 
@@ -69,7 +66,6 @@ The channel does not verify service health.
 The app and setup release components declare local setup versions 1 to 11.
 Both also declare progress codec version 1.
 Other components do not declare the progress codec.
-Before it opens the channel, the app factory checks these declarations and the cutover capabilities in the installed release.
 Older setup clients keep their original selectors and handshakes.
 The maintenance interface does not accept an older handshake as a fallback.
 
@@ -85,6 +81,5 @@ Both reads report unavailable progress. The cutover still finishes.
 These fixtures use ordinary-user accounts and fake rights.
 
 These checks do not qualify native administrator rights, accepted Root signatures or installed launchd behaviour.
-The native factory in `MacAccountSetupConnection` was not run here.
 The complete local gate and fresh signed bundle inspection remain required before a push.
 Installed integration tests remain separate work.

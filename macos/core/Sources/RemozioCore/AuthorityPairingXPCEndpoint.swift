@@ -256,10 +256,12 @@ final class AuthorityPairingXPCEndpoint: NSObject, AuthorityPairingXPCProtocol, 
                     negotiateCommitResult()
                     return (1, nil)
                 }
-                let version: UInt64 = if access.requiresDecisionProof { access.lanScope == nil ? 4 : 5 }
-                    else { access.lanScope == nil ? 2 : 3 }
+                let version: UInt64 = if access.requiresDecisionProof { access.usesLAN ? 5 : 4 }
+                    else { access.usesLAN ? 3 : 2 }
                 guard maximumVersion >= version, rendezvous == nil, v2Window == nil, attempt == nil else { return (0, nil) }
-                let pending = AuthorityPairingRendezvous(revision: access.activationRevision, lanScope: access.lanScope)
+                let scope = access.usesLAN ? access.chooseLANScope() : nil
+                guard !access.usesLAN || scope != nil else { return (AuthorityPairingSetupHelloReply.unavailableInterface, nil) }
+                let pending = AuthorityPairingRendezvous(revision: access.activationRevision, lanScope: scope)
                 owners.register(pending)
                 rendezvous = pending
                 negotiateCommitResult()

@@ -152,7 +152,7 @@
     <string name="status_restart_cancelled">Request cancelled after host authority restart</string>
     <string name="status_not_dispatched">Cancelled · no action dispatched</string>
     <string name="status_authorization_expired">Time ran out</string>
-    <string name="status_target_expired">Target timed out</string>
+    <string name="status_target_expired">The Mac stopped waiting</string>
     <string name="status_age_lower_bound">First seen at least %1$s s ago</string>
     <string name="status_clock_uncertain">Timing paused after a clock change. Waiting for a new host status.</string>
     <string name="status_delivery_unknown">Delivery delay is unknown. This request may be older.</string>
@@ -301,7 +301,7 @@
     <string name="audit_reason_user_declined">User declined</string>
     <string name="audit_reason_user_cancelled">User cancelled</string>
     <string name="audit_reason_authorization_expired">Authorization expired</string>
-    <string name="audit_reason_target_timed_out">Target timed out</string>
+    <string name="audit_reason_target_timed_out">The Mac stopped waiting</string>
     <string name="audit_reason_target_disappeared">Target disappeared</string>
     <string name="audit_reason_revoked">Revoked</string>
     <string name="audit_reason_binding_mismatch">Binding mismatch</string>
@@ -333,6 +333,7 @@
     <string name="audit_no_matching">No matching events in this segment.</string>
     <string name="audit_no_events">No events are cached for this segment.</string>
     <string name="audit_no_segments">No history segments are cached.</string>
+    <string name="macs_select">Select a Mac to see its details.</string>
     <string name="audit_select">Select a request to see its record.</string>
     <string name="audit_details">History details</string>
     <string name="audit_close">Close</string>

@@ -80,8 +80,7 @@ final class RetainedSetupInitialSelectionTests: XCTestCase {
     }
 
     func testRetainedSetupDerivesTheRecordedPairingOptInOnEveryRead() throws {
-        let scope = try PairingLANScope(interfaceName: "en0", family: .ipv6)
-        let policy = SetupPairingPolicy.v2WithDecisionProof(lanScope: scope)
+        let policy = SetupPairingPolicy.v2WithDecisionProof(usesLAN: true)
         try fixture(pairingPolicy: policy) { f, snapshot, pair in
             XCTAssertEqual(snapshot.activation.runtime.preparation.pairingPolicy, policy)
             func commandBytes() throws -> Data {
@@ -91,7 +90,7 @@ final class RetainedSetupInitialSelectionTests: XCTestCase {
             let pairing = try XCTUnwrap(AuthorityCommandStartupConfiguration.decode(initial).presence.pairing)
             XCTAssertEqual(pairing.v2ActivationEnabled, true)
             XCTAssertTrue(pairing.decisionProofRequired)
-            XCTAssertEqual(pairing.lanScope, scope)
+            XCTAssertTrue(pairing.usesLAN)
             XCTAssertEqual(try commandBytes(), initial)
         }
     }

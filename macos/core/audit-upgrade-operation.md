@@ -3,7 +3,7 @@
 `RuntimeAuditUpgradeOperation` owns the authenticated setup scope across graph preparation, cutover and registration recovery.
 It composes the existing native adapters.
 It keeps cleanup separate from privileged progress.
-The maintenance endpoint calls this operation through `SetupAuditUpgradeInvocation`. The app reaches the endpoint from its [audit setup panel](audit-upgrade-app.md).
+The maintenance endpoint calls this operation through `SetupAuditUpgradeInvocation`. No app screen starts it. Setup gives new accounts the current audit version.
 
 ```mermaid
 flowchart TD
@@ -90,5 +90,5 @@ They check that the activity token stays held until the machine writer closes.
 They also check cleanup failure retention and that the native factory refuses an ordinary identity before it uses the scope.
 
 Positive native preparation, launchd operations and installed recovery remain unqualified.
-The [worker](audit-upgrade-worker.md), [invocation](audit-upgrade-invocation.md), [maintenance endpoint](audit-upgrade-endpoint.md), [app channel](audit-upgrade-channel.md) and [app panel](audit-upgrade-app.md) have their own documents.
+The [worker](audit-upgrade-worker.md), [invocation](audit-upgrade-invocation.md), [maintenance endpoint](audit-upgrade-endpoint.md), and [app channel](audit-upgrade-channel.md) have their own documents.
 No installed service, production credential or physical device is used by these tests.

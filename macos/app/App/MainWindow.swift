@@ -113,7 +113,7 @@ struct MainWindowContent: View {
 @MainActor @Observable
 final class MainWindowSheets {
     enum Sheet: String, Identifiable {
-        case pairing, pairedPhones, setup, auditHistory, recovery, importSetup
+        case pairing, pairedPhones, setup, recovery, importSetup
         var id: Self { self }
     }
 
@@ -147,7 +147,6 @@ struct MainWindowMenuItems: View {
         if groups.contains(.setup) {
             item("Set up command approvals…", .setup, enabled: setupEnabled)
             item("Import setup file…", .importSetup, enabled: true)
-            item("Audit history setup…", .auditHistory, enabled: setupEnabled)
             item("Setup recovery…", .recovery, enabled: setupEnabled)
         }
     }

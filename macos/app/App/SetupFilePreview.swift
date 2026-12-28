@@ -311,7 +311,10 @@ struct SetupFilePreview: View {
             }
         case .requiresApproval:
             Text("Approve Remozio in Login Items & Extensions, then refresh this Mac’s status.")
-            Button("Approve in System Settings…") { setup.openSettings() }
+            Button("Approve in System Settings…") {
+                setup.openSettings()
+                PermissionGuide.shared.show(.background) { setup.state == .enabled }
+            }
         case .unavailable:
             Text("This Mac’s setup service status is unavailable. Refresh its status to try again.")
         case .enabled: EmptyView()

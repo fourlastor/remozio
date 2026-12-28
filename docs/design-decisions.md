@@ -107,6 +107,8 @@ The Root verifies both signatures inside the commit transaction before it change
 
 The protected Root configuration sets the proof requirement independently of the installed v2 listener setting. The decision-proof listener uses the `remozio-pairing/3` ALPN and the existing invitation prelude. If the requirement is active and the listener is disabled, new setup stays closed. Cold disable retains the proof requirement.
 
+The protected configuration states only that version 2 uses the local network. It does not name an interface. The Root chooses the interface each time a pairing window opens. It takes the first Wi-Fi or Ethernet service in the macOS service order that has a usable address. A service with a router comes before one without. It prefers IPv4 and uses IPv6 if there is no usable IPv4 address. It never chooses a VPN, a bridge or a virtual machine interface. The choice stays bound to that window. A later network change affects only the next window. If there is no usable interface, pairing does not open.
+
 The extra signature proves possession of the enrolled decision key for the exact setup. It provides no hardware attestation or proof that the keys reside on the same device. The journal needs no format change. Historical enrollment records retain their original evidence. See [#847](https://github.com/rock3r/remozio/issues/847).
 
 ## Time limit for an approval

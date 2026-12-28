@@ -5,6 +5,7 @@ import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.push.PendingPushChallengeTicket
 import dev.remozio.phone.transport.PhonePushRecoveryResult
+import dev.remozio.phone.transport.failureTypes
 import dev.remozio.protocol.*
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -16,7 +17,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal enum class PushRegistrationOutcome { ROOT_STATE, WAITING_FOR_CHALLENGE, RECOVERY_REQUIRED, RETRY, INCOMPATIBLE, OBSOLETE }
-internal class PushRegistrationRun(val outcome: PushRegistrationOutcome, val root: PhonePushRecoveryResult.Current? = null) {
+internal enum class PushRegistrationStage { ENROLLMENT, QUEUE, RECOVERY_CONNECTION, RECOVERY, PROOF_CONNECTION, PROOF_CLAIM, PROOF }
+
+/** Why an attempt did not finish, for diagnostics. It holds type names only, because an error message can contain an address. */
+internal class PushRegistrationProblem(val stage: PushRegistrationStage, val error: String) {
+    override fun toString() = "${stage.name}: $error"
+}
+internal class PushRegistrationRun(val outcome: PushRegistrationOutcome, val root: PhonePushRecoveryResult.Current? = null,
+                                   val problem: PushRegistrationProblem? = null) {
     override fun toString() = "PushRegistrationRun(redacted)"
 }
 
@@ -75,12 +83,13 @@ internal class StoredPushRegistrations(
             val candidate = provider.tokenCandidate()?.takeIf { it.generation == generation && it.revision == revision } ?: return@withLock null
             Selection(entries.getOrPut(recordID) { Entry(record) }, candidate)
         } } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { return@withContext result(PushRegistrationOutcome.RETRY) }
+        catch (failure: Exception) { return@withContext failed(PushRegistrationStage.ENROLLMENT, failureTypes(failure)) }
         if (selected == null) return@withContext result(PushRegistrationOutcome.OBSOLETE)
         val entry = selected.entry; val candidate = selected.candidate
-        if (!entry.operation.tryLock()) return@withContext result(PushRegistrationOutcome.RETRY)
+        if (!entry.operation.tryLock()) return@withContext failed(PushRegistrationStage.QUEUE, "Busy")
         val admitted = try { slots.tryAcquire() } catch (_: Exception) { false }
-        if (!admitted) { entry.operation.unlock(); return@withContext result(PushRegistrationOutcome.RETRY) }
+        if (!admitted) { entry.operation.unlock(); return@withContext failed(PushRegistrationStage.QUEUE, "Busy") }
+        var stage = PushRegistrationStage.ENROLLMENT
         try {
             val completed = coroutineScope {
                 val job = currentCoroutineContext().job; val attempt = UUID.randomUUID()
@@ -100,14 +109,16 @@ internal class StoredPushRegistrations(
                     val timeout = timeoutMillis(); require(timeout in 1..60_000)
                     withTimeout(timeout) {
                         if (current(entry, attempt, candidate) { Unit } == null) return@withTimeout result(PushRegistrationOutcome.OBSOLETE)
+                        stage = PushRegistrationStage.RECOVERY_CONNECTION
                         recovery = openRecovery(this@coroutineScope, entry.record)
                         if (current(entry, attempt, candidate) { Unit } == null) return@withTimeout result(PushRegistrationOutcome.OBSOLETE)
+                        stage = PushRegistrationStage.RECOVERY
                         val recovered = checkNotNull(recovery).recover(offer(candidate))
                         withContext(NonCancellable) { checkNotNull(recovery).closeAndJoin(); recovery = null }
                         val accepted = current(entry, attempt, candidate) { recovered } ?: return@withTimeout result(PushRegistrationOutcome.OBSOLETE)
                         when (val root = accepted.value) {
-                            is PhonePushRecoveryResult.Failure -> result(if (root.failure == PhonePushRecoveryFailure.INCOMPATIBLE)
-                                PushRegistrationOutcome.INCOMPATIBLE else PushRegistrationOutcome.RETRY)
+                            is PhonePushRecoveryResult.Failure -> failed(stage, root.failure.name,
+                                if (root.failure == PhonePushRecoveryFailure.INCOMPATIBLE) PushRegistrationOutcome.INCOMPATIBLE else PushRegistrationOutcome.RETRY)
                             is PhonePushRecoveryResult.Current -> {
                                 val state = root.state
                                 if (state.phase != PhonePushRecoveryPhase.AWAITING_PROVIDER_PROOF) {
@@ -117,7 +128,9 @@ internal class StoredPushRegistrations(
                                 val first = current(entry, attempt, candidate) { matched(candidate.generation, state.metadata) }
                                     ?: return@withTimeout result(PushRegistrationOutcome.OBSOLETE)
                                 if (first.value == null) return@withTimeout PushRegistrationRun(PushRegistrationOutcome.WAITING_FOR_CHALLENGE, root)
+                                stage = PushRegistrationStage.PROOF_CONNECTION
                                 proof = openProof(this@coroutineScope, entry.record)
+                                stage = PushRegistrationStage.PROOF_CLAIM
                                 val claim = current(entry, attempt, candidate) { active ->
                                     val delivery = matched(candidate.generation, state.metadata)
                                     if (delivery == null) null else proofs.claim(candidate, entry.record, state.metadata, active) to delivery
@@ -129,6 +142,7 @@ internal class StoredPushRegistrations(
                                     PushProofClaim.CLAIMED -> Unit
                                 }
                                 currentCoroutineContext().ensureActive()
+                                stage = PushRegistrationStage.PROOF
                                 val outcome = checkNotNull(proof).prove(state.metadata, ready.second.challenge, offer(candidate))
                                 val committed = current(entry, attempt, candidate) { outcome } ?: return@withTimeout result(PushRegistrationOutcome.OBSOLETE)
                                 when (committed.value) {
@@ -138,8 +152,8 @@ internal class StoredPushRegistrations(
                                             PhonePushRecoveryPhase.PROOF_COMMITTED), 0L) { 0L }
                                         PushRegistrationRun(PushRegistrationOutcome.ROOT_STATE, known)
                                     }
-                                    PhonePushRegistrationOutcome.INCOMPATIBLE -> result(PushRegistrationOutcome.INCOMPATIBLE)
-                                    else -> PushRegistrationRun(PushRegistrationOutcome.RECOVERY_REQUIRED, root)
+                                    PhonePushRegistrationOutcome.INCOMPATIBLE -> failed(stage, outcome.name, PushRegistrationOutcome.INCOMPATIBLE)
+                                    else -> failed(stage, outcome.name, PushRegistrationOutcome.RECOVERY_REQUIRED, root)
                                 }
                             }
                         }
@@ -156,9 +170,9 @@ internal class StoredPushRegistrations(
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
             val current = provider.tokenCandidate()
-            finish(entry, candidate, result(if (entry.retired || current?.generation != generation || current.revision != revision)
-                PushRegistrationOutcome.OBSOLETE else PushRegistrationOutcome.RETRY))
-        } catch (_: Exception) { finish(entry, candidate, result(PushRegistrationOutcome.RETRY)) }
+            finish(entry, candidate, if (entry.retired || current?.generation != generation || current.revision != revision)
+                result(PushRegistrationOutcome.OBSOLETE) else failed(stage, failureTypes(cancelled)))
+        } catch (failure: Exception) { finish(entry, candidate, failed(stage, failureTypes(failure))) }
         finally { slots.release(); entry.operation.unlock() }
     }
 
@@ -206,6 +220,8 @@ internal class StoredPushRegistrations(
     }
     private fun offer(candidate: PushTokenCandidate) = PhonePushTokenOffer(candidate.token, candidate.projectID, candidate.senderID, candidate.packageName)
     private fun result(outcome: PushRegistrationOutcome) = PushRegistrationRun(outcome)
+    private fun failed(stage: PushRegistrationStage, error: String, outcome: PushRegistrationOutcome = PushRegistrationOutcome.RETRY,
+                       root: PhonePushRecoveryResult.Current? = null) = PushRegistrationRun(outcome, root, PushRegistrationProblem(stage, error))
 }
 
 /** A lower limit affects new attempts. Existing owners keep their slots until cleanup finishes. */

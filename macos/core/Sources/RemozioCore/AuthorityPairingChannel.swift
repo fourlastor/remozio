@@ -70,6 +70,11 @@ enum AuthorityPairingCommitReply {
     }
 }
 
+/// Values above every setup version report why Root opened no rendezvous.
+enum AuthorityPairingSetupHelloReply {
+    static let unavailableInterface: UInt64 = 65_536
+}
+
 struct InstalledPairingNegotiation: Sendable {
     let rendezvousID: Data
     let requiresLAN: Bool
@@ -416,6 +421,8 @@ public actor AuthorityPairingChannel {
             let negotiation: InstalledPairingNegotiation?
             switch try await perform(.setupHello) {
             case .setupVersion(1, nil): negotiation = nil
+            case .setupVersion(AuthorityPairingSetupHelloReply.unavailableInterface, nil):
+                throw TransportPairingControlError.unavailableInterface
             case .setupVersion(let version, let id?) where (2...5).contains(version) && id.count == 16:
                 negotiation = InstalledPairingNegotiation(rendezvousID: id, requiresLAN: version == 3 || version == 5,
                     requiresDecisionProof: version >= 4)
