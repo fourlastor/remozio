@@ -157,6 +157,8 @@ static int pump_release(monitor_t *monitor) {
     int error = remozio_command_process_release(monitor->target);
     int observed_error = remozio_command_process_poll(monitor->target, &monitor->observed);
     if (observed_error) observe_failure(monitor, observed_error);
+    /* The target can fail to execute and exit before this poll. The failure must precede its terminal record. */
+    if (monitor->observed.preparation_failed) observe_failure(monitor, monitor->observed.preparation_error);
     if ((error == ESRCH || error == EPIPE) && monitor->observed.release_undelivered) {
         /* The launcher never received its byte, so it cannot execute. Report its actual retirement, not a monitor failure.
          * A target whose reader is gone may still be alive; cancellation bounds its cleanup. */
