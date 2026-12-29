@@ -191,6 +191,23 @@ final class UpdateCandidateStorageTests: XCTestCase {
         XCTAssertEqual(try f.store.updateCandidate(), exhausted)
     }
 
+    /// The audit upgrade was removed. Its empty tables stay, but a row from an unfinished upgrade must not be ignored.
+    func testARetainedAuditUpgradeRecordMakesTheStoreIncompatible() throws {
+        let rows = [
+            "runtime_audit_upgrade_v1": "zeroblob(16),zeroblob(16),zeroblob(16),1,zeroblob(32),X'01'",
+            "runtime_audit_graph_v1": "zeroblob(16),zeroblob(16),zeroblob(16),1,zeroblob(32),X'01'",
+            "runtime_audit_cutover_v1": "zeroblob(16),zeroblob(16),zeroblob(32),zeroblob(16),1,X'01'",
+        ]
+        for (table, values) in rows {
+            let f = try UpdateCandidateStorageFixture()
+            XCTAssertNil(try f.store.updateCandidate(), "Empty upgrade tables must stay readable")
+            try f.sql("INSERT INTO \(table) VALUES(\(values))")
+            XCTAssertThrowsError(try f.store.updateCandidate(), "Ignored a row in \(table)") {
+                XCTAssertEqual($0 as? PreparationStoreError, .incompatibleStore)
+            }
+        }
+    }
+
     func testUnexpectedTablesRemainIncompatibleAtSchemaFifteen() throws {
         let f = try UpdateCandidateStorageFixture()
         try f.sql("CREATE TABLE unexpected(value INTEGER) STRICT")

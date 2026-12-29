@@ -55,9 +55,6 @@ public enum AdministrativeSetupPublication {
         case uninstallAttempt(UninstallFinalizerAttempts.Record)
         case uninstallShortcut(UninstallShortcutRetirement.Record)
         case uninstallRecovery(UninstallRecoveryJournal.Record)
-        case auditUpgradeStartupFence
-        case auditUpgradeMaterial(intentID: Data)
-        case auditUpgradeGraph(intentID: Data, contentDigest: Data)
         case importRelayPlan(accountID: Data), importRelayProvisioning(accountID: Data), importAccessApplication(accountID: Data), importDNSRecord(accountID: Data), importRelayRunReference(accountID: Data)
         case authorityGatewayRuntime, transportGatewayRuntime, gatewayRuntimeCommit, gatewaySettingsRevision, gatewaySettingsFence, transportRelayReference
         case runtimeRecord, gatewayMaterial, relayRunMaterial, gatewaySettingsHost, gatewayConfiguration, gatewayJournalSetup, gatewayJournalService, commandConfiguration, commandHost, elevationPolicy, transportConfiguration
@@ -97,9 +94,6 @@ public enum AdministrativeSetupPublication {
             case .pairingColdDisableIntent: PairingColdDisableIntent.fileName
             case .phoneRepairNotice(let phone, let epoch):
                 "phone-repair-" + LowercaseHexadecimal.encode(phone) + "-" + LowercaseHexadecimal.encode(epoch) + ".cbor"
-            case .auditUpgradeStartupFence: RuntimeAuditUpgradeStartupFence.fileName
-            case .auditUpgradeGraph(let id, let digest): "runtime-audit-graph-" + LowercaseHexadecimal.encode(id) + "-" + LowercaseHexadecimal.encode(digest) + ".cbor"
-            case .auditUpgradeMaterial(let id): "runtime-audit-upgrade-" + LowercaseHexadecimal.encode(id) + ".cbor"
             case .gatewayMaterial: "gateway-material.cbor"
             case .relayRunMaterial: "relay-run-material.cbor"
             case .transportTunnelToken: "transport-tunnel.token"
@@ -128,7 +122,6 @@ public enum AdministrativeSetupPublication {
             }
         }
         var maximumBytes: Int {
-            if case .auditUpgradeGraph = self { return RuntimeAuditUpgradeGraph.maximumBytes }
             if case .phoneRepairNotice = self { return PhoneRepairNoticeFrame.maximumBytes }
             if case .uninstallRemovalPlan = self { return UninstallRemovalPlan.maximumBytes }
             if case .firstUpdateAdmissionIntent = self { return UpdateAdmissionFirstRegistrationIntent.maximumBytes }
@@ -136,7 +129,7 @@ public enum AdministrativeSetupPublication {
         }
         var mode: mode_t {
             switch self {
-            case .auditUpgradeStartupFence, .transportRelayReference, .transportGatewayRuntime, .gatewayRuntimeCommit, .gatewaySettingsRevision, .gatewaySettingsFence, .gatewaySettingsHost, .gatewayConfiguration, .gatewayJournalSetup, .gatewayJournalService, .transportConfiguration, .presenceClient, .pairingClient, .frontendClient, .accountJob, .gatewayJournalJob: 0o644
+            case .transportRelayReference, .transportGatewayRuntime, .gatewayRuntimeCommit, .gatewaySettingsRevision, .gatewaySettingsFence, .gatewaySettingsHost, .gatewayConfiguration, .gatewayJournalSetup, .gatewayJournalService, .transportConfiguration, .presenceClient, .pairingClient, .frontendClient, .accountJob, .gatewayJournalJob: 0o644
             default: 0o600
             }
         }
@@ -179,10 +172,6 @@ public enum AdministrativeSetupPublication {
                 guard account.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }; return
             case .gatewayJournalJob(let account, let intent):
                 guard account.count == 16, intent.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }; return
-            case .auditUpgradeMaterial(let id):
-                guard id.count == 16 else { throw AdministrativeSetupPublicationError.invalidArtifact }; return
-            case .auditUpgradeGraph(let id, let digest):
-                guard id.count == 16, digest.count == 32 else { throw AdministrativeSetupPublicationError.invalidArtifact }; return
             case .accountJob(let account, let role):
                 guard account.count == 16, role == .authority || role == .transport || role == .notificationGateway else {
                     throw AdministrativeSetupPublicationError.invalidArtifact
@@ -406,26 +395,6 @@ public enum AdministrativeSetupPublication {
             directory: directory, owner: owner, verify: verify, didStage: didStage)
     }
 
-    /// The retained graph selects the bytes. The caller must verify the live barrier and the durable phase.
-    static func replaceAuditUpgradeLeaf(_ graph: RuntimeAuditUpgradeGraph, key: String,
-                                       directory: ProtectedSetupDirectory, owner: uid_t, verify: () throws -> Void,
-                                       didStage: (Stage) throws -> Void = { _ in }) throws -> GatewayRuntimeSettingsFileResult {
-        try graph.requireOwner(owner)
-        guard let leaf = graph.snapshot.leaves.first(where: { $0.entry.key == key }),
-              let target = leaf.target, leaf.source != target,
-              leaf.entry.file.fileOwner(processOwner: owner) == owner, leaf.entry.file.groupID == nil else {
-            throw AdministrativeSetupPublicationError.invalidArtifact
-        }
-        if leaf.source == nil {
-            return try publish(target, file: leaf.entry.file, directory: directory, owner: owner, verify: verify,
-                didStage: didStage) == .created ? .created : .retained
-        }
-        guard let metadata = leaf.metadata else { throw AdministrativeSetupPublicationError.invalidArtifact }
-        return try replaceSettingsRecord(target, expected: leaf.source, file: leaf.entry.file, directory: directory,
-            owner: owner, verify: verify, didStage: didStage,
-            expectedIdentity: .init(device: metadata.device, inode: metadata.inode))
-    }
-
     static func replacePairingColdDisable(_ bytes: Data, expected: Data, file: File,
         directory: ProtectedSetupDirectory, owner: uid_t, verify: () throws -> Void) throws {
         switch file {
@@ -509,7 +478,6 @@ public enum AdministrativeSetupPublication {
     private static func replaceSettingsRecord(_ bytes: Data, expected: Data?, file: File, directory: ProtectedSetupDirectory,
                                               owner: uid_t, verify: () throws -> Void,
                                               didStage: (Stage) throws -> Void,
-                                              expectedIdentity: ProtectedStorageLease.DirectoryIdentity? = nil,
                                               completionStaging: String? = nil) throws -> GatewayRuntimeSettingsFileResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= ProtectedServiceConfiguration.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
@@ -535,13 +503,6 @@ public enum AdministrativeSetupPublication {
             let old = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard old >= 0 else { throw JournalLeaseError.system(errno) }
             defer { _ = Darwin.close(old) }
-            func requireSourceIdentity() throws {
-                guard let expectedIdentity else { return }
-                var held = stat()
-                guard fstat(old, &held) == 0 else { throw JournalLeaseError.system(errno) }
-                guard held.st_dev == expectedIdentity.device, held.st_ino == expectedIdentity.inode else { throw JournalLeaseError.identityChanged }
-            }
-            try requireSourceIdentity()
             try validateNamedFile(fd: old, parent: parent, name: file.name, bytes: expected, owner: owner, mode: file.mode, group: nil)
             try verifyStaging()
             let fd = openat(stagingParent, staging, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -576,10 +537,9 @@ public enum AdministrativeSetupPublication {
             try didStage(.staged); try verify(); try directory.validate()
             try validateNamedFile(fd: fd, parent: stagingParent, name: staging, bytes: bytes, owner: owner, mode: file.mode, group: nil)
             try validateNamedFile(fd: old, parent: parent, name: file.name, bytes: expected, owner: owner, mode: file.mode, group: nil)
-            try requireSourceIdentity(); try verifyStaging()
+            try verifyStaging()
             guard renameatx_np(stagingParent, staging, parent, file.name, UInt32(RENAME_SWAP)) == 0 else { throw JournalLeaseError.system(errno) }
             exchanged = true
-            try requireSourceIdentity()
             try validateNamedFile(fd: old, parent: stagingParent, name: staging, bytes: expected, owner: owner, mode: file.mode, group: nil)
             try validateNamedFile(fd: fd, parent: parent, name: file.name, bytes: bytes, owner: owner, mode: file.mode, group: nil)
             if completionStaging == nil { try didStage(.published) }
@@ -771,13 +731,8 @@ public enum AdministrativeSetupPublication {
     private static func match(_ bytes: Data, file: File, directory: ProtectedSetupDirectory, owner: uid_t,
         retainedActivation: RetainedActivationMetadata? = nil) throws {
         try directory.validate()
-        let retained: Data
-        if case .auditUpgradeGraph(let id, let digest) = file {
-            retained = try ProtectedServiceConfiguration.readAuditGraph(anchor: directory.path, intentID: id, contentDigest: digest, owner: owner)
-        } else {
-            retained = try ProtectedServiceConfiguration.read(anchor: directory.path, relativePath: file.name,
-                owner: file.fileOwner(processOwner: owner), privateFile: file.mode == 0o600, ancestorOwner: owner)
-        }
+        let retained = try ProtectedServiceConfiguration.read(anchor: directory.path, relativePath: file.name,
+            owner: file.fileOwner(processOwner: owner), privateFile: file.mode == 0o600, ancestorOwner: owner)
         guard retained == bytes else { throw AdministrativeSetupPublicationError.conflictingConfiguration }
         try directory.withDirectory { parent in
             let fd = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)

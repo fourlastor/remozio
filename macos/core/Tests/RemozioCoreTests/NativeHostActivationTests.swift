@@ -14,34 +14,22 @@ enum NativeHostReleaseFixture {
             var formats: [ReleaseFormat] = []
             let planVersions: Set<UInt64> = phoneUpdateScheduling ? [1, 2, 3, 4, 5] : phoneAudit ? [1, 2, 3, 4] : phoneRouting ? [1, 2, 3] : [1, 2]
             let materialVersions: Set<UInt64> = auditDelivery ? [1, 2, 3] : [1, 2]
-            // Audit-capable releases also declare the local maintenance interface and its progress codec.
+            // Audit-capable releases also declare the local setup interface.
             if auditDelivery, [.app, .setupController].contains(code.role) {
                 formats.append(try .init(name: AdministrativeSetupInterface.formatName, readers: AdministrativeSetupInterface.supportedVersions,
                     writers: AdministrativeSetupInterface.supportedVersions))
-                formats.append(try .init(name: SetupAuditUpgradeProgress.formatName, readers: [1], writers: [1]))
             }
             if [.authority, .setupController].contains(code.role) {
                 formats.append(try .init(name: RuntimeActivationPlan.formatName, readers: planVersions, writers: code.role == .setupController ? planVersions : []))
                 formats.append(try .init(name: RuntimePreparationMaterial.formatName, readers: materialVersions, writers: code.role == .setupController ? materialVersions : []))
                 let preparationVersions = Set(UInt64(1)...(auditDelivery ? 14 : 11))
                 formats.append(try .init(name: "authority.installation-preparation", readers: preparationVersions, writers: preparationVersions))
-                if auditDelivery {
-                    formats.append(try .init(name: RuntimeAuditUpgradeRecord.formatName, readers: [1],
-                        writers: code.role == .setupController ? [1] : []))
-                    for name in [RuntimeAuditUpgradeGraph.formatName, RuntimeAuditUpgradeGraphRecord.formatName, RuntimeAuditUpgradeCutoverRecord.formatName] {
-                        formats.append(try .init(name: name, readers: [1], writers: code.role == .setupController ? [1] : []))
-                    }
-                }
                 formats.append(try .init(name: "authority.command-host-config", readers: [1, 2, 3], writers: [1, 2, 3]))
                 formats.append(try .init(name: GatewaySettingsControlReleaseValidation.formatName, readers: [1], writers: [1]))
             }
             if [.authority, .transport, .notificationGateway, .setupController].contains(code.role) {
                 formats.append(try .init(name: RuntimeMaterialReference.formatName, readers: materialVersions, writers: code.role == .setupController ? materialVersions : []))
                 formats.append(try .init(name: ServiceReleaseActivityReference.formatName, readers: [1], writers: code.role == .setupController ? [1] : []))
-                if auditDelivery {
-                    formats.append(try .init(name: RuntimeAuditUpgradeStartupFence.formatName, readers: [1],
-                        writers: code.role == .setupController ? [1] : []))
-                }
                 formats.append(try .init(name: GatewaySettingsConsumerHostConfiguration.formatName, readers: [1],
                     writers: code.role == .setupController ? [1] : []))
                 formats.append(try .init(name: GatewayRuntimeSettingsFenceReleaseValidation.formatName, readers: [1, 2],

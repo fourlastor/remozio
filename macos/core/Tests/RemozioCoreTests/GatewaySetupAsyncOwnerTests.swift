@@ -215,21 +215,24 @@ final class GatewaySetupAsyncOwnerTests: XCTestCase, @unchecked Sendable {
     }
     func testClaimRefusesAsyncOnlyJournalAdmissionAfterLastExecutorHolderClosed() async throws {
         let h = try await SetupExecutorAdmissionTestFixture.make { try Harness() }
-        let ended = Mutex<SetupAccountOwner.ExecutorAdmission?>(nil)
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        try await h.owner.performAuditUpgradeWork(authorization: grant) { _, admission in ended.withLock { $0 = admission } }
-        XCTAssertNotNil(ended.withLock { $0 })
-        let expected = try h.read(), gate = Gate(), entered = expectation(description: "Async journal owns only its work token")
-        h.backend.state.withLock { $0.beforeOpenGate = gate; $0.beforeOpenStarted = entered }
         let process = try SetupProcessLease.openOwned(directory: .init(anchor: h.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
+        let gate = Gate()
         defer { process.close(); Task { await gate.release() } }
+        let identity = h.fixture.runtime.f.identity, checks = Mutex(0)
+        func authorize() throws -> SetupRetainedRecoveryAuthorization {
+            try .openOwned(peer: .init(processID: getpid(), userID: identity.uid, auditSessionID: 1), currentOwner: identity,
+                incarnation: UUID(), verifyRights: { checks.withLock { $0 += 1 } })
+        }
+        // The released claim stays referenced, so the owner still knows the last executor holder.
+        let ended = try await SetupRestartRecovery.Claim.openOwned(owner: h.owner, authorization: authorize(), processLease: process,
+            accountID: h.fixture.runtime.account.accountID, until: .now.advanced(by: .seconds(5)))
+        _ = try await ended.releaseWithoutRestoration()
+        let expected = try h.read(), entered = expectation(description: "Async journal owns only its work token")
+        h.backend.state.withLock { $0.beforeOpenGate = gate; $0.beforeOpenStarted = entered }
         let operation = Task { try await h.owner.resumeGatewayJournal(callerUID: getuid(), expected: expected) }
         await fulfillment(of: [entered], timeout: 5)
         let reply = try h.owner.acquireSetupReplyAdmission(); reply.close()
-        let identity = h.fixture.runtime.f.identity, checks = Mutex(0)
-        let rights = try SetupRetainedRecoveryAuthorization.openOwned(
-            peer: .init(processID: getpid(), userID: identity.uid, auditSessionID: 1), currentOwner: identity,
-            incarnation: UUID(), verifyRights: { checks.withLock { $0 += 1 } })
+        let rights = try authorize()
         let baseline = checks.withLock { $0 }, start = ContinuousClock.now
         do {
             _ = try await SetupRestartRecovery.Claim.openOwned(owner: h.owner, authorization: rights, processLease: process,

@@ -25,9 +25,6 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         let runtimes: [Runtime]
         let gateways: [Gateway]
         let sharedImport: SharedSetupImportCompatibilitySnapshot?
-        let auditUpgrades: [RuntimeAuditUpgradeRecord]
-        let auditGraphs: [RuntimeAuditUpgradeGraphRecord]
-        let auditCutovers: [RuntimeAuditUpgradeCutoverRecord]
         /// Canonical update admission registration bytes at schema 16 and later, so a registration change makes earlier inputs stale.
         let updateAdmissionRegistration: Data?
         /// Canonical machine update activation record bytes at schema 17 and later, so an activation change makes earlier inputs stale.
@@ -41,12 +38,11 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         private(set) var completionPublication: Data?
         let installedRelease: Data?
         init(schemaVersion: Int64, macID: Data, inventory: Data?, runtimes: [Runtime], gateways: [Gateway],
-             sharedImport: SharedSetupImportCompatibilitySnapshot? = nil, auditUpgrades: [RuntimeAuditUpgradeRecord] = [],
-             auditGraphs: [RuntimeAuditUpgradeGraphRecord] = [], auditCutovers: [RuntimeAuditUpgradeCutoverRecord] = [],
+             sharedImport: SharedSetupImportCompatibilitySnapshot? = nil,
              updateAdmissionRegistration: Data? = nil, machineUpdateActivation: Data? = nil, machineUpdateReplacement: Data? = nil, machineUpdateConfigurationEpoch: Data? = nil, machineUpdateBackendEpoch: Data? = nil,
              completionIntent: Data? = nil, completionPublication: Data? = nil, installedRelease: Data? = nil) {
             self.schemaVersion = schemaVersion; self.macID = macID; self.inventory = inventory
-            self.runtimes = runtimes; self.gateways = gateways; self.sharedImport = sharedImport; self.auditUpgrades = auditUpgrades; self.auditGraphs = auditGraphs; self.auditCutovers = auditCutovers
+            self.runtimes = runtimes; self.gateways = gateways; self.sharedImport = sharedImport
             self.updateAdmissionRegistration = updateAdmissionRegistration; self.machineUpdateActivation = machineUpdateActivation
             self.machineUpdateReplacement = machineUpdateReplacement
             self.machineUpdateConfigurationEpoch = machineUpdateConfigurationEpoch
@@ -70,14 +66,14 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
     }
     let inputs: Inputs
     let requirements: RetainedReleaseRequirements
-    private var native: Bool { (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty) }
+    private var native: Bool { inputs.runtimes.contains { $0.reference.serviceActivity != nil } }
 
     static func capture(machine: PreparationIntentStore) throws -> Self {
         try describe(inputs: machine.retainedRuntimeCompatibilityInputs())
     }
 
     static func describe(inputs: Inputs) throws -> Self {
-        let native = (inputs.runtimes.contains { $0.reference.serviceActivity != nil } || !inputs.auditUpgrades.isEmpty || !inputs.auditGraphs.isEmpty || !inputs.auditCutovers.isEmpty)
+        let native = inputs.runtimes.contains { $0.reference.serviceActivity != nil }
         var formats = try native ? GatewaySettingsNativeHostPlan.releaseRequirements.formats : []
         func include(_ role: AuthorityCodeRole, _ name: String, _ reads: Set<UInt64>, _ writes: Set<UInt64>) throws {
             if let index = formats.firstIndex(where: { $0.role == role && $0.name == name }) {
@@ -163,41 +159,6 @@ struct RuntimeReleaseCompatibilitySnapshot: Sendable {
         if native {
             for item in try CommandMonitorActivityContract.requirements {
                 try include(item.role, item.name, item.readVersions, item.writeVersions)
-            }
-        }
-        let upgrades = inputs.auditUpgrades + inputs.auditGraphs.map(\.upgrade) + inputs.auditCutovers.map { $0.graph.upgrade }
-        if !upgrades.isEmpty {
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeRecord.formatName, [1], role == .setupController ? [1] : [])
-            }
-            for record in try PhoneAuditReleaseContract.requirements + PhoneAuditReleaseContract.deliveryRequirements {
-                try include(record.role, record.name, record.readVersions, record.writeVersions)
-            }
-            for upgrade in upgrades {
-                for reference in [upgrade.intent.source, upgrade.intent.target] {
-                    for role in [AuthorityCodeRole.authority, .transport, .notificationGateway, .setupController] {
-                        try include(role, RuntimeMaterialReference.formatName, [reference.formatVersion], role == .setupController ? [reference.formatVersion] : [])
-                    }
-                    for role in [AuthorityCodeRole.authority, .setupController] {
-                        try include(role, RuntimePreparationMaterial.formatName, [reference.formatVersion], role == .setupController ? [reference.formatVersion] : [])
-                    }
-                }
-            }
-        }
-        if !inputs.auditGraphs.isEmpty {
-            for record in try RuntimeAuditUpgradeGraph.requirements {
-                try include(record.role, record.name, record.readVersions, record.writeVersions)
-            }
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeGraphRecord.formatName, [1], role == .setupController ? [1] : [])
-            }
-        }
-        if !inputs.auditCutovers.isEmpty {
-            for item in try RuntimeAuditUpgradeStartupFence.requirements {
-                try include(item.role, item.name, item.readVersions, item.writeVersions)
-            }
-            for role in [AuthorityCodeRole.authority, .setupController] {
-                try include(role, RuntimeAuditUpgradeCutoverRecord.formatName, [1], role == .setupController ? [1] : [])
             }
         }
         if let imports = inputs.sharedImport {

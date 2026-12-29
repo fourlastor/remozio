@@ -178,12 +178,9 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
             "activateRuntime:authorization:reply:",
             "activationHelloWithReply:",
             "activationProgressWithReply:",
-            "auditUpgradeHelloWithReply:",
-            "auditUpgradeProgressWithReply:",
             "beginAccountEnrollment:authorization:reply:",
             "enrollmentHelloWithReply:",
             "helloWithReply:",
-            "performAuditUpgrade:authorization:reply:",
             "performPortableImport:authorization:reply:",
             "portableImportHelloWithReply:",
             "portableImportProgressWithReply:",
@@ -212,7 +209,7 @@ final class SetupOrphanRecoveryAnonymousXPCTests: XCTestCase, @unchecked Sendabl
             expectedMain.union(recovery).union(activation).union(execution).union(uninstall))
         XCTAssertEqual(Self.selectors(RetainedActivationSetupXPCProtocol.self), activation)
         XCTAssertEqual(Self.selectors(RetainedSetupRecoveryXPCProtocol.self), recovery)
-        let normal = Self.selectors(AdministrativeSetupMaintenanceXPCProtocol.self)
+        let normal = Self.selectors(AdministrativeSetupXPCProtocol.self)
         XCTAssertEqual(normal, expectedMain.subtracting(["retainedInvocationStatus:reply:"]))
         XCTAssertTrue(normal.isDisjoint(with: recovery))
     }

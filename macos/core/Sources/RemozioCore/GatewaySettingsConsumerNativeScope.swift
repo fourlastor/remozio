@@ -75,7 +75,6 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
         (scope: GatewaySettingsConsumerNativeScope, release: SignedReleaseEvidence) {
         guard host.bundlePath == MachineBootstrap.bundlePath else { throw GatewayPreparationError.changedScope }
         try DedicatedServiceAccount.requireCurrent(serviceUID: host.serviceUID, ownerUID: host.runtime.services.ownerUID)
-        try RuntimeAuditUpgradeStartupFence.requireOpen(macID: host.runtime.services.macID, accountID: host.runtime.services.accountID)
         let bundle = URL(fileURLWithPath: host.bundlePath)
         let placement = try ReleaseDestinationLease.readForServiceRegistration(path: bundle.deletingLastPathComponent().path)
         var scope: GatewaySettingsConsumerNativeScope?
@@ -103,7 +102,6 @@ final class GatewaySettingsConsumerNativeScope: OwnedReleaseActivity, @unchecked
             let release = try SignedReleaseInspection.inspect(bundle, teamID: app.teamID, appIdentifier: app.identifier)
             try validateParticipants(host: host, release: release)
             try current.validate()
-            try RuntimeAuditUpgradeStartupFence.requireOpen(macID: host.runtime.services.macID, accountID: host.runtime.services.accountID)
             return (current, release)
         } catch { scope?.close(); placement.close(); throw error }
     }

@@ -143,7 +143,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
     }
     private func withRecoveryBinding(_ body: (AdministrativeSetupShutdown, SetupAccountOwner, SetupProcessLease,
         AdministrativeSetupLifecycle.Routing, (Bool, Int) throws -> AdministrativeSetupService.RecoveryBinding) throws -> Void) throws {
-        let source = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try source.owner()
+        let source = try SetupAccountOwnerFixture(), owner = try source.owner()
         let placement = try ReleaseDestinationLease(anchor: source.activity.root.path, relativeDirectory: "Machine", owner: getuid())
         let lease = try SetupProcessLease.openOwned(directory: .init(anchor: source.activity.root.path, relativeDirectory: "Machine", owner: getuid()))
         let shutdown = AdministrativeSetupShutdown(owner: owner, placement: placement, processLease: lease)
@@ -170,7 +170,7 @@ final class AdministrativeSetupServiceTests: XCTestCase {
     }
     func testRecoveryBindingRechecksTheOwnerAndAdmissionAtRegistration() throws {
         try withRecoveryBinding { shutdown, owner, _, routing, binding in
-            let value = try binding(true, 3), source = try RuntimeAuditUpgradeOperationTests.Harness(), foreign = try source.owner()
+            let value = try binding(true, 3), source = try SetupAccountOwnerFixture(), foreign = try source.owner()
             defer { try? foreign.close() }
             XCTAssertThrowsError(try value.registerSession(owner: foreign)) {
                 XCTAssertEqual($0 as? RuntimePreparationError, .changedScope)

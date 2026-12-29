@@ -65,30 +65,6 @@ final class SetupMaintenanceWorkExecutorTests: XCTestCase {
         }
         wait(for: [secondDone], timeout: 5); gate.signal(); wait(for: [firstDone], timeout: 5)
     }
-    func testTaskCancellationReachesPreimportedAuthorizationOnTheBlockingWorker() throws {
-        let h = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try h.owner(); defer { try? owner.close() }
-        let cancellation = SetupMaintenanceCancellation()
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(cancellation: cancellation, verifyRights: {})
-        let gate = DispatchSemaphore(value: 0), started = expectation(description: "Authorized worker started")
-        let done = expectation(description: "Cancelled worker settled")
-        let task = Task.detached {
-            do {
-                try await owner.performAuditUpgradeWork(authorization: grant) { token, admission in
-                    XCTAssertTrue(token === cancellation); XCTAssertFalse(Task.isCancelled)
-                    let scope = try owner.acquireAuditUpgradeScope(authorization: grant, admission: admission)
-                    defer { do { try scope.close() } catch { XCTFail("Cleanup: \(error)") } }
-                    started.fulfill()
-                    guard gate.wait(timeout: .now() + 15) == .success else { throw Refused() }
-                    try scope.validateLifetime()
-                    XCTFail("Cancelled authorization")
-                }
-                XCTFail("Cancelled result")
-            } catch is CancellationError {} catch { XCTFail("Unexpected worker error: \(error)") }
-            done.fulfill()
-        }
-        wait(for: [started], timeout: 5); task.cancel(); gate.signal(); wait(for: [done], timeout: 5)
-        XCTAssertThrowsError(try grant.validate()); try owner.verifyCurrent(); try h.machine { _ in () }
-    }
     func testAfterReturnRunsOnceOnSuccessErrorCancellationAndBusyRefusal() throws {
         try asynchronous {
             let executor = SetupMaintenanceWorkExecutor(), ended = Mutex(0)

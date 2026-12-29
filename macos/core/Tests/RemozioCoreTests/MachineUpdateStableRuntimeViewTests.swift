@@ -19,8 +19,7 @@ final class MachineUpdateStableRuntimeViewTests: XCTestCase {
         let old = value.runtime.inputs, runtime = try XCTUnwrap(old.runtimes.first)
         let copy = RuntimeReleaseCompatibilitySnapshot.Inputs(schemaVersion: old.schemaVersion, macID: old.macID,
             inventory: old.inventory, runtimes: old.runtimes + [runtime], gateways: old.gateways,
-            sharedImport: old.sharedImport, auditUpgrades: old.auditUpgrades, auditGraphs: old.auditGraphs,
-            auditCutovers: old.auditCutovers, updateAdmissionRegistration: old.updateAdmissionRegistration,
+            sharedImport: old.sharedImport, updateAdmissionRegistration: old.updateAdmissionRegistration,
             machineUpdateActivation: old.machineUpdateActivation, machineUpdateReplacement: old.machineUpdateReplacement,
             machineUpdateConfigurationEpoch: old.machineUpdateConfigurationEpoch, machineUpdateBackendEpoch: old.machineUpdateBackendEpoch,
             completionIntent: old.completionIntent, completionPublication: old.completionPublication, installedRelease: old.installedRelease)

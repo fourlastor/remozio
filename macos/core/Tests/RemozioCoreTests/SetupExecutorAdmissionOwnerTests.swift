@@ -47,10 +47,10 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         func value() async throws -> Value { try await task.value }
     }
     private final class Fixture: @unchecked Sendable {
-        let h: RuntimeAuditUpgradeOperationTests.Harness
+        let h: SetupAccountOwnerFixture
         let owner: SetupAccountOwner, process: SetupProcessLease
-        var accountID: Data { h.base.runtime.account.accountID }
-        var identity: LocalAccountIdentity { h.base.runtime.f.identity }
+        var accountID: Data { h.runtime.account.accountID }
+        var identity: LocalAccountIdentity { h.runtime.f.identity }
         var peer: XPCPeerCredentials { .init(processID: getpid(), userID: identity.uid, auditSessionID: 1) }
         init() throws {
             h = try .init(); owner = try h.owner()
@@ -99,18 +99,11 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         do { _ = try await operation(); XCTFail("Busy admission was accepted") }
         catch { XCTAssertEqual(error as? AdministrativeSetupError, .unavailable) }
     }
-    private func auditClaimGroup() async throws {
+    private func workerClaimGroup() async throws {
         let attempts = 200, claimDeadlineMilliseconds: Int64 = 50
         let watchdogSeconds = Double(attempts) * Double(claimDeadlineMilliseconds) / 1000 * 6 + 5
-        let f = try await Fixture.make(), gate = Gate(timeoutSeconds: watchdogSeconds), calls = Mutex(0), opened = Mutex(false)
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        let audit = Probe {
-            try await f.owner.performAuditUpgradeWork(authorization: grant) { _, admission in
-                try gate.wait()
-                let scope = try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission)
-                opened.withLock { $0 = true }; try scope.close()
-            }
-        }
+        let f = try await Fixture.make(), gate = Gate(timeoutSeconds: watchdogSeconds), calls = Mutex(0)
+        let worker = Probe { try await f.owner.occupyExecutorOwned { try gate.wait(); f.assertPinned(); return 7 } }
         defer { gate.open() }
         try await Self.eventually { gate.entered.withLock { $0 } }
         for _ in 0..<attempts {
@@ -118,22 +111,19 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
             let baseline = calls.withLock { $0 }
             do {
                 _ = try await f.claim(rights, until: .now.advanced(by: .milliseconds(claimDeadlineMilliseconds)))
-                XCTFail("Claim stole an audit admission")
+                XCTFail("Claim stole a running worker's admission")
             } catch { XCTAssertTrue(error is CancellationError) }
             XCTAssertEqual(calls.withLock { $0 }, baseline)
             f.assertPinned()
         }
-        gate.open(); try await audit.value()
-        XCTAssertTrue(opened.withLock { $0 }); try f.assertAvailable()
+        gate.open(); let returned = try await worker.value()
+        XCTAssertEqual(returned, 7); try f.assertAvailable()
     }
 
     // DESIGN3.
-    func testAuditAndFreshClaimArePinnedInsideTheirActualExecutorBodies() async throws {
-        let f = try await Fixture.make(), grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        try await f.owner.performAuditUpgradeWork(authorization: grant) { _, admission in
-            f.assertPinned()
-            let scope = try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission); try scope.close()
-        }
+    func testWorkerAndFreshClaimArePinnedInsideTheirActualExecutorBodies() async throws {
+        let f = try await Fixture.make()
+        try await f.owner.occupyExecutorOwned { f.assertPinned() }
         let enabled = Mutex(false), checks = Mutex(0)
         let rights = try f.authorize {
             if enabled.withLock({ $0 }) { f.assertPinned(); checks.withLock { $0 += 1 } }
@@ -143,14 +133,13 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         claim.abandon(); try f.assertAvailable()
     }
     // DESIGN4 and9.
-    func testTransientRunRefusesAuditAndReservationButClaimWaitsForReturn() async throws {
+    func testTransientRunRefusesAnotherWorkerAndReservationButClaimWaitsForReturn() async throws {
         let f = try await Fixture.make(), gate = Gate(), checks = Mutex(0)
         let worker = Probe { try await f.owner.occupyExecutorOwned { try gate.wait() } }
         defer { gate.open() }
         try await Self.eventually { gate.entered.withLock { $0 } }
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
         await Self.unavailable {
-            try await f.owner.performAuditUpgradeWork(authorization: grant) { _, _ in XCTFail("Busy audit body") }
+            try await f.owner.occupyExecutorOwned { XCTFail("Busy worker body") }
         }
         XCTAssertThrowsError(try f.owner.reserveRetainedInvocation(authenticatedPeer: f.peer,
             incarnation: UUID(), authenticatedOwner: f.identity))
@@ -160,22 +149,6 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         XCTAssertFalse(claim.finished.withLock { $0 }); XCTAssertEqual(checks.withLock { $0 }, baseline); f.assertPinned()
         gate.open(); try await worker.value()
         let actual = try await claim.value(); actual.abandon(); try f.assertAvailable()
-    }
-    // DESIGN6.
-    func testAuditAdmissionAllowsOneScopeOnlyWhileItsWorkerRuns() async throws {
-        let f = try await Fixture.make(), grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        let saved = Mutex<SetupAccountOwner.ExecutorAdmission?>(nil)
-        try await f.owner.performAuditUpgradeWork(authorization: grant) { _, admission in
-            saved.withLock { $0 = admission }
-            let first = try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission)
-            XCTAssertThrowsError(try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission))
-            try first.close()
-            XCTAssertThrowsError(try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission))
-            f.assertPinned()
-        }
-        let admission = try XCTUnwrap(saved.withLock { $0 })
-        XCTAssertThrowsError(try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission))
-        try f.assertAvailable()
     }
     // DESIGN7.
     func testFailedFreshClaimReleasesBothTokensAfterItsBodyReturns() async throws {
@@ -187,15 +160,15 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         XCTAssertGreaterThan(checks.withLock { $0 }, 0); try f.assertAvailable()
     }
     // DESIGN8.
-    func testCloseWhenIdleWaitsForTheActualAuditBody() async throws {
-        let f = try await Fixture.make(), gate = Gate(), grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        let audit = Probe { try await f.owner.performAuditUpgradeWork(authorization: grant) { _, _ in try gate.wait() } }
+    func testCloseWhenIdleWaitsForTheActualWorkerBody() async throws {
+        let f = try await Fixture.make(), gate = Gate()
+        let worker = Probe { try await f.owner.occupyExecutorOwned { try gate.wait() } }
         defer { gate.open() }
         try await Self.eventually { gate.entered.withLock { $0 } }
         let close = Probe { try await f.owner.closeWhenIdle() }
         try await ContinuousClock().sleep(for: .milliseconds(200))
         XCTAssertFalse(close.finished.withLock { $0 }); f.assertBlocked()
-        gate.open(); try await audit.value(); try await close.value()
+        gate.open(); try await worker.value(); try await close.value()
         XCTAssertThrowsError(try f.owner.verifyCurrent())
     }
     // DESIGN10(a),(c): neither durable holder permits rights verification on the executor.
@@ -302,11 +275,11 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
     func testRefusedClaimCleanupWaitsUntilTheRealReleaseHasFinished() async throws {
         try await refusedPhaseWait(cancelled: false)
     }
-    func testAuditScopeSurvivesTwoHundredTimedClaimsGroup00() async throws { try await auditClaimGroup() }
-    func testAuditScopeSurvivesTwoHundredTimedClaimsGroup01() async throws { try await auditClaimGroup() }
-    func testAuditScopeSurvivesTwoHundredTimedClaimsGroup02() async throws { try await auditClaimGroup() }
-    func testAuditScopeSurvivesTwoHundredTimedClaimsGroup03() async throws { try await auditClaimGroup() }
-    func testAuditScopeSurvivesTwoHundredTimedClaimsGroup04() async throws { try await auditClaimGroup() }
+    func testRunningWorkerSurvivesTwoHundredTimedClaimsGroup00() async throws { try await workerClaimGroup() }
+    func testRunningWorkerSurvivesTwoHundredTimedClaimsGroup01() async throws { try await workerClaimGroup() }
+    func testRunningWorkerSurvivesTwoHundredTimedClaimsGroup02() async throws { try await workerClaimGroup() }
+    func testRunningWorkerSurvivesTwoHundredTimedClaimsGroup03() async throws { try await workerClaimGroup() }
+    func testRunningWorkerSurvivesTwoHundredTimedClaimsGroup04() async throws { try await workerClaimGroup() }
     // DESIGN11.
     func testTwoFreshClaimsWaitThenRefuseTheStillLiveWinner() async throws {
         let f = try await Fixture.make(), gate = Gate(), firstVerification = Mutex(false), checks = Mutex(0)
@@ -367,8 +340,8 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         XCTAssertEqual(writes.withLock { $0 }, 0); XCTAssertEqual(try attempts.countOwned(), baseline)
         try f.assertAvailable()
     }
-    // DESIGN1, free-running variant. There is no retry of an audit that entered its body.
-    func testFreeRunningClaimsDoNotFailAnAuditThatEnteredItsBody() async throws {
+    // DESIGN1, free-running variant. There is no retry of a worker that entered its body.
+    func testFreeRunningClaimsDoNotFailAWorkerThatEnteredItsBody() async throws {
         let f = try await Fixture.make(), stop = Mutex(false), entered = Mutex(0)
         let claims = Probe {
             while !stop.withLock({ $0 }) {
@@ -383,15 +356,13 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
         }
         defer { stop.withLock { $0 = true } }
         for _ in 0..<200 {
-            let began = Mutex(false), grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
+            let began = Mutex(false)
             do {
-                try await f.owner.performAuditUpgradeWork(authorization: grant) { _, admission in
+                try await f.owner.occupyExecutorOwned {
                     began.withLock { $0 = true }; entered.withLock { $0 += 1 }
-                    let scope = try f.owner.acquireAuditUpgradeScope(authorization: grant, admission: admission)
-                    try scope.close()
                 }
             } catch {
-                XCTAssertFalse(began.withLock { $0 }, "An admitted audit failed")
+                XCTAssertFalse(began.withLock { $0 }, "An admitted worker failed")
                 XCTAssertEqual(error as? AdministrativeSetupError, .unavailable)
             }
         }
