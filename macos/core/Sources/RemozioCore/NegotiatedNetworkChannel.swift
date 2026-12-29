@@ -4,7 +4,7 @@ import RemozioProtocol
 
 /// Selected by the enrolled TLS handshake, not by an application payload.
 public enum EnrolledChannelPurpose: Sendable {
-    case approvals, pairingReceipt, pendingSnapshot, pushRegistration, pushRecovery, audit, routing, updateScheduling
+    case approvals, pairingReceipt, pendingSnapshot, pushRegistration, pushRecovery, audit, routing, updateScheduling, relay
     var applicationProtocol: String {
         switch self {
         case .approvals: "remozio/1"
@@ -15,6 +15,7 @@ public enum EnrolledChannelPurpose: Sendable {
         case .audit: PhoneAuditFrame.applicationProtocol
         case .routing: PhoneRoutingFrame.applicationProtocol
         case .updateScheduling: PhoneUpdateSchedulingFrame.applicationProtocol
+        case .relay: PhoneRelayFrame.applicationProtocol
         }
     }
     init?(applicationProtocol: String) {
@@ -27,6 +28,7 @@ public enum EnrolledChannelPurpose: Sendable {
         case PhoneAuditFrame.applicationProtocol: self = .audit
         case PhoneRoutingFrame.applicationProtocol: self = .routing
         case PhoneUpdateSchedulingFrame.applicationProtocol: self = .updateScheduling
+        case PhoneRelayFrame.applicationProtocol: self = .relay
         default: return nil
         }
     }

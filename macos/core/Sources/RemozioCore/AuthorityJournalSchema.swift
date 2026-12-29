@@ -72,11 +72,16 @@ enum AuthorityJournalSchema {
     /// The first Access token creates this table. A journal without it has no token.
     static func pushRelayAccessInstalled(on db: OpaquePointer) throws -> Bool { try installed([PushRelayJournal.accessTable], on: db) }
 
+    /// The first relay secret of a phone creates this table. A journal without it has no phone that may use the relay.
+    static func relayPhonesInstalled(on db: OpaquePointer) throws -> Bool { try installed([PushRelayJournal.relayPhonesTable], on: db) }
+
     /// The relay tables that this journal has. Each group has its own marker, so a newer group never makes an older journal invalid.
     static func pushRelayTables(on db: OpaquePointer) throws -> [String] {
         let relay = try pushRelayInstalled(on: db), access = try pushRelayAccessInstalled(on: db)
-        guard relay || !access else { throw JournalDatabaseError.incompatibleStore }
+        let relayPhones = try relayPhonesInstalled(on: db)
+        guard relay || !(access || relayPhones) else { throw JournalDatabaseError.incompatibleStore }
         return (relay ? PushRelayJournal.tables : []) + (access ? [PushRelayJournal.accessTable] : [])
+            + (relayPhones ? [PushRelayJournal.relayPhonesTable] : [])
     }
 
     private static func installed(_ tables: [String], on db: OpaquePointer) throws -> Bool {

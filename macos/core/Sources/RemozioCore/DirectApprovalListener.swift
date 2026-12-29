@@ -33,6 +33,7 @@ public struct DirectApprovalPeer: Sendable {
     func channelMaximumPayloadBytes(for purpose: EnrolledChannelPurpose) -> Int {
         if case .pushRegistration = purpose { return PhonePushRegistrationFrame.maximumBytes }
         if case .pushRecovery = purpose { return PhonePushRecoveryFrame.maximumBytes }
+        if case .relay = purpose { return PhoneRelayFrame.maximumBytes }
         if case .routing = purpose { return PhoneRoutingFrame.maximumBytes }
         if case .updateScheduling = purpose { return PhoneUpdateSchedulingFrame.maximumBytes }
         if case .audit = purpose { return min(maximumPayloadBytes, PhoneAuditFrame.maximumBytes) }
@@ -136,7 +137,7 @@ public final class DirectApprovalListener: @unchecked Sendable {
 
     /// Optional purposes are offered after the service verifies their Root IPC paths.
     static func purposes(enablePhoneRouting: Bool = false, enablePhoneAudit: Bool = false, enablePhoneUpdateScheduling: Bool = false) -> [EnrolledChannelPurpose] {
-        let base: [EnrolledChannelPurpose] = [.approvals, .pairingReceipt, .pendingSnapshot, .pushRegistration, .pushRecovery]
+        let base: [EnrolledChannelPurpose] = [.approvals, .pairingReceipt, .pendingSnapshot, .pushRegistration, .pushRecovery, .relay]
         return base + (enablePhoneRouting ? [.routing] : []) + (enablePhoneAudit ? [.audit] : [])
             + (enablePhoneUpdateScheduling ? [.updateScheduling] : [])
     }
@@ -306,9 +307,13 @@ public final class DirectApprovalListener: @unchecked Sendable {
                     enableDeliveryResults: enableRequestDeliveryResults,
                     enableDecisionRefusals: enableRequestDeliveryResults && peer.maximumPayloadBytes >= DecisionRefusalFrame.maximumBytes,
                     enablePhoneRepairNotices: enableRequestDeliveryResults && peer.maximumPayloadBytes >= PhoneRepairNoticeFrame.maximumBytes)
+                let carriesApprovals: Bool = switch purpose {
+                case .approvals, .pairingReceipt, .pendingSnapshot: true
+                case .pushRegistration, .pushRecovery, .relay, .routing, .audit, .updateScheduling: false
+                }
                 let framed = try await NegotiatedNetworkChannel.acceptStarted(channel: channel, scope: peer.scope,
-                    requests: (purpose == .pushRegistration || purpose == .pushRecovery || purpose == .routing || purpose == .audit || purpose == .updateScheduling) ? [] : requests,
-                    auditVersions: purpose == .audit ? [1] : ((purpose == .pushRegistration || purpose == .pushRecovery || purpose == .routing || purpose == .updateScheduling) ? [] : peer.auditVersions),
+                    requests: carriesApprovals ? requests : [],
+                    auditVersions: purpose == .audit ? [1] : (carriesApprovals ? peer.auditVersions : []),
                     maximumPayloadBytes: peer.channelMaximumPayloadBytes(for: purpose),
                     trustedMinimum: peer.minimumEnvelopeVersion, timeoutMilliseconds: timeout, purpose: purpose)
                 do { try Task.checkCancellation(); try await handler(peer, framed) }

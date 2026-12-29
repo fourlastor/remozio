@@ -146,6 +146,10 @@ final class AuthorityTransportAccess: Sendable {
         })
     }
 
+    func phoneRelay(binding: AuthorityPeerBinding, frame: PhoneRelayFrame, relay: PushRelayRoot) throws -> PhoneRelayFrame {
+        try journal.withRequests { try relay.phoneRelay(frame, owner: $0, binding: binding, validateTransport: self.requireCurrent) }
+    }
+
     func phoneRouting(binding: AuthorityPeerBinding, frame: PhoneRoutingFrame,
                       handler: @Sendable (ApprovalRequestCoordinator, AuthorityPeerBinding, PhoneRoutingFrame) throws -> PhoneRoutingFrame) throws -> PhoneRoutingFrame {
         try journal.withValidatedRequests(validate: { transaction in

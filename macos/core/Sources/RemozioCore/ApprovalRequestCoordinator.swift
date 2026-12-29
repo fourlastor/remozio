@@ -1505,16 +1505,48 @@ public final class ApprovalRequestCoordinator {
         }
     }
 
+    /// The phone comes only from the authenticated connection. The same hash again reads and changes nothing.
+    func phoneRelay(_ request: PhoneRelayFrame, binding: AuthorityPeerBinding, mac relayMac: Data, now: AuthorityMoment,
+                    validateTransport: (JournalTransaction) throws -> Void) throws -> PhoneRelayFrame {
+        try running()
+        let scope = binding.scope
+        guard scope.macID == mac, scope.accountID == account else { throw GatewayAuthorityError.wrongScope }
+        guard case .allow(let correlation, let hash) = request else { throw AuthorityXPCError.invalidMessage }
+        _ = try request.encode(); try checkClock(now)
+        func validate(_ tx: JournalTransaction) throws -> PushRelaySettings? {
+            try validateTransport(tx); try tx.requireDirectApprovalBinding(binding)
+            return try tx.withPushRelay { try $0?.settings() }
+        }
+        func answer(_ settings: PushRelaySettings, _ state: PhoneRelayRoute.State) throws -> PhoneRelayFrame {
+            .route(correlationID: correlation, route: try .init(address: settings.endpoint.origin, mac: relayMac,
+                phone: PushRelayJournal.handle(phoneID: scope.phoneID, enrollmentEpoch: scope.enrollmentEpoch),
+                headers: settings.access?.headers() ?? [], state: state))
+        }
+        let known: PhoneRelayFrame? = try read { tx in
+            guard let settings = try validate(tx) else { return .off(correlationID: correlation) }
+            guard let phone = try tx.withPushRelay({ try $0?.relayPhone(scope.phoneID) }), phone.secretHash == hash,
+                  phone.enrollmentEpoch == scope.enrollmentEpoch else { return nil }
+            return try answer(settings, phone.state)
+        }
+        if let known { return known }
+        return try write { tx in
+            guard let settings = try validate(tx) else { return .off(correlationID: correlation) }
+            return try answer(settings, tx.updatePushRelay {
+                try $0.allow(phoneID: scope.phoneID, enrollmentEpoch: scope.enrollmentEpoch, secretHash: hash)
+            })
+        }
+    }
+
     /// Reads relay settings, phones and pending removals in one transaction.
-    func pushRelaySnapshot() throws -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data]) {
+    func pushRelaySnapshot() throws -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data], relayPhones: [RelayPhone]) {
         try running()
         return try read { try Self.pushRelayState($0) }
     }
     private static func pushRelayState(_ tx: JournalTransaction) throws
-        -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data]) {
+        -> (settings: PushRelaySettings?, phones: [PushRelayPhone], revocations: [Data], relayPhones: [RelayPhone]) {
         try tx.withPushRelay { relay in
-            guard let relay else { return (nil, [], []) }
-            return (try relay.settings(), try relay.phones(), try relay.revocations())
+            guard let relay else { return (nil, [], [], []) }
+            return (try relay.settings(), try relay.phones(), try relay.revocations(), try relay.relayPhones())
         }
     }
 
@@ -1524,7 +1556,7 @@ public final class ApprovalRequestCoordinator {
         return try read { tx in
             _ = try head(tx)
             let relay = try Self.pushRelayState(tx)
-            return PushRelayTurn(settings: relay.settings, phones: relay.phones, revocations: relay.revocations,
+            return PushRelayTurn(settings: relay.settings, phones: relay.phones, relayPhones: relay.relayPhones, revocations: relay.revocations,
                 mode: try tx.routingState().mode, trust: try tx.requestDeliveryTrust())
         }
     }

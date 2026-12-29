@@ -37,6 +37,9 @@ import RemozioProtocol
     /// Optional token registration. Negotiate before sending an enrollment binding or private token.
     func phonePushRegistrationVersion(reply: @escaping @Sendable (UInt64) -> Void)
     func phonePushRegistration(_ binding: Data, frame: Data, reply: @escaping @Sendable (Data?) -> Void)
+    /// Relay access of a phone. Negotiate before sending an enrollment binding. The answer has the headers for the relay.
+    func phoneRelayVersion(reply: @escaping @Sendable (UInt64) -> Void)
+    func phoneRelay(_ binding: Data, frame: Data, reply: @escaping @Sendable (Data?) -> Void)
     /// Push relay forwarding. Root returns requests that it signed; Transport returns the HTTP results.
     func pushRelayVersion(reply: @escaping @Sendable (UInt64) -> Void)
     func pushRelayWork(reply: @escaping @Sendable (Data?) -> Void)
@@ -48,8 +51,8 @@ import RemozioProtocol
     func validatePeer(_ binding: Data, reply: @escaping @Sendable (Bool) -> Void)
 }
 
-public enum AuthorityXPCError: Error { case unsupportedPairingLookup, unsupportedPhoneUpdateScheduling, unsupportedPhoneRouting, unsupportedPhoneAudit, unsupportedPhonePushRecovery, unsupportedPhonePushRegistration, unsupportedPairingReceipt, unsupportedRequestExchange, unsupportedRequestDiscovery, unsupportedRequestDelivery, invalidConfiguration, invalidState, concurrentOperation, closed, failed, timedOut, invalidMessage }
-enum AuthorityXPCReply: Sendable { case phoneRepairNotice(Bool), pairingProofOffer(UInt64, NSXPCListenerEndpoint?), pairingLookupVersion(UInt64, UInt64), pairingLookup(Data), updateSchedulingVersion(UInt64), updateScheduling(Data), routingVersion(UInt64), routing(Data), auditVersion(UInt64), audit(Data), recoveryVersion(UInt64), recovery(Data), registrationVersion(UInt64), registration(Data), receiptVersion(UInt64), receipt(Data), exchangeVersion(UInt64), exchange(Data), hello(UInt64), deliveryVersion(UInt64), discoveryVersion(UInt64), pendingRequests(Data), requestFrame(Data), snapshot(Data), validation(Bool), failed }
+public enum AuthorityXPCError: Error { case unsupportedPairingLookup, unsupportedPhoneUpdateScheduling, unsupportedPhoneRouting, unsupportedPhoneAudit, unsupportedPhonePushRecovery, unsupportedPhonePushRegistration, unsupportedPhoneRelay, unsupportedPairingReceipt, unsupportedRequestExchange, unsupportedRequestDiscovery, unsupportedRequestDelivery, invalidConfiguration, invalidState, concurrentOperation, closed, failed, timedOut, invalidMessage }
+enum AuthorityXPCReply: Sendable { case phoneRepairNotice(Bool), pairingProofOffer(UInt64, NSXPCListenerEndpoint?), pairingLookupVersion(UInt64, UInt64), pairingLookup(Data), updateSchedulingVersion(UInt64), updateScheduling(Data), routingVersion(UInt64), routing(Data), auditVersion(UInt64), audit(Data), recoveryVersion(UInt64), recovery(Data), registrationVersion(UInt64), registration(Data), relayVersion(UInt64), relay(Data), receiptVersion(UInt64), receipt(Data), exchangeVersion(UInt64), exchange(Data), hello(UInt64), deliveryVersion(UInt64), discoveryVersion(UInt64), pendingRequests(Data), requestFrame(Data), snapshot(Data), validation(Bool), failed }
 protocol AuthorityXPCDriver: Sendable {
     func start(invalidated: @escaping @Sendable () -> Void)
     func hello(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
@@ -76,6 +79,8 @@ protocol AuthorityXPCDriver: Sendable {
     func recovery(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
     func registrationVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
     func registration(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
+    func relayVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
+    func relay(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
     func snapshot(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
     func validate(_ binding: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void)
     func close()
@@ -98,6 +103,8 @@ extension AuthorityXPCDriver {
     func recovery(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.failed) }
     func registrationVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.registrationVersion(0)) }
     func registration(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.failed) }
+    func relayVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.relayVersion(0)) }
+    func relay(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.failed) }
     func receiptVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.receiptVersion(0)) }
     func receipt(_ binding: Data, setupID: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.failed) }
     func exchangeVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.exchangeVersion(0)) }
@@ -235,6 +242,14 @@ final class NativeAuthorityXPC: AuthorityXPCDriver, @unchecked Sendable {
         guard let proxy = proxy(reply) else { reply(.failed); return }
         proxy.phonePushRegistration(binding, frame: frame) { [self] bytes in checked(bytes.map(AuthorityXPCReply.registration) ?? .failed, reply) }
     }
+    func relayVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
+        guard let proxy = proxy(reply) else { reply(.failed); return }
+        proxy.phoneRelayVersion { [self] version in checked(.relayVersion(version), reply) }
+    }
+    func relay(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
+        guard let proxy = proxy(reply) else { reply(.failed); return }
+        proxy.phoneRelay(binding, frame: frame) { [self] bytes in checked(bytes.map(AuthorityXPCReply.relay) ?? .failed, reply) }
+    }
     func snapshot(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
         guard let proxy = proxy(reply) else { reply(.failed); return }
         proxy.trustSnapshot { [self] data in checked(data.map(AuthorityXPCReply.snapshot) ?? .failed, reply) }
@@ -262,12 +277,13 @@ public actor AuthorityXPCChannel {
     public static let maximumSnapshotBytes = 1_048_576
     public static let maximumBindingBytes = 4096
     private enum State { case new, opening, open, closed }
-    private enum Operation { case phoneRepairNotice, pairingProofOffer, pairingLookupVersion, pairingLookup, updateSchedulingVersion, updateScheduling, routingVersion, routing, auditVersion, audit, recoveryVersion, recovery, registrationVersion, registration, receiptVersion, receipt, exchangeVersion, exchange, hello, deliveryVersion, discoveryVersion, pendingRequests, requestFrame, snapshot, validation }
+    private enum Operation { case phoneRepairNotice, pairingProofOffer, pairingLookupVersion, pairingLookup, updateSchedulingVersion, updateScheduling, routingVersion, routing, auditVersion, audit, recoveryVersion, recovery, registrationVersion, registration, relayVersion, relay, receiptVersion, receipt, exchangeVersion, exchange, hello, deliveryVersion, discoveryVersion, pendingRequests, requestFrame, snapshot, validation }
     private var updateSchedulingVersion: UInt64?
     private var routingVersion: UInt64?
     private var auditVersion: UInt64?
     private var recoveryVersion: UInt64?
     private var registrationVersion: UInt64?
+    private var relayVersion: UInt64?
     private var pairingLookupQuota: Int?
     private var receiptVersion: UInt64?
     private var exchangeVersion: UInt64?
@@ -583,6 +599,24 @@ public actor AuthorityXPCChannel {
         } catch { finish(.invalidMessage); throw error }
     }
 
+    /// Asks for support before it sends any binding or hash.
+    func phoneRelay(binding: AuthorityPeerBinding, frame: PhoneRelayFrame) async throws -> PhoneRelayFrame {
+        try AuthorityPhoneRelayExchange.request(frame)
+        if relayVersion == nil {
+            guard case .relayVersion(let version) = try await perform(.relayVersion) else { throw AuthorityXPCError.invalidMessage }
+            relayVersion = version
+        }
+        guard relayVersion == 1 else { throw AuthorityXPCError.unsupportedPhoneRelay }
+        guard case .relay(let bytes) = try await perform(.relay, binding: AuthorityTrustCodec.encodeBinding(binding), query: frame.encode()) else {
+            throw AuthorityXPCError.invalidMessage
+        }
+        do {
+            let result = try PhoneRelayFrame.decode(bytes)
+            try AuthorityPhoneRelayExchange.response(result, to: frame, binding: binding)
+            return result
+        } catch { finish(.invalidMessage); throw error }
+    }
+
     // Synchronous driver invalidation must fence results from the optional RPC connection too.
     nonisolated var lifetimeActive: Bool { cancellation.ifActive({}) }
 
@@ -626,6 +660,8 @@ public actor AuthorityXPCChannel {
                     case .recovery: driver.recovery(binding!, frame: query!, reply)
                     case .registrationVersion: driver.registrationVersion(reply)
                     case .registration: driver.registration(binding!, frame: query!, reply)
+                    case .relayVersion: driver.relayVersion(reply)
+                    case .relay: driver.relay(binding!, frame: query!, reply)
                     case .pairingProofOffer:
                         if let query { driver.openPairingProofV2(query, reply) }
                         else { driver.openPairingProof(reply) }
@@ -670,6 +706,8 @@ public actor AuthorityXPCChannel {
         case (.recovery, .recovery(let bytes)) where !bytes.isEmpty && bytes.count <= PhonePushRecoveryFrame.maximumBytes: break
         case (.registrationVersion, .registrationVersion): break
         case (.registration, .registration(let bytes)) where !bytes.isEmpty && bytes.count <= PhonePushRegistrationFrame.maximumBytes: break
+        case (.relayVersion, .relayVersion): break
+        case (.relay, .relay(let bytes)) where !bytes.isEmpty && bytes.count <= PhoneRelayFrame.maximumBytes: break
         case (.pairingProofOffer, .pairingProofOffer): break
         case (.pairingLookupVersion, .pairingLookupVersion): break
         case (.pairingLookup, .pairingLookup(let bytes)) where (1...PairingRecoveryFrame.maximumBytes).contains(bytes.count): break

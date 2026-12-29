@@ -89,6 +89,7 @@ The [request status contract](request-status.md) separates signed lifecycle clai
 [Opaque push data](push-data.md) separates approval wake-ups from provider-only token challenges in Swift and Kotlin.
 
 [Phone routing controls](routing-away.md) define the separately signed Away-only command for an enrolled Mac/account.
+[Relay access of a phone](phone-relay.md) defines how a phone gets the address and the names that it needs to reach its Mac through the relay.
 [Authenticated routing status](phone-routing.md) defines scoped authority replies and the separate versioned carrier. Runtime composition is still pending.
 
 The [channel negotiation contract](channel-negotiation.md) binds bounded capability offers, fresh nonces, and version selection to one enrolled TLS connection.

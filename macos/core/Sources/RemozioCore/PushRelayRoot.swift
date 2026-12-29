@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import RemozioHostCore
 import RemozioProtocol
@@ -30,6 +31,7 @@ extension EnclaveAuthorityRequestSigner: PushRelaySigning {}
 struct PushRelayTurn: Sendable {
     let settings: PushRelaySettings?
     let phones: [PushRelayPhone]
+    let relayPhones: [RelayPhone]
     let revocations: [Data]
     let mode: RoutingMode
     let trust: RequestDeliveryTrust
@@ -48,6 +50,8 @@ public final class PushRelayRoot: @unchecked Sendable {
     static let accessRetryMilliseconds: UInt64 = 10_000
     static let accessRetryPeriodMilliseconds: UInt64 = 120_000
     static let slowAccessRetryMilliseconds: UInt64 = 600_000
+    /// Between two secrets of the same phone. Each one closes the connections of that phone at the relay.
+    static let allowIntervalMilliseconds: UInt64 = 10_000
 
     /// Called inside the journal's request serialization, with the routing mode just read from the same journal.
     typealias Routing = @Sendable (ApprovalRequestCoordinator, RoutingMode, AuthorityMoment) throws -> PresenceRouting
@@ -59,6 +63,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         /// Without a delivery, the wake tells a phone that a request it shows has ended.
         case wake(delivery: UUID?, phoneID: Data)
         case revoke(handle: Data)
+        case allow(phoneID: Data, secretHash: Data)
     }
     private struct Item: Sendable {
         let kind: Kind
@@ -97,6 +102,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         var accessWait: (since: UInt64, next: UInt64)?
         /// Transport already got a signature for a control connection since the relay allowed them.
         var controlSigned = false
+        /// By phone: when the next secret may go out.
+        var nextAllow: [Data: UInt64] = [:]
         /// The relay whose last `info` answer allowed connections of phones. Root asks again after each start.
         var phoneRelay: PushRelayEndpoint?
         var closed = false
@@ -152,8 +159,14 @@ public final class PushRelayRoot: @unchecked Sendable {
     }
 
     /// Saves or removes the Access token of the current relay. Everything that Access refused is sent again.
-    func setAccess(_ token: PushRelayAccessToken?) throws {
-        try journal.withRequests { try $0.updatePushRelay { try $0.setAccess(token) } }
+    /// Changes nothing when the owner saw another address than the current one.
+    func setAccess(_ token: PushRelayAccessToken?, shown: String? = nil) throws {
+        let saved = try journal.withRequests { try $0.updatePushRelay { relay in
+            if let shown, let current = try relay.settings()?.endpoint.origin, current != shown { return false }
+            try relay.setAccess(token)
+            return true
+        } }
+        guard saved else { return }
         state.withLock { current in
             current.phoneRelay = nil
             // A late answer to a question with the old token says nothing about the new one.
@@ -175,6 +188,17 @@ public final class PushRelayRoot: @unchecked Sendable {
                 current.items[id] = item
             }
         }
+    }
+
+    // MARK: Phones
+
+    /// Answers an authenticated phone that asks for relay access. The answer has the headers for the relay, so it goes
+    /// only over that phone's own connection.
+    func phoneRelay(_ request: PhoneRelayFrame, owner: ApprovalRequestCoordinator, binding: AuthorityPeerBinding,
+                    validateTransport: (JournalTransaction) throws -> Void) throws -> PhoneRelayFrame {
+        try state.withLock { guard !$0.closed else { throw AuthorityWakeError.closed } }
+        return try owner.phoneRelay(request, binding: binding, mac: Data(SHA256.hash(data: publicKey)), now: clock(),
+                                    validateTransport: validateTransport)
     }
 
     // MARK: Publisher turn
@@ -218,6 +242,12 @@ public final class PushRelayRoot: @unchecked Sendable {
                 }
             }
             for handle in snapshot.revocations { standing.append((.revoke(handle: handle), .revoke(phone: handle))) }
+            if state.withLock({ $0.phoneRelay == settings.endpoint }) {
+                for phone in snapshot.relayPhones where phone.state != .ready {
+                    standing.append((.allow(phoneID: phone.phoneID, secretHash: phone.secretHash),
+                                     .relayAllow(phone: phone.handle, secretHash: phone.secretHash)))
+                }
+            }
         }
         state.withLock { current in
             let wanted = standing.map(\.0)
@@ -228,6 +258,7 @@ public final class PushRelayRoot: @unchecked Sendable {
                 let id = UUID()
                 var item = Item(kind: kind, fields: fields)
                 if case .info = kind { item.notBefore = current.accessWait?.next ?? 0 }
+                if case .allow(let phone, _) = kind { item.notBefore = current.nextAllow[phone] ?? 0 }
                 current.items[id] = item; current.order.append(id)
             }
             current.order.removeAll { current.items[$0] == nil }
@@ -357,6 +388,7 @@ public final class PushRelayRoot: @unchecked Sendable {
                 // A repeat has the same request ID. The relay may answer it without a new push, so only the first attempt counts.
                 if !item.attempted, case .wake(_, let phone) = item.kind { item.recall = current.recalls[phone]?.id }
                 item.attempted = true
+                if case .allow(let phone, _) = item.kind { current.nextAllow[phone] = wallNow + Self.allowIntervalMilliseconds }
                 current.items[id] = item
                 var fields = item.fields
                 // A push must not outlive its request, also when an earlier attempt failed.
@@ -455,6 +487,12 @@ public final class PushRelayRoot: @unchecked Sendable {
              (.challenge(let phone, let candidate), .unregistered), (.challenge(let phone, let candidate), .wrongProject):
             try journal.withRequests { try $0.updatePushRelay { try $0.forget(phoneID: phone, candidate: candidate) } }
             done = true
+        case (.allow(let phone, let hash), .ok): try recordRelayAnswer(phone, hash, .ready); done = true
+        case (.allow(let phone, let hash), .phoneLimit): try recordRelayAnswer(phone, hash, .full)
+        case (.allow, .accessRequired):
+            // `info` tells when Access is in front of the relay again. Then this phone's secret is queued again.
+            state.withLock { $0.phoneRelay = nil; $0.repeatInfo(after: wallNow) }
+            done = true
         case (.revoke(let handle), .ok):
             try journal.withRequests { try $0.updatePushRelay { try $0.completeRevocation(handle) } }
             done = true
@@ -492,6 +530,15 @@ public final class PushRelayRoot: @unchecked Sendable {
         }
     }
 
+    private func recordRelayAnswer(_ phone: Data, _ hash: Data, _ answer: PhoneRelayRoute.State) throws {
+        // A full relay gives the same answer again and again, and that needs no write.
+        try journal.withRequests { owner in
+            guard try owner.pushRelaySnapshot().relayPhones.contains(where: {
+                $0.phoneID == phone && $0.secretHash == hash && $0.state != answer
+            }) else { return }
+            try owner.updatePushRelay { try $0.recordRelayAnswer(phoneID: phone, secretHash: hash, state: answer) }
+        }
+    }
     private func advance(_ phone: Data, _ candidate: Data, _ from: PushRelayPhone.State, _ to: PushRelayPhone.State) throws {
         try journal.withRequests { try $0.updatePushRelay { _ = try $0.advance(phoneID: phone, candidate: candidate, from: from, to: to) } }
     }
