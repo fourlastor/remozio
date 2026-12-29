@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.sebastiano.remozio.android.relay.*
 import dev.sebastiano.remozio.android.routing.*
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
 import dev.remozio.phone.transport.PhoneRoutingChallenge
@@ -13,6 +14,7 @@ import dev.sebastiano.remozio.android.push.AndroidWakeNotifications
 import dev.sebastiano.remozio.android.push.StoredWakeNotifications
 import dev.sebastiano.remozio.android.push.PushDeliveryReports
 import dev.remozio.phone.requests.ElapsedInstant
+import dev.remozio.phone.transport.PhoneRelayAccess
 import dev.sebastiano.remozio.android.audit.androidStoredAuditReader
 import dev.sebastiano.remozio.android.audit.androidAuditConnections
 import dev.sebastiano.remozio.android.audit.ForegroundAuditConnections
@@ -51,12 +53,15 @@ import dev.sebastiano.remozio.android.requests.androidCommandConnection
 import dev.sebastiano.remozio.android.requests.commandRequestLimits
 import dev.sebastiano.remozio.android.requests.recordedRequestChanges
 import dev.remozio.phone.requests.CommandMemoryBudget
+import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
@@ -82,6 +87,15 @@ class RemozioApplication : Application() {
     internal val pushRegistrationWork by lazy {
         AndroidPushRegistrationWork(this, pushClient, pushRegistrations::records)
     }
+    internal val relayAccess by lazy {
+        StoredRelayAccess(
+            { AndroidEnrollmentStore.openExisting(this, maximumRecords = 1024, maximumPlaintextBytes = 16_777_216) },
+            enrollmentAccess, AndroidRelayGrantFiles(this),
+            { record, hash -> androidRelayAccessAnswer(this, record, hash, RELAY_ACCESS_TIMEOUT_MILLIS) },
+            SystemClock::elapsedRealtime, { ByteArray(PhoneRelayAccess.SECRET_BYTES).also { SecureRandom().nextBytes(it) } },
+        )
+    }
+    private val relayAccessRefresh by lazy { RelayAccessRefresh(relayAccess::refreshAll, ::logRelayAccessFailure) }
     private val wakeDemand by lazy { ApplicationWakeDemand(pushClient) { AndroidWakeDemand.open(this) } }
     internal val wakeFetches by lazy {
         StoredWakeFetches(
@@ -167,6 +181,11 @@ class RemozioApplication : Application() {
         pushRegistrationWork.start(scope)
         scope.launch { pairing.reconcileRePairOnStartup() }
         scope.launch(Dispatchers.IO) { denials.resume() }
+        scope.launch(Dispatchers.IO) { relayAccessRefresh.run() }
+        scope.launch(Dispatchers.Main.immediate) {
+            ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
+                .distinctUntilChanged().filter { it }.collect { relayAccessRefresh.request() }
+        }
         scope.launch(Dispatchers.Main.immediate) {
             val visible = ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
             runWhileNeeded(visible, denials.pending.map { it.isNotEmpty() }) {
@@ -260,6 +279,7 @@ class RemozioApplication : Application() {
                 foregroundCommands.refresh()
                 foregroundRouting.refresh()
                 foregroundAudits.enrollmentsChanged()
+                relayAccessRefresh.request()
                 scope.launch(Dispatchers.IO) { pushRegistrationWork.changed() }
             },
         )
@@ -275,7 +295,10 @@ class RemozioApplication : Application() {
                     try { wakeFetches.invalidateRecordsLocked(ids) }
                     finally {
                         try { wakeNotifications.invalidateRecordsLocked(ids) }
-                        finally { pushRegistrations.invalidateRecordsLocked(ids) }
+                        finally {
+                            try { pushRegistrations.invalidateRecordsLocked(ids) }
+                            finally { relayAccess.invalidateRecordsLocked(ids) }
+                        }
                     }
                 }
             }

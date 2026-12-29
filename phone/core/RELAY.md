@@ -25,7 +25,7 @@ sequenceDiagram
 | `connect` with `PhoneRelayAccess` | The relay of [RELAY-PROTOCOL.md](../../push-relay/RELAY-PROTOCOL.md) | `/v1/relay/phone`, the headers `Remozio-Mac`, `Remozio-Phone` and `Remozio-Secret`, and the headers that the Mac sent | Both sides confirm what they read |
 | `connect` with `RelayAccessCredential`, and `connectRecovery` | The earlier tunnel design, on hold in issue #1418 | The path of the endpoint and the two Cloudflare Access headers | Any text ends the connection |
 
-The app does not use the first one yet (issue #1419).
+The app does not open the first one yet (issue #1419). It already asks the Mac for the access and keeps it: [phone-relay.md](../../protocol/phone-relay.md), `PhoneRelayGrant` and `StoredRelayAccess`.
 
 **Refusals.** `PhoneRelayRefusal` says why the relay refused: the Mac is offline or did not answer, the phone is not allowed, or the daily limit is used. Only the relay's own error format names such a reason. A redirect, 401 or 403 in another format comes from a service in front of the relay, so the phone's headers are probably old. The connector reads at most 1 KiB of an answer and never shows it.
 
