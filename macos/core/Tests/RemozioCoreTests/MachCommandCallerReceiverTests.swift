@@ -5701,7 +5701,11 @@ extension MachCommandCallerReceiverTests {
         let product = core.deletingLastPathComponent().appendingPathComponent("app/CommandMonitor/MonitorMain.c")
         // Substitute only the monitor UID guard. The synthetic launcher grants no privilege.
         try """
+        #include <errno.h>
         #include <unistd.h>
+        #include "RemozioCommandOutputRelay.h"
+        static int fixture_drop_rights(uid_t uid, gid_t gid) { return uid == getuid() && gid == getgid() ? 0 : EPERM; }
+        #define remozio_output_relay_drop_rights fixture_drop_rights
         static uid_t fixture_root_uid(void) { return 0; }
         #define getuid fixture_root_uid
         #define geteuid fixture_root_uid
@@ -5710,7 +5714,7 @@ extension MachCommandCallerReceiverTests {
         """.write(to: wrapper, atomically: false, encoding: .utf8)
         let compiler = Process(); compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         compiler.arguments = ["clang", "-target", "arm64-apple-macos26.0", "-Wall", "-Wextra", "-Werror", "-I", native.appendingPathComponent("include").path,
-            wrapper.path, native.appendingPathComponent("CommandProcess.c").path, native.appendingPathComponent("CommandChildSpecification.c").path,
+            wrapper.path, native.appendingPathComponent("CommandProcess.c").path, native.appendingPathComponent("CommandOutputRelay.c").path, native.appendingPathComponent("CommandChildSpecification.c").path,
             native.appendingPathComponent("CommandMonitorProtocol.c").path, "-o", path.path]
         try compiler.run(); compiler.waitUntilExit()
         guard compiler.terminationStatus == 0 else { throw CocoaError(.executableNotLoadable) }
@@ -10927,5 +10931,154 @@ extension MachCommandCallerReceiverTests {
             }
             XCTAssertEqual(result?.outcome, .cancelledBeforeStart)
         }
+    }
+}
+
+/// A command writes to a pipe or a socket of its caller through a helper process (#1439).
+/// The live frontend cases prove what happens when a separate command line goes away.
+extension MachCommandCallerReceiverTests {
+    private struct RelayedCommand {
+        let fixture: CommandRequestFixture, authority: AuthorityJournal, request: IssuedRequestPayload, terminal: Endpoint, control: MachCommandAuthorityPort
+        let submission: CommandSubmission, admission: VerifiedCommandAdmissionResult, profile: CommandHandshakeProfile
+    }
+    /// Closes the caller's writing ends, so that only the command and its helper still hold them.
+    private func startRelayedCommand(_ script: String, output: Int32, error: Int32, argument: String = "") throws -> RelayedCommand {
+        let fixture = try CommandRequestFixture(owned: true), authority = try XCTUnwrap(fixture.authority)
+        let launcher = try dispatchLauncher(fixture), admissionPort = try Endpoint(), terminal = try Endpoint()
+        let (_, command, submission, profile) = try ownerIOCommand(admission: admissionPort, terminal: terminal,
+            outputDescriptor: output, errorDescriptor: error, executablePath: "/bin/sh",
+            arguments: ["sh", "-c", script, "sh", argument].map { Data($0.utf8) }, wire: 5)
+        _ = Darwin.close(output); if error != output { _ = Darwin.close(error) }
+        let request = try admitOwnedCommand(command, fixture: fixture), admission = try ownerAdmission(admissionPort, submission: submission, profile: profile)
+        _ = try ownerDecision(request, fixture: fixture, decline: false)
+        try beginDispatch(fixture, request: request, launcher: launcher)
+        let control = try pipeOpened(terminal, profile: profile, submission: submission, admission: admission)
+        return .init(fixture: fixture, authority: authority, request: request, terminal: terminal, control: control, submission: submission,
+                     admission: admission, profile: profile)
+    }
+    private func outputPipe() throws -> (reader: Int32, writer: Int32) {
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0, fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0, fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0 else { throw MachCommandCallerError.unavailable }
+        return (ends[0], ends[1])
+    }
+    /// Reads until `count` bytes arrived or the stream ended.
+    private func readOutput(_ descriptor: Int32, count: Int = .max) throws -> Data {
+        var result = Data(), chunk = [UInt8](repeating: 0, count: 16384)
+        while result.count < count {
+            var item = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&item, 1, 20000) == 1 else { throw MachCommandCallerError.timeout }
+            let received = Darwin.read(descriptor, &chunk, min(chunk.count, count - result.count))
+            guard received >= 0 else { throw MachCommandCallerError.unavailable }
+            if received == 0 { break }
+            result.append(contentsOf: chunk[..<received])
+        }
+        return result
+    }
+    private func waitForRecordedResult(_ test: RelayedCommand) throws -> RequestPhase? {
+        let deadline = Date().addingTimeInterval(10), id = test.request.requestID
+        while true {
+            let outcome = try test.authority.withRequests { try $0.historicalOutcome(requestID: id) }
+            if let outcome, outcome.revision == 2 { return outcome.phase }
+            guard Date() < deadline else { throw MachCommandCallerError.timeout }; usleep(1000)
+        }
+    }
+    private func result(_ test: RelayedCommand) throws -> CommandTerminalOutcome {
+        try ownerTerminal(test.terminal, submission: test.submission, admission: test.admission).outcome
+    }
+
+    func testRelayedOutputAndErrorsInOnePipeKeepTheirOrder() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("i=0; while [ $i -lt 9000 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done",
+                                           output: writer, error: writer)
+        defer { test.control.close() }
+        let expected = Data((0..<9000).map { "out\($0)\nerr\($0)\n" }.joined().utf8)
+        XCTAssertEqual(try readOutput(reader, count: expected.count), expected)
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(reader), Data(), "The reader must see the end of the output")
+    }
+    func testRelayedErrorsArriveWhileNobodyReadsTheOutput() throws {
+        let output = try outputPipe(), errors = try outputPipe(); defer { _ = Darwin.close(output.reader); _ = Darwin.close(errors.reader) }
+        // The output is larger than the caller's pipe, the helper's buffer and the private pipe together.
+        let test = try startRelayedCommand("/usr/bin/head -c 400000 /dev/zero & echo problem >&2; wait", output: output.writer, error: errors.writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try readOutput(errors.reader, count: 8), Data("problem\n".utf8))
+        XCTAssertEqual(try readOutput(output.reader, count: 400_000), Data(count: 400_000))
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testResultIsRecordedAtOnceButReachesTheCallerAfterAllOutput() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("/usr/bin/head -c 100000 /dev/zero", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try waitForRecordedResult(test), .succeeded)
+        XCTAssertThrowsError(try result(test), "The result must not overtake output that still waits for the reader")
+        XCTAssertEqual(try readOutput(reader, count: 100_000), Data(count: 100_000))
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testInterruptEndsTheWaitForASlowReader() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let test = try startRelayedCommand("/usr/bin/head -c 100000 /dev/zero", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try waitForRecordedResult(test), .succeeded)
+        try pipeSend(.signal(UInt32(SIGINT)), control: test.control, profile: test.profile, submission: test.submission, admission: test.admission)
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testClosedReaderEndsTheCommandWhileItsCallerIsThere() throws {
+        let (reader, writer) = try outputPipe()
+        let test = try startRelayedCommand("exec /usr/bin/yes", output: writer, error: writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try readOutput(reader, count: 2), Data("y\n".utf8)); _ = Darwin.close(reader)
+        XCTAssertEqual(try waitForRecordedResult(test), .failed)
+        XCTAssertEqual(try result(test), .signalled(UInt32(SIGPIPE)))
+        try awaitDispatchCleanup(test.authority)
+    }
+    func testProgramLeftBehindStillReachesTheReaderAfterTheResult() throws {
+        let (reader, writer) = try outputPipe(); defer { _ = Darwin.close(reader) }
+        let gate = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-relay-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let test = try startRelayedCommand("(while [ ! -e \"$1\" ]; do /bin/sleep 0.05; done; echo late) & echo early",
+                                           output: writer, error: writer, argument: gate.path)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(reader, count: 6), Data("early\n".utf8))
+        try Data().write(to: gate)
+        XCTAssertEqual(try readOutput(reader), Data("late\n".utf8))
+    }
+    /// An agent that crashes leaves its command line behind, with another parent and a pipe that nobody reads.
+    func testOutputIsDroppedOnlyWhenTheParentOfTheCommandLineEnded() throws {
+        let fixture = try CommandRequestFixture(), helper = try dispatchMonitor(fixture)
+        let agent = Process(), agentOutput = Pipe()
+        agent.executableURL = URL(fileURLWithPath: "/bin/sh"); agent.arguments = ["-c", "/bin/sleep 120 & echo $!; wait"]
+        agent.standardOutput = agentOutput; try agent.run()
+        let line = String(decoding: try readOutput(agentOutput.fileHandleForReading.fileDescriptor, count: 1) + agentOutput.fileHandleForReading.availableData, as: UTF8.self)
+        let commandLine = try XCTUnwrap(pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { kill(commandLine, SIGKILL) }
+        func observed() throws -> remozio_output_relay_caller_t {
+            var caller = remozio_output_relay_caller_t()
+            XCTAssertEqual(remozio_output_relay_observe(commandLine, &caller), 0)
+            return caller
+        }
+        /// Writes more than all buffers hold, so the last write tells whether somebody still takes the output.
+        func outputContinues(_ caller: remozio_output_relay_caller_t) throws -> Bool {
+            let (reader, writer) = try outputPipe()
+            let relay = try CommandOutputRelay(helperPath: helper, destination: writer, caller: .init(userID: getuid(), groupID: getgid(), process: caller))
+            _ = Darwin.close(writer); _ = Darwin.close(reader)
+            XCTAssertEqual(fcntl(relay.source, F_SETNOSIGPIPE, 1), 0)
+            let bytes = [UInt8](repeating: 1, count: 300_000)
+            return Darwin.write(relay.source, bytes, bytes.count) == bytes.count
+        }
+        let original = try observed()
+        XCTAssertEqual(original.parent, agent.processIdentifier)
+        XCTAssertFalse(try outputContinues(original), "A closed reader must end the command while the agent is there")
+        // `terminate()` would also end the command line, because both are in one process group.
+        kill(agent.processIdentifier, SIGKILL); agent.waitUntilExit()
+        XCTAssertEqual(try observed().parent, 1, "The command line must be left behind")
+        XCTAssertTrue(try outputContinues(original))
+        // The same command line now has launchd as its parent, as one that launchd started has from the beginning.
+        XCTAssertFalse(try outputContinues(observed()), "A command line of launchd has not lost its parent")
     }
 }

@@ -22,7 +22,7 @@ final class CommandMonitorTests: XCTestCase {
         """.write(to: wrapper, atomically: false, encoding: .utf8)
         let childSource = try XCTUnwrap(Bundle.module.url(forResource: "child", withExtension: "c", subdirectory: "Fixtures/command-process"))
         let driverSource = try XCTUnwrap(Bundle.module.url(forResource: "monitor-driver", withExtension: "c", subdirectory: "Fixtures/command-process"))
-        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandChildSpecification.c"), native.appendingPathComponent("CommandMonitorProtocol.c")], native: native, output: monitor)
+        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandOutputRelay.c"), native.appendingPathComponent("CommandChildSpecification.c"), native.appendingPathComponent("CommandMonitorProtocol.c")], native: native, output: monitor)
         try compile([childSource, native.appendingPathComponent("CommandChildSpecification.c")], native: native, output: child)
         try compile([driverSource, native.appendingPathComponent("CommandMonitorProtocol.c"), native.appendingPathComponent("CommandPTY.c")], native: native, output: driver)
     }
@@ -108,7 +108,7 @@ final class CommandMonitorTests: XCTestCase {
         #define remozio_command_process_cancel cancel_after_exit
         #include "fixture-monitor.c"
         """.write(to: wrapper, atomically: false, encoding: .utf8)
-        try compile([wrapper] + ["CommandProcess.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
+        try compile([wrapper] + ["CommandProcess.c", "CommandOutputRelay.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
                     native: native, output: held)
         try run("cancelled_exec_failure", missing: true, monitor: held)
     }

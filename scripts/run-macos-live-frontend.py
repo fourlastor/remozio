@@ -24,7 +24,10 @@ LOST_CALLERS = {"lost-closed-continue": True, "lost-paused-continue": True, "los
                 "lost-interrupt-continue": False,
                 "lost-stopped-continue": False, "lost-closed-key-terminal": True,
                 "lost-closed-shell-prompt": False, "lost-closed-shell-working": True,
-                "lost-closed-full-screen": False, "lost-closed-terminate": False, "lost-killed-terminate": False}
+                "lost-closed-full-screen": False, "lost-closed-terminate": False, "lost-killed-terminate": False,
+                # The same callers, with the output in a pipe or a socket that nobody reads after they are gone.
+                "lost-closed-continue-pipe": True, "lost-paused-continue-pipe": True, "lost-killed-continue-pipe": True,
+                "lost-killed-continue-socket": True, "lost-killed-terminate-pipe": False}
 
 
 def build():
@@ -40,7 +43,8 @@ def build():
     binary = Path(location.stdout.strip()) / "LiveCommandFixture"
     sources = {
         "monitor": [PACKAGE / "live-monitor.c", NATIVE / "CommandProcess.c",
-                    NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
+                    NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c",
+                    NATIVE / "CommandOutputRelay.c"],
         "child": [PACKAGE / "live-child.c", NATIVE / "CommandChildSpecification.c"],
         "target": [PACKAGE / "live-target.c"],
         "supervisor": [PACKAGE / "job-supervisor.c"],

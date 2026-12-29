@@ -28,7 +28,7 @@ final class CommandMonitorParentTests: XCTestCase {
         }
         let specification = native.appendingPathComponent("CommandChildSpecification.c")
         let protocolSource = native.appendingPathComponent("CommandMonitorProtocol.c")
-        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), specification, protocolSource], native: native, output: monitor)
+        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandOutputRelay.c"), specification, protocolSource], native: native, output: monitor)
         try compile([fixture("child"), specification], native: native, output: child)
         try compile([native.appendingPathComponent("CommandMonitor.c"), fixture("monitor-parent-driver"), specification,
                      protocolSource, native.appendingPathComponent("CommandPTY.c")], native: native, output: driver)
@@ -124,7 +124,7 @@ final class CommandMonitorParentTests: XCTestCase {
         #define remozio_command_process_release release_and_wait
         #include "fixture-monitor.c"
         """.write(to: wrapper, atomically: false, encoding: .utf8)
-        try compile([wrapper] + ["CommandProcess.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
+        try compile([wrapper] + ["CommandProcess.c", "CommandOutputRelay.c", "CommandChildSpecification.c", "CommandMonitorProtocol.c"].map(native.appendingPathComponent),
                     native: native, output: late)
         try run("exec_failure", monitor: late)
     }

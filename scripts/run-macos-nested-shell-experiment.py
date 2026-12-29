@@ -88,7 +88,8 @@ def measure():
     observations = {}
     sources = [*sorted(FIXTURES.glob("*.c")), MONITOR, LAUNCHER,
                *(NATIVE / name for name in ["CommandMonitor.c", "CommandProcess.c", "CommandPTY.c",
-                 "CommandChildSpecification.c", "CommandMonitorProtocol.c",
+                 "CommandChildSpecification.c", "CommandMonitorProtocol.c", "CommandOutputRelay.c",
+                 "include/RemozioCommandOutputRelay.h",
                  "include/RemozioCommandMonitor.h", "include/RemozioCommandMonitorProtocol.h",
                  "include/RemozioCommandProcess.h", "include/RemozioCommandPTY.h",
                  "include/RemozioCommandChild.h"]), Path(__file__).resolve()]
@@ -99,7 +100,7 @@ def measure():
         specification = NATIVE / "CommandChildSpecification.c"
         protocol = NATIVE / "CommandMonitorProtocol.c"
         monitor = compile_fixture(directory, "monitor", [FIXTURES / "monitor-fixture.c",
-                                  NATIVE / "CommandProcess.c", specification, protocol])
+                                  NATIVE / "CommandProcess.c", NATIVE / "CommandOutputRelay.c", specification, protocol])
         launcher = compile_fixture(directory, "child", [LAUNCHER, specification])
         probe = compile_fixture(directory, "probe", [FIXTURES / "probe.c",
                                 FIXTURES / "parent-fixture.c", specification, protocol])

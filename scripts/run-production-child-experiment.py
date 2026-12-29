@@ -16,7 +16,7 @@ EXPERIMENT = ROOT / "experiments/production-child"
 NATIVE = ROOT / "macos/core/Sources/RemozioMach"
 SOURCES = {
     "probe": [EXPERIMENT / "probe.c", NATIVE / "CommandAccountCredentials.c", NATIVE / "CommandMonitor.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
-    "monitor": [ROOT / "macos/app/CommandMonitor/MonitorMain.c", NATIVE / "CommandProcess.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c"],
+    "monitor": [ROOT / "macos/app/CommandMonitor/MonitorMain.c", NATIVE / "CommandProcess.c", NATIVE / "CommandChildSpecification.c", NATIVE / "CommandMonitorProtocol.c", NATIVE / "CommandOutputRelay.c"],
     "child": [ROOT / "macos/app/CommandChild/ChildMain.c", NATIVE / "CommandAccountCredentials.c", NATIVE / "CommandChildSpecification.c"],
     "target": [EXPERIMENT / "target.c"],
 }

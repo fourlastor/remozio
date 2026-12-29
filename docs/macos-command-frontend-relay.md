@@ -23,7 +23,8 @@ flowchart LR
 `RetainedCommandExecutionSession.executionIOMode` comes from the authenticated profile.
 The PTY initializer requires a terminal lease opened before command submission.
 The pipes initializer reads and writes no local stream.
-Root continues to route redirected stdin, stdout and stderr through their original descriptors.
+Root continues to route redirected stdin and files through their original descriptors.
+Output and errors to a pipe or a socket go through the [output helper](macos-command-monitor.md#output-helper) first.
 The relay never chooses its terminal from `isatty(stdin)`.
 
 | Operation | Contract |

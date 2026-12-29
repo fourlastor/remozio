@@ -36,7 +36,7 @@ final class NativeStdioLayoutTests: XCTestCase {
         }
         let specification = native.appendingPathComponent("CommandChildSpecification.c")
         let protocolSource = native.appendingPathComponent("CommandMonitorProtocol.c")
-        try compile([monitorWrapper, native.appendingPathComponent("CommandProcess.c"), specification, protocolSource], native: native, output: monitor)
+        try compile([monitorWrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandOutputRelay.c"), specification, protocolSource], native: native, output: monitor)
         try compile([childWrapper, specification], native: native, output: child)
         try compile([fixture("mapped-target")], native: native, output: target)
         try compile([fixture("mapped-parent"), native.appendingPathComponent("CommandMonitor.c"), specification,
