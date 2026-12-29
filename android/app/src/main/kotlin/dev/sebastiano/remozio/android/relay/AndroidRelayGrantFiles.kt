@@ -24,7 +24,11 @@ import javax.crypto.SecretKeyFactory
  * One encrypted file for each pairing, without backup. It is apart from the pairings, so a damaged file never costs a pairing.
  * The key also works while the phone is locked, because a push must be able to open a connection.
  */
-internal class AndroidRelayGrantFiles(context: Context) : RelayGrantFiles {
+internal class AndroidRelayGrantFiles(
+    context: Context, private val keyAlias: String = "remozio.relay-access.v1",
+    /** Only a test on an emulator, which has no secure hardware, accepts other keys. */
+    private val securityLevels: Set<Int> = setOf(KeyProperties.SECURITY_LEVEL_STRONGBOX, KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT),
+) : RelayGrantFiles {
     private val parent = context.applicationContext.also { check(!it.isDeviceProtectedStorage) }.noBackupFilesDir
     private val directory = File(parent, "relay-access")
     private var cipher: PhoneRelayGrantCipher? = null
@@ -64,20 +68,20 @@ internal class AndroidRelayGrantFiles(context: Context) : RelayGrantFiles {
     /** Without the old key, an old file counts as damaged, and the phone asks the Mac again. */
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (!store.containsAlias(KEY_ALIAS)) {
+        if (!store.containsAlias(keyAlias)) {
             try { generate(strongBox = true) }
             catch (_: StrongBoxUnavailableException) { generate(strongBox = false) }
         }
-        val key = checkNotNull(store.getKey(KEY_ALIAS, null) as? SecretKey)
+        val key = checkNotNull(store.getKey(keyAlias, null) as? SecretKey)
         val info = SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java) as KeyInfo
         check(key.encoded == null && info.origin == KeyProperties.ORIGIN_GENERATED && info.keySize == 256)
-        check(info.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX || info.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT)
+        check(info.securityLevel in securityLevels)
         check(!info.isUserAuthenticationRequired && !info.isUnlockedDeviceRequired)
         return key
     }
 
     private fun generate(strongBox: Boolean) {
-        val spec = KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        val spec = KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setRandomizedEncryptionRequired(true).setIsStrongBoxBacked(strongBox)
@@ -89,6 +93,4 @@ internal class AndroidRelayGrantFiles(context: Context) : RelayGrantFiles {
         val descriptor = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC, 0)
         try { Os.fsync(descriptor) } finally { Os.close(descriptor) }
     }
-
-    private companion object { const val KEY_ALIAS = "remozio.relay-access.v1" }
 }
