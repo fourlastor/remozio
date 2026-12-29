@@ -1113,7 +1113,10 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         let upgrade = try PhoneRelayUpgrade.signed(endpoint: endpoint, access: token, connection: nil, timestamp: 1, id: id(1),
             publicKey: signer.publicKey, sign: signer.sign)
         let settings = PushRelaySettings(endpoint: endpoint, projectID: nil, packageName: nil, access: token)
-        let values: [Any] = [token, PushRelayControlRequest.setAccess(token, endpoint: endpoint.origin), PushRelayWorkBatch(items: [.init(workID: UUID(), request: request)]), upgrade, settings]
+        let answer = try PhoneRelayFrame.route(correlationID: id(1), route: .init(address: endpoint.origin, mac: id(1, 32), phone: id(2, 32),
+            headers: token.headers(), state: .ready))
+        let values: [Any] = [token, PushRelayControlRequest.setAccess(token, endpoint: endpoint.origin),
+            PushRelayWorkBatch(items: [.init(workID: UUID(), request: request)]), upgrade, settings, answer]
         for value in values {
             var text = "\(value) \(String(reflecting: value))"
             dump(value, to: &text)
