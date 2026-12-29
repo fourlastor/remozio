@@ -311,6 +311,22 @@ public actor AuthorityTrustFeed {
             throw error
         }
     }
+    /// Uses the same separate Root connection as the token registration.
+    func phoneRelay(_ peer: DirectApprovalPeer, revision: UUID, frame: PhoneRelayFrame) async throws -> PhoneRelayFrame {
+        guard peer.scope.macID == macID, peer.scope.accountID == accountID else { throw AuthorityXPCError.invalidMessage }
+        try AuthorityPhoneRelayExchange.request(frame)
+        inFlightOperations += 1; defer { finishOperation() }
+        try await acquire(); defer { release() }
+        let link = try await openRegistrationLink()
+        do {
+            let response = try await link.channel.phoneRelay(binding: AuthorityPeerBinding(peer: peer, revision: revision), frame: frame)
+            try requireActive()
+            guard registrationLink?.id == link.id, link.channel.lifetimeActive else { throw AuthorityXPCError.closed }
+            return response
+        } catch AuthorityXPCError.unsupportedPhoneRelay {
+            try requireActive(); throw AuthorityXPCError.unsupportedPhoneRelay
+        } catch { retireRegistrationLink(link.id); try requireActive(); throw error }
+    }
     private func openRegistrationLink() async throws -> (id: UUID, channel: AuthorityXPCChannel) {
         try requireActive()
         if let registrationLink {

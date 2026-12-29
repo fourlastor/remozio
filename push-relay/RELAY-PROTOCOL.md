@@ -9,7 +9,7 @@ The relay never sees a request or a decision. Phone and Mac run their own TLS co
 - Bytes in JSON and in headers are base64url without padding.
 - `mac` is the SHA-256 of the Mac's public signing key (65 bytes, uncompressed P-256): 32 bytes.
 - `phone` is the handle that the Mac chose for this phone for the push relay: 32 bytes.
-- `secret` is the phone's relay secret: 32 random bytes that the Mac makes. The relay stores only its SHA-256.
+- `secret` is the phone's relay secret: 32 random bytes that the phone makes. The Mac gets only its SHA-256, [over their own connection](../protocol/phone-relay.md), and so does the relay until the phone connects. The relay stores only the SHA-256.
 - `connection` names one relayed connection: 16 random bytes that the relay makes.
 
 An error answer is JSON, `{"error": "<name>"}`. An answer without this format does not come from the relay.

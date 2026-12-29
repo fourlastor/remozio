@@ -21,10 +21,14 @@ public struct PushRelayAccessToken: Sendable, Equatable, CustomStringConvertible
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: []) }
 
-    func apply(to request: inout URLRequest) {
-        request.setValue(clientID, forHTTPHeaderField: "CF-Access-Client-Id")
-        request.setValue(clientSecret, forHTTPHeaderField: "CF-Access-Client-Secret")
+    private var fields: [(name: String, value: String)] {
+        [("CF-Access-Client-Id", clientID), ("CF-Access-Client-Secret", clientSecret)]
     }
+    func apply(to request: inout URLRequest) {
+        for field in fields { request.setValue(field.value, forHTTPHeaderField: field.name) }
+    }
+    /// The same headers for a phone, which reaches the same relay.
+    func headers() throws -> [PhoneRelayHeader] { try fields.map { try .init(name: $0.name, value: $0.value) } }
 
     /// Both values or none, as Root sends them to Transport.
     static func decode(_ clientID: CBORValue?, _ clientSecret: CBORValue?) throws -> PushRelayAccessToken? {

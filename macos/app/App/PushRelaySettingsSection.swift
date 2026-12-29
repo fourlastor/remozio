@@ -147,6 +147,7 @@ struct PushRelaySheet: View {
     let send: (PushRelayControlRequest) -> Void
     let close: () -> Void
     @State private var token = AccessTokenEntry()
+    @State private var confirmsRemoval = false
 
     private var changed: Bool { !url.isEmpty && url != display.endpoint }
 
@@ -178,7 +179,11 @@ struct PushRelaySheet: View {
             if display.endpoint != nil, !changed { PushRelayAccessSection(display: display, entry: $token, send: send) }
             HStack {
                 if display.endpoint != nil {
-                    Button("Remove Relay") { send(.clear) }.disabled(display.working)
+                    Button("Remove Relay") { if display.hasAccessToken { confirmsRemoval = true } else { send(.clear) } }
+                        .disabled(display.working)
+                        .confirmationDialog("Remove the relay and its service token?", isPresented: $confirmsRemoval) {
+                            Button("Remove Relay", role: .destructive) { send(.clear) }
+                        } message: { Text("Cloudflare does not show the Client Secret again. To use this relay later, you may need a new service token.") }
                 }
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
@@ -204,6 +209,7 @@ struct PushRelayAccessSection: View {
     let display: PushRelayDisplay
     @Binding var entry: AccessTokenEntry
     let send: (PushRelayControlRequest) -> Void
+    @State private var confirmsRemoval = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -212,7 +218,10 @@ struct PushRelayAccessSection: View {
                 Text(display.accessStatus).foregroundStyle(.secondary)
                 HStack {
                     Button("Replace Token…") { entry = .init(replacing: true) }
-                    Button("Remove Token") { send(.removeAccess) }
+                    Button("Remove Token") { confirmsRemoval = true }
+                        .confirmationDialog("Remove the service token?", isPresented: $confirmsRemoval) {
+                            Button("Remove Token", role: .destructive) { send(.removeAccess) }
+                        } message: { Text("Cloudflare does not show the Client Secret again. While Access protects the relay, notifications stop until you save a token.") }
                 }
                 .disabled(display.working)
             } else {
@@ -238,10 +247,11 @@ struct PushRelayAccessSection: View {
     }
 
     private func save() {
+        guard let endpoint = display.endpoint else { return }
         guard let token = try? PushRelayAccessToken(clientID: entry.clientID, clientSecret: entry.clientSecret) else {
             entry.invalid = true; return
         }
         entry.invalid = false; entry.sent = true
-        send(.setAccess(token))
+        send(.setAccess(token, endpoint: endpoint))
     }
 }

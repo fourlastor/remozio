@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import RemozioProtocol
+import Synchronization
 import XCTest
 @testable import RemozioCore
 
@@ -74,6 +75,16 @@ final class DirectApprovalRequestDeliveryTests: XCTestCase, @unchecked Sendable 
                 guard case .resume = request else { return reply(.failed) }
                 reply(.recovery(try PhonePushRecoveryFrame.outcome(correlationID: request.correlationID, failure: .expired).encode()))
             } catch { reply(.failed) }
+        }
+        /// The answer of Root to a phone that asks for relay access. Without one, Root does not support the question.
+        let relayAnswer = Mutex<(@Sendable (AuthorityXPCReply, @escaping @Sendable (AuthorityXPCReply) -> Void) -> Void)?>(nil)
+        let relayHashes = Mutex<[Data]>([])
+        func relayVersion(_ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) { reply(.relayVersion(relayAnswer.withLock { $0 } == nil ? 0 : 1)) }
+        func relay(_ binding: Data, frame: Data, _ reply: @escaping @Sendable (AuthorityXPCReply) -> Void) {
+            guard let answer = relayAnswer.withLock({ $0 }), case .allow(let id, let hash) = try? PhoneRelayFrame.decode(frame),
+                  let route = try? DirectApprovalRequestDeliveryTests.relayRoute(id, trust.peers[0]).encode() else { return reply(.failed) }
+            relayHashes.withLock { $0.append(hash) }
+            answer(.relay(route), reply)
         }
         var routingVersionValue: UInt64? = 0
         private var routingCalls = 0
@@ -445,7 +456,7 @@ final class DirectApprovalRequestDeliveryTests: XCTestCase, @unchecked Sendable 
     }
     private func connect(_ phone: Phone, _ peer: DirectApprovalPeer,
                          purpose: EnrolledChannelPurpose = .approvals) async throws -> NegotiatedNetworkChannel {
-        try await NegotiatedNetworkChannel.accept(stream: phone, scope: peer.scope, requests: (purpose == .pushRecovery || purpose == .routing || purpose == .audit || purpose == .updateScheduling) ? [] : peer.requests, auditVersions: purpose == .audit ? [1] : [],
+        try await NegotiatedNetworkChannel.accept(stream: phone, scope: peer.scope, requests: (purpose == .pushRecovery || purpose == .relay || purpose == .routing || purpose == .audit || purpose == .updateScheduling) ? [] : peer.requests, auditVersions: purpose == .audit ? [1] : [],
             maximumPayloadBytes: peer.channelMaximumPayloadBytes(for: purpose), purpose: purpose)
     }
     private func recoveryResume(_ id: Data = DirectApprovalRequestDeliveryTests.id(32)) throws -> PhonePushRecoveryFrame {
@@ -1417,6 +1428,66 @@ extension DirectApprovalRequestDeliveryTests {
 
 
 extension DirectApprovalRequestDeliveryTests {
+    /// The largest route: it does not fit into the approval limit of this phone.
+    fileprivate static func relayRoute(_ correlation: Data, _ peer: DirectApprovalPeer) throws -> PhoneRelayFrame {
+        .route(correlationID: correlation, route: try .init(address: "https://relay.example.com", mac: Data(repeating: 3, count: 32),
+            phone: PushRelayJournal.handle(phoneID: peer.scope.phoneID, enrollmentEpoch: peer.scope.enrollmentEpoch),
+            headers: (0..<4).map { try .init(name: "X-\($0)", value: String(repeating: "v", count: 1024)) }, state: .waiting))
+    }
+    private var relayRequest: PhoneRelayFrame { .allow(correlationID: Self.id(21), secretHash: Data(repeating: 40, count: 32)) }
+
+    func testAPhoneGetsTheWayToTheRelayOverItsOwnChannel() async throws {
+        let (service, _, driver, factory, peer) = try await setup(ids: [], frames: [:])
+        driver.relayAnswer.withLock { $0 = { answer, reply in reply(answer) } }
+        let phone = try Phone(scope: peer.scope, requests: [], maximum: PhoneRelayFrame.maximumBytes, persistent: true), channel = try await connect(phone, peer, purpose: .relay)
+        try await phone.submit(relayRequest.encode())
+        try await factory.run(peer, channel)
+        let payloads = await phone.payloads
+        XCTAssertEqual(try payloads.map(PhoneRelayFrame.decode), [try Self.relayRoute(Self.id(21), peer)])
+        XCTAssertEqual(driver.relayHashes.withLock { $0 }, [Data(repeating: 40, count: 32)])
+        let closed = await phone.closed; XCTAssertTrue(closed)
+        await service.close()
+    }
+
+    func testAPhoneLearnsWhyItGetsNoWayToTheRelay() async throws {
+        for failure in [PhoneRelayFailure.incompatible, .unavailable] {
+            let (service, _, driver, factory, peer) = try await setup(ids: [], frames: [:])
+            if failure == .unavailable { driver.relayAnswer.withLock { $0 = { _, reply in reply(.failed) } } }
+            let phone = try Phone(scope: peer.scope, requests: [], persistent: true), channel = try await connect(phone, peer, purpose: .relay)
+            try await phone.submit(relayRequest.encode())
+            try await factory.run(peer, channel)
+            let payloads = await phone.payloads
+            XCTAssertEqual(try payloads.map(PhoneRelayFrame.decode), [.failure(correlationID: Self.id(21), failure: failure)])
+            await service.close()
+        }
+    }
+
+    func testAWrongQuestionAboutTheRelayDoesNotReachRoot() async throws {
+        for bytes in [Data([1]), try PhoneRelayFrame.off(correlationID: Self.id(21)).encode()] {
+            let (service, _, driver, factory, peer) = try await setup(ids: [], frames: [:])
+            driver.relayAnswer.withLock { $0 = { answer, reply in reply(answer) } }
+            let phone = try Phone(scope: peer.scope, requests: [], persistent: true), channel = try await connect(phone, peer, purpose: .relay)
+            try await phone.submit(bytes)
+            do { try await factory.run(peer, channel); XCTFail("Accepted a wrong question") } catch { }
+            XCTAssertEqual(driver.relayHashes.withLock { $0 }, []); let payloads = await phone.payloads; XCTAssertTrue(payloads.isEmpty)
+            await service.close()
+        }
+    }
+
+    func testAPhoneThatIsNoLongerTrustedGetsNoLateRelayAnswer() async throws {
+        let (service, host, driver, factory, peer) = try await setup(ids: [], frames: [:])
+        let asked = expectation(description: "Root was asked"), late = Mutex<(@Sendable () -> Void)?>(nil)
+        driver.relayAnswer.withLock { $0 = { answer, reply in late.withLock { $0 = { reply(answer) } }; asked.fulfill() } }
+        let phone = try Phone(scope: peer.scope, requests: [], persistent: true), channel = try await connect(phone, peer, purpose: .relay)
+        try await phone.submit(relayRequest.encode())
+        let operation = Task { try await factory.run(peer, channel) }
+        await fulfillment(of: [asked], timeout: 5)
+        try await host.replaceTrust(driver.trust); late.withLock { $0 }?()
+        do { try await operation.value; XCTFail("Sent the relay headers to an old session") } catch { }
+        let payloads = await phone.payloads; XCTAssertTrue(payloads.isEmpty)
+        await service.close()
+    }
+
     func testRoutingDefaultHandlerCarriesSignedStatusWithoutCommandCapabilities() async throws {
         let (service, _, driver, factory, peer) = try await setup(ids: [], frames: [:], routingVersion: 1, routingOnly: true)
         let phone = try Phone(scope: peer.scope, requests: [], persistent: true)

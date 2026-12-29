@@ -69,7 +69,8 @@ public enum PushRelayControlRequest: Sendable, Equatable {
     case set(String)
     case clear
     case check
-    case setAccess(PushRelayAccessToken)
+    /// The address is the one on the owner's screen. The token must not reach another relay.
+    case setAccess(PushRelayAccessToken, endpoint: String)
     case removeAccess
 
     public func encode() throws -> Data {
@@ -79,8 +80,8 @@ public enum PushRelayControlRequest: Sendable, Equatable {
         case .set(let text): fields[1] = .unsigned(1); fields[2] = .text(text)
         case .clear: fields[1] = .unsigned(2)
         case .check: fields[1] = .unsigned(3)
-        case .setAccess(let token):
-            fields[1] = .unsigned(4); fields[2] = .text(token.clientID); fields[3] = .text(token.clientSecret)
+        case .setAccess(let token, let endpoint):
+            fields[1] = .unsigned(4); fields[2] = .text(token.clientID); fields[3] = .text(token.clientSecret); fields[4] = .text(endpoint)
         case .removeAccess: fields[1] = .unsigned(5)
         }
         return try DeterministicCBOR.encode(.map(fields), limits: PushRelayControlReply.limits)
@@ -106,9 +107,9 @@ public enum PushRelayControlRequest: Sendable, Equatable {
         case (1, .text(let text)?) where f.count == 3 && text.utf8.count <= 300: return .set(text)
         case (2, nil) where f.count == 2: return .clear
         case (3, nil) where f.count == 2: return .check
-        case (4, _?) where f.count == 4:
-            guard let token = try PushRelayAccessToken.decode(f[2], f[3]) else { throw PushRelayError.invalidReply }
-            return .setAccess(token)
+        case (4, _?) where f.count == 5:
+            guard let token = try PushRelayAccessToken.decode(f[2], f[3]), case .text(let endpoint) = f[4] else { throw PushRelayError.invalidReply }
+            return .setAccess(token, endpoint: endpoint)
         case (5, nil) where f.count == 2: return .removeAccess
         default: throw PushRelayError.invalidReply
         }
@@ -176,7 +177,7 @@ extension PushRelayRoot {
             if let endpoint = try? PushRelayEndpoint(text) { try setEndpoint(endpoint) } else { refused = true }
         case .clear: try setEndpoint(nil)
         case .check: check()
-        case .setAccess(let token): try setAccess(token)
+        case .setAccess(let token, let endpoint): try setAccess(token, shown: endpoint)
         case .removeAccess: try setAccess(nil)
         }
         let settings = try settings()

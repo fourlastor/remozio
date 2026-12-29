@@ -100,6 +100,8 @@ public actor DirectApprovalTransportService {
                         try await self.runPhonePushRegistration(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .pushRecovery:
                         try await self.runPhonePushRecovery(for: session, over: channel, timeoutMilliseconds: timeout)
+                    case .relay:
+                        try await self.runPhoneRelay(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .routing:
                         try await self.runPhoneRouting(for: session, over: channel, timeoutMilliseconds: timeout)
                     case .audit:
@@ -277,6 +279,21 @@ public actor DirectApprovalTransportService {
         let response: PhonePushRegistrationFrame
         do { response = try await feed.phonePushRegistration(session.peer, revision: session.revision, frame: frame) }
         catch AuthorityXPCError.unsupportedPhonePushRegistration { response = .outcome(correlationID: frame.correlationID, outcome: .incompatible) }
+        try await validate(session)
+        return response
+    }
+
+    /// The phone repeats the same request to learn when the relay accepted its secret, so a failure needs no repeat here.
+    func phoneRelay(for session: DirectApprovalSession, frame: PhoneRelayFrame) async throws -> PhoneRelayFrame {
+        let binding = AuthorityPeerBinding(peer: session.peer, revision: session.revision)
+        try AuthorityPhoneRelayExchange.request(frame)
+        try await validate(session)
+        let response: PhoneRelayFrame
+        do { response = try await feed.phoneRelay(session.peer, revision: session.revision, frame: frame) }
+        catch AuthorityXPCError.unsupportedPhoneRelay { response = .failure(correlationID: frame.correlationID, failure: .incompatible) }
+        catch is CancellationError { throw CancellationError() }
+        catch { response = .failure(correlationID: frame.correlationID, failure: .unavailable) }
+        try AuthorityPhoneRelayExchange.response(response, to: frame, binding: binding)
         try await validate(session)
         return response
     }

@@ -77,6 +77,8 @@ final class ProbeService: NSObject, ProbeProtocol {
         default: reply(nil)
         }
     }
+    func phoneRelayVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
+    func phoneRelay(_ binding: Data, frame: Data, reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
     func phoneRoutingVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
     func phoneRouting(_ binding: Data, frame: Data, reply: @escaping @Sendable (Data?) -> Void) { reply(nil) }
     func phoneUpdateSchedulingVersion(reply: @escaping @Sendable (UInt64) -> Void) { reply(0) }
