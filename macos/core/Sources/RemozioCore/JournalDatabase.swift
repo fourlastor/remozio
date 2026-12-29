@@ -1137,11 +1137,11 @@ public final class JournalTransaction {
     }
 
     /// The phone stops being a wake target in the same transaction. The relay deletes its token later.
-    private func removePushRelayPhone(_ phoneID: Data) throws {
+    private func removePushRelayPhone(_ phoneID: Data, enrollmentEpoch: Data? = nil) throws {
         do {
             _ = try tables(write: true)
             guard let owner else { throw JournalDatabaseError.expiredTransaction }
-            try owner.pushRelay(token, install: false)?.remove(phoneID: phoneID)
+            try owner.pushRelay(token, install: false)?.remove(phoneID: phoneID, enrollmentEpoch: enrollmentEpoch)
         } catch { failed = true; throw error }
     }
 
@@ -1200,7 +1200,7 @@ public final class JournalTransaction {
     public func recoverGatewayRevocation(canonicalPayload: Data, signature: Data, registration: GatewayRegistrationIdentity,
                                          expectedTrustRevision: UUID, eventID: Data, receiptTimeMs: UInt64?,
                                          writer: AuditEpochWriter, expectedAuditHead: UInt64) throws -> UUID {
-        try withEnrollment(write: true) { ledger in
+        let (next, binding) = try withEnrollment(write: true) { ledger in
             let snapshot = try ledger.snapshot()
             guard snapshot.revision == expectedTrustRevision else { throw EnrollmentJournalError.staleRevision }
             guard snapshot.macID == registration.macID, snapshot.accountID == registration.accountID else { throw GatewayAuthorityError.wrongScope }
@@ -1218,8 +1218,10 @@ public final class JournalTransaction {
                 guard let owner else { throw JournalDatabaseError.expiredTransaction }
                 try owner.appendEnrollmentEvent(event, token: token, writer: writer, expectedHead: expectedAuditHead)
             }
-            return next
+            return (next, revocation.binding)
         }
+        try removePushRelayPhone(binding.phoneID, enrollmentEpoch: binding.enrollmentEpoch)
+        return next
     }
 
     /// Root-signed unknown trust history restricts this phone without deleting pairing or enrollment records.
@@ -1228,7 +1230,7 @@ public final class JournalTransaction {
                                            registration: GatewayRegistrationIdentity, expectedTrustRevision: UUID,
                                            eventID: Data, receiptTimeMs: UInt64?, writer: AuditEpochWriter,
                                            expectedAuditHead: UInt64) throws -> GatewayTrustRestrictionResult {
-        try withEnrollment(write: true) { ledger in
+        let result = try withEnrollment(write: true) { ledger in
             let snapshot = try ledger.snapshot()
             guard snapshot.revision == expectedTrustRevision else { throw EnrollmentJournalError.staleRevision }
             guard snapshot.macID == registration.macID, snapshot.accountID == registration.accountID else { throw GatewayAuthorityError.wrongScope }
@@ -1250,6 +1252,8 @@ public final class JournalTransaction {
             }
             return GatewayTrustRestrictionResult(phoneID: phone, disposition: disposition, trustRevision: revision)
         }
+        if result.disposition != .knownHistory { try removePushRelayPhone(result.phoneID) }
+        return result
     }
 
     /// Apply the head receipt before collecting history. Missing history cannot cancel restrictive evidence.

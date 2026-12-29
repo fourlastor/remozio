@@ -995,6 +995,27 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try allow(journal, phone: 5, hash: 40), .ready)
     }
 
+    func testOnlyAnAttemptWithoutAnAnswerRepeatsItsRequestID() throws {
+        let journal = try journal(), relay = try phoneRelay(journal); defer { relay.close() }
+        try offer(journal, phone: 5); _ = try allow(journal, phone: 5, hash: 40)
+        func ids() throws -> [String: String] {
+            clock.advance(PushRelayRoot.failureBackoffMilliseconds)
+            return try Dictionary(uniqueKeysWithValues: nextWork(relay).map { ($0.request.operation.path, try requestID($0)) })
+        }
+        func answer(_ status: Int, _ json: String) throws {
+            clock.advance(PushRelayRoot.failureBackoffMilliseconds)
+            for item in try nextWork(relay) { try relay.result(reply(item, status, json)) }
+        }
+        let first = try ids()
+        XCTAssertEqual(first.count, 2)
+        try answer(503, "{}")
+        XCTAssertEqual(try ids(), first, "The relay may have done it already")
+        try answer(409, #"{"result":"phone_limit"}"#)
+        let next = try ids()
+        XCTAssertEqual(next.count, 2)
+        for (path, id) in next { XCTAssertNotEqual(id, first[path], "The relay would repeat its old answer: \(path)") }
+    }
+
     func testThisMacKeepsSecretsOfSixteenPhones() throws {
         let journal = try journal(), relay = try phoneRelay(journal); defer { relay.close() }
         for phone in UInt8(100)..<116 { XCTAssertEqual(try allow(journal, phone: phone, hash: 40), .waiting) }
@@ -1052,6 +1073,49 @@ final class PushRelayRootTests: XCTestCase, @unchecked Sendable {
         try offer(journal, phone: 5); _ = try allow(journal, phone: 5, hash: 40)
         try relay.setEndpoint(PushRelayEndpoint("https://other.example.com"))
         XCTAssertEqual(try relayPhones(journal), []); XCTAssertEqual(try phones(journal).count, 1)
+    }
+
+    func testAnAddressThatComesBackForgetsEveryPhoneItKnewBeforePhonesRegisterAgain() throws {
+        let journal = try journal(), relay = try phoneRelay(journal); defer { relay.close() }
+        try offer(journal, phone: 4); try offer(journal, phone: 5)
+        _ = try allow(journal, phone: 6, hash: 40); _ = try allow(journal, phone: 7, hash: 41)
+        func remove(_ phone: UInt8) throws { try journal.withRequests { try $0.updatePushRelay { try $0.remove(phoneID: id(phone)) } } }
+        func handle(_ phone: UInt8) -> Data { PushRelayJournal.handle(phoneID: id(phone), enrollmentEpoch: id(9)) }
+        try remove(7)
+        try relay.setEndpoint(nil)
+        try remove(5); try remove(6)
+        try relay.setEndpoint(PushRelayEndpoint("https://other.example.com"))
+        XCTAssertEqual(try revocations(journal), [], "Another relay never hears of these phones")
+        try relay.setEndpoint(endpoint)
+        XCTAssertEqual(Set(try revocations(journal)), Set((UInt8(4)...7).map(handle)))
+        _ = try save(relay)
+        try relay.result(reply(info(relay), 200, infoBody("ready")))
+        let items = try nextWork(relay)
+        XCTAssertEqual(items.map(\.request.operation), [.revoke, .revoke, .revoke, .revoke])
+        for item in items { try relay.result(reply(item, 200, #"{"result":"ok"}"#)) }
+        XCTAssertEqual(try nextWork(relay).map(\.request.operation), [.register], "Only after its old registration is gone")
+        try relay.setEndpoint(nil); try relay.setEndpoint(endpoint)
+        XCTAssertEqual(try revocations(journal), [handle(4)], "What the relay forgot needs no second removal")
+    }
+
+    func testAPhoneThatAsksAgainIsNotRemovedByItsOldRevocation() throws {
+        let journal = try journal(), relay = try phoneRelay(journal); defer { relay.close() }
+        _ = try allow(journal, phone: 5, hash: 40)
+        try relay.setEndpoint(nil); try relay.setEndpoint(endpoint)
+        XCTAssertEqual(try revocations(journal).count, 1)
+        XCTAssertEqual(try allow(journal, phone: 5, hash: 40), .waiting)
+        XCTAssertEqual(try revocations(journal), [], "A late removal would delete the new secret")
+    }
+
+    func testPhonesLeftAtOldAddressesNeverBlockUnpairing() throws {
+        let journal = try journal(), relay = try phoneRelay(journal); defer { relay.close() }
+        for round in 0..<20 {
+            for phone in UInt8(100)..<116 { _ = try allow(journal, phone: phone, enrollment: UInt8(round), hash: 40) }
+            try relay.setEndpoint(nil); try relay.setEndpoint(endpoint)
+        }
+        _ = try allow(journal, phone: 5, hash: 40)
+        XCTAssertNoThrow(try journal.withRequests { try $0.updatePushRelay { try $0.remove(phoneID: id(5)) } })
+        XCTAssertTrue(try revocations(journal).contains(PushRelayJournal.handle(phoneID: id(115), enrollmentEpoch: id(19))), "The newest stay")
     }
 
     func testAJournalWithoutPhoneSecretsOpensAndCreatesThemWithTheFirstOne() throws {
