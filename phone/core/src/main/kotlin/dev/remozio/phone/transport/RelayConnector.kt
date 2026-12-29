@@ -5,6 +5,8 @@ import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import java.io.Closeable
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -80,18 +82,37 @@ class RelayConnector internal constructor(private val sockets: SSLSocketFactory)
         queueCapacity: Int = 1,
     ): EncryptedRecordTransport = connectOwned(parent, endpoint, credential, timeoutMillis, maximumMessageBytes, queueCapacity, null) {}
 
+    /**
+     * Opens a connection of the relay protocol (`push-relay/RELAY-PROTOCOL.md`) with the phone's own secret.
+     * The relay answers only when the Mac opened its side, so the time limit is longer than the 10 seconds that the Mac has.
+     * Fails with [PhoneRelayRefusal] when the relay, or a service in front of it, says no.
+     */
+    suspend fun connect(parent: CoroutineScope, access: PhoneRelayAccess, timeoutMillis: Long = 15_000): EncryptedRecordTransport =
+        connectOwned(parent, access.endpoint, timeoutMillis, 32_768, 1, null, {}, confirmsData = true) { input, output ->
+            WebSocketUpgrade.exchange(input, output, access.endpoint, access.headers)
+        }
+
     private suspend fun connectOwned(parent: CoroutineScope, endpoint: RelayEndpoint, credential: RelayAccessCredential,
         timeoutMillis: Long, maximumMessageBytes: Int, queueCapacity: Int,
         lease: PairingRecoveryRelayLease?, requireCurrent: suspend () -> Unit,
     ): EncryptedRecordTransport {
         require(credential.endpoint == endpoint)
+        return connectOwned(parent, endpoint, timeoutMillis, maximumMessageBytes, queueCapacity, lease, requireCurrent,
+            confirmsData = false) { input, output -> WebSocketUpgrade.exchange(input, output, endpoint, credential) }
+    }
+
+    private suspend fun connectOwned(parent: CoroutineScope, endpoint: RelayEndpoint,
+        timeoutMillis: Long, maximumMessageBytes: Int, queueCapacity: Int,
+        lease: PairingRecoveryRelayLease?, requireCurrent: suspend () -> Unit, confirmsData: Boolean,
+        upgrade: (InputStream, OutputStream) -> Unit,
+    ): EncryptedRecordTransport {
         require(timeoutMillis in 1..60_000 && maximumMessageBytes in 1..32_768 && queueCapacity in 1..64)
         val parentJob = requireNotNull(parent.coroutineContext[Job])
         parentJob.ensureActive()
         val provisional = AtomicReference<SocketCarrier?>()
         try {
-            val carrier = open(parentJob, endpoint, credential, timeoutMillis, maximumMessageBytes,
-                queueCapacity, lease, requireCurrent, provisional)
+            val carrier = open(parentJob, endpoint, timeoutMillis, maximumMessageBytes,
+                queueCapacity, lease, requireCurrent, confirmsData, upgrade, provisional)
             currentCoroutineContext().ensureActive()
             provisional.set(null)
             return carrier
@@ -106,8 +127,9 @@ class RelayConnector internal constructor(private val sockets: SSLSocketFactory)
         }
     }
 
-    private suspend fun open(parentJob: Job, endpoint: RelayEndpoint, credential: RelayAccessCredential, timeoutMillis: Long,
+    private suspend fun open(parentJob: Job, endpoint: RelayEndpoint, timeoutMillis: Long,
         maximumMessageBytes: Int, queueCapacity: Int, lease: PairingRecoveryRelayLease?, requireCurrent: suspend () -> Unit,
+        confirmsData: Boolean, upgrade: (InputStream, OutputStream) -> Unit,
         provisional: AtomicReference<SocketCarrier?>,
     ): SocketCarrier = withTimeoutOrNull(timeoutMillis) {
         suspendCancellableCoroutine { continuation ->
@@ -134,14 +156,14 @@ class RelayConnector internal constructor(private val sockets: SSLSocketFactory)
                     requireCurrent()
                     coroutineContext.ensureActive()
                     check(lease?.isCurrent() != false)
-                    WebSocketUpgrade.exchange(secure.inputStream, secure.outputStream, endpoint, credential)
+                    upgrade(secure.inputStream, secure.outputStream)
                     coroutineContext.ensureActive()
                     secure.soTimeout = 0
-                    val carrier = SocketCarrier(secure, lifetime, maximumMessageBytes, queueCapacity)
+                    val carrier = SocketCarrier(secure, lifetime, maximumMessageBytes, queueCapacity, confirmsData)
                     provisional.set(carrier)
                     continuation.resume(carrier) { _, value, _ -> value.close() }
-                } catch (_: Exception) {
-                    continuation.resumeWith(Result.failure(IOException("Relay connection rejected")))
+                } catch (failure: Exception) {
+                    continuation.resumeWith(Result.failure(failure as? PhoneRelayRefusal ?: IOException("Relay connection rejected")))
                     lifetime.close()
                 }
             }
@@ -183,11 +205,12 @@ private class SocketCarrier(
     private val lifetime: SocketLifetime,
     override val maximumMessageBytes: Int,
     queueCapacity: Int,
+    confirmsData: Boolean,
 ) : EncryptedRecordTransport {
     private val closed = AtomicBoolean(false)
     private val input = ByteChannel(autoFlush = true)
     private val output = ByteChannel(autoFlush = true)
-    private val framer = WebSocketRecordTransport(lifetime.scope, input, output, maximumMessageBytes, queueCapacity) { lifetime.releaseSocket() }
+    private val framer = WebSocketRecordTransport(lifetime.scope, input, output, maximumMessageBytes, queueCapacity, confirmsData) { lifetime.releaseSocket() }
     private val reader = lifetime.scope.launch {
         try {
             val buffer = ByteArray(16_384)
