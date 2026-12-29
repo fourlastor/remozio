@@ -39,7 +39,13 @@ private struct LostCaller {
         "lost-closed-terminate": .init(disconnect: .terminate, finishes: false),
         "lost-killed-terminate": .init(disconnect: .terminate, finishes: false),
     ]
-    init?(mode: String) { guard let value = Self.modes[mode] else { return nil }; self = value }
+    /// The same cases also run with the output in a pipe or a socket whose only reader is the command line.
+    static let pipeSuffix = "-pipe", socketSuffix = "-socket"
+    static func base(_ mode: String) -> String {
+        for suffix in [pipeSuffix, socketSuffix] where mode.hasSuffix(suffix) { return String(mode.dropLast(suffix.count)) }
+        return mode
+    }
+    init?(mode: String) { guard let value = Self.modes[Self.base(mode)] else { return nil }; self = value }
     private init(disconnect: StartedCommandDisconnect, finishes: Bool, succeeds: Bool? = nil) {
         self.disconnect = disconnect; self.finishes = finishes; self.succeeds = succeeds ?? finishes
     }
@@ -58,7 +64,7 @@ private func targetArguments(mode: String, target: String, marker: String) -> [S
         return [target, "-c", "printf TARGET_RESUMED > '\(marker)'; TERM=vt100 exec /usr/bin/less /etc/services"]
     default: break
     }
-    return [target, LostCaller(mode: mode) == nil ? mode : mode == "lost-paused-continue" ? "paused" : "lost", marker]
+    return [target, LostCaller(mode: mode) == nil ? mode : LostCaller.base(mode) == "lost-paused-continue" ? "paused" : "lost", marker]
 }
 
 private func signingIdentity() throws -> (String, Data) {
@@ -315,14 +321,20 @@ private struct Probe {
             "--on-disconnect", lost?.disconnect == .continueRunning ? "continue" : "terminate", "--"] +
             targetArguments(mode: mode, target: target, marker: marker)).map { Data($0.utf8) },
             defaultIOMode: .pty, limits: limits)
+        // This process keeps the only reading end, so the reader goes away together with the caller.
+        var ends: [Int32] = [-1, -1]
+        if mode.hasSuffix(LostCaller.pipeSuffix) { try require(pipe(&ends) == 0, "output pipe") }
+        else if mode.hasSuffix(LostCaller.socketSuffix) { try require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0, "output socket") }
+        defer { for end in ends where end >= 0 { _ = Darwin.close(end) } }
+        let output = ends[1] >= 0 ? ends[1] : slave
         let directory = try CommandFrontendInvocation.currentDirectory()
         let template = try invocation.submission(directory: directory, executablePath: Data(target.utf8),
             binding: .init(id: Data(repeating: 9, count: 16), nonce: Data(repeating: 8, count: 32), callerBinding: Data(repeating: 7, count: 16)),
             schemaVersion: 1, limits: limits)
         let configuration = try CommandCallerReadinessConfiguration(timeoutMilliseconds: 10000,
             initialBackoffMilliseconds: 1, maximumBackoffMilliseconds: 4, controlTimeoutMilliseconds: 5000)
-        let response = try CommandCallerReadiness.submitMappedIO(template, inputDescriptor: slave, outputDescriptor: slave,
-            errorDescriptor: slave, controlTerminalDescriptor: slave, authorityPort: { port }, expression: expression,
+        let response = try CommandCallerReadiness.submitMappedIO(template, inputDescriptor: slave, outputDescriptor: output,
+            errorDescriptor: output, controlTerminalDescriptor: slave, authorityPort: { port }, expression: expression,
             userID: geteuid(), auditSessionID: nil, macID: mac, accountID: account, submissionLimits: limits,
             configuration: configuration, currentJobQueries: true)
         guard case .admitted(let session) = response else { throw Failure.assertion("admission") }

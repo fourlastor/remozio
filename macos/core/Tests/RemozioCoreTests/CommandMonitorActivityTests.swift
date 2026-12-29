@@ -32,7 +32,7 @@ final class CommandMonitorActivityTests: XCTestCase {
         }
         let specification = native.appendingPathComponent("CommandChildSpecification.c")
         let monitorProtocol = native.appendingPathComponent("CommandMonitorProtocol.c")
-        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), specification, monitorProtocol], monitor)
+        try compile([wrapper, native.appendingPathComponent("CommandProcess.c"), native.appendingPathComponent("CommandOutputRelay.c"), specification, monitorProtocol], monitor)
         try compile([fixture("child"), specification], child)
         try compile([fixture("monitor-activity-driver"), specification, monitorProtocol, native.appendingPathComponent("CommandPTY.c")], driver)
         let arguments = [Data([0xff]), Data(), Data([0xfe]), Data("sigwait".utf8)]

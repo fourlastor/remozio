@@ -4,7 +4,7 @@
 The authority dispatch API launches this helper through the [native parent](macos-command-monitor-parent.md).
 Protected host-service wiring, policy selection and frontend connection remain required.
 
-The helper accepts only `--monitor` and an absolute protected-child path. It requires real and effective UID zero before touching descriptors.
+The helper accepts `--monitor` and an absolute protected-child path, and `--relay-output` for the [output helper](#output-helper). It requires real and effective UID zero before touching descriptors.
 It also requires its own session and process group. The Root parent must verify both helpers before launching this dedicated session.
 The helper provides no public listener and accepts no command arguments through its process arguments or environment.
 
@@ -99,6 +99,24 @@ sequenceDiagram
 A monitor exit or valid status record alone is not an approved-program outcome.
 Root must independently observe target exec and exit, own the monitor's actual wait result, and verify the installed code and authority transition.
 The monitor never waits for a Root acknowledgment to reap its own target.
+
+## Output helper
+
+Root cannot keep a caller's pipe open for the command, because it has only the writing end.
+So a command does not write directly to a pipe or a socket of its caller. A second process of this signed helper copies the output (issue [#1439](https://github.com/rock3r/remozio/issues/1439)):
+
+```text
+command -> private pipe -> output helper -> pipe or socket of the caller
+```
+
+- **One process for each stream.** When output and errors are the same pipe (`2>&1`), one private pipe carries both, and their order stays. macOS cannot tell if two network sockets are the same, so these always get two processes. Input, files, `/dev/null` and terminals stay direct.
+- **Rights.** It starts as Root, and first becomes the user who asked for the command, also when the command itself runs as Root. That user's primary group is its only group. It has the reading end of the private pipe, the caller's stream and one channel to Root, and closes everything else.
+- **Slow reader.** It holds at most 64 KiB and then waits, so the command waits too. It does not change the flags of the caller's stream.
+- **Closed reader.** It looks for up to one second if the command line is gone, or has another parent than at its start. If so, it drops the output from then on. Otherwise it ends, and the command gets `SIGPIPE`.
+- **Result.** Root records the result as soon as the command ends. The answer to the command line waits until everything that the command wrote has left. The wait also ends when the command line is gone, when it sends a signal, or when the output helper ends.
+- **Programs left in the background.** The output helper stays until the last program has closed the private pipe. It has its own session, so it can outlive the command and a restart of Root.
+
+A command sees a pipe where its caller passed a socket. One write can reach the reader in several pieces.
 
 ## Evidence and remaining gates
 

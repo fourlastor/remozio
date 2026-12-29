@@ -24,6 +24,9 @@ final class CommandExecution {
     private static let dispatchAudit = Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "command-dispatch")
     private var pump: CommandPTYStreamPump?
     private var pipeControls: CommandPipeControlChannel?
+    private var outputRelays: [CommandOutputRelay] = []
+    private var deliveryWaitsForOutput = false, stopWaitingForOutput = false
+    private var nextCallerCheck: ContinuousClock.Instant?
     private var monitorOwned = false
     private var targetActive = false
     private var pendingSignals: [UInt32] = []
@@ -86,7 +89,9 @@ final class CommandExecution {
         if resources.requiresPipeControls {
             pipeControls = try CommandPipeControlChannel(channel: resources.makeStreamAuthority())
         }
-        let status = try resources.withBorrowedDescriptors { input, output, error, directory in
+        defer { for relay in outputRelays { relay.closeSource() } }
+        let status = try resources.withBorrowedDescriptors { input, callerOutput, callerError, directory in
+            let (output, error) = try relayedOutputs(callerOutput, callerError, helperPath: monitorPath)
             let pty: RetainedCommandPTY?
             if resources.requiresStreamPump {
                 let target = resources.capture.target
@@ -140,6 +145,37 @@ final class CommandExecution {
         if status != 0 { cancelBeforeRelease(); throw CommandExecutionError.native(status) }
     }
 
+    /// The command writes a pipe or a socket of its caller through a helper, and everything else directly.
+    private func relayedOutputs(_ output: Int32, _ error: Int32, helperPath: String) throws -> (Int32, Int32) {
+        // Without a mapped layout, a private terminal replaces all three streams.
+        guard !resources.requiresStreamPump || resources.requiresMappedLayout else { return (output, error) }
+        func relayed(_ descriptor: Int32) throws -> Int32 {
+            guard try CommandOutputRelay.isNeeded(for: descriptor) else { return descriptor }
+            let relay = try CommandOutputRelay(helperPath: helperPath, destination: descriptor, caller: resources.outputRelayCaller())
+            outputRelays.append(relay)
+            return relay.source
+        }
+        let first = try relayed(output)
+        // One private pipe for `2>&1` keeps the order of the two streams.
+        let shared = try first != output && CommandOutputRelay.isSameStream(output, error)
+        return try (first, shared ? first : relayed(error))
+    }
+    /// The caller reads its output after the command line ends, so everything must be there by then.
+    /// A caller that is gone, or that presses Ctrl-C after the command ended, does not wait for a slow reader.
+    private func outputHasLeft() -> Bool {
+        guard releaseSucceeded, !stopWaitingForOutput, let validation else { return true }
+        if outputRelays.map({ $0.hasPassedOnEverything() }).allSatisfy({ $0 }) { return true }
+        // A slow reader can take minutes, and this check verifies the caller's code signature.
+        let now = ContinuousClock.now
+        if let nextCallerCheck, now < nextCallerCheck { return false }
+        nextCallerCheck = now + .seconds(1)
+        do {
+            try resources.recheckCaller(expression: validation.callerExpression, userID: validation.callerUserID,
+                auditSessionID: validation.callerSessionID)
+            return false
+        } catch { return true }
+    }
+
     func recheck(filesystemChecked: Bool = false) throws {
         guard let validation else { throw CommandExecutionError.unavailable }
         try resources.recheck(expression: validation.callerExpression, userID: validation.callerUserID,
@@ -182,7 +218,13 @@ final class CommandExecution {
         else { try? applyControl(.signal(UInt32(SIGCONT))) }
     }
     private func applyControl(_ body: CommandStreamFrame.Body) throws {
-        guard monitorOwned, let monitor else { return }
+        guard monitorOwned, let monitor else {
+            switch body {
+            case .cancel, .signal: stopWaitingForOutput = true
+            default: break
+            }
+            return
+        }
         switch body {
         case .cancel: if released { cancelOwned() } else { cancelBeforeRelease() }
         case .signal(let number):
@@ -210,6 +252,8 @@ final class CommandExecution {
     /// Delivery waits for the original frontend to drain output. Durable native outcomes remain independent.
     func deliverTerminal(_ outcome: CommandTerminalOutcome) {
         guard !terminalDeliveryFinished, pump?.readyForTerminal ?? true else { return }
+        deliveryWaitsForOutput = !outputHasLeft()
+        guard !deliveryWaitsForOutput else { return }
         terminalDeliveryPending = true
         do {
             guard try resources.queueTerminalOutcome(outcome, outputInterrupted: pump?.outputInterrupted ?? false) else { return }
@@ -350,11 +394,11 @@ final class CommandExecution {
     /// Poll until this succeeds. Disposal does not wait for a live monitor.
     func dispose() -> Bool {
         guard !disposed else { return true }
-        guard !terminalDeliveryPending, pump?.readyForTerminal ?? true else { return false }
+        guard !terminalDeliveryPending, !deliveryWaitsForOutput, pump?.readyForTerminal ?? true else { return false }
         if let monitor, remozio_command_monitor_dispose(monitor) != 0 { return false }
         filesystemProbe?.cancel()
         filesystemProbe = nil
-        monitor = nil; monitorOwned = false; targetActive = false; disposed = true; pump?.close(); pipeControls?.close(); resources.close(); return true
+        monitor = nil; monitorOwned = false; targetActive = false; disposed = true; pump?.close(); pipeControls?.close(); outputRelays.forEach { $0.close() }; resources.close(); return true
     }
 }
 

@@ -11,6 +11,7 @@
 #include "RemozioCommandProcess.h"
 #include "RemozioCommandMonitorProtocol.h"
 #include "RemozioCommandMonitor.h"
+#include "RemozioCommandOutputRelay.h"
 #include "RemozioCommandCaller.h"
 #include "RemozioCommandPTY.h"
 #include "RemozioFrontendTerminal.h"

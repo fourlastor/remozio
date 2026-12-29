@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RemozioMach
 import RemozioProtocol
 
 /// Owns the original command resources inside the serialized Root controller. This grants no child release permission.
@@ -92,6 +93,18 @@ final class RetainedCommandExecutionResources {
     func recheckCaller(expression: String, userID: uid_t, auditSessionID: au_asid_t?) throws {
         guard !closed, !executionRetired else { throw RetainedCommandCaptureError.closed }
         try caller.recheck(expression: expression, userID: userID, auditSessionID: auditSessionID)
+    }
+
+    /// The user, the process and the first parent of the command line, for the helper that copies its output.
+    func outputRelayCaller() throws -> CommandOutputRelay.Caller {
+        guard !closed, !executionRetired else { throw RetainedCommandCaptureError.closed }
+        var process = remozio_output_relay_caller_t()
+        let status = remozio_output_relay_observe(pid_t(capture.requester.pid), &process)
+        guard status == 0 else { throw CommandExecutionError.native(status) }
+        // The parent can end while the request waits for its approval, so the captured one counts.
+        if let parent = capture.ancestry.entries.first { process.parent = pid_t(parent.pid) }
+        let user = caller.filesystemCaller
+        return .init(userID: user.userID, groupID: user.groupID, process: process)
     }
 
     /// Borrow only during this serialized callback. Do not close or retain these descriptors.

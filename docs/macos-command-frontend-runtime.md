@@ -116,7 +116,15 @@ Root records the real result when the command ends, so the phone and History sho
 The output has nowhere to go after the caller is gone:
 
 - **Terminal mode:** Root reads the output and drops it. When the terminal closes, the command can also get an end of input.
-- **Pipes:** the command writes directly into the caller's pipe. When nobody reads that pipe, the next write fails, and that ends most programs. Issue [#1439](https://github.com/rock3r/remozio/issues/1439) tracks this. Output to a file continues.
+- **Pipes and sockets:** a [small helper](macos-command-monitor.md#output-helper) copies the output to the caller. When the caller is gone, the helper drops the output. The caller is gone when the command line has ended, or when its parent has ended since the command line started.
+- **Files:** the command writes to them directly, and this continues.
+
+When only the reader closes, and the command line and its parent are still there, the command ends with `SIGPIPE`, as usual. So `remozio run yes | head -1` ends. It can take one second longer, because a crashed caller closes its pipe a moment before it is gone.
+
+This has two limits:
+
+- An agent that is still there, but closed its end of the pipe, does not count as gone. The command ends at its next write.
+- When a shell between the agent and the command line stays alive after the agent crashed, the command line still has its parent. The command then also ends at its next write.
 
 ## Cooperative local stop
 
