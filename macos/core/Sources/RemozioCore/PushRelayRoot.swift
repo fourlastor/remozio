@@ -83,7 +83,10 @@ public final class PushRelayRoot: @unchecked Sendable {
         var accepted: Set<UUID> = []
         /// By phone: a request that the phone may still show has ended, and no later wake has a result yet.
         var recalls: [Data: Recall] = [:]
+        /// Ends with the answer and not with the request, so a lost answer is asked for again.
         var infoRequested = true
+        /// The relay whose last `info` answer allowed connections of phones. Root asks again after each start.
+        var phoneRelay: PushRelayEndpoint?
         var closed = false
     }
 
@@ -111,7 +114,7 @@ public final class PushRelayRoot: @unchecked Sendable {
     }
 
     func close() {
-        state.withLock { $0.closed = true; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll() }
+        state.withLock { $0.closed = true; $0.phoneRelay = nil; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll() }
         try? journal.withRequests { [session] in $0.endWakePublicationSession(session) }
     }
 
@@ -124,7 +127,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         let changed = try journal.withRequests { try $0.updatePushRelay { try $0.setEndpoint(endpoint) } }
         state.withLock {
             $0.infoRequested = true
-            if changed { $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
+            if changed { $0.phoneRelay = nil; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
         }
     }
 
@@ -155,7 +158,7 @@ public final class PushRelayRoot: @unchecked Sendable {
             return (turn, wakes, route, now)
         }
         guard let settings = snapshot.settings else {
-            state.withLock { $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll(); $0.status = .notConfigured }
+            state.withLock { $0.phoneRelay = nil; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll(); $0.status = .notConfigured }
             _ = try acknowledgeWithdrawals(wakes)
             return
         }
@@ -299,7 +302,8 @@ public final class PushRelayRoot: @unchecked Sendable {
             current.order.removeAll { current.items[$0] == nil }
             return !current.closed && current.items.values.contains { $0.isDue(at: wallNow) }
         }
-        guard hasDueWork, let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: []) }
+        let phoneRelay = state.withLock { $0.phoneRelay }
+        guard hasDueWork, let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: [], phoneRelay: phoneRelay) }
         let due: [(UUID, Data, PushRelayFields)] = state.withLock { current in
             guard !current.closed else { return [] }
             var batch: [(UUID, Data, PushRelayFields)] = []
@@ -313,7 +317,6 @@ public final class PushRelayRoot: @unchecked Sendable {
                 if !item.attempted, case .wake(_, let phone) = item.kind { item.recall = current.recalls[phone]?.id }
                 item.attempted = true
                 current.items[id] = item
-                if case .info = item.kind { current.infoRequested = false }
                 var fields = item.fields
                 // A push must not outlive its request, also when an earlier attempt failed.
                 if case .wake(let phone, let wake, let enrollment, _) = fields, let expires = item.expiresAt {
@@ -328,7 +331,15 @@ public final class PushRelayRoot: @unchecked Sendable {
             let signature = try signer.sign(request.signedBytes(for: endpoint))
             return PushRelayWorkItem(workID: id, request: try PushRelaySignedRequest(endpoint: endpoint,
                 operation: request.operation, body: request.body, publicKey: publicKey, signature: signature))
-        })
+        }, phoneRelay: phoneRelay)
+    }
+
+    /// Signs the Mac's control connection, or its side of one phone connection that the relay named. Nil while the relay
+    /// may not carry connections of phones. The signature lets Transport reach the relay. It says nothing about a phone.
+    func phoneRelayUpgrade(connection: Data?) throws -> PhoneRelayUpgrade? {
+        guard let endpoint = state.withLock({ $0.phoneRelay }) else { return nil }
+        return try .signed(endpoint: endpoint, connection: connection, timestamp: Int64(wall() / 1000),
+            id: PushRelayRegistration.random(16), publicKey: publicKey, sign: signer.sign)
     }
 
     /// Applies one HTTP result. A result for a request that is no longer queued changes nothing.
@@ -339,9 +350,13 @@ public final class PushRelayRoot: @unchecked Sendable {
             : PushRelayReply.parse(operation: item.fields.operation, status: result.status, retryAfter: result.retryAfter, body: result.body)
         var done = false
         switch (item.kind, reply) {
-        case (.info(let endpoint), .info(let project, let package)):
+        case (.info(let endpoint), .info(let project, let package, let phoneRelay)):
             try journal.withRequests { try $0.updatePushRelay { try $0.recordInfo(endpoint: endpoint, projectID: project, packageName: package) } }
-            state.withLock { $0.status = .ready(projectID: project, packageName: package) }
+            state.withLock {
+                $0.status = .ready(projectID: project, packageName: package)
+                // The owner may have changed the address since this answer.
+                if $0.items[result.workID] != nil { $0.phoneRelay = phoneRelay ? endpoint : nil; $0.infoRequested = false }
+            }
             done = true
         case (.register(let phone, let candidate), .ok):
             try advance(phone, candidate, .register, .challenge); done = true

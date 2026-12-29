@@ -39,15 +39,15 @@ An explicit `remozio sudo -- /bin/sh -c 'cmd > file'` instead includes the redir
 | `--pipes` | Separate stdin, stdout and stderr |
 | `--uid DECIMAL` | Requested target UID; the default is zero |
 | `--env NAME=VALUE` | Explicit environment addition; an empty value is valid |
-| `--on-disconnect terminate` | Attached command lifetime |
-| `--on-disconnect continue` | Explicit continuation after disconnect |
+| `--on-disconnect continue` | A started command continues when its caller goes away; this is the default |
+| `--on-disconnect terminate` | A started command ends when its caller goes away |
 | `--reason TEXT` | Unverified caller rationale |
 
 Repeated options use their last value. Repeated environment names also use their last value.
 Environment names are sorted by bytes for canonical encoding.
 Environment values preserve raw bytes and any additional equals signs.
 Only the rationale needs valid UTF-8 because its protocol field is text.
-The parser gets the default I/O mode from the CLI and the default disconnect behavior from configuration.
+The parser gets the default I/O mode from the CLI. A command continues without its caller unless `--on-disconnect terminate` is there.
 It does not inherit the process environment.
 Root still selects the effective target and validates every requested environment addition before approval.
 
@@ -67,7 +67,7 @@ If the caller closed one of the three streams, the CLI first opens `/dev/null` i
 An option always wins over this rule. `--pty` without a calling terminal stops with status 78 before the request, and the message suggests `--pipes`.
 The owner made this decision on 28 December 2026. It replaces the explicit PTY mode that the specification asks for.
 
-`frontend.cbor` still contains a default I/O mode, because its format did not change. The CLI does not use it.
+`frontend.cbor` still contains a default I/O mode and a default disconnect behavior, because its format did not change. The CLI uses neither.
 
 ## Path claims and bounds
 

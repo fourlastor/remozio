@@ -13,9 +13,10 @@ struct PushRelayForwardingAttempt: Sendable {
     }
 
     /// Opens its own Root connection with the Transport identity. It grants no approval authority.
-    static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64) throws -> Self {
+    static func native(transport: ApprovalTransportConfiguration, intervalMilliseconds: UInt64,
+                       phoneRelayPort: PhoneRelayPort? = nil) throws -> Self {
         let forwarder = try PushRelayForwarder(serviceName: transport.authorityServiceName,
-            transportUID: transport.serviceUID, authorityPolicy: transport.authorityPolicy)
+            transportUID: transport.serviceUID, authorityPolicy: transport.authorityPolicy, phoneRelayPort: phoneRelayPort)
         return .init(start: { try await forwarder.start() }, poll: { try await forwarder.poll() },
             close: { await forwarder.close() }, intervalMilliseconds: intervalMilliseconds)
     }

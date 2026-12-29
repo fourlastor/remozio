@@ -5,8 +5,8 @@ public enum PushRelayForwarderError: Error, Equatable {
     case invalidConfiguration, closed, timedOut, unsupportedVersion, invalidMessage
 }
 
-enum PushRelayForwarderCall: Sendable { case hello, version, work, result(Data) }
-enum PushRelayForwarderResponse: Sendable { case version(UInt64), work(Data?), accepted(Bool), failed }
+enum PushRelayForwarderCall: Sendable { case hello, version, work, result(Data), phoneRelayUpgrade(Data) }
+enum PushRelayForwarderResponse: Sendable { case version(UInt64), work(Data?), accepted(Bool), upgrade(Data?), failed }
 
 protocol PushRelayForwarderDriver: Sendable {
     func start(closed: @escaping @Sendable () -> Void)
@@ -35,6 +35,7 @@ private final class NativePushRelayForwarderDriver: PushRelayForwarderDriver, @u
         case .version: proxy.pushRelayVersion { [self] in checked(.version($0), reply) }
         case .work: proxy.pushRelayWork { [self] in checked(.work($0), reply) }
         case .result(let data): proxy.pushRelayResult(data) { [self] in checked(.accepted($0), reply) }
+        case .phoneRelayUpgrade(let connection): proxy.phoneRelayUpgrade(connection) { [self] in checked(.upgrade($0), reply) }
         }
     }
     private func checked(_ response: PushRelayForwarderResponse, _ reply: @Sendable (PushRelayForwarderResponse) -> Void) {
@@ -47,8 +48,11 @@ private final class NativePushRelayForwarderDriver: PushRelayForwarderDriver, @u
 /// Transport's half of the push relay. It fetches requests that Root signed, sends each one to the owner's relay,
 /// and returns the HTTP status, `Retry-After` and body to Root. It holds no key and cannot change a signed byte.
 /// It owns its own Root connection, so a failure here never closes the approval channel.
+/// With a listener port, it also keeps the Mac reachable for phones through the same relay, on the same Root connection.
 public actor PushRelayForwarder {
     static let requestTimeoutSeconds: TimeInterval = 20
+    /// Version 2 adds the connections of phones. Root and Transport come from one signed release.
+    static let version: UInt64 = 2
     private let driver: any PushRelayForwarderDriver
     private let send: @Sendable (URLRequest) async throws -> HTTPSReply
     private let timeout: UInt64
@@ -57,8 +61,15 @@ public actor PushRelayForwarder {
     private var closed = false
     private var pending: (id: UUID, continuation: CheckedContinuation<PushRelayForwarderResponse, any Error>)?
     private var timer: Task<Void, Never>?
+    // Root serves one call at a time on a connection.
+    private var calling = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private let phoneRelayPort: PhoneRelayPort?
+    private var phoneRelay: PushRelayEndpoint?
+    private var connector: Task<Void, Never>?
 
-    public init(serviceName: String, transportUID: uid_t, authorityPolicy: XPCPeerPolicy, timeoutMilliseconds: UInt64 = 5000) throws {
+    public init(serviceName: String, transportUID: uid_t, authorityPolicy: XPCPeerPolicy, timeoutMilliseconds: UInt64 = 5000,
+                phoneRelayPort: PhoneRelayPort? = nil) throws {
         guard transportUID > 0, transportUID < UInt32.max, authorityPolicy.expectedUserID == 0,
               MacServiceNamespace.validServiceName(serviceName), (1...60_000).contains(timeoutMilliseconds) else {
             throw PushRelayForwarderError.invalidConfiguration
@@ -67,14 +78,15 @@ public actor PushRelayForwarder {
         self.init(driver: NativePushRelayForwarderDriver(serviceName: serviceName, policy: authorityPolicy),
             timeoutMilliseconds: timeoutMilliseconds, send: { try await http.send($0) }, verifyAccount: {
                 guard getuid() == transportUID, geteuid() == transportUID else { throw ApprovalTransportStartupError.wrongAccount }
-            })
+            }, phoneRelayPort: phoneRelayPort)
     }
 
     init(driver: any PushRelayForwarderDriver, timeoutMilliseconds: UInt64 = 5000,
-         send: @escaping @Sendable (URLRequest) async throws -> HTTPSReply, verifyAccount: @escaping @Sendable () throws -> Void = {}) {
-        self.driver = driver; timeout = timeoutMilliseconds; self.send = send; self.verifyAccount = verifyAccount
+         send: @escaping @Sendable (URLRequest) async throws -> HTTPSReply, verifyAccount: @escaping @Sendable () throws -> Void = {},
+         phoneRelayPort: PhoneRelayPort? = nil) {
+        self.phoneRelayPort = phoneRelayPort; self.driver = driver; timeout = timeoutMilliseconds; self.send = send; self.verifyAccount = verifyAccount
     }
-    deinit { timer?.cancel(); driver.close() }
+    deinit { timer?.cancel(); connector?.cancel(); driver.close() }
 
     public func start() async throws {
         try verifyAccount()
@@ -82,9 +94,10 @@ public actor PushRelayForwarder {
         started = true
         driver.start { [weak self] in Task { await self?.close() } }
         do {
-            guard case .version(1) = try await perform(.hello) else { throw PushRelayForwarderError.unsupportedVersion }
-            guard case .version(1) = try await perform(.version) else { throw PushRelayForwarderError.unsupportedVersion }
+            guard case .version(1) = try await call(.hello) else { throw PushRelayForwarderError.unsupportedVersion }
+            guard case .version(Self.version) = try await call(.version) else { throw PushRelayForwarderError.unsupportedVersion }
         } catch { close(); throw error }
+        startConnector()
     }
 
     /// One batch. Returns the number of requests sent.
@@ -92,9 +105,10 @@ public actor PushRelayForwarder {
     public func poll() async throws -> Int {
         guard started, !closed else { throw PushRelayForwarderError.closed }
         do {
-            guard case .work(let bytes?) = try await perform(.work) else { throw PushRelayForwarderError.invalidMessage }
+            guard case .work(let bytes?) = try await call(.work) else { throw PushRelayForwarderError.invalidMessage }
             let batch: PushRelayWorkBatch
             do { batch = try PushRelayWorkBatch.decode(bytes) } catch { throw PushRelayForwarderError.invalidMessage }
+            phoneRelay = batch.phoneRelay
             for item in batch.items {
                 let result: PushRelayWorkResult
                 do {
@@ -106,7 +120,7 @@ public actor PushRelayForwarder {
                     result = try PushRelayWorkResult(workID: item.workID, status: reply.status, retryAfter: retry, body: body)
                 } catch is CancellationError { throw CancellationError() }
                 catch { result = try PushRelayWorkResult(workID: item.workID, status: 0, retryAfter: nil, body: Data()) }
-                guard case .accepted(true) = try await perform(.result(result.encode())) else { throw PushRelayForwarderError.invalidMessage }
+                guard case .accepted(true) = try await call(.result(result.encode())) else { throw PushRelayForwarderError.invalidMessage }
             }
             return batch.items.count
         } catch { close(); throw error }
@@ -127,10 +141,37 @@ public actor PushRelayForwarder {
 
     public func close() {
         guard !closed else { return }
-        closed = true; timer?.cancel(); timer = nil; driver.close()
+        closed = true; timer?.cancel(); timer = nil; phoneRelay = nil; connector?.cancel(); driver.close()
         let previous = pending; pending = nil; previous?.continuation.resume(throwing: PushRelayForwarderError.closed)
     }
 
+    private func startConnector() {
+        guard !closed, let phoneRelayPort else { return }
+        let connector = PhoneRelayConnector(address: { [weak self] in await self?.phoneRelay },
+            sign: { [weak self] connection in
+                guard let self else { throw PushRelayForwarderError.closed }
+                // An ended phone connection must not end the Root connection, as a cancelled call does.
+                return try await Task { try await self.upgrade(connection) }.value
+            }, port: phoneRelayPort)
+        self.connector = Task { try? await connector.run() }
+    }
+    private func upgrade(_ connection: Data?) async throws -> PhoneRelayUpgrade? {
+        do {
+            guard case .upgrade(let bytes?) = try await call(.phoneRelayUpgrade(connection ?? Data())) else { throw PushRelayForwarderError.invalidMessage }
+            if bytes.isEmpty { return nil }
+            guard let upgrade = try? PhoneRelayUpgrade.decode(bytes), upgrade.kind == (connection == nil ? .control : .connection) else {
+                throw PushRelayForwarderError.invalidMessage
+            }
+            return upgrade
+        } catch { close(); throw error }
+    }
+
+    /// Calls wait for each other, in order.
+    private func call(_ call: PushRelayForwarderCall) async throws -> PushRelayForwarderResponse {
+        if calling { await withCheckedContinuation { waiting.append($0) } } else { calling = true }
+        defer { if waiting.isEmpty { calling = false } else { waiting.removeFirst().resume() } }
+        return try await perform(call)
+    }
     private func perform(_ call: PushRelayForwarderCall) async throws -> PushRelayForwarderResponse {
         try verifyAccount(); try Task.checkCancellation()
         guard !closed else { throw PushRelayForwarderError.closed }

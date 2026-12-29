@@ -113,6 +113,15 @@ int remozio_command_pty_foreground_group(remozio_command_pty_t *pty, int *group)
     if (observed > 0) *group = observed;
     return 0;
 }
+int remozio_command_pty_reads_keys(remozio_command_pty_t *pty, bool *keys) {
+    if (!pty || !keys) return EINVAL;
+    *keys = false;
+    if (pty->eof) return 0;
+    struct termios current;
+    if (tcgetattr(pty->master, &current) < 0) return errno;
+    *keys = !(current.c_lflag & ICANON);
+    return 0;
+}
 int remozio_command_pty_eof_sequence(remozio_command_pty_t *pty, unsigned char bytes[2], size_t *count) {
     if (!pty || !bytes || !count) return EINVAL;
     *count = 0;

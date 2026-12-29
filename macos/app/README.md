@@ -177,6 +177,8 @@ Native installation, hardware custody, target credentials and Mac–Pixel pairin
 Debug and Release have separate signing identifiers and retain security generation 1.
 It accepts `--configuration /absolute/protected/transport.cbor` for direct approvals.
 Transport forwards the push relay requests that Root signs. It has its own Root connection, so a forwarding failure never stops direct approvals.
+
+When the relay's `info` answer says `ready`, Transport also keeps a connection to the relay, so that a phone on another network can reach this Mac. The format is in [the relay protocol](../../push-relay/RELAY-PROTOCOL.md). Root signs each of these connections. Transport only copies encrypted bytes between the relay and a listener on loopback, and the phone's TLS connection ends there. This listener has the same enrolled phones and checks as the one on the local network, its own connection limit, and no pairing recovery. When the relay fails or refuses, only this route stops, and Transport tries again after 1 second to 5 minutes.
 The optional `--remote-configuration PATH` adds the [native approval relay](../../docs/experiments/native-approval-relay.md).
 It includes the same transport metadata and a fixed loopback WebSocket port.
 The relay forwards opaque TLS bytes only to the current approval listener. Cloudflare provisioning remains pending.

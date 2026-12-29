@@ -7,8 +7,11 @@ import RemozioProtocol
 final class RetainedCommandPTY {
     enum Read: Equatable { case waiting, bytes(Data), end }
     private var handle: OpaquePointer?
+    /// False when the caller's own terminal already read single keys. The mode then says nothing about the program.
+    let startedWithLines: Bool
 
     init(attributes: termios? = nil, size: winsize? = nil, target: (uid: uid_t, gid: gid_t)? = nil) throws {
+        startedWithLines = attributes.map { $0.c_lflag & tcflag_t(ICANON) != 0 } ?? true
         var copiedAttributes = attributes ?? termios(), copiedSize = size ?? winsize()
         let status = withUnsafePointer(to: &copiedAttributes) { attributesPointer in
             withUnsafePointer(to: &copiedSize) { sizePointer in
@@ -86,6 +89,13 @@ final class RetainedCommandPTY {
         let status = remozio_command_pty_foreground_group(handle, &group)
         if status != 0 { throw RetainedCommandPTYError.native(status) }
         return group > 0 ? group : nil
+    }
+    func readsKeys() throws -> Bool {
+        guard let handle else { throw RetainedCommandPTYError.closed }
+        var keys = false
+        let status = remozio_command_pty_reads_keys(handle, &keys)
+        if status != 0 { throw RetainedCommandPTYError.native(status) }
+        return keys
     }
     /// Raw mode has no terminal EOF character. This never changes the application's terminal attributes.
     func currentCanonicalEOFSequence() throws -> Data? {

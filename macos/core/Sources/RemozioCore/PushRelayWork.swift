@@ -10,20 +10,30 @@ public struct PushRelayWorkItem: Sendable, Equatable {
 /// Root's answer to Transport's work call. Encoded as deterministic CBOR on the Root-Transport XPC connection.
 public struct PushRelayWorkBatch: Sendable, Equatable {
     public let items: [PushRelayWorkItem]
+    /// The relay where phones may connect to this Mac, or nil while this is off.
+    public let phoneRelay: PushRelayEndpoint?
 
-    public init(items: [PushRelayWorkItem]) { self.items = items }
+    public init(items: [PushRelayWorkItem], phoneRelay: PushRelayEndpoint? = nil) { self.items = items; self.phoneRelay = phoneRelay }
 
     public func encode() throws -> Data {
         try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .array(items.map { item in
             .map([0: .bytes(item.workID.data), 1: .text(item.request.operation.rawValue), 2: .text(item.request.endpoint.origin),
                   3: .bytes(item.request.body), 4: .bytes(item.request.publicKey), 5: .bytes(item.request.signature)])
-        })]), limits: Self.limits)
+        }), 2: phoneRelay.map { .text($0.origin) } ?? .null]), limits: Self.limits)
     }
 
     public static func decode(_ bytes: Data) throws -> PushRelayWorkBatch {
-        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits), Set(fields.keys) == [0, 1],
+        guard case .map(let fields) = try DeterministicCBOR.decode(bytes, limits: limits), Set(fields.keys) == [0, 1, 2],
               fields[0] == .unsigned(1), case .array(let values) = fields[1], values.count <= PushRelayRoot.maximumBatch else {
             throw PushRelayError.invalidReply
+        }
+        let phoneRelay: PushRelayEndpoint?
+        switch fields[2] {
+        case .text(let origin):
+            phoneRelay = try PushRelayEndpoint(origin)
+            guard phoneRelay?.origin == origin else { throw PushRelayError.invalidReply }
+        case .null: phoneRelay = nil
+        default: throw PushRelayError.invalidReply
         }
         return PushRelayWorkBatch(items: try values.map { value in
             guard case .map(let f) = value, Set(f.keys) == Set(UInt64(0)...5), case .bytes(let id) = f[0], let workID = UUID(data: id),
@@ -35,7 +45,7 @@ public struct PushRelayWorkBatch: Sendable, Equatable {
             guard endpoint.origin == origin else { throw PushRelayError.invalidReply }
             return PushRelayWorkItem(workID: workID, request: try PushRelaySignedRequest(endpoint: endpoint, operation: operation,
                 body: body, publicKey: key, signature: signature))
-        })
+        }, phoneRelay: phoneRelay)
     }
 
     private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 32_768, maxDepth: 3, maxItems: 256) } }
