@@ -510,6 +510,8 @@ final class RuntimeMaintenanceUnboundWriterTests: XCTestCase {
                 observation = try await Self.observation(f, joined: joined, row: pending)
                 f.claim?.abandon(); f.claim = nil
             }
+            // The worker thread reports its result before it lets go of the finished body, and that body holds the Joined.
+            for _ in 0..<500 where original != nil { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertNil(original)
             let replacement = try await f.freshJoined(), phases = try replacement.restorationPhases()
             do {
