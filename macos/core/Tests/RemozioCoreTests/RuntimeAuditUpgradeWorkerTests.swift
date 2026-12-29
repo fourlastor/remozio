@@ -24,19 +24,19 @@ final class RuntimeAuditUpgradeWorkerTests: XCTestCase {
         var settlement: Bool? { lock.withLock { settled } }
     }
     private func worker(_ name: String, owner: SetupAccountOwner? = nil,
-                        authorization: SetupAuditUpgradeAuthorization? = nil, body: @escaping @Sendable (SetupAuditUpgradeCancellation, SetupAccountOwner.ExecutorAdmission?) throws -> Void) throws {
+                        authorization: SetupAuditUpgradeAuthorization? = nil, body: @escaping @Sendable (SetupMaintenanceCancellation, SetupAccountOwner.ExecutorAdmission?) throws -> Void) throws {
         let completed = expectation(description: name), result = ResultBox()
         Task.detached { [completed, result] in
-            let probe: @Sendable (SetupAuditUpgradeCancellation, SetupAccountOwner.ExecutorAdmission?) throws -> Void = { cancellation, admission in
+            let probe: @Sendable (SetupMaintenanceCancellation, SetupAccountOwner.ExecutorAdmission?) throws -> Void = { cancellation, admission in
                 let stack = pthread_get_stacksize_np(pthread_self())
                 FileHandle.standardOutput.write(Data("AUDIT_WORKER start \(name) main=\(pthread_main_np() != 0) stackBytes=\(stack)\n".utf8))
                 XCTAssertEqual(pthread_main_np(), 0)
-                XCTAssertGreaterThanOrEqual(stack, SetupAuditUpgradeWorkExecutor.stackBytes)
+                XCTAssertGreaterThanOrEqual(stack, SetupMaintenanceWorkExecutor.stackBytes)
                 try body(cancellation, admission)
             }
             do {
                 if let owner, let authorization { try await owner.performAuditUpgradeWork(authorization: authorization) { c, admission in try probe(c, admission) } }
-                else { try await SetupAuditUpgradeWorkExecutor().run { c in try probe(c, nil) } }
+                else { try await SetupMaintenanceWorkExecutor().run { c in try probe(c, nil) } }
                 result.set(.success(()))
             } catch { result.set(.failure(error)) }
             FileHandle.standardOutput.write(Data("AUDIT_WORKER settled \(name)\n".utf8))

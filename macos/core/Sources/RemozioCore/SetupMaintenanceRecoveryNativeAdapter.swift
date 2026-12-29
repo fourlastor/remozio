@@ -231,7 +231,7 @@ enum SetupMaintenanceRecoveryNativeAdapter {
                 if owned != nil { try RuntimeMaintenanceOwnedControl.require() }
                 try custody.validate()
                 let scope = try custody.acquireScope(owner: owner)
-                let cancellation = SetupAuditUpgradeCancellation()
+                let cancellation = SetupMaintenanceCancellation()
                 do {
                     owned?.beforeMint(scope)
                     let phases = try owner.maintenanceRecoveryPhases(scope: scope, until: deadline, cancellation: cancellation,
@@ -264,7 +264,7 @@ enum SetupMaintenanceRecoveryNativeAdapter {
                     if case .terminal = acquisition { scope.close() }
                     return acquisition
                 } catch { scope.close(); throw error }
-            } catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody { return .busyBeforeOwner }
+            } catch is SetupMaintenanceWorkExecutor.BusyBeforeBody { return .busyBeforeOwner }
               catch SetupAccountOwner.MaintenanceRecoveryAdmissionError.busyBeforeOwner { return .busyBeforeOwner }
               catch ReleaseActivityError.busy { return .busyBeforeOwner }
               catch JournalLeaseError.busy { return .busyBeforeOwner }
@@ -286,14 +286,14 @@ enum SetupMaintenanceRecoveryNativeAdapter {
         private let recovery: RuntimeMaintenanceStartupRecovery
         private let scope: SetupAccountOwner.MaintenanceRecoveryScope
         private let phases: SetupRetainedInvocationReservation.RestorationPhases
-        private let cancellation: SetupAuditUpgradeCancellation
+        private let cancellation: SetupMaintenanceCancellation
         private let didJoin: @Sendable () -> Void
         private let didFailCleanup: @Sendable () -> Void
         private let publish: @Sendable (RuntimeMaintenanceWindowRecord) -> Void
         private var task: Task<RuntimeMaintenanceWindowRecord, any Error>?
         private var cancelled = false, started = false, joined = false
         init(recovery: RuntimeMaintenanceStartupRecovery, scope: SetupAccountOwner.MaintenanceRecoveryScope,
-            phases: SetupRetainedInvocationReservation.RestorationPhases, cancellation: SetupAuditUpgradeCancellation,
+            phases: SetupRetainedInvocationReservation.RestorationPhases, cancellation: SetupMaintenanceCancellation,
             joined: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void,
             publish: @escaping @Sendable (RuntimeMaintenanceWindowRecord) -> Void) {
             self.recovery = recovery; self.scope = scope; self.phases = phases; self.cancellation = cancellation; didJoin = joined; didFailCleanup = failed; self.publish = publish

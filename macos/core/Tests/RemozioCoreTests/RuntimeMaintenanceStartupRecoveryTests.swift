@@ -912,10 +912,10 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
         rpc: AutomaticSupervisorPhaseGate.Control.RPC? = nil, close: Bool, secondRestore: Bool = false) throws {
         try withAsyncStartup(.stopped) { h, driver in
             let deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
-            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupAuditUpgradeCancellation()
+            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupMaintenanceCancellation()
             defer { gate.open() }
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let work = try RuntimeMaintenanceStartupRecovery.OwnedSupervisorWork(phases: phases,
                 cancellation: cancellation, control: gate.control())
@@ -976,10 +976,10 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
         rpc: AutomaticSupervisorPhaseGate.Control.RPC? = nil, action: SupervisorReconnectReentry) throws {
         try withAsyncStartup(.draining, epoch: 71) { h, driver in
             let deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
-            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupAuditUpgradeCancellation()
+            let gate = AutomaticSupervisorPhaseGate(boundary, rpc: rpc, until: deadline), cancellation = SetupMaintenanceCancellation()
             defer { gate.open() }
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let phases = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let work = try RuntimeMaintenanceStartupRecovery.OwnedSupervisorWork(phases: phases,
                 cancellation: cancellation, control: gate.control())
@@ -1019,9 +1019,9 @@ final class RuntimeMaintenanceStartupRecoveryTests: XCTestCase {
     }
     private func nativeDeadlineAfterWrite(_ phase: RuntimeMaintenanceWindowRecord.Phase) throws {
         try withAsyncStartup(.stopped) { h, driver in
-            let expired = Mutex(false), cancellation = SetupAuditUpgradeCancellation(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
+            let expired = Mutex(false), cancellation = SetupMaintenanceCancellation(), deadline = ContinuousClock.now.advanced(by: restorationTestForwardDeadline)
             defer { XCTAssertLessThan(ContinuousClock.now, deadline, "forward deadline expired") }
-            let base = try SetupExecutorAdmissionTestPhases.owned(executor: SetupAuditUpgradeWorkExecutor(),
+            let base = try SetupExecutorAdmissionTestPhases.owned(executor: SetupMaintenanceWorkExecutor(),
                 deadline: deadline, cancellation: cancellation)
             let trigger = try SetupRetainedInvocationReservation.RestorationPhases.OwnedDeadlineControl(
                 phase: phase == .restoring ? .beforePending : phase == .reopenPending ? .beforeRestored : .afterRestored,
@@ -2732,7 +2732,7 @@ final class RuntimeMaintenanceRestartRestorationTests: XCTestCase {
             })
             let claim = try await Self.claim(f, authorization: rights)
             XCTAssertGreaterThan(checks.withLock { $0 }, 1)
-            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupAuditUpgradeWorkExecutor.stackBytes)
+            XCTAssertGreaterThanOrEqual(stack.withLock { $0 }, SetupMaintenanceWorkExecutor.stackBytes)
             claim.abandon(); try await Self.releasedAndClosed(f)
         }
     }

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Cancellation for a maintenance worker outside the Swift executor. Cancellation never grants rights or releases resources.
-final class SetupAuditUpgradeCancellation: @unchecked Sendable {
+final class SetupMaintenanceCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private let processID = getpid()
     private var cancelled = false

@@ -20,7 +20,7 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
     private let authenticatedPeerUID: uid_t
     private let authenticatedOwner: LocalAccountIdentity
     private let recovery: SetupRetainedRecoveryLedger
-    private let recoveryExecutor: SetupAuditUpgradeWorkExecutor?
+    private let recoveryExecutor: SetupMaintenanceWorkExecutor?
     private let recoverySignal: (@Sendable () -> Void)?
     private let quiescenceSignal: (@Sendable (SetupRetainedInvocationReservation) -> Void)?
     private var recoverySeal: UUID?, recoveryClaimID: UUID?
@@ -44,7 +44,7 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
     /// An injected status lock is an ordinary-owner test seam. Root cannot inject this lock.
     init(authenticatedPeer: XPCPeerCredentials, incarnation: UUID, admission: SetupOwnerAsyncWork.Token, reply: SetupOwnerAsyncWork.Token,
          activity: ReleaseActivityToken?, ownedStatusLock: NSLock? = nil, authenticatedOwner: LocalAccountIdentity,
-         recoveryExecutor: SetupAuditUpgradeWorkExecutor? = nil, hold: SetupAccountOwner.ExecutorAdmission? = nil,
+         recoveryExecutor: SetupMaintenanceWorkExecutor? = nil, hold: SetupAccountOwner.ExecutorAdmission? = nil,
          recoverySignal: (@Sendable () -> Void)? = nil,
          quiescenceSignal: (@Sendable (SetupRetainedInvocationReservation) -> Void)? = nil) throws {
         guard authenticatedPeer.processID > 0, authenticatedPeer.userID > 0, authenticatedPeer.userID < UInt32.max else {
@@ -402,29 +402,29 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
                 self.phase = phase; self.expired = expired
             }
         }
-        private let executor: SetupAuditUpgradeWorkExecutor
+        private let executor: SetupMaintenanceWorkExecutor
         private let hold: SetupAccountOwner.ExecutorAdmission
         private let deadline: ContinuousClock.Instant?
-        private let cancellation: SetupAuditUpgradeCancellation?
+        private let cancellation: SetupMaintenanceCancellation?
         private let validate: @Sendable () throws -> Void
         private let ownedExpiration: OwnedDeadlineControl?
         private let unboundStartupPhase: Bool
         private let processID = getpid(), ownerUID = getuid()
-        fileprivate init(executor: SetupAuditUpgradeWorkExecutor, hold: SetupAccountOwner.ExecutorAdmission, deadline: ContinuousClock.Instant? = nil,
-            ownedExpiration: OwnedDeadlineControl? = nil, cancellation: SetupAuditUpgradeCancellation? = nil,
+        fileprivate init(executor: SetupMaintenanceWorkExecutor, hold: SetupAccountOwner.ExecutorAdmission, deadline: ContinuousClock.Instant? = nil,
+            ownedExpiration: OwnedDeadlineControl? = nil, cancellation: SetupMaintenanceCancellation? = nil,
             validate: @escaping @Sendable () throws -> Void = {}, unboundStartupPhase: Bool = false) {
             self.executor = executor; self.hold = hold; self.deadline = deadline; self.ownedExpiration = ownedExpiration
             self.cancellation = cancellation; self.validate = validate
             self.unboundStartupPhase = unboundStartupPhase
         }
         static func maintenanceRecovery(permit: SetupAccountOwner.MaintenanceRecoveryPhasePermit,
-            deadline: ContinuousClock.Instant?, cancellation: SetupAuditUpgradeCancellation?,
+            deadline: ContinuousClock.Instant?, cancellation: SetupMaintenanceCancellation?,
             validate: @escaping @Sendable () throws -> Void) -> RestorationPhases {
             .init(executor: permit.executor, hold: permit.held, deadline: deadline, cancellation: cancellation,
                 validate: validate, unboundStartupPhase: true)
         }
-        static func owned(executor: SetupAuditUpgradeWorkExecutor, hold: SetupAccountOwner.ExecutorAdmission, deadline: ContinuousClock.Instant? = nil,
-            cancellation: SetupAuditUpgradeCancellation? = nil) throws -> RestorationPhases {
+        static func owned(executor: SetupMaintenanceWorkExecutor, hold: SetupAccountOwner.ExecutorAdmission, deadline: ContinuousClock.Instant? = nil,
+            cancellation: SetupMaintenanceCancellation? = nil) throws -> RestorationPhases {
             try hold.requireFreshOwnedPhaseFixture()
             return .init(executor: executor, hold: hold, deadline: deadline, cancellation: cancellation)
         }
@@ -462,7 +462,7 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
         private func once<Value: Sendable>(until deadline: ContinuousClock.Instant?, cleanup: Bool,
             _ body: @escaping @Sendable () throws -> Value) async throws -> Value {
             try requireProcess(); try Task.checkCancellation()
-            let token = cleanup ? SetupAuditUpgradeCancellation() : cancellation ?? SetupAuditUpgradeCancellation()
+            let token = cleanup ? SetupMaintenanceCancellation() : cancellation ?? SetupMaintenanceCancellation()
             let validate = self.validate, ownedExpiration = self.ownedExpiration
             return try await hold.runRestorationPhase(on: executor, cancellation: token) { _ in
                 if !cleanup { try validate() }
@@ -479,7 +479,7 @@ final class SetupRetainedInvocationReservation: @unchecked Sendable, CustomStrin
             _ body: @escaping @Sendable () throws -> Value) async throws -> Value {
             while true {
                 do { return try await once(until: deadline, cleanup: cleanup, body) }
-                catch is SetupAuditUpgradeWorkExecutor.BusyBeforeBody {
+                catch is SetupMaintenanceWorkExecutor.BusyBeforeBody {
                     try Task.checkCancellation()
                     try requireDeadline(deadline)
                     try await ContinuousClock().sleep(for: .milliseconds(25))

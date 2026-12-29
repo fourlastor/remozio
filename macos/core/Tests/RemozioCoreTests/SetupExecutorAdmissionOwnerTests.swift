@@ -11,14 +11,14 @@ enum SetupExecutorAdmissionTestFixture {
         try await withCheckedThrowingContinuation { continuation in
             let thread = Thread {
                 continuation.resume(with: Result {
-                    guard pthread_get_stacksize_np(pthread_self()) >= SetupAuditUpgradeWorkExecutor.stackBytes else {
+                    guard pthread_get_stacksize_np(pthread_self()) >= SetupMaintenanceWorkExecutor.stackBytes else {
                         throw Failure.insufficientStack
                     }
                     return try body()
                 })
             }
             thread.name = "remozio.test.fixture"
-            thread.stackSize = SetupAuditUpgradeWorkExecutor.stackBytes
+            thread.stackSize = SetupMaintenanceWorkExecutor.stackBytes
             thread.start()
         }
     }
@@ -436,7 +436,7 @@ final class SetupExecutorAdmissionOwnerTests: XCTestCase {
             var invocation: SetupRetainedInvocation? = try frame.invocation()
             try invocation?.retainCleanup {
                 XCTAssertEqual(frame.owner.statusLaneCheck(), .pinned)
-                XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes)
+                XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes)
                 observed.withLock { $0 += 1 }
             }
             try frame.lose(&invocation)

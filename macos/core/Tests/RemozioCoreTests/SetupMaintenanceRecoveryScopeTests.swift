@@ -256,7 +256,7 @@ final class SetupMaintenanceRecoveryScopeTests: XCTestCase {
             }
             XCTAssertEqual(try attempts.countOwned(), before, "The driver must refuse before attempting the executor")
             resume.signal(); try await work.value
-            try await phases.acquire { XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes) }
+            try await phases.acquire { XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes) }
             scope.close(); custody.releaseAfterJoining(); try await h.shutdown.close()
         }
     }
@@ -669,7 +669,7 @@ final class SetupMaintenanceRecoveryScopeTests: XCTestCase {
             defer { try? other.owner.close() }
             XCTAssertThrowsError(try other.owner.maintenanceRecoveryPhases(scope: scope))
             let phases = try h.owner.maintenanceRecoveryPhases(scope: scope)
-            try await phases.acquire { XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupAuditUpgradeWorkExecutor.stackBytes) }
+            try await phases.acquire { XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), SetupMaintenanceWorkExecutor.stackBytes) }
         }
     }
     func testClosedRecoveryScopeCannotMintOrStartEarlierPhases() throws {

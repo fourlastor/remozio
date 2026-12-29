@@ -147,11 +147,12 @@ LINUX_ONLY_INPUT_MODES = {
     'scripts/run-linux-tpm-tls-experiment.py': 0o755,
 }
 
-# The phone sources: Kotlin, resources and Gradle files. No cached Mac package, project or build script reads them, so
-# adding or removing one cannot change what a Mac build discovers. tests/test_ci_build_cache.py fails when one starts to.
+# The phone sources (Kotlin, resources and Gradle files) and the push relay Worker (TypeScript). No cached Mac package,
+# project or build script reads them, so adding or removing one cannot change what a Mac build discovers.
+# tests/test_ci_build_cache.py fails when one starts to.
 # They stay in the content key and the manifest, and only ordinary files qualify: a symlink or another mode stays
 # conservative, and a package manifest or Xcode project here still partitions the compatibility identity.
-PHONE_ONLY_ROOTS = ('android', 'phone')
+NON_MAC_ROOTS = ('android', 'phone', 'push-relay')
 
 # On main, a push whose Mac sources differ from the restored entry replaces that entry; otherwise every later run
 # compiles the same change again. Only the `mac` scope: both generations exist until cache-cleanup deletes the old one,
@@ -217,20 +218,20 @@ def linux_only_input(name, entry):
             and entry['mode'] == LINUX_ONLY_INPUT_MODES[name])
 
 
-def phone_only_input(name, entry):
-    return (PurePosixPath(name).parts[0] in PHONE_ONLY_ROOTS and len(PurePosixPath(name).parts) > 1
+def non_mac_input(name, entry):
+    return (PurePosixPath(name).parts[0] in NON_MAC_ROOTS and len(PurePosixPath(name).parts) > 1
             and entry['kind'] == 'file' and entry['mode'] == 0o644)
 
 
 def discovery_paths(inputs):
     # Top-level documentation Markdown is not discovered by the cached native
     # builds. Keep it in the full inventory/key and every other validation; only
-    # adding/removing these ordinary files, the phone sources and the exact
+    # adding/removing these ordinary files, the NON_MAC_ROOTS and the exact
     # audited Linux-only inputs is exempt from graph invalidation.
     # Classify old and new inventories separately so type/mode transitions stay
     # conservative. Markdown in package resources is still a build input.
     return {name for name, entry in inputs.items()
-            if not linux_only_input(name, entry) and not phone_only_input(name, entry)
+            if not linux_only_input(name, entry) and not non_mac_input(name, entry)
             and not (PurePosixPath(name).parts[0] == 'docs' and name.endswith('.md')
                     and entry['kind'] == 'file' and entry['mode'] & 0o7111 == 0)}
 

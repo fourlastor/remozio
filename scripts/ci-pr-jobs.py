@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Choose the Checks jobs that a pull request needs, and the macos/core tests that it runs, from the paths it changes.
+"""Choose the Checks jobs that a pull request or a push to main needs, and its macos/core tests, from the changed paths.
 
 Jobs. Each job runs when the pull request changes a path that the job builds or tests. A path that no rule below
 claims runs every job: scripts/, .github/, gradle/, third-party/, protocol/ outside its Kotlin and Swift packages
@@ -26,8 +26,15 @@ macos/core tests. The Mac core tests job runs in one of two modes.
   macos/core, protocol/swift or host sources adds the fixed SMOKE_CLASSES. Import, blank and comment lines select
   nothing. A change to the Gradle build alone runs only the smoke classes.
 
-Pushes to main, the nightly run and manual runs select every job and the full mode (--all), so the nightly run of the
-full matrix catches an input or a test that the rules here miss. Every mode still builds every macos/core test.
+The nightly run and manual runs select every job and the full mode (--all), so the nightly run of the full matrix
+catches an input or a test that the rules here miss. Every mode still builds every macos/core test.
+
+Pushes to main. A push to main (--main-base) selects jobs with the same path rules, for everything that changed since
+the last main push run that succeeded. One run can cover several merges, because a newer push replaces a waiting run.
+The base must never be a failed run: the job that failed there would not be selected again, and main would look green
+while it is broken. A selected Mac core tests job always runs the full mode, and the Mac build always builds both
+apps. Every job runs when there is no such base, when it cannot be read, or when it is the pushed commit itself, which
+happens when somebody starts a finished run again. The run summary names the base and the jobs that did not run.
 
 Release app. The Mac build job builds and inspects the Debug app on every run. A pull request also builds the
 Release app (mac_release) only when it changes a Release input that the Debug build does not check: the app under
@@ -38,7 +45,7 @@ removes a compiler directive line (#if, #elseif, #else, #endif) or a line that n
 define DEBUG, so only the Release app compiles the other branch.
 The release manifest declarations do not depend on the configuration, so the Debug app checks them against the
 compiled contracts of a macos/core change. A Release-only failure that the rules here miss fails the next push to
-main or the nightly run, which always build both configurations.
+main that runs the Mac build, or the nightly run; both always build both configurations.
 
 Verification. The last job of the workflow, Selected checks, runs --verify-needs on the results of every other job.
 It passes only when the selection succeeded, the Python checks passed, each selected job passed, and each job that
@@ -529,13 +536,33 @@ def merge_parents(merge_commit):
     return parents
 
 
-def changed_paths(merge_commit):
-    """Paths that a pull request merge commit changes against its first parent, the base it was merged onto.
+def diff_paths(base, head):
+    """Paths that differ between two commits. Both sides of a rename count, so moving a file out of a job's inputs
+    still runs that job."""
+    return [name for name in git('diff', '--name-only', '--no-renames', '-z', base, head, '--').split('\0') if name]
 
-    Both sides of a rename count, so moving a file out of a job's inputs still runs that job.
-    """
-    base = merge_parents(merge_commit)[0]
-    return [name for name in git('diff', '--name-only', '--no-renames', '-z', base, merge_commit).split('\0') if name]
+
+def main_push_paths(base, head='HEAD'):
+    """Paths that a push to main changes against the last main commit whose run succeeded."""
+    if not re.fullmatch(r'[0-9a-f]{40}', base):
+        raise ValueError('no earlier main push run that succeeded was found')
+    if git('rev-parse', '--verify', f'{head}^{{commit}}').strip() == base:
+        raise ValueError(f'{base} is the pushed commit itself')
+    return diff_paths(base, head)
+
+
+def main_push_summary(base, selected, problem=None):
+    """Markdown for the run summary of a push to main."""
+    if problem is not None:
+        return f'### Jobs of this push to main\n\nEvery job runs in full: {problem}\n'
+    skipped = [job for job, output in WORKFLOW_JOBS.items() if output not in selected]
+    return (f'### Jobs of this push to main\n\nCompared with `{base}`, the last main push run that succeeded.\n\n'
+            f'Skipped, because none of their inputs changed: {", ".join(skipped) or "none"}.\n')
+
+
+def changed_paths(merge_commit):
+    """Paths that a pull request merge commit changes against its first parent, the base it was merged onto."""
+    return diff_paths(merge_parents(merge_commit)[0], merge_commit)
 
 
 def verify_needs(needs):
@@ -563,6 +590,9 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--merge-commit', help='the pull request merge commit that actions/checkout checked out')
+    source.add_argument('--main-base', metavar='SHA',
+                        help='select for a push to main: the commit of the last main push run that succeeded, or an '
+                             'empty value when there is none')
     source.add_argument('--all', action='store_true', help='select every job and the full macos/core suite')
     source.add_argument('--verify-needs', action='store_true',
                         help='check the job results in the NEEDS environment variable (the `needs` context as JSON)')
@@ -578,7 +608,24 @@ def main(argv):
         return 1 if problems else 0
 
     selected, mode, tests, release = set(JOBS), 'full', [], True
-    if not args.all:
+    if args.main_base is not None:
+        problem = None
+        try:
+            paths = main_push_paths(args.main_base)
+            for path in paths:
+                print(f'{path}: {", ".join(sorted(jobs_for(path))) or "Python checks only"}')
+            selected = select(paths)
+        except (subprocess.CalledProcessError, ValueError) as error:
+            problem = (f'the changes since {args.main_base} could not be read.'
+                       if isinstance(error, subprocess.CalledProcessError) else f'{error}.')
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else ''
+            print(f'::warning::Every job runs in full: {problem} {detail}'.rstrip(), flush=True)
+        summary = main_push_summary(args.main_base, selected, problem)
+        print(summary)
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as handle:
+                handle.write(summary)
+    elif not args.all:
         try:
             base = merge_parents(args.merge_commit)[0]
             paths = changed_paths(args.merge_commit)

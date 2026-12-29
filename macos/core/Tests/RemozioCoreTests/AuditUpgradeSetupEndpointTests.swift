@@ -87,7 +87,7 @@ final class AuditUpgradeSetupEndpointTests: XCTestCase {
         }
         XCTAssertEqual(f.probe.imports, 1); XCTAssertTrue(f.probe.importedOnMain)
         wait(for: [replied], timeout: 25); settle(f.endpoint)
-        XCTAssertEqual(f.probe.opens, 1); XCTAssertGreaterThanOrEqual(f.probe.workerStack, SetupAuditUpgradeWorkExecutor.stackBytes)
+        XCTAssertEqual(f.probe.opens, 1); XCTAssertGreaterThanOrEqual(f.probe.workerStack, SetupMaintenanceWorkExecutor.stackBytes)
         try f.owner.verifyCurrent()
         f.endpoint.auditUpgradeProgress { bytes in
             do {

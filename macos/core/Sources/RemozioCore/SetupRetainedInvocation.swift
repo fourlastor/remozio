@@ -34,7 +34,7 @@ final class SetupRetainedInvocation: @unchecked Sendable, CustomStringConvertibl
     let incarnation: UUID
     private let processID = getpid(), processOwner = getuid()
     private let lock = NSRecursiveLock()
-    private let cancellation = SetupAuditUpgradeCancellation()
+    private let cancellation = SetupMaintenanceCancellation()
     private let verifyRights: () throws -> Void
     private let closeRights: () -> Void
     private let verifyReservation: () throws -> Void

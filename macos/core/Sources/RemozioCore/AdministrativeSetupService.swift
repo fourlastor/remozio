@@ -168,7 +168,7 @@ public final class AdministrativeSetupService: @unchecked Sendable {
         let activity: ReleaseActivityBarrier, release: SignedReleaseEvidence
         let nativeMode: GatewaySettingsNativeSupport.Mode
         let shutdown: AdministrativeSetupShutdown
-        let executor = SetupAuditUpgradeWorkExecutor(name: "Remozio setup startup")
+        let executor = SetupMaintenanceWorkExecutor(name: "Remozio setup startup")
         private var preparedOwner: SetupAccountOwner?
         init(configurationPath: String, configuration: AdministrativeSetupConfiguration, requirement: String,
             path: String, bundle: URL, placement: ReleaseDestinationLease, processLease: SetupProcessLease,
