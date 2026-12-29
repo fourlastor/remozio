@@ -39,11 +39,6 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             record("performRetainedActivation:authorization:reply:")
             reply(Data([1]))
         }
-        func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) { record("auditUpgradeHelloWithReply:"); reply(1) }
-        func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) { record("auditUpgradeProgressWithReply:"); reply(Data([1])) }
-        func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-            record("performAuditUpgrade:authorization:reply:"); reply(Data([1]))
-        }
         func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) { record("portableImportRecoveryHelloWithReply:"); reply(1) }
         func portableImportRecovery(reply: @escaping @Sendable (Data?) -> Void) { record("portableImportRecoveryWithReply:"); reply(Data([1])) }
         func portableImportHello(reply: @escaping @Sendable (UInt64) -> Void) { record("portableImportHelloWithReply:"); reply(1) }
@@ -268,7 +263,7 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
     }
 
     /// Every exported normal selector, keyed by its Objective-C name. Hello selectors are the only ones that may open the lane.
-    private static let hellos: Set<String> = ["setupRunHelloWithReply:", "retainedActivationHelloWithReply:", "auditUpgradeHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
+    private static let hellos: Set<String> = ["setupRunHelloWithReply:", "retainedActivationHelloWithReply:", "portableImportRecoveryHelloWithReply:", "portableImportHelloWithReply:",
         "activationHelloWithReply:", "runtimeHelloWithReply:", "helloWithReply:",
         "serviceAccountsHelloWithReply:", "enrollmentHelloWithReply:"]
     /// Returns (forwarded, repliedOnce): a nonzero hello or non-nil data reply means the recorder answered.
@@ -292,9 +287,6 @@ final class AdministrativeSetupStatusLaneTests: XCTestCase, @unchecked Sendable 
             "retainedActivationHelloWithReply:": hello { $0.retainedActivationHello(reply: $1) },
             "retainedActivationProgressWithReply:": data { $0.retainedActivationProgress(reply: $1) },
             "performRetainedActivation:authorization:reply:": data { $0.performRetainedActivation(bytes, authorization: bytes, reply: $1) },
-            "auditUpgradeHelloWithReply:": hello { $0.auditUpgradeHello(reply: $1) },
-            "auditUpgradeProgressWithReply:": data { $0.auditUpgradeProgress(reply: $1) },
-            "performAuditUpgrade:authorization:reply:": data { $0.performAuditUpgrade(bytes, authorization: bytes, reply: $1) },
             "portableImportRecoveryHelloWithReply:": hello { $0.portableImportRecoveryHello(reply: $1) },
             "portableImportRecoveryWithReply:": data { $0.portableImportRecovery(reply: $1) },
             "portableImportHelloWithReply:": hello { $0.portableImportHello(reply: $1) },

@@ -30,7 +30,7 @@ private final class RecoveryScopeHarness: @unchecked Sendable {
 }
 
 private final class RecoveryScopeForeignOwner: @unchecked Sendable {
-    let harness: RuntimeAuditUpgradeOperationTests.Harness
+    let harness: SetupAccountOwnerFixture
     let owner: SetupAccountOwner
     init() throws {
         harness = try .init()
@@ -478,6 +478,10 @@ final class SetupMaintenanceRecoveryScopeTests: XCTestCase {
             await supervisor.close()
             let timedOut = await supervisor.closureResult
             XCTAssertEqual(timedOut, .timedOut)
+            custody.releaseAfterJoining()
+            XCTAssertThrowsError(try h.shutdown.reserveRecoverySupervisor(expectsPublication: false), "Released while a close was pending") {
+                XCTAssertEqual($0 as? AdministrativeSetupError, .unavailable)
+            }
             XCTAssertEqual(try custody.closeAttemptIDOwned(), identity)
             XCTAssertEqual(owner.attempts.withLock { $0 }, 2)
             XCTAssertNoThrow(try h.processLease.validate())
@@ -512,101 +516,21 @@ final class SetupMaintenanceRecoveryScopeTests: XCTestCase {
         let wait = try SetupMaintenanceRecoveryNativeAdapter.OwnedCloseWait(shorteningTo: .seconds(5))
         XCTAssertEqual(wait.maximum, .seconds(5))
     }
-    func testTimedOutSupervisorRetainsItsActualCloseAndRefusesEarlyDisposal() throws {
-        try retainedFinalClose(cancelWaiter: false)
-    }
-    func testCancelledCustodyWaiterReturnsTimedOutWithoutCancellingItsActualClose() throws {
-        try retainedFinalClose(cancelWaiter: true)
-    }
-    private func retainedFinalClose(cancelWaiter: Bool) throws {
-        let fixture = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try fixture.owner()
-        fixture.quiescenceCloseFails = true
-        let expected = try XCTUnwrap(owner.auditUpgradeProgress(callerUID: getuid()))
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
-        let invocation = try SetupAuditUpgradeInvocation.openOwned(owner: owner, expected: expected,
-            authorization: grant, openOperation: fixture.operation(scope:))
-        XCTAssertThrowsError(try invocation.run { _ in XCTFail("Cleanup failure must not report a completed audit") })
-        XCTAssertFalse(owner.settleAuditUpgradeInvocation(invocation))
-        let quiescence = try XCTUnwrap(fixture.q), gate = RecoveryScopeGate(), releases = RecoveryScopeCounter()
-        quiescence.closeFails = false
-        quiescence.beforeClose = {
-            releases.value.withLock { $0 += 1 }; gate.entered.withLock { $0 = true }
-            guard gate.resume.wait(timeout: .now() + 20) == .success else { throw RecoveryScopeTestFailure.timeout }
-        }
-        let placement = try ReleaseDestinationLease(anchor: fixture.activity.root.path, relativeDirectory: "Machine", owner: getuid())
-        let lease = try SetupProcessLease.openOwned(directory: .init(anchor: fixture.activity.root.path,
-            relativeDirectory: "Machine", owner: getuid()))
-        let shutdown = AdministrativeSetupShutdown(owner: owner, placement: placement, processLease: lease)
-        let wait = try SetupMaintenanceRecoveryNativeAdapter.OwnedCloseWait(
-            shorteningTo: cancelWaiter ? .seconds(5) : .milliseconds(25))
-        let custody = try SetupMaintenanceRecoveryNativeAdapter.Custody(owner: owner, shutdown: shutdown, ownedCloseWait: wait)
-        defer { gate.resume.signal(); custody.releaseAfterJoining(); try? owner.close(); placement.close(); lease.close() }
-        try runAsync { @Sendable [owner, shutdown, custody, gate, releases, lease, cancelWaiter] in
-            let released = RecoveryScopeBoolean()
-            let supervisor = try SetupMaintenanceRecoverySupervisor.openOwned(custody: custody,
-                driver: .init(acquire: { _, _ in
-                    XCTFail("An idle shutdown must not acquire recovery work"); return .terminal(.noWindow)
-                }))
-            var cancelledWaiterID: UUID?
-            if cancelWaiter {
-                let started = ContinuousClock.now
-                let waiter = Task { @Sendable [custody] in await custody.closeAfterJoiningResult() }
-                waiter.cancel()
-                let cancelled = await waiter.value; XCTAssertEqual(cancelled, .timedOut)
-                XCTAssertLessThan(started.duration(to: .now), .seconds(1))
-                cancelledWaiterID = try XCTUnwrap(custody.closeAttemptIDOwned())
-            }
-            await supervisor.retire()
-            try await Self.eventually { gate.entered.withLock { $0 } }
-            let firstResult = await supervisor.closureResult, firstExit = await supervisor.shouldExit
-            XCTAssertEqual(firstResult, .timedOut); XCTAssertFalse(firstExit)
-            let firstID = try XCTUnwrap(custody.closeAttemptIDOwned())
-            if let cancelledWaiterID { XCTAssertEqual(cancelledWaiterID, firstID) }
-            XCTAssertNoThrow(try lease.validate()); XCTAssertThrowsError(try owner.close())
-            let disposing = Task { @Sendable [custody, released] in
-                custody.releaseAfterJoining(); released.value.withLock { $0 = true }
-            }
-            try await Self.eventually(for: .milliseconds(500)) { released.value.withLock { $0 } }
-            await disposing.value
-            XCTAssertThrowsError(try shutdown.reserveRecoverySupervisor(expectsPublication: false)) { XCTAssertEqual($0 as? AdministrativeSetupError, .unavailable) }
-            XCTAssertEqual(try custody.closeAttemptIDOwned(), firstID)
-            await supervisor.retire()
-            let secondResult = await supervisor.closureResult, secondExit = await supervisor.shouldExit
-            XCTAssertEqual(secondResult, .timedOut); XCTAssertFalse(secondExit)
-            XCTAssertEqual(try custody.closeAttemptIDOwned(), firstID); XCTAssertEqual(releases.value.withLock { $0 }, 1)
-            XCTAssertNoThrow(try lease.validate())
-            gate.resume.signal()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while !(await supervisor.shouldExit) {
-                guard ContinuousClock.now < deadline else { throw RecoveryScopeTestFailure.timeout }
-                await supervisor.retire()
-            }
-            let completed = await supervisor.closureResult
-            XCTAssertEqual(completed, .closed); XCTAssertNil(try custody.closeAttemptIDOwned())
-            XCTAssertEqual(releases.value.withLock { $0 }, 1); XCTAssertThrowsError(try lease.validate())
-        }
-        let replacement = try SetupProcessLease.openOwned(directory: .init(anchor: fixture.activity.root.path,
-            relativeDirectory: "Machine", owner: getuid())); replacement.close()
-    }
-    func testSupervisorRetriesDoNotStealTheRealAuditUpgradeWorkersExecutor() throws {
-        let fixture = try RuntimeAuditUpgradeOperationTests.Harness(), owner = try fixture.owner()
+    func testSupervisorRetriesDoNotStealARunningWorkersExecutor() throws {
+        let fixture = try SetupAccountOwnerFixture(), owner = try fixture.owner()
         let placement = try ReleaseDestinationLease(anchor: fixture.activity.root.path, relativeDirectory: "Machine", owner: getuid())
         let lease = try SetupProcessLease.openOwned(directory: .init(anchor: fixture.activity.root.path,
             relativeDirectory: "Machine", owner: getuid()))
         let shutdown = AdministrativeSetupShutdown(owner: owner, placement: placement, processLease: lease)
         let custody = try SetupMaintenanceRecoveryNativeAdapter.Custody(owner: owner, shutdown: shutdown)
-        let grant = try SetupAuditUpgradeAuthorization.openOwned(verifyRights: {})
         let gate = RecoveryScopeGate(), count = RecoveryScopeCounter(), attempts = try owner.observeMaintenanceRecoveryExecutorOwned()
-        defer { gate.resume.signal(); custody.releaseAfterJoining(); grant.close(); try? owner.close(); placement.close(); lease.close() }
-        try runAsync { @Sendable [owner, custody, grant, gate, count, attempts, lease] in
-            let actual = Task { @Sendable [owner, grant, gate] in
-                try await owner.performAuditUpgradeWork(authorization: grant) { token, admission in
-                    let scope = try owner.acquireAuditUpgradeScope(authorization: grant, admission: admission)
-                    do {
-                        try scope.validateLifetime(); gate.entered.withLock { $0 = true }
-                        guard gate.resume.wait(timeout: .now() + 20) == .success else { throw RecoveryScopeTestFailure.timeout }
-                        try token.check(); try scope.close(); return 7
-                    } catch { try? scope.close(); throw error }
+        defer { gate.resume.signal(); custody.releaseAfterJoining(); try? owner.close(); placement.close(); lease.close() }
+        try runAsync { @Sendable [owner, custody, gate, count, attempts, lease] in
+            let actual = Task { @Sendable [owner, gate] in
+                try await owner.occupyExecutorOwned {
+                    gate.entered.withLock { $0 = true }
+                    guard gate.resume.wait(timeout: .now() + 20) == .success else { throw RecoveryScopeTestFailure.timeout }
+                    return 7
                 }
             }
             try await Self.eventually { gate.entered.withLock { $0 } }
@@ -614,7 +538,7 @@ final class SetupMaintenanceRecoveryScopeTests: XCTestCase {
             let supervisor = try Self.retryingSupervisor(owner: owner, custody: custody, count: count)
             let request = try Self.retryRequest(), accepted = await supervisor.schedule(request); XCTAssertTrue(accepted)
             try await Self.eventually(for: .seconds(10)) { count.value.withLock { $0 >= 3 } }
-            XCTAssertEqual(try attempts.countOwned(), before, "Recovery must refuse before entering the audit executor")
+            XCTAssertEqual(try attempts.countOwned(), before, "Recovery must refuse before entering the busy executor")
             let valid = await custody.validateForRecovery(); XCTAssertTrue(valid); XCTAssertEqual(try attempts.countOwned(), before)
             await supervisor.close()
             XCTAssertEqual(try attempts.countOwned(), before); XCTAssertNoThrow(try lease.validate())

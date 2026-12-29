@@ -106,28 +106,6 @@ struct RuntimeActivationPlan: CustomStringConvertible, CustomDebugStringConverti
         try .initial(account: account, initialization: initialization, reference: reference, inventory: inventory,
             presencePolicyOverride: host.command.presence.presence.policy, relayPortOverride: transport.relayPort)
     }
-    /// Prepares values only. The owner must verify and coordinate retained dependencies before live replacement.
-    func preparingAuditUpgrade(_ intent: RuntimeAuditUpgradeIntent, installedRelease: SignedReleaseEvidence,
-                               currentPolicy: AuthorityCodePolicy) throws -> Self {
-        try RuntimeAuditUpgradeRecord.validatePreparation(intent, release: installedRelease, policy: currentPolicy)
-        guard reference == intent.source, try host.codePolicy.bytes == currentPolicy.bytes,
-              try RuntimeAuditDeliverySupport.selectedVersion(reference: intent.target, release: installedRelease,
-                policy: currentPolicy, maximumPayloadBytes: host.command.presence.wake.request.service.maximumPayloadBytes) == 1 else {
-            throw RuntimeActivationError.changedScope
-        }
-        let consumers = try GatewaySettingsNativeHostPlan(reference: intent.target, bundlePath: bundlePath, policy: currentPolicy)
-        try consumers.validateRelease(installedRelease)
-        let nextHost = try InstalledAuthorityCommandConfiguration(machineDirectory: host.machineDirectory,
-            installationID: host.installationID, releaseDigest: host.releaseDigest, codePolicy: currentPolicy,
-            command: RuntimeAuditUpgradeConfiguration.command(host.command), label: host.label, plistName: host.plistName,
-            jobPlacement: host.jobPlacement, gatewaySettingsControlEnabled: true)
-        try nextHost.validateRelease(installedRelease, bundlePath: bundlePath)
-        let nextTransport = try TransportPairingStartupConfiguration(transport: transport.transport, control: transport.control,
-            wake: transport.wake, relayPort: transport.relayPort, settingsHost: consumers.transport)
-        return try Self(reference: intent.target, bundlePath: bundlePath, host: nextHost, transport: nextTransport,
-            gatewaySettingsHost: consumers.gateway, phoneRoutingVersion: phoneRoutingVersion,
-            phoneAuditVersion: PhoneAuditReleaseContract.version, phoneUpdateSchedulingVersion: phoneUpdateSchedulingVersion)
-    }
     private init(reference: RuntimeMaterialReference, bundlePath: String, host: InstalledAuthorityCommandConfiguration,
                  transport: TransportPairingStartupConfiguration,
                  gatewaySettingsHost: GatewaySettingsConsumerHostConfiguration? = nil, phoneRoutingVersion: UInt64? = nil,
@@ -256,47 +234,6 @@ struct RuntimeActivationPlan: CustomStringConvertible, CustomDebugStringConverti
     }
     static var limits: CBORLimits { get throws { try .init(maxBytes: 262144, maxDepth: 1, maxItems: 19) } }
 
-    /// Retains published values after validating their account and release scope.
-    static func retainingPublished(account: AccountPreparationIntent, initialization: AuthorityInitializationIntent,
-                                  reference: RuntimeMaterialReference, inventory: InstallationInventory,
-                                  installedRelease: SignedReleaseEvidence, command: AuthorityCommandStartupConfiguration,
-                                  transport: TransportPairingStartupConfiguration,
-                                  host existingHost: InstalledAuthorityCommandConfiguration?,
-                                  gatewaySettingsHost: GatewaySettingsConsumerHostConfiguration?,
-                                  clients: RuntimeActivationClients) throws -> Self {
-        try RuntimeConfigurationBundle.validateScope(account: account, initialization: initialization,
-            reference: reference, inventory: inventory)
-        try inventory.compareRelease(installedRelease)
-        let host: InstalledAuthorityCommandConfiguration
-        if let existingHost {
-            guard existingHost.command.canonicalBytes == command.canonicalBytes else { throw RuntimeActivationError.conflictingPlan }
-            host = existingHost
-        } else {
-            let label = try RuntimePreparationPaths(accountID: account.accountID).namespace + ".authority"
-            let prepared = try InstalledAuthorityCommandConfiguration(machineDirectory: MachineBootstrap.machineDirectory,
-                installationID: inventory.installationID, releaseDigest: inventory.releaseDigest,
-                codePolicy: account.initialAuthority.codePolicy, command: command, label: label,
-                plistName: label + ".plist", jobPlacement: .systemAccount)
-            host = try reference.serviceActivity == nil ? prepared : prepared.enablingGatewaySettingsControl(release: installedRelease)
-        }
-        try host.validateRelease(installedRelease, bundlePath: inventory.bundlePath)
-        let maximum = command.presence.wake.request.service.maximumPayloadBytes
-        let routing = try PhoneRoutingReleaseContract.selectedVersion(in: installedRelease, policy: host.codePolicy,
-            nativeHosts: reference.serviceActivity != nil, maximumPayloadBytes: maximum)
-        let audit = try PhoneAuditReleaseContract.selectedVersion(in: installedRelease, policy: host.codePolicy,
-            nativeHosts: reference.serviceActivity != nil, maximumPayloadBytes: maximum)
-        let update = try PhoneUpdateSchedulingReleaseContract.selectedVersion(in: installedRelease, policy: host.codePolicy,
-            nativeHosts: reference.serviceActivity != nil, maximumPayloadBytes: maximum)
-        if reference.auditDeliveryVersion != nil {
-            try PhoneAuditReleaseContract.validateDelivery(installedRelease, policy: host.codePolicy)
-        }
-        let plan = try Self(reference: reference, bundlePath: inventory.bundlePath, host: host, transport: transport,
-            gatewaySettingsHost: gatewaySettingsHost, phoneRoutingVersion: routing, phoneAuditVersion: audit,
-            phoneUpdateSchedulingVersion: update)
-        try plan.validate(account: account, reference: reference)
-        _ = try plan.configurationBundle(account: account, initialization: initialization, inventory: inventory, clients: clients)
-        return plan
-    }
     func requireConfigurationScope(account: AccountPreparationIntent, initialization: AuthorityInitializationIntent,
         inventory: InstallationInventory) throws {
         try validate(account: account, reference: reference)

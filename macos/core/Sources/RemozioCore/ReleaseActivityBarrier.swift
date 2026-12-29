@@ -67,15 +67,6 @@ public final class ReleaseActivityBarrier: @unchecked Sendable {
         }
     }
 
-    /// Checks the uninstall fence for a reservation whose operation acquires its own activity.
-    func requireOrdinaryAdmission() throws {
-        guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }
-        try lock.withLock {
-            try validateLocked()
-            try directory.withDirectory { try Self.requireNewWorkOpen($0, owner: owner) }
-        }
-    }
-
     /// Reads the current uninstall decision under the same fence as Setup publication.
     func isUninstalling(macID: Data) throws -> Bool {
         guard getpid() == processID else { throw JournalLeaseError.unsafeMetadata }

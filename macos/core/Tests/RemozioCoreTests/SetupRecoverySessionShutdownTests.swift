@@ -22,7 +22,7 @@ final class SetupRecoverySessionShutdownTests: XCTestCase, @unchecked Sendable {
         let values = Mutex((registered: 0, closed: 0))
     }
     private final class Fixture: @unchecked Sendable {
-        let source: RuntimeAuditUpgradeOperationTests.Harness
+        let source: SetupAccountOwnerFixture
         let owner: SetupAccountOwner, placement: ReleaseDestinationLease, lease: SetupProcessLease
         let shutdown: AdministrativeSetupShutdown
         init() throws {

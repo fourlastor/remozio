@@ -27,9 +27,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
         original = MANIFEST.declarations
         added = {'authority.routing-ipc', 'phone.routing-frame', 'routing.away-challenge',
                  'routing.away-control', 'routing.status-response', 'authority.audit-ipc',
-                 'phone.audit-frame', 'audit.history-status', 'audit.batch', 'runtime.audit-upgrade-record',
-                 'runtime.audit-upgrade-graph', 'runtime.audit-upgrade-graph-record', 'runtime.audit-upgrade-cutover-record',
-                 'runtime.audit-upgrade-startup-fence', 'command.monitor-activity', 'setup.audit-upgrade-progress', 'setup.retained-status', 'setup.phase-status', 'setup.service-status', 'setup.run-admission', 'setup.run-execution',
+                 'phone.audit-frame', 'audit.history-status', 'audit.batch', 'command.monitor-activity', 'setup.retained-status', 'setup.phase-status', 'setup.service-status', 'setup.run-admission', 'setup.run-execution',
                  'setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result',
                  'authority.update-scheduling-candidate', 'authority.update-admission-registration',
                  'authority.machine-update-activation', 'authority.machine-update-replacement',
@@ -121,28 +119,11 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, formats)
 
-    def test_audit_upgrade_startup_fence_declares_all_native_participants(self):
-        for role, *_ in MANIFEST.COMPONENTS:
-            by_name = {value[0]: value for value in MANIFEST.declarations(role)}
-            name = 'runtime.audit-upgrade-startup-fence'
-            if role in (2, 4, 6, 8):
-                self.assertEqual(by_name[name], {0: name, 1: [1], 2: [1] if role == 8 else [], 3: {}})
-            else:
-                self.assertNotIn(name, by_name)
-
-    def test_audit_upgrade_record_has_only_its_storage_readers_and_setup_writer(self):
-        names = {'runtime.audit-upgrade-record', 'runtime.audit-upgrade-graph',
-                 'runtime.audit-upgrade-graph-record', 'runtime.audit-upgrade-cutover-record'}
+    def test_preparation_storage_versions_belong_to_the_authority_and_setup_controller(self):
         for role, *_ in MANIFEST.COMPONENTS:
             formats = MANIFEST.declarations(role)
             by_name = {value[0]: value for value in formats}
             self.assertEqual(len(by_name), len(formats))
-            for name in names:
-                if role in (2, 8):
-                    self.assertEqual(by_name[name],
-                                     {0: name, 1: [1], 2: [1] if role == 8 else [], 3: {}})
-                else:
-                    self.assertNotIn(name, by_name)
             if role in (2, 8):
                 preparation = by_name['authority.installation-preparation']
                 self.assertEqual(preparation[1], list(range(1, 30)))
@@ -312,9 +293,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             else:
                 self.assertNotIn(name, by_name)
 
-    def test_generated_manifests_retain_the_audit_record_within_the_existing_bounds(self):
-        names = {'runtime.audit-upgrade-record', 'runtime.audit-upgrade-graph',
-                 'runtime.audit-upgrade-graph-record', 'runtime.audit-upgrade-cutover-record'}
+    def test_generated_manifests_retain_the_preparation_records_within_the_existing_bounds(self):
         for configuration in ('Debug', 'Release'):
             with self.subTest(configuration=configuration), \
                     patch.object(MANIFEST, 'signed_identity', return_value=(bytes([7]) * 20, None)), \
@@ -325,7 +304,6 @@ class ReleaseManifestBuildTests(unittest.TestCase):
             for component in root[5]:
                 formats = {value[0]: value for value in component[7]}
                 self.assertLessEqual(len(formats), 128)
-                self.assertEqual(names.intersection(formats), names if component[0] in (2, 8) else set())
                 if component[0] in (2, 8):
                     self.assertIn(12, formats['authority.installation-preparation'][1])
                     self.assertIn(13, formats['authority.installation-preparation'][1])
@@ -524,7 +502,7 @@ class ReleaseManifestBuildTests(unittest.TestCase):
     def test_account_enrollment_advertises_the_new_handshake_and_explicit_storage_upgrade(self):
         by_role = {role: {item[0]: item for item in MANIFEST.declarations(role)} for role, *_ in MANIFEST.COMPONENTS}
         for role in (1, 8):
-            self.assertEqual((by_role[role]['setup.local-ipc'][1], by_role[role]['setup.local-ipc'][2]), ([1, 2, 3, 4, 5, 9, 10, 11, 13, 14], [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]))
+            self.assertEqual((by_role[role]['setup.local-ipc'][1], by_role[role]['setup.local-ipc'][2]), ([1, 2, 3, 4, 5, 9, 10, 13, 14], [1, 2, 3, 4, 5, 9, 10, 13, 14]))
         self.assertEqual(by_role[8]['authority.installation-preparation'][1], list(range(1, 30)))
         self.assertEqual(by_role[8]['authority.installation-preparation'][3], {24: 25, 28: 29})
         for role in (4, 5, 6, 11, 12):
@@ -701,18 +679,8 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                 self.assertIn(9, declarations['setup.local-ipc'][1])
                 self.assertIn(10, declarations['setup.local-ipc'][1])
 
-    def test_audit_upgrade_capability_eleven_keeps_every_existing_setup_version(self):
-        for role, *_ in MANIFEST.COMPONENTS:
-            declarations = {item[0]: item for item in MANIFEST.declarations(role)}
-            if role in (1, 8):
-                self.assertEqual(declarations['setup.local-ipc'], MANIFEST.format_declaration('setup.local-ipc', [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]))
-                self.assertEqual(declarations['setup.audit-upgrade-progress'],
-                                 MANIFEST.format_declaration('setup.audit-upgrade-progress', [1]))
-            else:
-                self.assertNotIn('setup.local-ipc', declarations)
-
     def test_recovery_capability_thirteen_keeps_preparation_twelve_unexported(self):
-        expected = [1, 2, 3, 4, 5, 9, 10, 11, 13, 14]
+        expected = [1, 2, 3, 4, 5, 9, 10, 13, 14]
         for role, *_ in MANIFEST.COMPONENTS:
             declarations = {item[0]: item for item in MANIFEST.declarations(role)}
             activation = ('setup.retained-activation-progress', 'setup.retained-activation-request', 'setup.retained-activation-result')
@@ -727,13 +695,6 @@ class ReleaseManifestBuildTests(unittest.TestCase):
                 self.assertNotIn('setup.local-ipc', declarations)
                 for name in activation:
                     self.assertNotIn(name, declarations)
-
-    def test_audit_upgrade_progress_is_local_to_the_app_and_setup_owner(self):
-        for role, *_ in MANIFEST.COMPONENTS:
-            declarations = {item[0]: item for item in MANIFEST.declarations(role)}
-            if role not in (1, 8):
-                self.assertNotIn('setup.audit-upgrade-progress', declarations)
-            self.assertLessEqual(len(declarations), 128)
 
     def test_import_retained_records_have_only_the_setup_owner_and_keep_the_manifest_bound(self):
         records = {'setup.shared-import-journal': [2], 'setup.shared-import-relay-plan': [1],

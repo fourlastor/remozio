@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The normal lane behind the facade: the unchanged endpoint, or a recording fixture.
-protocol SetupNormalEndpoint: AnyObject, AdministrativeSetupMaintenanceXPCProtocol { func close() }
+protocol SetupNormalEndpoint: AnyObject, AdministrativeSetupXPCProtocol { func close() }
 extension AdministrativeSetupXPCEndpoint: SetupNormalEndpoint {}
 
 protocol SetupRecoveryEndpoint: AnyObject, Sendable {
@@ -394,15 +394,6 @@ final class AdministrativeSetupConnectionFacade: NSObject, AdministrativeSetupSe
         }, refuse: { reply(nil) })
     }
 
-    func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        hello({ $0.auditUpgradeHello(reply: reply) }, refuse: { reply(0) })
-    }
-    func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.auditUpgradeProgress(reply: reply) }, refuse: { reply(nil) })
-    }
-    func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        normal({ $0.performAuditUpgrade(expected, authorization: authorization, reply: reply) }, refuse: { reply(nil) })
-    }
     func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) {
         hello({ $0.portableImportRecoveryHello(reply: reply) }, refuse: { reply(0) })
     }

@@ -92,7 +92,6 @@ public struct InstalledAuthorityCommandConfiguration: Sendable, CustomStringConv
     public static func load(path: String) throws -> Self {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let value = try decode(ProtectedServiceConfiguration.read(path: path))
-        try RuntimeAuditUpgradeStartupFence.requireOpen(macID: value.command.macID, accountID: value.command.accountID)
         return value
     }
     public static func decode(_ bytes: Data) throws -> Self {

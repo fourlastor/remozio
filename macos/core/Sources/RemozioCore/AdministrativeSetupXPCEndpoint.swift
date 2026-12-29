@@ -11,11 +11,11 @@ public enum AdministrativeSetupInterface {
     public static let activationVersion: UInt64 = 5
     public static let portableImportVersion: UInt64 = 9
     public static let portableImportRecoveryVersion: UInt64 = 10
-    public static let auditUpgradeVersion: UInt64 = 11
+    // Version 11 was the removed audit upgrade. Do not use it again.
     public static let retainedRuntimeVersion: UInt64 = 12
     public static let orphanRecoveryVersion: UInt64 = SetupOrphanRecoveryWire.ipcVersion
     public static let retainedActivationVersion: UInt64 = 14
-    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, portableImportVersion, portableImportRecoveryVersion, auditUpgradeVersion, orphanRecoveryVersion, retainedActivationVersion]
+    public static let supportedVersions: Set<UInt64> = [storageVersion, enrollmentVersion, serviceAccountsVersion, runtimeVersion, activationVersion, portableImportVersion, portableImportRecoveryVersion, orphanRecoveryVersion, retainedActivationVersion]
 }
 
 /// Versioned local setup interface. Authenticate the chosen hello before sending an external authorization form.
@@ -50,7 +50,7 @@ public enum AdministrativeSetupInterface {
 /// One authenticated local app connection. A shared owner serializes every machine-store operation.
 /// The listener exports `AdministrativeSetupConnectionFacade`, which builds this endpoint through `openNormal` on the first
 /// normal hello. The public initializer keeps the earlier direct export for fixtures and peers that build it themselves.
-public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupMaintenanceXPCProtocol, RetainedActivationSetupXPCProtocol, SetupRunExecutionXPCProtocol, @unchecked Sendable {
+public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetupXPCProtocol, RetainedActivationSetupXPCProtocol, SetupRunExecutionXPCProtocol, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let owner: SetupAccountOwner
     private let verify: () throws -> uid_t
@@ -58,7 +58,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private let invalidate: () -> Void
     private let onHandshake: @Sendable () -> Void
     private let helloRefused: (any Error) -> Void
-    private let auditUpgradeOperations: SetupAuditUpgradeEndpointOperations?
     private let retainedActivation: SetupRetainedActivationEndpointOperations?
     private let setupPhasePeer: () -> XPCPeerCredentials?
     private let setupRun: SetupRunEndpointOperations?
@@ -71,7 +70,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private var retainedActivationTask: Task<Void, Never>?
     private var activeRetainedActivation: SetupRetainedActivationContract.Progress?
     private var cancelRetainedActivation: (@Sendable () -> Void)?
-    private var auditUpgradeReady = false
     private var ready = false
     private var enrollmentReady = false
     private var serviceAccountsReady = false
@@ -81,8 +79,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     private var portableImportRecoveryReady = false
     private var asynchronousID: UUID?
     private var asynchronousTask: Task<Void, Never>?
-    private var auditUpgradeTask: Task<Void, Never>?
-    private var auditUpgradeReplyID: UUID?
     private var closed = false
     private var busy = false
 
@@ -94,15 +90,12 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         }
         _ = try peerPolicy.verifyCredentials(connection)
         let invocation = XPCInvocationGuard(connection: connection, policy: peerPolicy)
-        // Retained maintenance cleanup runs before normal owner admission. It never resumes an upgrade or starts services.
-        _ = owner.retryAuditUpgradeCleanup()
         try owner.verifyCurrent()
         self.init(owner: owner, verify: { try invocation.verifyInvocation().userID },
             authorize: { try SetupAdministratorAuthorization.validate(externalForm: $0, invocation: invocation) },
-            invalidate: { [weak connection] in invocation.retireConnection(); connection?.invalidate(); onClose() }, onHandshake: onHandshake,
-            auditUpgradeOperations: try .native(owner: owner, invocation: invocation))
+            invalidate: { [weak connection] in invocation.retireConnection(); connection?.invalidate(); onClose() }, onHandshake: onHandshake)
         peerPolicy.configure(connection)
-        connection.exportedInterface = NSXPCInterface(with: AdministrativeSetupMaintenanceXPCProtocol.self)
+        connection.exportedInterface = NSXPCInterface(with: AdministrativeSetupXPCProtocol.self)
         connection.exportedObject = self
         // Handler execution retires the context before the prior handler and endpoint close.
         try invocation.observeConnectionLifetime(onClose: { [weak self] in self?.close() })
@@ -113,12 +106,10 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
                            setupRunRelease: SignedReleaseEvidence? = nil, onHandshake: @escaping @Sendable () -> Void,
                            close: @escaping @Sendable () -> Void) throws -> AdministrativeSetupXPCEndpoint {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
-        // Retained maintenance cleanup runs before normal owner admission. It never resumes an upgrade or starts services.
-        _ = owner.retryAuditUpgradeCleanup()
         try owner.verifyCurrent()
         return .init(owner: owner, verify: { try invocation.verifyInvocation().userID },
             authorize: { try SetupAdministratorAuthorization.validate(externalForm: $0, invocation: invocation) },
-            invalidate: close, onHandshake: onHandshake, auditUpgradeOperations: try .native(owner: owner, invocation: invocation),
+            invalidate: close, onHandshake: onHandshake,
             retainedActivation: .native(owner: owner, connection: invocation),
             setupPhasePeer: { try? invocation.verifyInvocation() },
             setupRun: setupRunRelease.map { .native(owner: owner, invocation: invocation, release: $0) })
@@ -126,7 +117,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
     // Fixtures prove sequencing and scoped storage only. Product callers cannot inject authorization or invocation checks.
     init(owner: SetupAccountOwner, verify: @escaping () throws -> uid_t,
          authorize: @escaping (Data) throws -> Void, invalidate: @escaping () -> Void,
-         onHandshake: @escaping @Sendable () -> Void = {}, auditUpgradeOperations: SetupAuditUpgradeEndpointOperations? = nil,
+         onHandshake: @escaping @Sendable () -> Void = {},
          retainedActivation: SetupRetainedActivationEndpointOperations? = nil,
          setupPhasePeer: @escaping () -> XPCPeerCredentials? = { nil }, setupRun: SetupRunEndpointOperations? = nil,
          helloRefused: @escaping (any Error) -> Void = { SetupProgressDiagnostics.helloRefused(.endpointHello, $0) }) {
@@ -134,7 +125,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         self.setupRun = setupRun
         self.retainedActivation = retainedActivation
         self.setupPhasePeer = setupPhasePeer
-        self.auditUpgradeOperations = auditUpgradeOperations
         self.owner = owner; self.verify = verify; self.authorize = authorize; self.invalidate = invalidate; self.onHandshake = onHandshake
     }
     public func close() {
@@ -145,7 +135,7 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
             retainedActivationOffer = nil
             retainedRepairObservation = nil
             activeRetainedActivation = nil
-            return (true, [asynchronousTask, auditUpgradeTask, retainedActivationTask].compactMap { $0 }, cancelRetainedActivation)
+            return (true, [asynchronousTask, retainedActivationTask].compactMap { $0 }, cancelRetainedActivation)
         }
         changed.2?()
         for task in changed.1 { task.cancel() }
@@ -327,98 +317,6 @@ public final class AdministrativeSetupXPCEndpoint: NSObject, AdministrativeSetup
         let result = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
         guard result == errSecSuccess else { throw AdministrativeSetupError.unavailable }
         return bytes
-    }
-
-    public func auditUpgradeHello(reply: @escaping @Sendable (UInt64) -> Void) {
-        do {
-            let completed = try operation(handshake: true) { _ in
-                guard let auditUpgradeOperations else { throw AdministrativeSetupError.unavailable }
-                try auditUpgradeOperations.requireRelease(); try owner.verifyCurrent()
-                ready = true; auditUpgradeReady = true
-            }
-            defer { completed.activity?.close() }
-            onHandshake(); send { reply(SetupAuditUpgradeLocalContract.version) }
-        } catch { close(); reply(0) }
-    }
-    public func auditUpgradeProgress(reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let completed = try operation { uid in
-                guard auditUpgradeReady else { throw AdministrativeSetupError.unavailable }
-                return try owner.auditUpgradeProgress(callerUID: uid).map { try $0.bytes } ?? Data()
-            }
-            defer { completed.activity?.close() }; send { reply(completed.value) }
-        } catch { close(); reply(nil) }
-    }
-    public func performAuditUpgrade(_ expected: Data, authorization: Data, reply: @escaping @Sendable (Data?) -> Void) {
-        do {
-            let uid = try verify()
-            let reservation = try lock.withLock { () -> (id: UUID, expected: SetupAuditUpgradeProgress, grant: SetupAuditUpgradeAuthorization) in
-                guard !closed, !busy, ready, auditUpgradeReady, let auditUpgradeOperations,
-                      expected.count <= SetupAuditUpgradeProgress.maximumBytes,
-                      authorization.count == MemoryLayout<AuthorizationExternalForm>.size else { throw AdministrativeSetupError.unavailable }
-                let progress = try SetupAuditUpgradeProgress.decode(expected)
-                guard progress.runtime.ownerUID == uid else { throw AdministrativeSetupError.wrongAccount }
-                // Import rights on this exported invocation. The external form never crosses task dispatch.
-                let grant = try auditUpgradeOperations.importAuthorization(authorization)
-                do {
-                    guard grant.callerUID == uid else { throw AdministrativeSetupError.wrongAccount }
-                    try grant.validate()
-                    let id = UUID(); busy = true; asynchronousID = id
-                    return (id, progress, grant)
-                } catch { grant.close(); throw error }
-            }
-            lock.withLock {
-                guard !closed, asynchronousID == reservation.id else {
-                    reservation.grant.close(); busy = false; asynchronousID = nil; return
-                }
-                auditUpgradeTask = Task { [self, reservation, reply] in
-                    var failed = false
-                    do {
-                        try Task.checkCancellation()
-                        // The owner takes both Setup admissions before its executor starts and keeps them until this body returns.
-                        try await owner.performAuditUpgradeWork(authorization: reservation.grant) { [self, reservation] cancellation, admission in
-                            try cancellation.check()
-                            guard let auditUpgradeOperations else { throw AdministrativeSetupError.unavailable }
-                            let invocation = try auditUpgradeOperations.openInvocation(reservation.expected, reservation.grant, admission)
-                            // Cleanup starts after the reply callback returns. Failed cleanup stays with the setup owner.
-                            defer { _ = owner.settleAuditUpgradeInvocation(invocation) }
-                            do {
-                                try invocation.run { bytes in
-                                    try cancellation.check()
-                                    try replyAuditUpgrade(reservation.id, bytes, reply: reply)
-                                }
-                            } catch {
-                                // A failure reply is also sent while the invocation still holds the setup reservation.
-                                try? replyAuditUpgrade(reservation.id, nil, reply: reply)
-                                throw error
-                            }
-                        }
-                    } catch { failed = true }
-                    // Cleanup and the actual reply finish before the connection drops its invocation or grant.
-                    reservation.grant.close()
-                    let terminate = lock.withLock { () -> Bool in
-                        guard asynchronousID == reservation.id else { return false }
-                        if failed, !closed, auditUpgradeReplyID != reservation.id { reply(nil) }
-                        asynchronousID = nil; auditUpgradeTask = nil; auditUpgradeReplyID = nil; busy = false
-                        if failed, !closed { closed = true; ready = false; return true }
-                        return false
-                    }
-                    if terminate { invalidate() }
-                }
-            }
-        } catch { close(); reply(nil) }
-    }
-    /// Sends at most one reply for this maintenance reservation. The caller still holds the invocation and its setup scope.
-    private func replyAuditUpgrade(_ id: UUID, _ bytes: Data?, reply: @Sendable (Data?) -> Void) throws {
-        try lock.withLock {
-            guard !closed, asynchronousID == id, auditUpgradeReplyID != id else { throw CancellationError() }
-            auditUpgradeReplyID = id
-            reply(bytes)
-        }
-    }
-    func waitForAuditUpgradeWork() async {
-        let task = lock.withLock { auditUpgradeTask }
-        if let task { await task.value }
     }
 
     public func portableImportRecoveryHello(reply: @escaping @Sendable (UInt64) -> Void) {

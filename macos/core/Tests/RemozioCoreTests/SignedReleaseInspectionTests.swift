@@ -55,13 +55,8 @@ final class SignedReleaseInspectionTests: XCTestCase {
                     XCTAssertEqual(format.writers, [1])
                     XCTAssertTrue(format.migrations.isEmpty)
                 }
-                let progress = try XCTUnwrap(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
-                XCTAssertEqual(progress.readers, SetupAuditUpgradeProgress.supportedVersions)
-                XCTAssertEqual(progress.writers, SetupAuditUpgradeProgress.supportedVersions)
-                XCTAssertTrue(progress.migrations.isEmpty)
             }
             for component in evidence.manifest.components where ![AuthorityCodeRole.app, .setupController].contains(component.role) {
-                XCTAssertNil(component.formats.first { $0.name == SetupAuditUpgradeProgress.formatName })
                 for name in activationFormats {
                     XCTAssertNil(component.formats.first { $0.name == name })
                 }
@@ -208,14 +203,9 @@ final class SignedReleaseInspectionTests: XCTestCase {
             for role: AuthorityCodeRole in [.authority, .transport, .notificationGateway, .setupController] {
                 let component = try XCTUnwrap(evidence.manifest.components.first { $0.role == role })
                 var records = [(RuntimeMaterialReference.formatName, RuntimeMaterialReference.supportedVersions),
-                               (ServiceReleaseActivityReference.formatName, ServiceReleaseActivityReference.supportedVersions),
-                               (RuntimeAuditUpgradeStartupFence.formatName, RuntimeAuditUpgradeStartupFence.supportedVersions)]
+                               (ServiceReleaseActivityReference.formatName, ServiceReleaseActivityReference.supportedVersions)]
                 if role == .authority || role == .setupController {
                     records.append((RuntimePreparationMaterial.formatName, RuntimePreparationMaterial.supportedVersions))
-                    records.append((RuntimeAuditUpgradeRecord.formatName, RuntimeAuditUpgradeRecord.supportedVersions))
-                    records.append((RuntimeAuditUpgradeGraph.formatName, RuntimeAuditUpgradeGraph.supportedVersions))
-                    records.append((RuntimeAuditUpgradeGraphRecord.formatName, RuntimeAuditUpgradeGraphRecord.supportedVersions))
-                    records.append((RuntimeAuditUpgradeCutoverRecord.formatName, RuntimeAuditUpgradeCutoverRecord.supportedVersions))
                 }
                 for (name, versions) in records {
                     let declaration = try XCTUnwrap(component.formats.first { $0.name == name })
