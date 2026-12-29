@@ -334,7 +334,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
 
     /// The two Setup admission tokens of one holder, its shared release activity, and the holds that keep them open.
     /// Each executor run adds a worker hold before the executor starts and ends it after the body has returned.
-    /// One durable record (restart record, retained reservation), can add one more hold.
+    /// One durable record (restart record, retained reservation) can add one more hold.
     /// The tokens and the activity close only when no hold is left. So no executor body runs after they closed,
     /// and `closeWhenIdle` cannot see idle admission while a body still runs.
     final class ExecutorAdmission: @unchecked Sendable, CustomStringConvertible, CustomReflectable {
@@ -506,7 +506,7 @@ public final class SetupAccountOwner: @unchecked Sendable {
         }
     }
     /// True when every held Setup admission belongs to executor runs only, or to a holder whose release is in
-    /// progress. Durable records, scopes kept by failed cleanup, and other setup work return false.
+    /// progress. Durable records and other setup work return false.
     private func admissionHeldByExecutorRunsOnly() -> Bool {
         guard let holder = admissionHolder, holder.isTransientOrEnding else { return false }
         return asynchronousWork.isIdleOrPermits(holder.admission) && setupReplyWork.isIdleOrPermits(holder.reply)

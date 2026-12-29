@@ -478,7 +478,6 @@ public enum AdministrativeSetupPublication {
     private static func replaceSettingsRecord(_ bytes: Data, expected: Data?, file: File, directory: ProtectedSetupDirectory,
                                               owner: uid_t, verify: () throws -> Void,
                                               didStage: (Stage) throws -> Void,
-                                              expectedIdentity: ProtectedStorageLease.DirectoryIdentity? = nil,
                                               completionStaging: String? = nil) throws -> GatewayRuntimeSettingsFileResult {
         guard getuid() == owner, geteuid() == owner, !bytes.isEmpty,
               bytes.count <= ProtectedServiceConfiguration.maximumBytes else { throw JournalLeaseError.unsafeMetadata }
@@ -504,13 +503,6 @@ public enum AdministrativeSetupPublication {
             let old = openat(parent, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard old >= 0 else { throw JournalLeaseError.system(errno) }
             defer { _ = Darwin.close(old) }
-            func requireSourceIdentity() throws {
-                guard let expectedIdentity else { return }
-                var held = stat()
-                guard fstat(old, &held) == 0 else { throw JournalLeaseError.system(errno) }
-                guard held.st_dev == expectedIdentity.device, held.st_ino == expectedIdentity.inode else { throw JournalLeaseError.identityChanged }
-            }
-            try requireSourceIdentity()
             try validateNamedFile(fd: old, parent: parent, name: file.name, bytes: expected, owner: owner, mode: file.mode, group: nil)
             try verifyStaging()
             let fd = openat(stagingParent, staging, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -545,10 +537,9 @@ public enum AdministrativeSetupPublication {
             try didStage(.staged); try verify(); try directory.validate()
             try validateNamedFile(fd: fd, parent: stagingParent, name: staging, bytes: bytes, owner: owner, mode: file.mode, group: nil)
             try validateNamedFile(fd: old, parent: parent, name: file.name, bytes: expected, owner: owner, mode: file.mode, group: nil)
-            try requireSourceIdentity(); try verifyStaging()
+            try verifyStaging()
             guard renameatx_np(stagingParent, staging, parent, file.name, UInt32(RENAME_SWAP)) == 0 else { throw JournalLeaseError.system(errno) }
             exchanged = true
-            try requireSourceIdentity()
             try validateNamedFile(fd: old, parent: stagingParent, name: staging, bytes: expected, owner: owner, mode: file.mode, group: nil)
             try validateNamedFile(fd: fd, parent: parent, name: file.name, bytes: bytes, owner: owner, mode: file.mode, group: nil)
             if completionStaging == nil { try didStage(.published) }
