@@ -2,7 +2,7 @@
 
 A phone that is not on the Mac's network reaches it through the owner's [relay](../push-relay/RELAY-PROTOCOL.md). For that it needs an address, two names, sometimes headers, and a secret that the relay knows. This exchange gives it all of them, before it leaves the network.
 
-The Mac answers it already. The phone does not ask yet.
+Both sides do this exchange already. The phone does not open connections through the relay yet.
 
 ## Exchange
 
@@ -67,3 +67,7 @@ One deterministic CBOR map with at most 8192 bytes:
 - When something in front of the relay refuses the phone, the answer is not in the relay's format, for example a login page of Cloudflare Access. The owner may have replaced the token. The phone then asks the Mac again over the local network, with the same hash, and gets the new headers.
 - It sends the headers only to the address in the same answer, and it never follows a redirect with them.
 - The secret, the headers and the hash never go into a log, a notification or a backup.
+
+The phone asks after pairing, when the app opens, and in the background after its push registration reached the Mac. While the state is not `ready`, it repeats with growing pauses. After `ready`, it asks again after one hour at the earliest, so it learns a new address or token while it is on the Mac's network. The question never goes through the relay.
+
+Each pairing has its own encrypted file, apart from the pairings. The phone deletes it when the pairing is removed or when the Mac answers `off`. A damaged file only costs a new question.
