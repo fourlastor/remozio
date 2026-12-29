@@ -1358,6 +1358,33 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(try owner.historicalOutcome(requestID: request.requestID)?.phase, .cancelled)
     }
 
+    func testNewRequestsReplaceOnlyTheOldestFinishedOnes() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer, maximum: 3)
+        defer { try? db.close() }
+        func admit(_ time: UInt64) throws -> IssuedRequestPayload {
+            try owner.admitFixture(draft(deadline: 10_000), now: now(time), receiptTimeMs: nil)
+        }
+        let live = try admit(110)
+        var finished: [IssuedRequestPayload] = []
+        for index in 0..<10 {
+            let time = 120 + UInt64(index) * 10, request = try admit(time)
+            _ = try owner.retirePending(requestID: request.requestID, reason: .cancelled, now: now(time + 1), receiptTimeMs: nil)
+            finished.append(request)
+        }
+        // The last two stay, and older ones are unknown, as after a restart.
+        XCTAssertEqual(try finished.suffix(2).map { try owner.state(requestID: $0.requestID).phase }, [.cancelled, .cancelled])
+        XCTAssertThrowsError(try owner.state(requestID: finished[7].requestID)) {
+            XCTAssertEqual($0 as? ApprovalCoordinatorError, .unknownRequest)
+        }
+        XCTAssertEqual(try owner.state(requestID: live.requestID).phase, .queued)
+
+        _ = try admit(300); _ = try admit(300)
+        XCTAssertThrowsError(try admit(300), "Live requests must keep their slots") {
+            XCTAssertEqual($0 as? ApprovalCoordinatorError, .capacityExceeded)
+        }
+        XCTAssertEqual(try owner.state(requestID: live.requestID).phase, .queued)
+    }
+
     func testClockDiscontinuityRetiresTheOwnerAndStorageClosureBlocksSnapshots() throws {
         for changedEpoch in [false, true] {
             let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)

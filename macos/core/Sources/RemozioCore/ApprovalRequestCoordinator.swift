@@ -684,7 +684,9 @@ public final class ApprovalRequestCoordinator {
             throw ApprovalCoordinatorError.invalidDraft
         }
         let orphanedExpiries = expiryNotifications.keys.lazy.filter { self.entries[$0] == nil }.count
-        guard entries.count + orphanedExpiries < maximumRequests else { throw ApprovalCoordinatorError.capacityExceeded }
+        if entries.count + orphanedExpiries >= maximumRequests {
+            guard forgetOldestTerminal() else { throw ApprovalCoordinatorError.capacityExceeded }
+        }
         let payload = try IssuedRequestPayload(contract: draft.contract, macID: mac, accountID: account,
             requestID: random(16), challenge: random(32), requiredFeatures: draft.requiredFeatures,
             createdUnixMilliseconds: draft.createdUnixMilliseconds, expiresUnixMilliseconds: draft.expiresUnixMilliseconds,
@@ -1413,6 +1415,18 @@ public final class ApprovalRequestCoordinator {
         try running()
         guard let entry = entries[requestID], entry.state.phase.isTerminal else { throw ApprovalCoordinatorError.notPending }
         entries.removeValue(forKey: requestID)
+    }
+
+    /// Makes room for a new request. A live request and an expiry that nobody collected yet keep their slots.
+    /// A phone that asks for a forgotten request gets the same answer as after a restart of Root.
+    private func forgetOldestTerminal() -> Bool {
+        let finished = entries.compactMap { id, entry -> (id: Data, at: UInt64)? in
+            guard entry.state.phase.isTerminal, expiryNotifications[id] == nil else { return nil }
+            return (id, entry.state.terminalAt?.milliseconds ?? 0)
+        }
+        guard let oldest = finished.min(by: { $0.at < $1.at }) else { return false }
+        entries.removeValue(forKey: oldest.id)
+        return true
     }
 
     private func pending(_ id: Data, now: AuthorityMoment, receiptTimeMs: UInt64?) throws -> RetainedApprovalRequest {
