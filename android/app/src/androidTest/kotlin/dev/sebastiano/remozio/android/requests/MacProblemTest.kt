@@ -99,8 +99,9 @@ class MacProblemTest {
     @Test fun theOpenRequestSaysWhyItCannotBeAnswered() {
         val owner = peer(1, reachable = true, waiting = true); val connection = checkNotNull(owner.connection)
         rule.waitUntil(5_000) { connection.requests.value.isNotEmpty() }
+        val request = connection.requests.value.single()
         var problem by mutableStateOf(problems.first().first)
-        rule.runOnUiThread { rule.activity.setContent { RemozioTheme { CompositionLocalProvider(LocalMacProblems provides mapOf(owner.recordID to problem)) { OpenRequest(connection) } } } }
+        rule.runOnUiThread { rule.activity.setContent { RemozioTheme { CompositionLocalProvider(LocalMacProblems provides mapOf(owner.recordID to problem)) { OpenRequest(connection, request) } } } }
         // The sheet says nothing in its first ten seconds. After that, a new reason replaces the old one at once.
         val first = text(R.string.approval_connection_problem, "Mac 1", problems.first().third)
         rule.waitUntil(20_000) { rule.onAllNodesWithText(first).fetchSemanticsNodes().isNotEmpty() }
@@ -110,7 +111,7 @@ class MacProblemTest {
         }
     }
 
-    @Composable private fun OpenRequest(connection: CommandConnection) = CommandRequestApproval(connection.requests.value.single(), "Mac 1",
+    @Composable private fun OpenRequest(connection: CommandConnection, request: dev.remozio.phone.requests.CommandRequestSession) = CommandRequestApproval(request, "Mac 1",
         CommandApprovalContext(connection.record, connection.limits, MutableStateFlow(CommandConnectionState.DISCONNECTED), {}, null, {}) { _, _, _ -> error("unused") },
         remember { ApprovalActivityModel {} }, rememberSaveableStateHolder(), {})
     @Composable private fun Requests(owners: List<StoredCommandOwner>, silent: List<StoredCommandOwner>) =
