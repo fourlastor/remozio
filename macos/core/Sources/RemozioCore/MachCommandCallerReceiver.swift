@@ -697,6 +697,12 @@ public final class RetainedCommandCaller {
         return first == second
     }
 
+    /// Reads the kernel's exit event for the original process. A closed or unobserved record keeps its last answer.
+    func observeRequesterExit() -> Bool {
+        observeLifetime()
+        return requesterExitObserved
+    }
+
     private func observeLifetime() {
         guard let lifetimeObserver else { return }
         var observation = REMOZIO_CALLER_UNAVAILABLE

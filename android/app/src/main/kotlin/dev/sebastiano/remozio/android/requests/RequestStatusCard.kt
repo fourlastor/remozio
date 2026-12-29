@@ -33,7 +33,7 @@ import dev.sebastiano.remozio.android.ui.Place
 
 internal enum class StatusHeadline {
     QUEUED, PRESENTED, AUTHORIZED, EXECUTING, SUCCEEDED, FAILED, UNKNOWN, DECLINED,
-    CANCELLED, DISAPPEARED, RESTART_CANCELLED, NOT_DISPATCHED, AUTHORIZATION_EXPIRED, TARGET_EXPIRED,
+    CANCELLED, DISAPPEARED, REQUESTER_EXITED, RESTART_CANCELLED, NOT_DISPATCHED, AUTHORIZATION_EXPIRED, TARGET_EXPIRED,
 }
 
 internal fun statusHeadline(status: TrackedRequestStatus): StatusHeadline = when (status.status.phase) {
@@ -47,6 +47,7 @@ internal fun statusHeadline(status: TrackedRequestStatus): StatusHeadline = when
     RequestPhase.DECLINED -> StatusHeadline.DECLINED
     RequestPhase.CANCELLED -> when (status.status.reason) {
         RequestStatusReason.TARGET_DISAPPEARED -> StatusHeadline.DISAPPEARED
+        RequestStatusReason.REQUESTER_EXITED -> StatusHeadline.REQUESTER_EXITED
         RequestStatusReason.AUTHORITY_RESTARTED -> StatusHeadline.RESTART_CANCELLED
         RequestStatusReason.NO_DISPATCH_PROVED -> StatusHeadline.NOT_DISPATCHED
         else -> StatusHeadline.CANCELLED
@@ -66,6 +67,7 @@ internal fun statusHeadlineResource(snapshot: TrackedRequestStatus): Int = when 
         StatusHeadline.DECLINED -> R.string.status_declined
         StatusHeadline.CANCELLED -> R.string.status_cancelled
         StatusHeadline.DISAPPEARED -> R.string.status_disappeared
+        StatusHeadline.REQUESTER_EXITED -> R.string.status_requester_exited
         StatusHeadline.RESTART_CANCELLED -> R.string.status_restart_cancelled
         StatusHeadline.NOT_DISPATCHED -> R.string.status_not_dispatched
         StatusHeadline.AUTHORIZATION_EXPIRED -> R.string.status_authorization_expired
@@ -183,6 +185,7 @@ internal fun finishedResult(headline: StatusHeadline, elsewhere: Int? = null): F
         StatusHeadline.AUTHORIZATION_EXPIRED -> FinishedResult(Mark.CLOCK, R.string.status_time_ran_out, R.string.result_not_run)
         StatusHeadline.TARGET_EXPIRED -> FinishedResult(Mark.CLOCK, R.string.status_target_expired, null)
         StatusHeadline.CANCELLED -> FinishedResult(Mark.DASH, R.string.result_cancelled, null)
+        StatusHeadline.REQUESTER_EXITED -> FinishedResult(Mark.DASH, R.string.result_cancelled, R.string.result_requester_exited)
         StatusHeadline.RESTART_CANCELLED -> FinishedResult(Mark.DASH, R.string.result_cancelled, R.string.result_restarted)
         StatusHeadline.NOT_DISPATCHED -> FinishedResult(Mark.DASH, R.string.result_cancelled, R.string.result_not_run)
         StatusHeadline.DISAPPEARED -> FinishedResult(Mark.QUESTION, R.string.result_disappeared, null)

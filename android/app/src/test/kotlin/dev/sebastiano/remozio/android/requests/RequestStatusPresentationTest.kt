@@ -74,6 +74,7 @@ class RequestStatusPresentationTest {
 
     @Test fun distinguishesCancellationEvidence() {
         assertEquals(StatusHeadline.CANCELLED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.USER_CANCELLED)))
+        assertEquals(StatusHeadline.REQUESTER_EXITED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.REQUESTER_EXITED)))
         assertEquals(StatusHeadline.RESTART_CANCELLED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.AUTHORITY_RESTARTED)))
         assertEquals(StatusHeadline.NOT_DISPATCHED, statusHeadline(snapshot(RequestPhase.CANCELLED, RequestStatusReason.NO_DISPATCH_PROVED)))
     }

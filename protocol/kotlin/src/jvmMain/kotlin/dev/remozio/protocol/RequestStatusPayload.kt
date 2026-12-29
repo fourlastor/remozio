@@ -3,14 +3,15 @@ package dev.remozio.protocol
 enum class RequestStatusReason(val tag: ULong) {
     NONE(0u), VERIFIED_RESULT(1u), OUTCOME_UNAVAILABLE(2u), DECLINED(3u),
     USER_CANCELLED(4u), AUTHORIZATION_EXPIRED(5u), TARGET_TIMED_OUT(6u),
-    TARGET_DISAPPEARED(7u), AUTHORITY_RESTARTED(8u), NO_DISPATCH_PROVED(9u);
+    TARGET_DISAPPEARED(7u), AUTHORITY_RESTARTED(8u), NO_DISPATCH_PROVED(9u),
+    REQUESTER_EXITED(10u);
 
     internal fun permits(phase: RequestPhase): Boolean = when (this) {
         NONE -> !phase.isTerminal
         VERIFIED_RESULT -> phase == RequestPhase.SUCCEEDED || phase == RequestPhase.FAILED
         OUTCOME_UNAVAILABLE -> phase == RequestPhase.UNKNOWN
         DECLINED -> phase == RequestPhase.DECLINED
-        USER_CANCELLED, TARGET_DISAPPEARED, NO_DISPATCH_PROVED -> phase == RequestPhase.CANCELLED
+        USER_CANCELLED, TARGET_DISAPPEARED, NO_DISPATCH_PROVED, REQUESTER_EXITED -> phase == RequestPhase.CANCELLED
         AUTHORIZATION_EXPIRED, TARGET_TIMED_OUT -> phase == RequestPhase.EXPIRED
         AUTHORITY_RESTARTED -> phase == RequestPhase.CANCELLED || phase == RequestPhase.UNKNOWN
     }

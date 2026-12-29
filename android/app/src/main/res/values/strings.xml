@@ -149,6 +149,7 @@
     <string name="status_declined">Denied</string>
     <string name="status_cancelled">Request cancelled</string>
     <string name="status_disappeared">No longer available · reason unknown</string>
+    <string name="status_requester_exited">Cancelled · the program that asked ended</string>
     <string name="status_restart_cancelled">Request cancelled after host authority restart</string>
     <string name="status_not_dispatched">Cancelled · no action dispatched</string>
     <string name="status_authorization_expired">Time ran out</string>
@@ -612,6 +613,7 @@
     <string name="approval_another_waiting">Another request is waiting.</string>
     <string name="approval_open_other">Leave this one and open it</string>
     <string name="approval_cancelled">This request was cancelled on your Mac.</string>
+    <string name="approval_requester_exited">The program that asked ended. The command did not run.</string>
     <string name="approval_other_phone">Another phone already answered this request.</string>
     <string name="approval_not_sent">Your answer was not sent. Check the connection and try again.</string>
     <string name="approval_send_unknown">Your answer may not have reached the Mac. Look at the terminal on your Mac.</string>
@@ -660,6 +662,7 @@
     <string name="result_failed">The command failed</string>
     <string name="result_not_run">The command did not run</string>
     <string name="result_cancelled">Cancelled</string>
+    <string name="result_requester_exited">The program that asked ended</string>
     <string name="result_restarted">Remozio restarted on the Mac</string>
     <string name="result_disappeared">No longer available</string>
     <string name="result_unknown">Result unknown</string>

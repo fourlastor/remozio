@@ -1265,7 +1265,8 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
     }
 
     func testRetiringPendingRequestPreventsEvenValidSignedDecisions() throws {
-        for (reason, expected, statusReason) in [(PendingRequestRetirement.cancelled, RequestPhase.cancelled, RequestStatusReason.userCancelled), (.targetTimedOut, .expired, .targetTimedOut), (.targetDisappeared, .unknown, .targetDisappeared), (.authorityRestart, .cancelled, .authorityRestarted)] {
+        for (reason, expected, statusReason) in [(PendingRequestRetirement.cancelled, RequestPhase.cancelled, RequestStatusReason.userCancelled), (.targetTimedOut, .expired, .targetTimedOut), (.targetDisappeared, .unknown, .targetDisappeared), (.authorityRestart, .cancelled, .authorityRestarted),
+            (.requesterExited, .cancelled, .requesterExited), (.noApprover, .cancelled, .noDispatchProved)] {
             let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
             let request = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
             XCTAssertEqual(try owner.retirePending(requestID: request.requestID, reason: reason, now: now(), receiptTimeMs: nil).phase, expected)
@@ -1278,6 +1279,44 @@ final class ApprovalRequestCoordinatorTests: XCTestCase {
             XCTAssertNil(state.decisionPhoneID)
             if reason == .targetDisappeared { XCTAssertEqual(try events(db, writer).last?.reason, .targetDisappeared) }
         }
+    }
+
+    func testOnlyRevokingTheLastPhoneEndsWaitingRequests() throws {
+        let fixture = try Fixture(), (db, writer) = try setup(fixture), owner = try owner(db, writer)
+        defer { try? db.close() }
+        let other = try StoredApprovalEnrollment(epoch: id(19), notificationTag: id(20, 32),
+            identityPublicKey: P256.Signing.PrivateKey().publicKey.x963Representation,
+            approval: ApprovalEnrollment(phoneID: id(15), active: true, capabilities: capabilities, keys: [
+                EnrolledApprovalKey(id: id(16), keyClass: .biometric, publicKey: P256.Signing.PrivateKey().publicKey.x963Representation),
+                EnrolledApprovalKey(id: id(17), keyClass: .decision, publicKey: P256.Signing.PrivateKey().publicKey.x963Representation)]))
+        _ = try db.write { try $0.addApprovalEnrollment(other, expectedTrustRevision: $0.approvalTrustSnapshot().revision,
+            eventID: id(31), receiptTimeMs: nil, writer: writer, expectedAuditHead: 1) }
+        let waiting = try owner.admitFixture(draft(), now: now(), receiptTimeMs: nil)
+        let elapsed = try owner.admitFixture(draft(deadline: 115), now: now(), receiptTimeMs: nil)
+        func revoke(_ enrollment: StoredApprovalEnrollment, event: UInt8) throws {
+            let selection = try PairedPhoneSelection(macID: id(1), accountID: id(2),
+                revision: db.read { try $0.approvalTrustSnapshot().revision }, phone: DeliveryRecipient(enrollment))
+            _ = try owner.revokePairedPhone(selection, eventID: id(event), verifyHost: { _ in }, recheckAdministrator: {})
+        }
+        try revoke(other, event: 32)
+        try owner.retireAbandoned(now: now(112), receiptTimeMs: nil)
+        XCTAssertEqual(try owner.state(requestID: waiting.requestID).phase, .queued)
+
+        let first = try XCTUnwrap(db.read { try $0.approvalEnrollments().first { $0.approval.active } })
+        try revoke(first, event: 33)
+        let later = try owner.admitFixture(draft(), now: now(114), receiptTimeMs: nil)
+        // The maintenance turn of the service uses this path.
+        let environment = ProviderEnvironment(epoch: clock)
+        let providers = try self.providers(providerConfiguration(fixture), environment)
+        let expired = try providers.expirePending(owner, clock: { environment.now() })
+        let state = try owner.state(requestID: waiting.requestID)
+        XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .noDispatchProved)
+        let event = try XCTUnwrap(events(db, writer).last { $0.requestID == waiting.requestID })
+        XCTAssertEqual(event.kind, .cancelled)
+        XCTAssertEqual(event.outcome, .noDispatch); XCTAssertEqual(event.reason, .revoked)
+        // The elapsed request keeps its own reason, and a request from after the revocation keeps its own time.
+        XCTAssertEqual(expired.map(\.requestID), [elapsed.requestID])
+        XCTAssertEqual(try owner.state(requestID: later.requestID).phase, .queued)
     }
 
     func testDeadlineIsEnforcedBeforeConsumptionAndExpiresExactlyOnce() throws {

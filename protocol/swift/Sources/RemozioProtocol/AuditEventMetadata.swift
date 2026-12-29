@@ -46,7 +46,7 @@ public enum AuditReason: UInt64, CaseIterable, Sendable {
     case authorizationExpired = 4, targetTimedOut = 5, targetDisappeared = 6, revoked = 7
     case bindingMismatch = 8, replay = 9, incompatible = 10, authorityRestarted = 11
     case storageUnavailable = 12, outcomeUnavailable = 13, updateInterrupted = 14, peerDisconnected = 15
-    case manualStop = 16
+    case manualStop = 16, requesterExited = 17
 }
 
 /// Privacy projection only. It does not validate a decision or retain duration or target values.

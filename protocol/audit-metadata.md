@@ -71,7 +71,7 @@ Order within an epoch by its sequence. Epoch IDs do not establish epoch order; a
 
 **AuditOutcome**: `0` unknown, `1` pending, `2` accepted, `3` rejected, `4` noDispatch, `5` attempted, `6` verifiedSuccess, `7` verifiedFailure, `8` unresolved, `9` cancelled, `10` expired
 
-**AuditReason**: `0` unknown, `1` none, `2` userDeclined, `3` userCancelled, `4` authorizationExpired, `5` targetTimedOut, `6` targetDisappeared, `7` revoked, `8` bindingMismatch, `9` replay, `10` incompatible, `11` authorityRestarted, `12` storageUnavailable, `13` outcomeUnavailable, `14` updateInterrupted, `15` peerDisconnected, `16` manualStop
+**AuditReason**: `0` unknown, `1` none, `2` userDeclined, `3` userCancelled, `4` authorizationExpired, `5` targetTimedOut, `6` targetDisappeared, `7` revoked, `8` bindingMismatch, `9` replay, `10` incompatible, `11` authorityRestarted, `12` storageUnavailable, `13` outcomeUnavailable, `14` updateInterrupted, `15` peerDisconnected, `16` manualStop, `17` requesterExited
 
 ## Interpretation and remaining work
 

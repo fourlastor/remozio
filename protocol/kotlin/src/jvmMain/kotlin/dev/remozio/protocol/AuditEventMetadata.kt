@@ -46,7 +46,7 @@ enum class AuditReason(val tag: ULong) {
     AUTHORIZATION_EXPIRED(4u), TARGET_TIMED_OUT(5u), TARGET_DISAPPEARED(6u), REVOKED(7u),
     BINDING_MISMATCH(8u), REPLAY(9u), INCOMPATIBLE(10u), AUTHORITY_RESTARTED(11u),
     STORAGE_UNAVAILABLE(12u), OUTCOME_UNAVAILABLE(13u), UPDATE_INTERRUPTED(14u), PEER_DISCONNECTED(15u),
-    MANUAL_STOP(16u);
+    MANUAL_STOP(16u), REQUESTER_EXITED(17u);
 }
 
 /** Privacy projection only. It neither validates a decision nor retains a timed duration or target value. */
