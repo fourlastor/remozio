@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -56,8 +57,10 @@ class WebSocketRecordTransport(
     private val released = AtomicBoolean(false)
     private val sendMutex = Mutex()
     private val receiveMutex = Mutex()
-    /** Bytes that the peer did not confirm yet. */
+    /** Bytes that the peer did not confirm yet. A close does not change it, because a confirmation from before the close can still wait. */
     private val unconfirmed = MutableStateFlow(0)
+    /** Wakes a send that waits for a confirmation. */
+    private val ended = MutableStateFlow(false)
     /** Bytes that this side did not confirm yet. Only [receive] uses it, under its mutex. */
     private var read = 0
     // Set the limit at construction, before the raw reader can consume its first header.
@@ -139,7 +142,7 @@ class WebSocketRecordTransport(
      */
     private suspend fun awaitRoom(size: Int) {
         val room = PhoneRelayConfirmation.MAXIMUM_UNCONFIRMED_BYTES - size
-        withTimeoutOrNull(CONFIRMATION_WAIT_MILLIS) { unconfirmed.first { it <= room } } ?: throw IOException("Relay data not confirmed")
+        withTimeoutOrNull(CONFIRMATION_WAIT_MILLIS) { combine(unconfirmed, ended) { open, over -> over || open <= room }.first { it } } ?: throw IOException("Relay data not confirmed")
         checkNotAborted()
         unconfirmed.update { it + size }
     }
@@ -173,8 +176,7 @@ class WebSocketRecordTransport(
             runCatching { input.cancel(cause) }
             runCatching { output.cancel(cause) }
             runCatching { closeUnderlying() }
-            // Wakes a send that waits for a confirmation. It then finds the closed transport.
-            unconfirmed.value = 0
+            ended.value = true
         }
     }
 

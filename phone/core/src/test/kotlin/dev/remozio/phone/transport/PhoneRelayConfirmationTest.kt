@@ -58,6 +58,29 @@ class PhoneRelayConfirmationTest {
         }
     }
 
+    @Test fun aConfirmationBeforeACloseLosesNoData() = runTest {
+        for (queue in listOf(1, 16)) for (messages in 0..1) Fixture(this, queue).use { f ->
+            f.transport.send(ByteArray(100))
+            runCurrent()
+            f.input.writeFully(frame(0x81, """{"type":"read","bytes":100}""".toByteArray()))
+            repeat(messages) { f.input.writeFully(frame(0x82, byteArrayOf(9))) }
+            f.input.writeFully(frame(0x88, byteArrayOf(3, 0xe8.toByte())))
+            runCurrent()
+            repeat(messages) { assertContentEquals(byteArrayOf(9), f.transport.receive()) }
+            assertNull(f.transport.receive())
+        }
+    }
+
+    @Test fun aFalseConfirmationBeforeACloseIsStillRefused() = runTest {
+        Fixture(this).use { f ->
+            f.transport.send(ByteArray(100))
+            f.input.writeFully(frame(0x81, """{"type":"read","bytes":101}""".toByteArray()))
+            f.input.writeFully(frame(0x88, byteArrayOf(3, 0xe8.toByte())))
+            runCurrent()
+            assertFailsWith<IOException> { f.transport.receive() }
+        }
+    }
+
     @Test fun stopsAt1MiBUntilThePeerConfirms() = runTest {
         Fixture(this, queue = 64).use { f ->
             repeat(32) { f.transport.send(message) }
