@@ -118,6 +118,8 @@ public final class ApprovalRequestCoordinator {
         var retained: RetainedApprovalRequest?
         var command: RetainedCommandCapture?
         let callerRequest: CommandAdmittedRequest?
+        /// It outlives `command`, which leaves when the command starts.
+        let requester: LocalRequester?
         var activity: ReleaseActivityToken?
         let category: AuditCategory
         var byteCount: Int
@@ -736,7 +738,7 @@ public final class ApprovalRequestCoordinator {
             revision: 1, firstObservedAt: draft.firstObservedAt, deadlineMilliseconds: draft.deadlineMilliseconds),
             contract: payload.contract, permittedActions: Set(payload.permittedActions), observationID: observationID,
             estimatedLifetimeMilliseconds: draft.estimatedLifetimeMilliseconds, lateObservation: draft.lateObservation,
-            retained: retained, command: command, callerRequest: callerRequest, activity: activity, category: category, byteCount: bytes)
+            retained: retained, command: command, callerRequest: callerRequest, requester: command?.localRequester, activity: activity, category: category, byteCount: bytes)
         transferred = true
         retainedBytes += bytes
         return payload
@@ -817,6 +819,36 @@ public final class ApprovalRequestCoordinator {
         entries.keys.filter { id in
             entries[id]?.retained.map { $0.phase == .queued || $0.phase == .presented } == true
         }.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
+    /// The waiting commands of one login session. It reads no storage.
+    func waitingRequests(of requester: LocalRequester, now: AuthorityMoment) throws -> WaitingRequests {
+        try checkClock(now)
+        let waiting = waitingRequests().compactMap { id -> WaitingRequest? in
+            guard let entry = entries[id], entry.requester == requester, let command = entry.command,
+                  now.milliseconds < entry.state.deadlineMilliseconds else { return nil }
+            let first = entry.state.firstObservedAt.milliseconds
+            return .init(id: id, program: RequestingProgram.name(command.capture.ancestry),
+                ageMilliseconds: now.milliseconds >= first ? now.milliseconds - first : 0)
+        }.sorted { $0.ageMilliseconds > $1.ageMilliseconds }
+        return .init(shown: Array(waiting.prefix(WaitingRequests.maximumShown)),
+            notShown: UInt64(max(0, waiting.count - WaitingRequests.maximumShown)))
+    }
+
+    /// Another session's request gets the same answer as an unknown one, so the answer does not show that it exists.
+    func cancelWaiting(requestID: Data, of requester: LocalRequester, now: AuthorityMoment,
+                       receiptTimeMs: UInt64?) throws -> WaitingRequestCancellation {
+        try checkClock(now)
+        guard let entry = entries[requestID], entry.requester == requester else { return .ended }
+        switch entry.state.phase {
+        case .queued, .presented:
+            // The sweep records an elapsed request as expired.
+            guard now.milliseconds < entry.state.deadlineMilliseconds else { return .ended }
+            _ = try retirePending(requestID: requestID, reason: .cancelled, now: now, receiptTimeMs: receiptTimeMs)
+            return .cancelled
+        case .authorized, .executing, .succeeded, .failed, .unknown: return .approved
+        case .declined, .cancelled, .expired: return .ended
+        }
     }
 
     /// A Mac-observed pending lifecycle change. A phone decline must use its signed decision instead.

@@ -31,32 +31,38 @@ final class AuthorityPresenceAccess: Sendable {
     }
     func acquireReleaseActivity() throws -> ReleaseActivityToken? { try journal.acquireReleaseActivity() }
     func verifyCurrent() throws { try journal.read { try self.requireCurrent($0) } }
-    func status(binding: AuthorityPresenceBinding) throws -> AuthorityPresenceStatus {
+    func status(binding: AuthorityPresenceBinding, requester: LocalRequester? = nil) throws -> AuthorityPresenceStatus {
         try requireBinding(binding)
-        return try withOwner { try self.status(owner: $0, binding: binding, conflict: false) }
+        return try withOwner { try self.status(owner: $0, binding: binding, requester: requester, conflict: false) }
     }
-    func publish(_ publication: AuthorityPresencePublication) throws -> AuthorityPresenceStatus {
+    func publish(_ publication: AuthorityPresencePublication, requester: LocalRequester? = nil) throws -> AuthorityPresenceStatus {
         try requireBinding(publication.binding)
         return try withOwner { owner in
             guard try self.presence.publish(publication.snapshot, observer: publication.binding.connectionID,
                 sampledAt: publication.sampledAt, now: self.now()) else { throw AuthorityPresenceError.invalidObservation }
-            return try self.status(owner: owner, binding: publication.binding, conflict: false)
+            return try self.status(owner: owner, binding: publication.binding, requester: requester, conflict: false)
         }
     }
-    func setMode(_ change: AuthorityPresenceModeChange) throws -> AuthorityPresenceStatus {
+    func setMode(_ change: AuthorityPresenceModeChange, requester: LocalRequester? = nil) throws -> AuthorityPresenceStatus {
         try requireBinding(change.binding)
         return try withOwner { owner in
             var conflict = false
             do { _ = try owner.setLocalRoutingMode(change.mode, expectedRevision: change.expectedRevision, now: self.now(), receiptTimeMs: nil) }
             catch RoutingJournalError.conflict { conflict = true }
-            return try self.status(owner: owner, binding: change.binding, conflict: conflict)
+            return try self.status(owner: owner, binding: change.binding, requester: requester, conflict: conflict)
         }
     }
+    func cancel(_ value: AuthorityPresenceCancellation, requester: LocalRequester) throws -> WaitingRequestCancellation {
+        try requireBinding(value.binding)
+        return try withOwner { try $0.cancelWaiting(requestID: value.requestID, of: requester, now: self.now(), receiptTimeMs: nil) }
+    }
     func withdraw(observer: UUID) { presence.withdraw(observer: observer) }
-    private func status(owner: ApprovalRequestCoordinator, binding: AuthorityPresenceBinding, conflict: Bool) throws -> AuthorityPresenceStatus {
+    private func status(owner: ApprovalRequestCoordinator, binding: AuthorityPresenceBinding, requester: LocalRequester?,
+                        conflict: Bool) throws -> AuthorityPresenceStatus {
         let moment = try now()
         return try .init(binding: binding, sampledAt: moment, state: owner.localRoutingState(),
-            routing: presence.routing(owner: owner, now: moment), conflict: conflict)
+            routing: presence.routing(owner: owner, now: moment), conflict: conflict,
+            waiting: requester.map { try owner.waitingRequests(of: $0, now: moment) } ?? .none)
     }
     private func withOwner<T: Sendable>(_ body: @Sendable (ApprovalRequestCoordinator) throws -> T) throws -> T {
         try journal.withValidatedRequests(validate: { try self.requireCurrent($0) }, body: body)

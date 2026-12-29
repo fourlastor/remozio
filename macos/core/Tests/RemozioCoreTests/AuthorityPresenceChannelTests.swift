@@ -12,7 +12,7 @@ final class AuthorityPresenceChannelTests: XCTestCase, @unchecked Sendable {
         private var mode: RoutingMode = .automatic
         private var revision: UInt64 = 0
         private var time: UInt64 = 100
-        private var version: UInt64 = 1
+        private var version: UInt64 = 2
         private var noReply = false
         private var wrongMode = false
         private var operations: [String] = []
@@ -46,6 +46,11 @@ final class AuthorityPresenceChannelTests: XCTestCase, @unchecked Sendable {
                         let change = try AuthorityPresenceCodec.decodeModeChange(bytes); sequences.append(change.sequence)
                         if change.expectedRevision != revision { return noReply ? nil : .status(try status(conflict: true)) }
                         revision += 1; mode = wrongMode ? .automatic : change.mode
+                    case .cancelRequest(let bytes):
+                        operations.append("cancel")
+                        var value = try AuthorityPresenceCodec.decodeCancellation(bytes); sequences.append(value.sequence)
+                        if wrongMode { value = .init(binding: value.binding, sequence: value.sequence, requestID: Data(repeating: 0, count: 16)) }
+                        return noReply ? nil : .status(try AuthorityPresenceCodec.encodeCancellationReply(value, result: .approved))
                     case .publish(let bytes):
                         operations.append("publish"); sequences.append(try AuthorityPresenceCodec.decodePublication(bytes).sequence)
                     }
@@ -79,7 +84,7 @@ final class AuthorityPresenceChannelTests: XCTestCase, @unchecked Sendable {
         await channel.close()
     }
     func testUnsupportedVersionSendsNoAccountDataOrStatusQuery() async throws {
-        for version: UInt64 in [0, 2, UInt64.max] {
+        for version: UInt64 in [0, 1, 3, UInt64.max] {
             let driver = try Driver(), channel = channel(driver)
             driver.configure(version: version)
             do { _ = try await channel.start(); XCTFail() }
@@ -142,6 +147,17 @@ final class AuthorityPresenceChannelTests: XCTestCase, @unchecked Sendable {
         do { _ = try await channel.setMode(.present, expectedRevision: 0); XCTFail() }
         catch { XCTAssertEqual(error as? AuthorityPresenceChannelError, .invalidMessage) }
         XCTAssertEqual(driver.closeCount, 1)
+    }
+    func testCancelAcceptsOnlyTheAnswerForItsOwnRequest() async throws {
+        let driver = try Driver(), channel = channel(driver), id = Data(repeating: 9, count: 16)
+        _ = try await channel.start()
+        let result = try await channel.cancel(requestID: id)
+        XCTAssertEqual(result, .approved)
+        _ = try await channel.current()
+        XCTAssertEqual(driver.sentSequences, [1]); XCTAssertEqual(driver.closeCount, 0)
+        driver.configure(wrongMode: true)
+        do { _ = try await channel.cancel(requestID: id); XCTFail() } catch { }
+        XCTAssertEqual(driver.sentSequences, [1, 2]); XCTAssertEqual(driver.closeCount, 1)
     }
     func testAbortStopsSensitiveCallsBeforeActorProcessesInvalidation() async throws {
         let driver = try Driver(), channel = channel(driver)

@@ -39,7 +39,7 @@ struct RemozioApp: App {
         .commands { MainWindowCommands(presence: presence, setup: setup, sheets: sheets) }
 
         MenuBarExtra(isInserted: menuBarVisibility) {
-            RemozioMenu(display: presence.display, setMode: presence.setMode)
+            RemozioMenu(display: presence.display, setMode: presence.setMode, cancel: presence.cancel)
                 .task { presence.start() }
         } label: {
             Image(nsImage: Look.menuBarImage(available: presence.display.available))

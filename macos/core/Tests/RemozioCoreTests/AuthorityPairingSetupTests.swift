@@ -470,7 +470,7 @@ final class AuthorityPairingSetupTests: XCTestCase, @unchecked Sendable {
                 as? any AuthorityPresenceXPCProtocol else { delivery.complete(.failure(Failure.denied)); return }
             proxy.hello { delivery.complete(.success($0)) }
         }
-        XCTAssertEqual(hello, 1); XCTAssertEqual(try f.policy.verifyCredentials(legacy).processID, getpid())
+        XCTAssertEqual(hello, 2); XCTAssertEqual(try f.policy.verifyCredentials(legacy).processID, getpid())
         let driver = NativeDriver(endpoint: server.listener.endpoint, policy: f.policy, requirement: requirement)
         let channel = AuthorityPairingChannel(driver: driver, macID: f.mac, accountID: f.account, timeoutMilliseconds: 3000)
         _ = try await channel.start()

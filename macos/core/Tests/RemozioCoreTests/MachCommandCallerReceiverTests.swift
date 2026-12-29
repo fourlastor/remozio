@@ -6597,6 +6597,40 @@ extension MachCommandCallerReceiverTests {
         }
     }
 
+    func testOnlyTheSameUserAndLoginSessionSeesAndCancelsAWaitingRequest() throws {
+        for checkpointed in [false, true] {
+            let fixture = try CommandRequestFixture(checkpointed: checkpointed), owner = fixture.requests
+            let (_, command) = try requestCommand(), requester = command.localRequester
+            XCTAssertEqual(requester.userID, geteuid())
+            let program = RequestingProgram.name(command.capture.ancestry), request = try admitCommand(command, fixture: fixture)
+            let binding = CapturedSubmission(id: Data(repeating: 88, count: 16), nonce: Data(repeating: 89, count: 32), callerBinding: assemblyBinding)
+            let (_, second) = try requestCommand(binding: binding), approved = try admitCommand(second, fixture: fixture)
+            let records = try fixture.auditRecordCount
+
+            let foreign = [LocalRequester(userID: requester.userID, auditSessionID: requester.auditSessionID &+ 1),
+                           LocalRequester(userID: requester.userID &+ 1, auditSessionID: requester.auditSessionID)]
+            for other in foreign {
+                XCTAssertEqual(try owner.waitingRequests(of: other, now: fixture.now(120)), .none)
+                XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: other, now: fixture.now(120), receiptTimeMs: nil),
+                    try owner.cancelWaiting(requestID: Data(repeating: 7, count: 16), of: other, now: fixture.now(120), receiptTimeMs: nil))
+            }
+            XCTAssertEqual(try fixture.auditRecordCount, records)
+            let waiting = try owner.waitingRequests(of: requester, now: fixture.now(120))
+            XCTAssertEqual(Set(waiting.shown.map(\.id)), [request.requestID, approved.requestID])
+            XCTAssertEqual(waiting.shown.map(\.program), [program, program]); XCTAssertEqual(waiting.notShown, 0)
+
+            _ = try fixture.consume(approved)
+            XCTAssertEqual(try owner.cancelWaiting(requestID: approved.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .approved)
+            XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .cancelled)
+            let state = try owner.state(requestID: request.requestID)
+            XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .userCancelled)
+            XCTAssertThrowsError(try fixture.consume(request)) { XCTAssertEqual($0 as? ApprovalCoordinatorError, .notPending) }
+            XCTAssertThrowsError(try command.withBorrowedDirectoryDescriptor { _ in () })
+            XCTAssertEqual(try owner.cancelWaiting(requestID: request.requestID, of: requester, now: fixture.now(120), receiptTimeMs: nil), .ended)
+            XCTAssertEqual(try owner.waitingRequests(of: requester, now: fixture.now(120)), .none)
+        }
+    }
+
     func testCallerLifetimePreSpawnExitCommitsKnownNoDispatchForOriginalRequest() throws {
         for checkpointed in [false, true] {
             let fixture = try CommandRequestFixture(checkpointed: checkpointed, owned: true), authority = try XCTUnwrap(fixture.authority)

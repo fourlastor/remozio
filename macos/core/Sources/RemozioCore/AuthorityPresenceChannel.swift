@@ -4,7 +4,7 @@ import Foundation
 public enum AuthorityPresenceChannelError: Error, Equatable {
     case wrongAccount, closed, busy, unsupportedVersion, invalidMessage, timedOut
 }
-enum PresenceClientCall: Sendable { case hello, current, publish(Data), setMode(Data) }
+enum PresenceClientCall: Sendable { case hello, current, publish(Data), setMode(Data), cancelRequest(Data) }
 enum PresenceClientReply: Sendable { case version(UInt64), status(Data?), failed }
 protocol PresenceClientDriver: Sendable {
     func start(closed: @escaping @Sendable () -> Void)
@@ -32,6 +32,7 @@ private final class NativePresenceClientDriver: PresenceClientDriver, @unchecked
         case .current: proxy.current { [self] in checked(.status($0), reply: reply) }
         case .publish(let payload): proxy.publish(payload) { [self] in checked(.status($0), reply: reply) }
         case .setMode(let payload): proxy.setMode(payload) { [self] in checked(.status($0), reply: reply) }
+        case .cancelRequest(let payload): proxy.cancelRequest(payload) { [self] in checked(.status($0), reply: reply) }
         }
     }
     private func checked(_ value: PresenceClientReply, reply: @Sendable (PresenceClientReply) -> Void) {
@@ -84,7 +85,7 @@ public actor AuthorityPresenceChannel {
         guard state == .new else { throw AuthorityPresenceChannelError.closed }
         state = .opening
         do {
-            guard case .version(let version) = try await perform(.hello), version == 1 else { throw AuthorityPresenceChannelError.unsupportedVersion }
+            guard case .version(let version) = try await perform(.hello), version == AuthorityPresenceCodec.interfaceVersion else { throw AuthorityPresenceChannelError.unsupportedVersion }
             try Task.checkCancellation()
             guard state == .opening, lifetime.ifOpen({}) else { throw AuthorityPresenceChannelError.closed }
             state = .open
@@ -115,6 +116,20 @@ public actor AuthorityPresenceChannel {
                 throw AuthorityPresenceChannelError.invalidMessage
             }
             return value
+        } catch { close(); throw error }
+    }
+    /// Ends one request that still waits. The answer says if an approval or another end came first.
+    public func cancel(requestID: Data) async throws -> WaitingRequestCancellation {
+        let binding = try mutationBinding()
+        let next = try nextSequence()
+        let bytes = try AuthorityPresenceCodec.encodeCancellation(binding: binding, sequence: next, requestID: requestID)
+        sequence = next
+        do {
+            guard case .status(let reply) = try await perform(.cancelRequest(bytes)), let reply else {
+                throw AuthorityPresenceChannelError.invalidMessage
+            }
+            return try AuthorityPresenceCodec.decodeCancellationReply(reply,
+                expected: .init(binding: binding, sequence: next, requestID: requestID))
         } catch { close(); throw error }
     }
     public nonisolated func abort() { lifetime.close(); driver.close(); Task { await self.close() } }
@@ -154,7 +169,7 @@ public actor AuthorityPresenceChannel {
         try verifyAccount(); try Task.checkCancellation()
         switch call {
         case .hello: guard state == .opening else { throw AuthorityPresenceChannelError.closed }
-        case .current, .publish, .setMode: guard state == .open else { throw AuthorityPresenceChannelError.closed }
+        case .current, .publish, .setMode, .cancelRequest: guard state == .open else { throw AuthorityPresenceChannelError.closed }
         }
         guard pending == nil else { throw AuthorityPresenceChannelError.busy }
         let id = UUID(), lifetime = lifetime, driver = driver

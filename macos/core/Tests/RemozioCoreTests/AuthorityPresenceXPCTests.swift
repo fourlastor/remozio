@@ -39,6 +39,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             case .hello: endpoint.hello { reply(.version($0)) }
             case .current: endpoint.current { reply(.status($0)) }
             case .publish(let bytes): endpoint.publish(bytes) { reply(.status($0)) }
+            case .cancelRequest(let bytes): endpoint.cancelRequest(bytes) { reply(.status($0)) }
             case .setMode(let bytes): endpoint.setMode(bytes) { [loseModeReply] in if !loseModeReply { reply(.status($0)) } }
             }
         }
@@ -69,6 +70,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             case .hello: proxy.hello { [self] in checked(.version($0), reply: reply) }
             case .current: proxy.current { [self] in checked(.status($0), reply: reply) }
             case .publish(let bytes): proxy.publish(bytes) { [self] in checked(.status($0), reply: reply) }
+            case .cancelRequest(let bytes): proxy.cancelRequest(bytes) { [self] in checked(.status($0), reply: reply) }
             case .setMode(let bytes): proxy.setMode(bytes) { [self] in checked(.status($0), reply: reply) }
             }
         }
@@ -91,12 +93,13 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         }
         func hello(reply: @escaping @Sendable (UInt64) -> Void) {
             endpoint.hello { [check] version in
-                if version == 1 { check() }; reply(version); if version == 1 { check() }
+                if version == 2 { check() }; reply(version); if version == 2 { check() }
             }
         }
         func current(reply: @escaping @Sendable (Data?) -> Void) { endpoint.current(reply: checked(reply)) }
         func publish(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { endpoint.publish(payload, reply: checked(reply)) }
         func setMode(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { endpoint.setMode(payload, reply: checked(reply)) }
+        func cancelRequest(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) { endpoint.cancelRequest(payload, reply: checked(reply)) }
         private func checked(_ reply: @escaping @Sendable (Data?) -> Void) -> @Sendable (Data?) -> Void {
             { [check] bytes in
                 if bytes != nil { check() }; reply(bytes); if bytes != nil { check() }
@@ -230,7 +233,8 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
                 acquireActivity: { try access.acquireReleaseActivity() },
                 verifyCurrent: { try access.verifyCurrent() }, invalidate: { environment.invalidated.value += 1 }, onHandshake: onHandshake,
                 withdraw: { access.withdraw(observer: binding.connectionID) }, status: { try access.status(binding: binding) },
-                publish: { try access.publish($0) }, setMode: { try access.setMode($0) })
+                publish: { try access.publish($0) }, setMode: { try access.setMode($0) },
+                cancel: { try access.cancel($0, requester: .init(userID: 501, auditSessionID: 7)) })
         }
         func current(_ endpoint: AuthorityPresenceXPCEndpoint) throws -> AuthorityPresenceStatus {
             let result = Box<Data?>(nil)
@@ -273,7 +277,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             checks.value += 1
         }
         let endpoint = try f.endpoint(onHandshake: check)
-        endpoint.hello { XCTAssertEqual($0, 1); check() }
+        endpoint.hello { XCTAssertEqual($0, 2); check() }
         try installer.acquireExclusive().close()
         endpoint.current { XCTAssertNotNil($0); check() }
         try installer.acquireExclusive().close()
@@ -290,14 +294,14 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         let activity = try ReleaseActivityFixture(), installer = try activity.open(), f = try Fixture()
         try f.journal.attachReleaseActivityBarrier(activity.open())
         let endpoint = try f.endpoint()
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         let update = try installer.acquireExclusive()
         endpoint.setMode(try f.mode(.away)) { XCTAssertNil($0) }
         XCTAssertTrue(try f.records().isEmpty)
         XCTAssertEqual(f.environment.invalidated.value, 1)
         update.close()
         let retry = try f.endpoint()
-        retry.hello { XCTAssertEqual($0, 1) }
+        retry.hello { XCTAssertEqual($0, 2) }
         retry.setMode(try f.mode(.away)) { XCTAssertNotNil($0) }
         XCTAssertEqual(try f.current(retry).state.mode, .away)
         try installer.acquireExclusive().close()
@@ -315,7 +319,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
                     if changed { XCTAssertEqual(chmod(path, 0o644), 0) }
                     return status
                 }, publish: { try access.publish($0) }, setMode: { try access.setMode($0) })
-            endpoint.hello { XCTAssertEqual($0, 1) }
+            endpoint.hello { XCTAssertEqual($0, 2) }
             if changed {
                 endpoint.current { XCTAssertNil($0) }
                 XCTAssertEqual(chmod(path, 0o600), 0)
@@ -422,7 +426,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         let activity = try ReleaseActivityFixture(), installer = try activity.open(), f = try Fixture()
         try f.journal.attachReleaseActivityBarrier(activity.open())
         let endpoint = try f.endpoint()
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         endpoint.current { first in
             XCTAssertNotNil(first)
             endpoint.current { XCTAssertNotNil($0); Self.assertUpdateBusy(installer) }
@@ -490,7 +494,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         let raw = NativeDriver(endpoint: server.listener.endpoint, policy: server.policy, requirement: requirement)
         raw.start(closed: {})
         let hello = await withCheckedContinuation { continuation in raw.invoke(.hello) { continuation.resume(returning: $0) } }
-        guard case .version(1) = hello else { raw.close(); return XCTFail("Native replay fixture did not negotiate") }
+        guard case .version(2) = hello else { raw.close(); return XCTFail("Native replay fixture did not negotiate") }
         let crossed = try AuthorityPresenceCodec.encodeModeChange(binding: initial.binding, sequence: 1, mode: .present, expectedRevision: 3)
         let refused = await withCheckedContinuation { continuation in raw.invoke(.setMode(crossed)) { continuation.resume(returning: $0) } }
         switch refused {
@@ -576,7 +580,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
 
     func testVerifiedHandshakeAndEverySelectorUseTheRealOwner() throws {
         let f = try Fixture(), endpoint = try f.endpoint()
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         let initial = try f.current(endpoint)
         XCTAssertEqual(initial.binding, f.binding); XCTAssertEqual(initial.state, .init(mode: .automatic, revision: 0))
         XCTAssertEqual(initial.routing.reason, .detectorUnavailable)
@@ -602,14 +606,14 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(f.environment.invalidated.value, 1)
         }
         let f = try Fixture(), endpoint = try f.endpoint()
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         f.environment.denied.value = true
         endpoint.setMode(try f.mode(.present)) { XCTAssertNil($0) }
         XCTAssertTrue(try f.records().isEmpty)
     }
     func testStaleRevisionReturnsCurrentStatusWithoutSilentlyOverwriting() throws {
         let f = try Fixture(), endpoint = try f.endpoint(), result = Box<Data?>(nil)
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         let moment = f.environment.now()
         _ = try f.journal.withRequests { try $0.setLocalRoutingMode(.present, expectedRevision: 0, now: moment, receiptTimeMs: nil) }
         endpoint.setMode(try f.mode(.away)) { result.value = $0 }
@@ -623,7 +627,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
     func testWrongScopeEpochConnectionAndSequenceCannotChangeMode() throws {
         for change in 0..<6 {
             let f = try Fixture(), endpoint = try f.endpoint()
-            endpoint.hello { XCTAssertEqual($0, 1) }
+            endpoint.hello { XCTAssertEqual($0, 2) }
             let binding = try AuthorityPresenceBinding(macID: change == 0 ? Data(repeating: 9, count: 16) : f.mac,
                 accountID: change == 1 ? Data(repeating: 9, count: 16) : f.account,
                 clockEpoch: change == 2 ? UUID() : f.binding.clockEpoch, connectionID: change == 3 ? UUID() : f.binding.connectionID)
@@ -633,7 +637,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
     }
     func testPublicationReplayClosesAndWithdrawsItsObservation() throws {
         let f = try Fixture(), endpoint = try f.endpoint(), payload = try f.publication()
-        endpoint.hello { XCTAssertEqual($0, 1) }
+        endpoint.hello { XCTAssertEqual($0, 2) }
         endpoint.publish(payload) { XCTAssertNotNil($0) }
         XCTAssertEqual(try f.current(endpoint).routing.reason, .remoteDesktop)
         endpoint.publish(payload) { XCTAssertNil($0) }
@@ -643,12 +647,12 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
     func testDiscardedReplacementPublicationCannotReturnSuccessOrWithdrawAnotherObserver() throws {
         for timestamp: UInt64 in [90, 100] {
             let f = try Fixture(), first = try f.endpoint()
-            first.hello { XCTAssertEqual($0, 1) }
+            first.hello { XCTAssertEqual($0, 2) }
             first.publish(try f.publication()) { XCTAssertNotNil($0) }
             let replacementBinding = try AuthorityPresenceBinding(macID: f.mac, accountID: f.account,
                 clockEpoch: f.binding.clockEpoch, connectionID: UUID())
             let replacement = try f.endpoint(binding: replacementBinding)
-            replacement.hello { XCTAssertEqual($0, 1) }
+            replacement.hello { XCTAssertEqual($0, 2) }
             replacement.publish(try f.publication(sampledAt: timestamp, binding: replacementBinding)) { XCTAssertNil($0) }
             XCTAssertEqual(f.environment.invalidated.value, 1)
             XCTAssertEqual(try f.current(first).routing.reason, .remoteDesktop)
@@ -658,7 +662,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             let freshBinding = try AuthorityPresenceBinding(macID: f.mac, accountID: f.account,
                 clockEpoch: f.binding.clockEpoch, connectionID: UUID())
             let fresh = try f.endpoint(binding: freshBinding)
-            fresh.hello { XCTAssertEqual($0, 1) }
+            fresh.hello { XCTAssertEqual($0, 2) }
             fresh.publish(try f.publication(binding: freshBinding)) { XCTAssertNotNil($0) }
             replacement.close(); first.close()
             XCTAssertEqual(try f.current(fresh).routing.reason, .remoteDesktop)
@@ -671,7 +675,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         let f = try Fixture(), first = try f.endpoint()
         let next = try AuthorityPresenceBinding(macID: f.mac, accountID: f.account, clockEpoch: f.binding.clockEpoch, connectionID: UUID())
         let second = try f.endpoint(binding: next)
-        first.hello { XCTAssertEqual($0, 1) }; second.hello { XCTAssertEqual($0, 1) }
+        first.hello { XCTAssertEqual($0, 2) }; second.hello { XCTAssertEqual($0, 2) }
         first.publish(try f.publication()) { XCTAssertNotNil($0) }
         f.environment.time.value = 110
         second.publish(try f.publication(binding: next)) { XCTAssertNotNil($0) }
@@ -683,7 +687,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
     func testChangedAppPolicyAndInvalidRootCodePreventAllAccess() throws {
         for selector in 0..<3 {
             let f = try Fixture(), endpoint = try f.endpoint()
-            endpoint.hello { XCTAssertEqual($0, 1) }
+            endpoint.hello { XCTAssertEqual($0, 2) }
             let snapshot = try XCTUnwrap(f.journal.read { try $0.codePolicy() })
             let replacement = try Fixture.appEntry(generation: 2)
             _ = try f.journal.write { try $0.installCodePolicy(.init(entries: [replacement]), expectedRevision: snapshot.revision) }
@@ -693,19 +697,69 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
             XCTAssertTrue(try f.records().isEmpty)
         }
         let f = try Fixture(), endpoint = try f.endpoint()
-        endpoint.hello { XCTAssertEqual($0, 1) }; f.environment.selfDenied.value = true
+        endpoint.hello { XCTAssertEqual($0, 2) }; f.environment.selfDenied.value = true
         endpoint.setMode(try f.mode(.present)) { XCTAssertNil($0) }
         XCTAssertTrue(try f.records().isEmpty)
     }
     func testFutureAndExpiredSamplesCannotReplacePresence() throws {
         for time: UInt64 in [101, 1100] {
             let f = try Fixture(), endpoint = try f.endpoint()
-            endpoint.hello { XCTAssertEqual($0, 1) }
+            endpoint.hello { XCTAssertEqual($0, 2) }
             if time == 1100 { f.environment.time.value = time }
             endpoint.publish(try f.publication(sampledAt: time == 101 ? 101 : 100)) { XCTAssertNil($0) }
             XCTAssertEqual(try f.access.status(binding: f.binding).routing.reason, .detectorUnavailable)
             XCTAssertTrue(try f.records().isEmpty)
         }
+    }
+    func testLateCancelIsANormalAnswerThatKeepsTheConnectionAndThePresence() throws {
+        let f = try Fixture(), endpoint = try f.endpoint(), id = Data(repeating: 9, count: 16)
+        endpoint.hello { XCTAssertEqual($0, 2) }
+        endpoint.publish(try f.publication()) { XCTAssertNotNil($0) }
+        let before = try f.current(endpoint).routing
+        let reply = Box<Data?>(nil)
+        endpoint.cancelRequest(try AuthorityPresenceCodec.encodeCancellation(binding: f.binding, sequence: 2, requestID: id)) { reply.value = $0 }
+        let expected = AuthorityPresenceCancellation(binding: f.binding, sequence: 2, requestID: id)
+        XCTAssertEqual(try AuthorityPresenceCodec.decodeCancellationReply(XCTUnwrap(reply.value), expected: expected), .ended)
+        XCTAssertEqual(try f.current(endpoint).routing, before)
+        XCTAssertEqual(f.environment.invalidated.value, 0)
+        XCTAssertTrue(try f.records().isEmpty)
+
+        // A replayed operation is an error, as for a mode change.
+        endpoint.cancelRequest(try AuthorityPresenceCodec.encodeCancellation(binding: f.binding, sequence: 2, requestID: id)) { XCTAssertNil($0) }
+        XCTAssertEqual(f.environment.invalidated.value, 1)
+    }
+    func testWaitingRequestsKeepTheirLimitsOnTheWire() throws {
+        let f = try Fixture(), status = try f.access.status(binding: f.binding)
+        func encoded(count: Int, program: String?, notShown: UInt64 = 3) throws -> (AuthorityPresenceStatus, Data) {
+            var value = status
+            value.waiting = .init(shown: (0..<count).map {
+                .init(id: Data(repeating: UInt8($0), count: 16), program: program, ageMilliseconds: .max)
+            }, notShown: notShown)
+            return (value, try AuthorityPresenceCodec.encodeStatus(value))
+        }
+        for program in [nil, String(repeating: "a", count: 64)] {
+            let (value, bytes) = try encoded(count: 20, program: program)
+            XCTAssertLessThanOrEqual(bytes.count, AuthorityPresenceCodec.maximumBytes)
+            XCTAssertEqual(try AuthorityPresenceCodec.decodeStatus(bytes, expectedMacID: f.mac, expectedAccountID: f.account).waiting, value.waiting)
+        }
+        XCTAssertThrowsError(try encoded(count: 21, program: nil))
+        XCTAssertThrowsError(try encoded(count: 1, program: String(repeating: "a", count: 65)))
+        XCTAssertThrowsError(try encoded(count: 1, program: ""))
+    }
+    func testRequestingProgramHasTheNameThatThePhoneShows() {
+        func name(_ paths: String?...) -> String? {
+            RequestingProgram.name(.init(completeness: .complete, entries: paths.map {
+                .init(pid: 1, pidVersion: 1, executablePath: $0.map { Data($0.utf8) }, uid: 501)
+            }, reason: .none))
+        }
+        XCTAssertEqual(name("/bin/zsh", "/usr/bin/login", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), "Terminal")
+        XCTAssertEqual(name(nil, "/usr/local/bin/backup-tool", "/sbin/launchd"), "backup-tool")
+        XCTAssertNil(name()); XCTAssertNil(name(nil)); XCTAssertNil(name("/Applications/ .app/Contents/MacOS/x"))
+        XCTAssertEqual(name("/tmp/a\u{202e}b\n\u{a0}c"), "a\\u{202e}b\\n\\u{a0}c")
+        let long = name("/tmp/" + String(repeating: "é", count: 200))
+        XCTAssertEqual(long, String(repeating: "é", count: 30) + "…")
+        XCTAssertNil(RequestingProgram.name(.init(completeness: .complete, entries: [
+            .init(pid: 1, pidVersion: 1, executablePath: Data([0x2f, 0xff]), uid: 501)], reason: .none)))
     }
     func testCodecPreservesUnknownSignalsAndRejectsUnknownFieldsVersionsAndValues() throws {
         let f = try Fixture(), at = PresenceMoment(epoch: f.binding.clockEpoch, milliseconds: 100)
@@ -731,7 +785,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
     func testReplyCanStartNextOperationAtCapacityOne() throws {
         let f = try Fixture(), endpoint = try f.endpoint(), payload = try f.mode(.present)
         endpoint.hello { version in
-            XCTAssertEqual(version, 1)
+            XCTAssertEqual(version, 2)
             endpoint.current { current in
                 XCTAssertNotNil(current)
                 endpoint.setMode(payload) { XCTAssertNotNil($0) }
@@ -876,7 +930,7 @@ final class AuthorityPresenceXPCTests: XCTestCase, @unchecked Sendable {
         func hello() async throws {
             let result = Box<(Bool, Data?)>((false, nil))
             let failed: @Sendable (Error) -> Void = { _ in result.value = (true, nil) }
-            let expected = rootWire ? AuthorityMaintenanceChannelScope.protocolVersion : 1
+            let expected = rootWire ? AuthorityMaintenanceChannelScope.protocolVersion : AuthorityPresenceCodec.interfaceVersion
             let reply: @Sendable (UInt64) -> Void = { result.value = (true, $0 == expected ? Data([1]) : nil) }
             if rootWire { (connection.remoteObjectProxyWithErrorHandler(failed) as? any AuthorityMaintenanceXPCProtocol)?.hello(reply: reply) }
             else { (connection.remoteObjectProxyWithErrorHandler(failed) as? any AuthorityPresenceXPCProtocol)?.hello(reply: reply) }
