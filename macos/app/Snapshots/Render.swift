@@ -52,6 +52,9 @@ struct RenderSetupPreview {
         ]
         let sheets: [(String, PushRelayDisplay, String)] = [
             ("new", relay(.notConfigured, nil), ""), ("ready", relay(.ready), address), ("not-allowed", relay(.macNotAllowed), address),
+            ("access-refused", .init(reply: SampleModel.relayReply(.accessRefused, endpoint: address, token: true)), address),
+            ("access-waiting", .init(reply: SampleModel.relayReply(.ready, endpoint: address, token: true)), address),
+            ("access-ready", .init(reply: SampleModel.relayReply(.ready, endpoint: address, token: true, allowsPhones: true)), address),
         ]
         for dark in [false, true] {
             for (label, login, presence, relay) in windows {

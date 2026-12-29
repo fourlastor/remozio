@@ -26,7 +26,7 @@ enum JournalContinuityDigest {
         guard sqlite3_get_autocommit(db) == 0 else { throw JournalDatabaseError.expiredTransaction }
         let format = try AuthorityJournalSchema.continuityFormat(on: db)
         let catalog = try requireCatalog(db, recoveryFormat: format.hasPairingRecovery, tier: format.tier,
-            permanentReplay: format.hasPermanentReplay, pushRelay: format.hasPushRelay)
+            permanentReplay: format.hasPermanentReplay, pushRelay: format.pushRelayTables)
         return try withUnsafeTemporaryAllocation(byteCount: DigestEncoder.capacity, alignment: 1) { buffer in
             try JournalContinuityDigests(
                 authority: digest(db, tables: catalog.authority, domain: "authority", schema: format.authoritySchema, buffer: buffer),
@@ -35,7 +35,7 @@ enum JournalContinuityDigest {
     }
 
     static func requireCatalog(_ db: OpaquePointer, recoveryFormat: Bool, tier: Int64,
-                               permanentReplay: Bool = false, pushRelay: Bool = false) throws -> (authority: [String], ledger: [String]) {
+                               permanentReplay: Bool = false, pushRelay: [String] = []) throws -> (authority: [String], ledger: [String]) {
         var tables = Set<String>()
         try rows(db, "SELECT name FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name") { row in
             guard let name = sqlite3_column_text(row, 0) else { throw JournalDatabaseError.incompatibleStore }
@@ -52,7 +52,7 @@ enum JournalContinuityDigest {
             + (tier >= 17 ? ["update_scheduling_state_v1", "update_scheduling_operations_v1"] : [])
             + (tier >= 18 ? [GatewayAuthorityJournal.abandonmentTable] : [])
             + (recoveryFormat ? [AuthorityJournalSchema.tierTable, PairingRecoveryStageJournal.table] : [])
-            + (pushRelay ? PushRelayJournal.tables : [])
+            + pushRelay
         let ledgerTables = Self.ledgerTables + (tier >= 14 ? ["history_recoveries_v1"] : [])
             + (permanentReplay ? ["command_submissions_v1", ReplayDetailJournal.table, PermanentReplayCounters.ledgerTable] : [])
         guard tables == Set(authorityTables + ledgerTables) else { throw JournalDatabaseError.incompatibleStore }

@@ -39,44 +39,48 @@ public struct PhoneRelayUpgrade: Sendable, Equatable {
     let request: Data
     let publicKey: Data
     let signature: Data
+    let access: PushRelayAccessToken?
 
     var path: String { Self.path(kind) }
     var subprotocol: String { kind == .control ? PhoneRelayProtocol.controlSubprotocol : PhoneRelayProtocol.dataSubprotocol }
     private static func path(_ kind: Kind) -> String { kind == .control ? "/v1/relay/mac" : "/v1/relay/mac-connection" }
 
     /// Root signs the control connection, or the Mac's side of one phone connection that the relay named.
-    static func signed(endpoint: PushRelayEndpoint, connection: Data?, timestamp: Int64, id: Data, publicKey: Data,
+    static func signed(endpoint: PushRelayEndpoint, access: PushRelayAccessToken? = nil, connection: Data?, timestamp: Int64, id: Data, publicKey: Data,
                        sign: (Data) throws -> Data) throws -> PhoneRelayUpgrade {
         guard id.count == 16, connection.map({ $0.count == 16 }) ?? true, timestamp >= 0 else { throw PushRelayError.invalidField }
         let kind = connection == nil ? Kind.control : .connection
         let name = connection.map { ",\"connection\":\"\(PushRelayBase64URL.encode($0))\"" } ?? ""
         let request = Data("{\"ts\":\(timestamp),\"id\":\"\(PushRelayBase64URL.encode(id))\"\(name)}".utf8)
         let signature = try sign(Data("\(PushRelayRequest.signatureContext)\n\(endpoint.host)\n\(path(kind))\n".utf8) + request)
-        return try .init(endpoint: endpoint, kind: kind, request: request, publicKey: publicKey, signature: signature)
+        return try .init(endpoint: endpoint, kind: kind, request: request, publicKey: publicKey, signature: signature, access: access)
     }
 
-    private init(endpoint: PushRelayEndpoint, kind: Kind, request: Data, publicKey: Data, signature: Data) throws {
+    private init(endpoint: PushRelayEndpoint, kind: Kind, request: Data, publicKey: Data, signature: Data, access: PushRelayAccessToken?) throws {
         guard publicKey.count == 65, publicKey.first == 4, signature.count == 64, (1...256).contains(request.count) else {
             throw PushRelayError.invalidField
         }
         self.endpoint = endpoint; self.kind = kind; self.request = request
-        self.publicKey = publicKey; self.signature = signature
+        self.publicKey = publicKey; self.signature = signature; self.access = access
     }
 
     func encode() throws -> Data {
-        try DeterministicCBOR.encode(.map([0: .unsigned(1), 1: .text(endpoint.origin), 2: .unsigned(kind.rawValue), 3: .bytes(request),
-            4: .bytes(publicKey), 5: .bytes(signature)]), limits: Self.limits)
+        var fields: [UInt64: CBORValue] = [0: .unsigned(1), 1: .text(endpoint.origin), 2: .unsigned(kind.rawValue), 3: .bytes(request),
+            4: .bytes(publicKey), 5: .bytes(signature)]
+        if let access { fields[6] = .text(access.clientID); fields[7] = .text(access.clientSecret) }
+        return try DeterministicCBOR.encode(.map(fields), limits: Self.limits)
     }
 
     static func decode(_ bytes: Data) throws -> PhoneRelayUpgrade {
-        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys) == Set(UInt64(0)...5),
+        guard case .map(let f) = try DeterministicCBOR.decode(bytes, limits: limits), Set(f.keys).subtracting([6, 7]) == Set(UInt64(0)...5),
               f[0] == .unsigned(1), case .text(let origin) = f[1], case .unsigned(let value) = f[2], let kind = Kind(rawValue: value),
               case .bytes(let request) = f[3], case .bytes(let key) = f[4], case .bytes(let signature) = f[5] else {
             throw PushRelayError.invalidReply
         }
         let endpoint = try PushRelayEndpoint(origin)
         guard endpoint.origin == origin else { throw PushRelayError.invalidReply }
-        return try .init(endpoint: endpoint, kind: kind, request: request, publicKey: key, signature: signature)
+        return try .init(endpoint: endpoint, kind: kind, request: request, publicKey: key, signature: signature,
+            access: .decode(f[6], f[7]))
     }
 
     var urlRequest: URLRequest {
@@ -86,8 +90,9 @@ public struct PhoneRelayUpgrade: Sendable, Equatable {
         value.setValue(PushRelayBase64URL.encode(publicKey), forHTTPHeaderField: "Remozio-Key")
         value.setValue(PushRelayBase64URL.encode(request), forHTTPHeaderField: "Remozio-Request")
         value.setValue(PushRelayBase64URL.encode(signature), forHTTPHeaderField: "Remozio-Signature")
+        access?.apply(to: &value)
         return value
     }
 
-    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 1024, maxDepth: 1, maxItems: 16) } }
+    private static var limits: CBORLimits { get throws { try CBORLimits(maxBytes: 2048, maxDepth: 1, maxItems: 32) } }
 }
