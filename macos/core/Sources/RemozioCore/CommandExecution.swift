@@ -26,6 +26,7 @@ final class CommandExecution {
     private var pipeControls: CommandPipeControlChannel?
     private var outputRelays: [CommandOutputRelay] = []
     private var deliveryWaitsForOutput = false, stopWaitingForOutput = false
+    private var nextCallerCheck: ContinuousClock.Instant?
     private var monitorOwned = false
     private var targetActive = false
     private var pendingSignals: [UInt32] = []
@@ -156,13 +157,18 @@ final class CommandExecution {
         }
         let first = try relayed(output)
         // One private pipe for `2>&1` keeps the order of the two streams.
-        return try (first, CommandOutputRelay.isSameStream(output, error) ? first : relayed(error))
+        let shared = try first != output && CommandOutputRelay.isSameStream(output, error)
+        return try (first, shared ? first : relayed(error))
     }
     /// The caller reads its output after the command line ends, so everything must be there by then.
     /// A caller that is gone, or that presses Ctrl-C after the command ended, does not wait for a slow reader.
     private func outputHasLeft() -> Bool {
         guard releaseSucceeded, !stopWaitingForOutput, let validation else { return true }
         if outputRelays.map({ $0.hasPassedOnEverything() }).allSatisfy({ $0 }) { return true }
+        // A slow reader can take minutes, and this check verifies the caller's code signature.
+        let now = ContinuousClock.now
+        if let nextCallerCheck, now < nextCallerCheck { return false }
+        nextCallerCheck = now + .seconds(1)
         do {
             try resources.recheckCaller(expression: validation.callerExpression, userID: validation.callerUserID,
                 auditSessionID: validation.callerSessionID)

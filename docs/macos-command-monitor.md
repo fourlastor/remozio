@@ -109,7 +109,7 @@ So a command does not write directly to a pipe or a socket of its caller. A seco
 command -> private pipe -> output helper -> pipe or socket of the caller
 ```
 
-- **One process for each stream.** When output and errors are the same pipe (`2>&1`), one private pipe carries both, and their order stays. Input, files, `/dev/null` and terminals stay direct.
+- **One process for each stream.** When output and errors are the same pipe (`2>&1`), one private pipe carries both, and their order stays. macOS cannot tell if two network sockets are the same, so these always get two processes. Input, files, `/dev/null` and terminals stay direct.
 - **Rights.** It starts as Root, and first becomes the user who asked for the command, also when the command itself runs as Root. That user's primary group is its only group. It has the reading end of the private pipe, the caller's stream and one channel to Root, and closes everything else.
 - **Slow reader.** It holds at most 64 KiB and then waits, so the command waits too. It does not change the flags of the caller's stream.
 - **Closed reader.** It looks for up to one second if the command line is gone, or has another parent than at its start. If so, it drops the output from then on. Otherwise it ends, and the command gets `SIGPIPE`.

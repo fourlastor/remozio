@@ -1,11 +1,13 @@
 import Darwin
 import Foundation
+import os
 import RemozioMach
 
 /// Root's side of the helper process that copies one output stream of a command to the caller's pipe or socket.
 /// The helper keeps the command running after its caller is gone (#1439). It lives as long as the command, or a
 /// program that the command left behind, holds the private pipe, so it can outlive this object.
 final class CommandOutputRelay {
+    private static let logger = Logger(subsystem: "dev.sebastiano.remozio.macos.authority", category: "command-output")
     struct Caller { let userID: uid_t, groupID: gid_t, process: remozio_output_relay_caller_t }
     /// The writing end for the command. The owner closes it as soon as the command has its copy.
     private(set) var source: Int32
@@ -22,6 +24,7 @@ final class CommandOutputRelay {
         exit.setEventHandler {
             var status: Int32 = 0
             while waitpid(process, &status, 0) < 0, errno == EINTR { }
+            if status != 0 { Self.logger.error("The output helper ended with status \(status, privacy: .public)") }
             exit.cancel()
         }
         exit.resume()
@@ -33,9 +36,10 @@ final class CommandOutputRelay {
         let type = try information(descriptor).st_mode & S_IFMT
         return type == S_IFIFO || type == S_IFSOCK
     }
+    /// macOS gives every TCP socket the inode 0, so two of them can never be recognized as one stream.
     static func isSameStream(_ first: Int32, _ second: Int32) throws -> Bool {
         let first = try information(first), second = try information(second)
-        return first.st_dev == second.st_dev && first.st_ino == second.st_ino && first.st_mode & S_IFMT == second.st_mode & S_IFMT
+        return first.st_ino != 0 && first.st_dev == second.st_dev && first.st_ino == second.st_ino && first.st_mode & S_IFMT == second.st_mode & S_IFMT
     }
     private static func information(_ descriptor: Int32) throws -> stat {
         var value = stat()

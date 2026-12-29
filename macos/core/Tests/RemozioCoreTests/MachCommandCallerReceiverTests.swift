@@ -10997,6 +10997,42 @@ extension MachCommandCallerReceiverTests {
         try awaitDispatchCleanup(test.authority)
         XCTAssertEqual(try readOutput(reader), Data(), "The reader must see the end of the output")
     }
+    /// macOS gives every TCP socket the same device and inode numbers, so they do not show that two streams are one.
+    func testOutputAndErrorsOnTwoNetworkConnectionsStaySeparate() throws {
+        let output = try connectedSockets(), errors = try connectedSockets()
+        defer { _ = Darwin.close(output.reader); _ = Darwin.close(errors.reader) }
+        let test = try startRelayedCommand("echo out; echo problem >&2", output: output.writer, error: errors.writer)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try readOutput(output.reader), Data("out\n".utf8))
+        XCTAssertEqual(try readOutput(errors.reader), Data("problem\n".utf8))
+    }
+    private func connectedSockets() throws -> (reader: Int32, writer: Int32) {
+        var address = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET); address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let listener = socket(AF_INET, SOCK_STREAM, 0), writer = socket(AF_INET, SOCK_STREAM, 0)
+        defer { _ = Darwin.close(listener) }
+        let connected = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0
+                    && connect(writer, $0, length) == 0
+            }
+        }
+        let reader = connected ? accept(listener, nil, nil) : -1
+        guard reader >= 0, fcntl(reader, F_SETFD, FD_CLOEXEC) == 0, fcntl(writer, F_SETFD, FD_CLOEXEC) == 0 else { throw MachCommandCallerError.unavailable }
+        return (reader, writer)
+    }
+    func testOneFileThatTheCallerOpenedTwiceKeepsTwoPositions() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("remozio-relay-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let output = Darwin.open(file.path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600), errors = Darwin.open(file.path, O_WRONLY | O_CLOEXEC)
+        let test = try startRelayedCommand("echo 123456; echo abc >&2", output: output, error: errors)
+        defer { test.control.close() }
+        XCTAssertEqual(try result(test), .exited(0))
+        try awaitDispatchCleanup(test.authority)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "abc\n56\n", "Files stay direct, as in a shell")
+    }
     func testRelayedErrorsArriveWhileNobodyReadsTheOutput() throws {
         let output = try outputPipe(), errors = try outputPipe(); defer { _ = Darwin.close(output.reader); _ = Darwin.close(errors.reader) }
         // The output is larger than the caller's pipe, the helper's buffer and the private pipe together.
