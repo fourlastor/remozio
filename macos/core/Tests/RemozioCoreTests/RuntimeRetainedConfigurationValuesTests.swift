@@ -134,6 +134,23 @@ final class RuntimeRetainedConfigurationValuesTests: XCTestCase {
         XCTAssertThrowsError(try f.retain(release: other))
         XCTAssertNil(try f.f.machine.runtimeActivation(accountID: f.f.account.accountID).plan)
     }
+    /// The same command settings with audit delivery selected in the innermost service configuration.
+    private static func selectingAudit(_ source: AuthorityCommandStartupConfiguration) throws -> AuthorityCommandStartupConfiguration {
+        let limits = try CBORLimits(maxBytes: 65_536, maxDepth: 3, maxItems: 512)
+        func replacing(_ bytes: Data, _ key: UInt64, _ value: CBORValue) throws -> Data {
+            guard case .map(var fields) = try DeterministicCBOR.decode(bytes, limits: limits) else {
+                throw RuntimeActivationError.invalidPlan
+            }
+            fields[key] = value
+            return try DeterministicCBOR.encode(.map(fields), limits: limits)
+        }
+        let presence = source.presence, wake = presence.wake, request = wake.request
+        let service = try replacing(request.service.canonicalBytes, 11, .array([.unsigned(PhoneAuditReleaseContract.version)]))
+        let nextRequest = try replacing(request.canonicalBytes, 1, .bytes(service))
+        let nextWake = try replacing(wake.canonicalBytes, 1, .bytes(nextRequest))
+        let nextPresence = try replacing(presence.canonicalBytes, 1, .bytes(nextWake))
+        return try .decode(replacing(source.canonicalBytes, 1, .bytes(nextPresence)))
+    }
     func testAuditSelectionRequiresDeliveryReadersBeyondCodecSupport() throws {
         let f = try Fixture(auditDelivery: false), source = f.f.plan
         let material = try RuntimePreparationMaterial(materialID: f.f.material.materialID, services: f.f.services,
@@ -146,7 +163,7 @@ final class RuntimeRetainedConfigurationValuesTests: XCTestCase {
             settingsHost: hosts.transport)
         XCTAssertThrowsError(try RuntimeActivationPlan.retainingPublished(account: f.f.account,
             initialization: f.initialization, reference: material.reference, inventory: f.inventory,
-            installedRelease: XCTUnwrap(f.f.nativeRelease), command: RuntimeAuditUpgradeConfiguration.command(source.host.command),
+            installedRelease: XCTUnwrap(f.f.nativeRelease), command: Self.selectingAudit(source.host.command),
             transport: transport, host: nil, gatewaySettingsHost: hosts.gateway, clients: f.clients))
         XCTAssertNil(try f.f.machine.runtimeActivation(accountID: f.f.account.accountID).plan)
     }

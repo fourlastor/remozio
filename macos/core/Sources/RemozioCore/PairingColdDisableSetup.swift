@@ -53,7 +53,6 @@ public enum PairingColdDisableSetup {
             guard try AdministrativeSetupConfiguration.load(path: startup).canonicalBytes == pinnedSetup,
                   try DynamicCodeValidation.selfPath() == executable else { throw PairingColdDisableError.changedConfiguration }
             try DynamicCodeValidation.validateSelf(requirement: requirement)
-            try RuntimeAuditUpgradeStartupFence.requireOpen(macID: macID, accountID: accountID)
         }
         func verifyOwner() throws {
             try verifyConfiguration()

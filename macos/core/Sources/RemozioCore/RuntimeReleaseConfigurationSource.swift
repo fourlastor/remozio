@@ -35,9 +35,6 @@ struct RuntimeReleaseConfigurationSource {
         guard getuid() == 0, geteuid() == 0 else { throw JournalLeaseError.rootRequired }
         let paths = try RuntimePreparationPaths(accountID: account.accountID)
         try verifyCurrent()
-        if let preparation = account.preparation {
-            try RuntimeAuditUpgradeStartupFence.requireOpen(macID: preparation.macID, accountID: account.accountID)
-        }
         func directory(_ path: String, _ visibility: ProtectedSetupDirectory.Visibility) throws -> ProtectedSetupDirectory {
             try .init(anchor: "/", relativePath: String(path.dropFirst()), owner: 0, visibility: visibility, createIfMissing: false)
         }
