@@ -98,6 +98,14 @@ An approved command that has started continues when its caller goes away. `--on-
 
 Root also ends all waiting requests when the last phone is revoked, because nobody can answer them anymore.
 
+**Cancel on the Mac.** While a request waits, the Remozio menu in the menu bar shows it with the name of the program that asked and its age. **Cancel Request** ends it, and Root records `userCancelled`.
+
+- The menu shows only requests of the same user and the same login session. A request from an SSH session is on the phone, but not in the menu.
+- Root takes the user and the login session from the kernel, for the process that asked and for the app. A request of another session gets the same answer as an unknown one.
+- The menu never shows the command. The name comes from a path, so it is a hint and no proof. It is the same name that the phone shows.
+- The menu shows at most 20 requests and says how many more wait.
+- If an approval came first, the app says that the command may be running. Cancel never stops a command that has started.
+
 **Programs that wait for a key.** A shell at its prompt, `vim`, `less` or `top` would wait forever, because nobody can press a key anymore. With `continue`, Root therefore looks at the command's private terminal after the caller is gone:
 
 - **The program in front reads single keys** (canonical mode is off): Root sends it `SIGHUP`, as a closed terminal does. It sends the signal only after the same program stayed in this mode for 1 second, because a shell passes through the mode between two commands.

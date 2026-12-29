@@ -24,6 +24,7 @@ public struct AuthorityPresenceStatus: Sendable {
     public let state: RoutingState
     public let routing: PresenceRouting
     public let conflict: Bool
+    public var waiting = WaitingRequests.none
 }
 
 struct AuthorityPresencePublication: Sendable {
@@ -39,9 +40,17 @@ struct AuthorityPresenceModeChange: Sendable {
     let expectedRevision: UInt64
 }
 
-/// Version one local IPC. Messages contain coarse signals, never keystrokes, windows or remote session identifiers.
+struct AuthorityPresenceCancellation: Sendable {
+    let binding: AuthorityPresenceBinding
+    let sequence: UInt64
+    let requestID: Data
+}
+
+/// Version one local IPC. Messages contain coarse signals, never keystrokes, windows, commands or remote session identifiers.
 public enum AuthorityPresenceCodec {
     public static let maximumBytes = 4096
+    /// Version 2 adds the waiting requests and their cancellation.
+    static let interfaceVersion: UInt64 = 2
     public static func encodeStatus(_ value: AuthorityPresenceStatus) throws -> Data {
         guard value.sampledAt.epoch == value.binding.clockEpoch else { throw invalid }
         var fields = prefix(value.binding)
@@ -49,17 +58,32 @@ public enum AuthorityPresenceCodec {
         fields[6] = .text(value.state.mode.rawValue); fields[7] = .unsigned(value.state.revision)
         fields[8] = .text(value.routing.destination.rawValue); fields[9] = .text(value.routing.reason.rawValue)
         fields[10] = .unsigned(value.routing.detectionLimited ? 1 : 0); fields[11] = .unsigned(value.conflict ? 1 : 0)
+        guard value.waiting.shown.count <= WaitingRequests.maximumShown, value.waiting.shown.allSatisfy({
+            $0.id.count == 16 && ($0.program?.utf8.count ?? 1) > 0 && ($0.program?.utf8.count ?? 0) <= WaitingRequests.maximumProgramBytes
+        }) else { throw invalid }
+        fields[12] = .array(value.waiting.shown.map {
+            .array([.bytes($0.id), $0.program.map { .text($0) } ?? .null, .unsigned($0.ageMilliseconds)])
+        })
+        fields[13] = .unsigned(value.waiting.notShown)
         return try encode(fields)
     }
     public static func decodeStatus(_ bytes: Data, expectedMacID: Data, expectedAccountID: Data) throws -> AuthorityPresenceStatus {
-        let fields = try decode(bytes, count: 12), binding = try binding(fields)
+        let fields = try decode(bytes, count: 14), binding = try binding(fields)
         guard binding.macID == expectedMacID, binding.accountID == expectedAccountID,
               case .text(let modeString) = fields[6], let mode = RoutingMode(rawValue: modeString),
               case .text(let destinationString) = fields[8], let destination = RequestDestination(rawValue: destinationString),
-              case .text(let reasonString) = fields[9], let reason = PresenceReason(rawValue: reasonString) else { throw invalid }
+              case .text(let reasonString) = fields[9], let reason = PresenceReason(rawValue: reasonString),
+              case .array(let requests) = fields[12] else { throw invalid }
+        let shown = try requests.map { value -> WaitingRequest in
+            guard case .array(let parts) = value, parts.count == 3, case .bytes(let id) = parts[0] else { throw invalid }
+            let program: String?
+            switch parts[1] { case .null: program = nil; case .text(let text): program = text; default: throw invalid }
+            return .init(id: id, program: program, ageMilliseconds: try number(parts[2]))
+        }
         let result = AuthorityPresenceStatus(binding: binding, sampledAt: .init(epoch: binding.clockEpoch, milliseconds: try number(fields[5])),
             state: .init(mode: mode, revision: try number(fields[7])),
-            routing: .init(destination: destination, reason: reason, detectionLimited: try boolean(fields[10])), conflict: try boolean(fields[11]))
+            routing: .init(destination: destination, reason: reason, detectionLimited: try boolean(fields[10])), conflict: try boolean(fields[11]),
+            waiting: .init(shown: shown, notShown: try number(fields[13])))
         guard try encodeStatus(result) == bytes else { throw invalid }
         return result
     }
@@ -124,8 +148,31 @@ public enum AuthorityPresenceCodec {
         guard try encodeModeChange(binding: binding, sequence: sequence, mode: mode, expectedRevision: result.expectedRevision) == bytes else { throw invalid }
         return result
     }
+    static func encodeCancellation(binding: AuthorityPresenceBinding, sequence: UInt64, requestID: Data) throws -> Data {
+        guard sequence > 0, requestID.count == 16 else { throw invalid }
+        var fields = prefix(binding)
+        fields[5] = .unsigned(sequence); fields[6] = .bytes(requestID)
+        return try encode(fields)
+    }
+    static func decodeCancellation(_ bytes: Data) throws -> AuthorityPresenceCancellation {
+        let fields = try decode(bytes, count: 7), binding = try binding(fields), sequence = try number(fields[5])
+        guard case .bytes(let id) = fields[6],
+              try encodeCancellation(binding: binding, sequence: sequence, requestID: id) == bytes else { throw invalid }
+        return .init(binding: binding, sequence: sequence, requestID: id)
+    }
+    /// The reply repeats the request, so an answer never counts for another one.
+    static func encodeCancellationReply(_ value: AuthorityPresenceCancellation, result: WaitingRequestCancellation) throws -> Data {
+        var fields = prefix(value.binding)
+        fields[5] = .unsigned(value.sequence); fields[6] = .bytes(value.requestID); fields[7] = .unsigned(result.rawValue)
+        return try encode(fields)
+    }
+    static func decodeCancellationReply(_ bytes: Data, expected: AuthorityPresenceCancellation) throws -> WaitingRequestCancellation {
+        guard let result = WaitingRequestCancellation(rawValue: try number(decode(bytes, count: 8)[7])),
+              try encodeCancellationReply(expected, result: result) == bytes else { throw invalid }
+        return result
+    }
     private static var invalid: AuthorityPresenceIPCError { .invalidMessage }
-    private static var limits: CBORLimits { get throws { try .init(maxBytes: maximumBytes, maxDepth: 2, maxItems: 128) } }
+    private static var limits: CBORLimits { get throws { try .init(maxBytes: maximumBytes, maxDepth: 3, maxItems: 256) } }
     private static func prefix(_ binding: AuthorityPresenceBinding) -> [UInt64: CBORValue] {
         [0: .unsigned(1), 1: .bytes(binding.macID), 2: .bytes(binding.accountID),
          3: .bytes(uuidBytes(binding.clockEpoch)), 4: .bytes(uuidBytes(binding.connectionID))]

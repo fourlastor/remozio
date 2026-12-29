@@ -6,6 +6,7 @@ import Foundation
     func current(reply: @escaping @Sendable (Data?) -> Void)
     func publish(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void)
     func setMode(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void)
+    func cancelRequest(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void)
 }
 
 /// Operations and disconnect share one lock. A closing observer cannot publish again after withdrawal.
@@ -22,6 +23,7 @@ final class AuthorityPresenceXPCEndpoint: NSObject, AuthorityPresenceXPCProtocol
     private let status: @Sendable () throws -> AuthorityPresenceStatus
     private let publishSnapshot: @Sendable (AuthorityPresencePublication) throws -> AuthorityPresenceStatus
     private let changeMode: @Sendable (AuthorityPresenceModeChange) throws -> AuthorityPresenceStatus
+    private let cancelWaiting: @Sendable (AuthorityPresenceCancellation) throws -> WaitingRequestCancellation
     private var ready = false
     private var closed = false
     private var busy = false
@@ -31,12 +33,17 @@ final class AuthorityPresenceXPCEndpoint: NSObject, AuthorityPresenceXPCProtocol
                      budget: AuthorityXPCWorkBudget, access: AuthorityPresenceAccess,
                      onHandshake: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void) throws {
         guard policy.expectedUserID > 0 else { throw AuthorityPresenceError.invalidConfiguration }
-        _ = try policy.verifyCredentials(connection)
+        let peer = try policy.verifyCredentials(connection)
+        let requester = LocalRequester(userID: peer.userID, auditSessionID: peer.auditSessionID)
         let invocation = XPCInvocationGuard(connection: connection, policy: policy)
-        self.init(binding: binding, budget: budget, verify: { _ = try invocation.verifyInvocation() },
+        self.init(binding: binding, budget: budget, verify: {
+                guard try invocation.verifyInvocation() == peer else { throw XPCPeerPolicyError.wrongPeer }
+            },
             acquireActivity: { try access.acquireReleaseActivity() }, verifyCurrent: { try access.verifyCurrent() }, invalidate: { [weak connection] in connection?.invalidate(); onClose() },
             onHandshake: onHandshake, withdraw: { access.withdraw(observer: binding.connectionID) },
-            status: { try access.status(binding: binding) }, publish: { try access.publish($0) }, setMode: { try access.setMode($0) })
+            status: { try access.status(binding: binding, requester: requester) },
+            publish: { try access.publish($0, requester: requester) }, setMode: { try access.setMode($0, requester: requester) },
+            cancel: { try access.cancel($0, requester: requester) })
         policy.configure(connection)
         connection.exportedInterface = NSXPCInterface(with: AuthorityPresenceXPCProtocol.self)
         connection.exportedObject = self
@@ -49,11 +56,12 @@ final class AuthorityPresenceXPCEndpoint: NSObject, AuthorityPresenceXPCProtocol
          onHandshake: @escaping @Sendable () -> Void = {}, withdraw: @escaping @Sendable () -> Void,
          status: @escaping @Sendable () throws -> AuthorityPresenceStatus,
          publish: @escaping @Sendable (AuthorityPresencePublication) throws -> AuthorityPresenceStatus,
-         setMode: @escaping @Sendable (AuthorityPresenceModeChange) throws -> AuthorityPresenceStatus) {
+         setMode: @escaping @Sendable (AuthorityPresenceModeChange) throws -> AuthorityPresenceStatus,
+         cancel: @escaping @Sendable (AuthorityPresenceCancellation) throws -> WaitingRequestCancellation = { _ in .ended }) {
         self.acquireActivity = acquireActivity
         self.binding = binding; self.budget = budget; self.verify = verify; self.verifyCurrent = verifyCurrent
         self.invalidate = invalidate; self.onHandshake = onHandshake; self.withdraw = withdraw
-        self.status = status; publishSnapshot = publish; changeMode = setMode
+        self.status = status; publishSnapshot = publish; changeMode = setMode; cancelWaiting = cancel
     }
     deinit { withdraw() }
     func close() {
@@ -68,7 +76,7 @@ final class AuthorityPresenceXPCEndpoint: NSObject, AuthorityPresenceXPCProtocol
             let completed = try work(handshake: true) { try verifyCurrent(); ready = true }
             defer { completed.activity?.close() }
             onHandshake()
-            send { reply(1) }
+            send { reply(AuthorityPresenceCodec.interfaceVersion) }
         } catch { close(); reply(0) }
     }
     func current(reply: @escaping @Sendable (Data?) -> Void) {
@@ -86,6 +94,14 @@ final class AuthorityPresenceXPCEndpoint: NSObject, AuthorityPresenceXPCProtocol
             let value = try AuthorityPresenceCodec.decodeModeChange(payload)
             try consume(value.binding, sequence: value.sequence)
             return try checkedStatus(changeMode(value))
+        }
+    }
+    /// A cancel that comes too late is a normal answer. An error would close the connection and withdraw this Mac's presence.
+    func cancelRequest(_ payload: Data, reply: @escaping @Sendable (Data?) -> Void) {
+        respond(reply) {
+            let value = try AuthorityPresenceCodec.decodeCancellation(payload)
+            try consume(value.binding, sequence: value.sequence)
+            return try AuthorityPresenceCodec.encodeCancellationReply(value, result: cancelWaiting(value))
         }
     }
     private func consume(_ received: AuthorityPresenceBinding, sequence next: UInt64) throws {

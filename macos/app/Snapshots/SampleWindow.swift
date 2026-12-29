@@ -21,7 +21,7 @@ struct SampleApp: App {
         }
 
         MenuBarExtra {
-            RemozioMenu(display: model.presence, setMode: model.setMode)
+            RemozioMenu(display: model.presence, setMode: model.setMode, cancel: model.cancelRequest)
         } label: {
             Image(nsImage: Look.menuBarImage(available: model.presence.available))
         }

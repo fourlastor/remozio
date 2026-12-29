@@ -152,7 +152,13 @@ final class SampleModel {
         case .network, .comparison, .expired, .reply, .connection: finishSetup()
         case .ready, .waiting:
             finishSetup(); phones.state.phones = [SamplePhones.first]; showPhones()
-            if next == .waiting { runCommand() }
+            if next == .waiting {
+                runCommand()
+                presence.waiting = .init(shown: [
+                    .init(id: Data(repeating: 1, count: 16), program: "Terminal", ageMilliseconds: 130_000),
+                    .init(id: Data(repeating: 2, count: 16), program: "backup-tool", ageMilliseconds: 8_000),
+                ], notShown: 0)
+            }
         case .fingerprint:
             finishSetup(); phones.state.phones = [SamplePhones.first]; phones.state.fingerprintChanged = true; showPhones()
         case .phones:
@@ -185,6 +191,11 @@ final class SampleModel {
         presence.mode = mode
         presence.detail = mode == .present ? "New requests stay on this Mac." : "New requests go to your phones."
         showPhones()
+    }
+
+    func cancelRequest(_ id: Data) async -> String? {
+        presence.waiting = .init(shown: presence.waiting.shown.filter { $0.id != id }, notShown: 0)
+        return nil
     }
 
     func setLogin(_ enabled: Bool) async { login.state = enabled ? .requiresApproval : .notRegistered }
