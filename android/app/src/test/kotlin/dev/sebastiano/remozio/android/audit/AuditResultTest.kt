@@ -29,6 +29,11 @@ class AuditResultTest {
             result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.USER_CANCELLED))
         assertEquals(Triple(Mark.DASH, R.string.result_cancelled, R.string.result_restarted),
             result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.AUTHORITY_RESTARTED))
+        assertEquals(Triple(Mark.DASH, R.string.result_cancelled, R.string.result_requester_exited),
+            result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.REQUESTER_EXITED))
+        // The last phone was revoked while the request waited.
+        assertEquals(Triple(Mark.DASH, R.string.result_cancelled, R.string.result_not_run),
+            result(AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.REVOKED))
         assertEquals(Triple(Mark.QUESTION, R.string.result_disappeared, null),
             result(AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, AuditReason.TARGET_DISAPPEARED))
         assertEquals(Triple(Mark.CLOCK, R.string.status_time_ran_out, R.string.result_not_run),

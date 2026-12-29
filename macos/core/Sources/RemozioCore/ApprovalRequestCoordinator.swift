@@ -9,6 +9,10 @@ public enum ApprovalCoordinatorError: Error, Equatable {
 
 public enum PendingRequestRetirement: Sendable {
     case cancelled, deadlineElapsed, targetTimedOut, targetDisappeared, authorityRestart
+    /// The process that asked ended. Nothing started, and nobody waits for the answer.
+    case requesterExited
+    /// No phone remains that can answer.
+    case noApprover
 }
 
 /// Trusted adapter input after capture validation. The coordinator supplies scope, request ID, and fresh challenge.
@@ -124,6 +128,8 @@ public final class ApprovalRequestCoordinator {
     }
     private var entries: [Data: Entry] = [:]
     private var expiryNotifications: [Data: ApprovalRequestState] = [:]
+    /// Requests that waited when the last phone was revoked. The next sweep ends them.
+    private var withoutApprover: Set<Data> = []
 
     public init(database: JournalDatabase, writer: AuditEpochWriter, clockEpoch: UUID,
                 maximumRequests: Int, maximumRetainedBytes: Int, requestLimits: CBORLimits, captureLimits: CBORLimits,
@@ -282,7 +288,8 @@ public final class ApprovalRequestCoordinator {
             return try tx.approvalTrustSnapshot().revision
         }
         guard current == selection.revision else { return .staleSelection }
-        return try write { tx in
+        var phoneRemains = true
+        let status = try write { tx -> PhoneRevocationStatus in
             try verifyHost(tx)
             try recheckAdministrator()
             if let predecessor = try tx.approvalEnrollments().first(where: { DeliveryRecipient($0) == selection.phone }),
@@ -296,9 +303,14 @@ public final class ApprovalRequestCoordinator {
                 case nil: return .revokedOnMac
                 }
             }
-            return try tx.revokeManagedPhone(selection.phone, expectedTrustRevision: selection.revision,
+            let status = try tx.revokeManagedPhone(selection.phone, expectedTrustRevision: selection.revision,
                 eventID: eventID, writer: writer, expectedAuditHead: head(tx))
+            phoneRemains = try tx.approvalEnrollments().contains { $0.approval.active }
+            return status
         }
+        // A phone is the only place to answer until the Mac can approve a command itself (#1427).
+        if !phoneRemains { withoutApprover.formUnion(waitingRequests()) }
+        return status
     }
 
     func stageRePair(phoneID: Data, proposalDigest: Data, now: () throws -> AuthorityMoment,
@@ -781,12 +793,30 @@ public final class ApprovalRequestCoordinator {
 
     func retirePendingForUninstall(now: AuthorityMoment, receiptTimeMs: UInt64?) throws {
         guard try releaseActivity?.isUninstalling(macID: mac) == true else { return }
-        let pending = entries.keys.filter { id in
-            entries[id]?.retained.map { $0.phase == .queued || $0.phase == .presented } == true
-        }.sorted { $0.lexicographicallyPrecedes($1) }
-        for id in pending {
+        for id in waitingRequests() {
             _ = try retirePending(requestID: id, reason: .cancelled, now: now, receiptTimeMs: receiptTimeMs)
         }
+    }
+
+    /// Ends each waiting request that nobody can use: its caller ended, or its last phone was revoked.
+    /// An elapsed request is left to `expirePending`. A sweep with nothing to end writes nothing (#1200).
+    func retireAbandoned(now: AuthorityMoment, receiptTimeMs: UInt64?) throws {
+        try checkClock(now)
+        for id in waitingRequests() {
+            guard let entry = entries[id], now.milliseconds < entry.state.deadlineMilliseconds else { continue }
+            let reason: PendingRequestRetirement
+            if entry.command?.requesterExited() == true { reason = .requesterExited }
+            else if withoutApprover.contains(id) { reason = .noApprover }
+            else { continue }
+            _ = try retirePending(requestID: id, reason: reason, now: now, receiptTimeMs: receiptTimeMs)
+        }
+        withoutApprover.removeAll()
+    }
+
+    private func waitingRequests() -> [Data] {
+        entries.keys.filter { id in
+            entries[id]?.retained.map { $0.phase == .queued || $0.phase == .presented } == true
+        }.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
     /// A Mac-observed pending lifecycle change. A phone decline must use its signed decision instead.
@@ -804,6 +834,8 @@ public final class ApprovalRequestCoordinator {
         case .targetTimedOut: event = .expire; auditReason = .targetTimedOut; statusReason = .targetTimedOut
         case .targetDisappeared: event = .loseTarget; auditReason = .targetDisappeared; statusReason = .targetDisappeared
         case .authorityRestart: event = .restartAuthority; auditReason = .authorityRestarted; statusReason = .authorityRestarted
+        case .requesterExited: event = .cancel; auditReason = .requesterExited; statusReason = .requesterExited
+        case .noApprover: event = .cancel; auditReason = .revoked; statusReason = .noDispatchProved
         }
         let phase = try RequestLifecycle.transition(from: retained.phase, event: event)
         let kind: AuditEventKind = phase == .expired ? .expired : phase == .unknown ? .unknownOutcome : .cancelled

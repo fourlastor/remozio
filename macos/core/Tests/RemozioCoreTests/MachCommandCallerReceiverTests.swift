@@ -2792,7 +2792,8 @@ final class MachCommandCallerReceiverTests: XCTestCase {
     }
 
     func testCommandDeclineAndPendingRetirementCloseOriginalObjects() throws {
-        for reason in [PendingRequestRetirement.cancelled, .deadlineElapsed, .targetTimedOut, .targetDisappeared, .authorityRestart] {
+        for reason in [PendingRequestRetirement.cancelled, .deadlineElapsed, .targetTimedOut, .targetDisappeared, .authorityRestart,
+                       .requesterExited, .noApprover] {
             let fixture = try CommandRequestFixture(), (received, command) = try requestCommand()
             let request = try admitCommand(command, fixture: fixture)
             _ = try fixture.requests.retirePending(requestID: request.requestID, reason: reason,
@@ -6568,6 +6569,32 @@ extension MachCommandCallerReceiverTests {
             _ = try fixture.consume(request)
         }
         return (peer, request, try dispatchLauncher(fixture))
+    }
+
+    func testWaitingRequestEndsOnlyAfterItsCallerExits() throws {
+        for checkpointed in [false, true] {
+            let fixture = try CommandRequestFixture(checkpointed: checkpointed), endpoint = try Endpoint()
+            let peer = try Peer(endpoint: endpoint, submission: commandSubmission().canonicalBytes)
+            let received = try receiver(endpoint, expression: peer.expression, maximum: 8192).receiveIOInput(timeoutMilliseconds: 5000)
+            let command = try assemble(received, callerExpression: peer.expression)
+            let request = try fixture.requests.admitCommand(command, draft: fixture.draft(command), expression: peer.expression,
+                userID: geteuid(), auditSessionID: nil, now: { fixture.now() }, receiptTimeMs: nil)
+            let binding = CapturedSubmission(id: Data(repeating: 88, count: 16), nonce: Data(repeating: 89, count: 32), callerBinding: assemblyBinding)
+            let (_, living) = try requestCommand(binding: binding), other = try admitCommand(living, fixture: fixture)
+            let records = try fixture.auditRecordCount
+            try fixture.requests.retireAbandoned(now: fixture.now(120), receiptTimeMs: nil)
+            XCTAssertEqual(try fixture.requests.state(requestID: request.requestID).phase, .queued)
+            XCTAssertEqual(try fixture.auditRecordCount, records)
+
+            try peer.stop()
+            for _ in 0..<2 { try fixture.requests.retireAbandoned(now: fixture.now(120), receiptTimeMs: nil) }
+            let state = try fixture.requests.state(requestID: request.requestID)
+            XCTAssertEqual(state.phase, .cancelled); XCTAssertEqual(state.reason, .requesterExited)
+            XCTAssertEqual(try fixture.auditRecordCount, records + 1)
+            XCTAssertThrowsError(try fixture.consume(request)) { XCTAssertEqual($0 as? ApprovalCoordinatorError, .notPending) }
+            XCTAssertThrowsError(try command.withBorrowedDirectoryDescriptor { _ in () })
+            XCTAssertEqual(try fixture.requests.state(requestID: other.requestID).phase, .queued)
+        }
     }
 
     func testCallerLifetimePreSpawnExitCommitsKnownNoDispatchForOriginalRequest() throws {

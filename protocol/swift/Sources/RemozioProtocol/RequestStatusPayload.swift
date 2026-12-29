@@ -4,6 +4,7 @@ public enum RequestStatusReason: UInt64, CaseIterable, Sendable {
     case none = 0, verifiedResult = 1, outcomeUnavailable = 2, declined = 3
     case userCancelled = 4, authorizationExpired = 5, targetTimedOut = 6
     case targetDisappeared = 7, authorityRestarted = 8, noDispatchProved = 9
+    case requesterExited = 10
 
     fileprivate func permits(_ phase: RequestPhase) -> Bool {
         switch self {
@@ -11,7 +12,7 @@ public enum RequestStatusReason: UInt64, CaseIterable, Sendable {
         case .verifiedResult: phase == .succeeded || phase == .failed
         case .outcomeUnavailable: phase == .unknown
         case .declined: phase == .declined
-        case .userCancelled, .targetDisappeared, .noDispatchProved: phase == .cancelled
+        case .userCancelled, .targetDisappeared, .noDispatchProved, .requesterExited: phase == .cancelled
         case .authorizationExpired, .targetTimedOut: phase == .expired
         case .authorityRestarted: phase == .cancelled || phase == .unknown
         }

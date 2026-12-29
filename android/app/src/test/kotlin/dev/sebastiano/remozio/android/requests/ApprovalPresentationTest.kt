@@ -37,6 +37,12 @@ class ApprovalPresentationTest {
         assertEquals(ApprovalResult.OTHER_PHONE, approvalResult(status(RequestPhase.DECLINED, RequestStatusReason.DECLINED, decidingPhone = other), phone))
     }
 
+    @Test fun aRequestWhoseProgramEndedNamesThatReason() {
+        assertEquals(ApprovalResult.REQUESTER_EXITED,
+            approvalResult(status(RequestPhase.CANCELLED, RequestStatusReason.REQUESTER_EXITED), phone, decisionMayHaveReachedMac = true))
+        assertEquals(ApprovalResult.CANCELLED, approvalResult(status(RequestPhase.CANCELLED, RequestStatusReason.USER_CANCELLED), phone))
+    }
+
     @Test fun theEndOfTheTimeVibratesOnceForBothClocks() {
         assertEquals(HapticFeedbackConstants.REJECT, approvalFeedback(null, ApprovalResult.TIME_RAN_OUT))
         assertNull(approvalFeedback(ApprovalResult.TIME_RAN_OUT, ApprovalResult.EXPIRED))

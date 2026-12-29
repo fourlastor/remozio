@@ -43,6 +43,9 @@ class RequestRecordTest {
         same(R.string.result_disappeared, R.string.result_not_run, R.string.record_nobody,
             status(RequestPhase.CANCELLED, RequestStatusReason.TARGET_DISAPPEARED, null), created,
             event(2, AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, AuditReason.TARGET_DISAPPEARED, 60_000))
+        same(R.string.result_cancelled, R.string.result_not_run, R.string.record_nobody,
+            status(RequestPhase.CANCELLED, RequestStatusReason.REQUESTER_EXITED, null), created,
+            event(2, AuditEventKind.CANCELLED, AuditOutcome.NO_DISPATCH, AuditReason.REQUESTER_EXITED, 60_000))
         same(R.string.result_unknown, R.string.record_ran_unknown, R.string.record_this_phone,
             status(RequestPhase.UNKNOWN, RequestStatusReason.OUTCOME_UNAVAILABLE, mine), created, consumed(AuditOutcome.ACCEPTED, AuditReason.NONE, mine),
             event(3, AuditEventKind.UNKNOWN_OUTCOME, AuditOutcome.UNRESOLVED, AuditReason.OUTCOME_UNAVAILABLE, 60_000, mine))

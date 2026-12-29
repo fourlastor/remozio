@@ -94,6 +94,10 @@ An approved command that has started continues when its caller goes away. `--on-
 | Ctrl-C or `SIGTERM` | The command gets the signal | The same |
 | The caller goes away before the command starts | The command does not run | The same |
 
+**A request that still waits for an answer.** Root ends it within about one second after the process that asked has ended, and records `requesterExited`. The phone then shows that the program that asked ended. Only the exit of the `remozio` process counts, as the kernel reports it. A paused `remozio`, or a crashed agent that leaves its `remozio` running, does not end the request.
+
+Root also ends all waiting requests when the last phone is revoked, because nobody can answer them anymore.
+
 **Programs that wait for a key.** A shell at its prompt, `vim`, `less` or `top` would wait forever, because nobody can press a key anymore. With `continue`, Root therefore looks at the command's private terminal after the caller is gone:
 
 - **The program in front reads single keys** (canonical mode is off): Root sends it `SIGHUP`, as a closed terminal does. It sends the signal only after the same program stayed in this mode for 1 second, because a shell passes through the mode between two commands.

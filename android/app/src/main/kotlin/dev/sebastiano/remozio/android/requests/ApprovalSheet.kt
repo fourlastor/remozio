@@ -65,6 +65,7 @@ import dev.remozio.protocol.AncestryCompleteness
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.CommandCapturePayload
 import dev.remozio.protocol.RequestPhase
+import dev.remozio.protocol.RequestStatusReason
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.ui.Answer
 import dev.sebastiano.remozio.android.ui.Answers
@@ -92,7 +93,7 @@ internal fun approvalCapture(snapshot: CommandRequestSnapshot, outcome: Approval
  * [TIME_RAN_OUT] comes from the phone's own clock. The phone may have missed an answer that the Mac already accepted.
  */
 internal enum class ApprovalResult {
-    PENDING, APPROVED, DENIED, EXPIRED, TIME_RAN_OUT, UNCONFIRMED, CANCELLED, OTHER_PHONE, UNAVAILABLE,
+    PENDING, APPROVED, DENIED, EXPIRED, TIME_RAN_OUT, UNCONFIRMED, CANCELLED, REQUESTER_EXITED, OTHER_PHONE, UNAVAILABLE,
 }
 
 internal fun approvalResult(
@@ -112,7 +113,8 @@ internal fun approvalResult(
         RequestPhase.AUTHORIZED, RequestPhase.EXECUTING, RequestPhase.SUCCEEDED, RequestPhase.FAILED ->
             if (decidingPhone == null) ApprovalResult.UNAVAILABLE else ApprovalResult.APPROVED
         RequestPhase.DECLINED -> if (decidingPhone == null) ApprovalResult.UNAVAILABLE else ApprovalResult.DENIED
-        RequestPhase.CANCELLED -> ApprovalResult.CANCELLED
+        RequestPhase.CANCELLED ->
+            if (signed.reason == RequestStatusReason.REQUESTER_EXITED) ApprovalResult.REQUESTER_EXITED else ApprovalResult.CANCELLED
         RequestPhase.EXPIRED -> ApprovalResult.EXPIRED
         RequestPhase.UNKNOWN -> ApprovalResult.UNAVAILABLE
     }
@@ -709,6 +711,7 @@ internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sendi
         ApprovalResult.TIME_RAN_OUT -> R.string.approval_time_ran_out
         ApprovalResult.UNCONFIRMED -> R.string.approval_send_unknown
         ApprovalResult.CANCELLED -> R.string.approval_cancelled
+        ApprovalResult.REQUESTER_EXITED -> R.string.approval_requester_exited
         ApprovalResult.OTHER_PHONE -> R.string.approval_other_phone
         ApprovalResult.PENDING, ApprovalResult.UNAVAILABLE -> R.string.approval_load_failed
     }
@@ -716,7 +719,7 @@ internal fun ApprovalOutcome(outcome: ApprovalResult, onClose: () -> Unit, sendi
         ApprovalResult.APPROVED -> Mark.CHECK
         ApprovalResult.DENIED -> Mark.CROSS
         ApprovalResult.EXPIRED, ApprovalResult.TIME_RAN_OUT -> Mark.CLOCK
-        ApprovalResult.CANCELLED, ApprovalResult.OTHER_PHONE -> Mark.DASH
+        ApprovalResult.CANCELLED, ApprovalResult.REQUESTER_EXITED, ApprovalResult.OTHER_PHONE -> Mark.DASH
         ApprovalResult.UNCONFIRMED, ApprovalResult.PENDING, ApprovalResult.UNAVAILABLE -> Mark.QUESTION
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

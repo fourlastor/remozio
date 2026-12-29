@@ -26,6 +26,7 @@ internal fun auditHeadline(event: AuditEventMetadata): StatusHeadline? {
         AuditOutcome.NO_DISPATCH -> when (event.reason) {
             AuditReason.USER_DECLINED -> StatusHeadline.DECLINED
             AuditReason.USER_CANCELLED -> StatusHeadline.CANCELLED
+            AuditReason.REQUESTER_EXITED -> StatusHeadline.REQUESTER_EXITED
             AuditReason.AUTHORITY_RESTARTED -> StatusHeadline.RESTART_CANCELLED
             else -> StatusHeadline.NOT_DISPATCHED
         }

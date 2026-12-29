@@ -21,7 +21,7 @@ class RequestStatusPayloadTest {
 
     @Test fun sharedStatusFieldsAndExactRoundTrips() {
         val vectors = vectors()
-        assertEquals(19, vectors.getValue("valid").jsonArray.size)
+        assertEquals(20, vectors.getValue("valid").jsonArray.size)
         assertEquals(RequestPhase.entries.toSet(), phases.toSet())
         for (row in vectors.getValue("valid").jsonArray) {
             val fields = row.jsonObject
@@ -48,7 +48,7 @@ class RequestStatusPayloadTest {
 
     @Test fun rejectsUnknownFieldsAndInconsistentStateOrTiming() {
         val rows = vectors().getValue("invalid").jsonArray
-        assertEquals(174, rows.size)
+        assertEquals(183, rows.size)
         for (row in rows) {
             val fields = row.jsonObject
             assertFailsWith<IllegalArgumentException>(fields.getValue("name").jsonPrimitive.content) {

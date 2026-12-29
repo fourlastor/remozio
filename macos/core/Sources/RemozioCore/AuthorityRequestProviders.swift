@@ -137,8 +137,10 @@ public struct AuthorityRequestProviders: Sendable {
 
     func expirePending(_ owner: ApprovalRequestCoordinator, clock: @Sendable () throws -> AuthorityMoment) throws -> [ApprovalRequestState] {
         let now = try clock(), receipt = receiptTime()
-        do { try owner.retirePendingForUninstall(now: now, receiptTimeMs: receipt) }
-        catch UpdateAdmissionBarrierError.busy { return [] }
+        do {
+            try owner.retirePendingForUninstall(now: now, receiptTimeMs: receipt)
+            try owner.retireAbandoned(now: now, receiptTimeMs: receipt)
+        } catch UpdateAdmissionBarrierError.busy { return [] }
         return try owner.expirePending(now: now, receiptTimeMs: receipt)
     }
     func requireConfiguration(_ configuration: AuthorityServiceConfiguration) throws {

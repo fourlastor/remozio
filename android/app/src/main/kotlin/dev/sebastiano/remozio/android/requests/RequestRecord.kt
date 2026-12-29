@@ -56,7 +56,8 @@ internal fun finishedRequest(snapshot: TrackedRequestStatus, phoneID: ByteArray,
 internal fun commandRan(headline: StatusHeadline): Int = when (headline) {
     StatusHeadline.SUCCEEDED -> R.string.result_finished
     StatusHeadline.FAILED -> R.string.result_failed
-    StatusHeadline.DECLINED, StatusHeadline.CANCELLED, StatusHeadline.DISAPPEARED, StatusHeadline.RESTART_CANCELLED, StatusHeadline.NOT_DISPATCHED,
+    StatusHeadline.DECLINED, StatusHeadline.CANCELLED, StatusHeadline.DISAPPEARED, StatusHeadline.REQUESTER_EXITED,
+    StatusHeadline.RESTART_CANCELLED, StatusHeadline.NOT_DISPATCHED,
     StatusHeadline.AUTHORIZATION_EXPIRED, StatusHeadline.TARGET_EXPIRED -> R.string.result_not_run
     StatusHeadline.QUEUED, StatusHeadline.PRESENTED, StatusHeadline.AUTHORIZED, StatusHeadline.EXECUTING, StatusHeadline.UNKNOWN -> R.string.record_ran_unknown
 }
@@ -83,7 +84,7 @@ internal fun RequestRecordContent(record: RequestRecord, macName: String, onDism
             TextButton(onClick = { close(onDismiss) }) { Text(stringResource(R.string.audit_close)) }
         }
         // The other details repeat a fact that has its own line here.
-        if (record.result.detail == R.string.result_restarted) Text(stringResource(R.string.result_restarted))
+        record.result.detail?.takeIf { it == R.string.result_restarted || it == R.string.result_requester_exited }?.let { Text(stringResource(it)) }
         RecordFact(R.string.record_mac, macName)
         record.ran?.let { RecordFact(R.string.record_command, stringResource(it)) }
         RecordFact(R.string.record_answer, stringResource(record.answeredBy))

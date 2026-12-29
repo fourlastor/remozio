@@ -24,7 +24,7 @@ final class RequestStatusPayloadTests: XCTestCase {
 
     func testSharedStatusFieldsAndExactRoundTrips() throws {
         let vectors = try vectors()
-        XCTAssertEqual(vectors.valid.count, 19)
+        XCTAssertEqual(vectors.valid.count, 20)
         XCTAssertEqual(Set(phases), Set(RequestPhase.allCases))
         for row in vectors.valid {
             let bytes = hex(row.hex)
@@ -47,7 +47,7 @@ final class RequestStatusPayloadTests: XCTestCase {
 
     func testRejectsUnknownFieldsAndInconsistentStateOrTiming() throws {
         let rows = try vectors().invalid
-        XCTAssertEqual(rows.count, 174)
+        XCTAssertEqual(rows.count, 183)
         for row in rows { XCTAssertThrowsError(try RequestStatusPayload.decode(hex(row.hex), limits: limits), row.name) }
     }
 

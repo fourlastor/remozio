@@ -111,6 +111,7 @@ import dev.remozio.protocol.*
     AuditReason.UPDATE_INTERRUPTED -> R.string.audit_reason_update_interrupted
     AuditReason.PEER_DISCONNECTED -> R.string.audit_reason_peer_disconnected
     AuditReason.MANUAL_STOP -> R.string.audit_reason_manual_stop
+    AuditReason.REQUESTER_EXITED -> R.string.result_requester_exited
 }
 
 @StringRes internal fun auditLabel(value: AuditEpochCause): Int = when (value) {
