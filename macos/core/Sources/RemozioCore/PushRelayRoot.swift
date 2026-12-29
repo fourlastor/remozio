@@ -14,6 +14,8 @@ public enum PushRelayStatus: Equatable, Sendable {
     case unreachable
     /// The relay refused a request as invalid. Root stops sending until the owner changes the address or selects Check.
     case requestRefused
+    /// Cloudflare Access refused a request before the relay saw it. The owner must enter a valid token.
+    case accessRefused
 }
 
 /// The relay key. In Root it is a Secure Enclave key that only Root can use.
@@ -42,6 +44,10 @@ public final class PushRelayRoot: @unchecked Sendable {
     static let maximumBatch = 8
     static let leaseMilliseconds: UInt64 = 30_000
     static let failureBackoffMilliseconds: UInt64 = 60_000
+    /// A new Access application or token needs about half a minute. After the first two minutes, Root asks rarely.
+    static let accessRetryMilliseconds: UInt64 = 10_000
+    static let accessRetryPeriodMilliseconds: UInt64 = 120_000
+    static let slowAccessRetryMilliseconds: UInt64 = 600_000
 
     /// Called inside the journal's request serialization, with the routing mode just read from the same journal.
     typealias Routing = @Sendable (ApprovalRequestCoordinator, RoutingMode, AuthorityMoment) throws -> PresenceRouting
@@ -67,6 +73,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         var oneShot = false
         /// The relay may have received it, also when no answer came back.
         var attempted = false
+        /// It waits until Access lets this Mac through again.
+        var accessRefused = false
         /// The recall that this wake answers.
         var recall: UUID?
         func isDue(at wallNow: UInt64) -> Bool { notBefore <= wallNow && leasedUntil <= wallNow }
@@ -85,9 +93,20 @@ public final class PushRelayRoot: @unchecked Sendable {
         var recalls: [Data: Recall] = [:]
         /// Ends with the answer and not with the request, so a lost answer is asked for again.
         var infoRequested = true
+        /// Since when Root repeats `info` because Access does not work yet, and when it asks next.
+        var accessWait: (since: UInt64, next: UInt64)?
+        /// Transport already got a signature for a control connection since the relay allowed them.
+        var controlSigned = false
         /// The relay whose last `info` answer allowed connections of phones. Root asks again after each start.
         var phoneRelay: PushRelayEndpoint?
         var closed = false
+
+        mutating func repeatInfo(after now: UInt64) {
+            let since = accessWait?.since ?? now
+            let wait = now < since + PushRelayRoot.accessRetryPeriodMilliseconds
+                ? PushRelayRoot.accessRetryMilliseconds : PushRelayRoot.slowAccessRetryMilliseconds
+            infoRequested = true; accessWait = (since, now + wait)
+        }
     }
 
     private let state = Mutex(State())
@@ -108,6 +127,7 @@ public final class PushRelayRoot: @unchecked Sendable {
     }
 
     var status: PushRelayStatus { state.withLock { $0.status } }
+    var allowsPhones: Bool { state.withLock { $0.phoneRelay != nil } }
 
     func start() throws {
         try journal.withRequests { [session] in try $0.beginWakePublicationSession(session) }
@@ -126,17 +146,34 @@ public final class PushRelayRoot: @unchecked Sendable {
     func setEndpoint(_ endpoint: PushRelayEndpoint?) throws {
         let changed = try journal.withRequests { try $0.updatePushRelay { try $0.setEndpoint(endpoint) } }
         state.withLock {
-            $0.infoRequested = true
+            $0.infoRequested = true; $0.accessWait = nil
             if changed { $0.phoneRelay = nil; $0.items.removeAll(); $0.order.removeAll(); $0.accepted.removeAll(); $0.recalls.removeAll(); $0.status = endpoint == nil ? .notConfigured : .checking }
         }
+    }
+
+    /// Saves or removes the Access token of the current relay. Everything that Access refused is sent again.
+    func setAccess(_ token: PushRelayAccessToken?) throws {
+        try journal.withRequests { try $0.updatePushRelay { try $0.setAccess(token) } }
+        state.withLock { current in
+            current.phoneRelay = nil
+            // A late answer to a question with the old token says nothing about the new one.
+            for (id, item) in current.items { if case .info = item.kind { current.items.removeValue(forKey: id) } }
+            current.order.removeAll { current.items[$0] == nil }
+        }
+        check()
     }
 
     /// The owner selected Check. The next work batch asks the relay for `info` again, and refused requests are tried again.
     func check() {
         state.withLock { current in
-            current.infoRequested = true
+            current.infoRequested = true; current.accessWait = nil
             if current.status != .notConfigured { current.status = .checking }
-            for id in current.order where current.items[id]?.notBefore == .max { current.items[id]?.notBefore = 0 }
+            for id in current.order {
+                guard var item = current.items[id] else { continue }
+                if case .info = item.kind { item.notBefore = 0 }
+                if item.notBefore == .max { item.notBefore = 0; item.accessRefused = false }
+                current.items[id] = item
+            }
         }
     }
 
@@ -188,7 +225,10 @@ public final class PushRelayRoot: @unchecked Sendable {
                 current.items.removeValue(forKey: id)
             }
             for (kind, fields) in standing where !current.items.values.contains(where: { $0.kind == kind }) {
-                let id = UUID(); current.items[id] = Item(kind: kind, fields: fields); current.order.append(id)
+                let id = UUID()
+                var item = Item(kind: kind, fields: fields)
+                if case .info = kind { item.notBefore = current.accessWait?.next ?? 0 }
+                current.items[id] = item; current.order.append(id)
             }
             current.order.removeAll { current.items[$0] == nil }
         }
@@ -303,7 +343,8 @@ public final class PushRelayRoot: @unchecked Sendable {
             return !current.closed && current.items.values.contains { $0.isDue(at: wallNow) }
         }
         let phoneRelay = state.withLock { $0.phoneRelay }
-        guard hasDueWork, let endpoint = try settings()?.endpoint else { return PushRelayWorkBatch(items: [], phoneRelay: phoneRelay) }
+        guard hasDueWork, let settings = try settings() else { return PushRelayWorkBatch(items: [], phoneRelay: phoneRelay) }
+        let endpoint = settings.endpoint
         let due: [(UUID, Data, PushRelayFields)] = state.withLock { current in
             guard !current.closed else { return [] }
             var batch: [(UUID, Data, PushRelayFields)] = []
@@ -330,15 +371,25 @@ public final class PushRelayRoot: @unchecked Sendable {
             let request = try PushRelayRequest(fields, timestamp: Int64(wallNow / 1000), id: requestID)
             let signature = try signer.sign(request.signedBytes(for: endpoint))
             return PushRelayWorkItem(workID: id, request: try PushRelaySignedRequest(endpoint: endpoint,
-                operation: request.operation, body: request.body, publicKey: publicKey, signature: signature))
+                operation: request.operation, body: request.body, publicKey: publicKey, signature: signature, access: settings.access))
         }, phoneRelay: phoneRelay)
     }
 
     /// Signs the Mac's control connection, or its side of one phone connection that the relay named. Nil while the relay
     /// may not carry connections of phones. The signature lets Transport reach the relay. It says nothing about a phone.
     func phoneRelayUpgrade(connection: Data?) throws -> PhoneRelayUpgrade? {
-        guard let endpoint = state.withLock({ $0.phoneRelay }) else { return nil }
-        return try .signed(endpoint: endpoint, connection: connection, timestamp: Int64(wall() / 1000),
+        guard let settings = try settings() else { return nil }
+        let allowed = state.withLock { current in
+            guard current.phoneRelay == settings.endpoint else { return false }
+            if connection == nil {
+                // The last control connection ended or did not open, and only Transport saw why. `info` tells Root.
+                if current.controlSigned { current.infoRequested = true }
+                current.controlSigned = true
+            }
+            return true
+        }
+        guard allowed else { return nil }
+        return try .signed(endpoint: settings.endpoint, access: settings.access, connection: connection, timestamp: Int64(wall() / 1000),
             id: PushRelayRegistration.random(16), publicKey: publicKey, sign: signer.sign)
     }
 
@@ -348,6 +399,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         guard let item = state.withLock({ $0.items[result.workID] }) else { return }
         let reply = result.status == 0 ? PushRelayReply.retry(afterSeconds: nil)
             : PushRelayReply.parse(operation: item.fields.operation, status: result.status, retryAfter: result.retryAfter, body: result.body)
+        // Asked only for these two answers, so a usual result needs no extra read.
+        let hasAccess: Bool = switch reply { case .accessRefused, .info: try settings()?.access != nil; default: false }
         var done = false
         switch (item.kind, reply) {
         case (.info(let endpoint), .info(let project, let package, let phoneRelay)):
@@ -355,8 +408,16 @@ public final class PushRelayRoot: @unchecked Sendable {
             state.withLock {
                 $0.status = .ready(projectID: project, packageName: package)
                 // The owner may have changed the address since this answer.
-                if $0.items[result.workID] != nil { $0.phoneRelay = phoneRelay ? endpoint : nil; $0.infoRequested = false }
+                guard $0.items[result.workID] != nil else { return }
+                if $0.phoneRelay == nil { $0.controlSigned = false }
+                $0.phoneRelay = phoneRelay ? endpoint : nil
+                // With a token saved, the owner waits for Access to protect the relay.
+                if hasAccess, !phoneRelay { $0.repeatInfo(after: wallNow) } else { $0.infoRequested = false; $0.accessWait = nil }
+                for id in $0.order where $0.items[id]?.accessRefused == true { $0.items[id]?.accessRefused = false; $0.items[id]?.notBefore = 0 }
             }
+            done = true
+        case (.info, .accessRefused) where hasAccess:
+            state.withLock { if $0.items[result.workID] != nil { $0.repeatInfo(after: wallNow) } }
             done = true
         case (.register(let phone, let candidate), .ok):
             try advance(phone, candidate, .register, .challenge); done = true
@@ -401,6 +462,7 @@ public final class PushRelayRoot: @unchecked Sendable {
         }
         let failure: PushRelayStatus? = switch reply {
         case .macNotAllowed, .badSignature: .macNotAllowed
+        case .accessRefused: .accessRefused
         case .relayMisconfigured: .relayMisconfigured
         case .badTime: .clockRejected
         case .retry: result.status == 0 ? .unreachable : nil
@@ -412,6 +474,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         let transient: Bool = switch reply { case .retry, .phoneLimit, .relayMisconfigured: true; default: false }
         state.withLock { current in
             if let failure { current.status = failure }
+            // A refused push or removal also starts the questions, so it goes out when Access works again.
+            if reply == .accessRefused, hasAccess, current.accessWait == nil { current.repeatInfo(after: wallNow) }
             let final = done || (!transient && item.oneShot)
             if final, case .wake(_, let phone) = item.kind, let recall = item.recall, current.recalls[phone]?.id == recall {
                 current.recalls.removeValue(forKey: phone)
@@ -423,6 +487,7 @@ public final class PushRelayRoot: @unchecked Sendable {
             }
             let wait: UInt64 = if case .retry(let seconds?) = reply { UInt64(seconds) * 1000 } else { Self.failureBackoffMilliseconds }
             retained.leasedUntil = 0; retained.notBefore = transient ? wallNow + wait : .max
+            retained.accessRefused = reply == .accessRefused
             current.items[result.workID] = retained
         }
     }

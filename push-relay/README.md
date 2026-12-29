@@ -107,25 +107,29 @@ In the Android app, open **Settings > Notifications** and import the `google-ser
 
 ## Use the phone on another network
 
-Status: nobody can use this yet. The Mac keeps a connection to a relay that allows it, but the Mac app cannot send the Access token yet, and the phone app does not connect. Those changes follow in issue #1419.
+Status: nobody can use this yet. The Mac can send the Access token and keeps a connection to the relay, but the phone app does not connect. That change follows in issue #1419.
 
 The phone and the Mac keep their own encrypted connection, and the relay only passes its data. The relay cannot read a request and cannot approve one.
 
 This part works only behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/), which stops strangers before they reach the Worker. Push works without it. In Cloudflare Zero Trust:
 
 1. Create a service token.
-2. Create a self-hosted Access application for the relay's exact address, for example `remozio-push-relay.<your-subdomain>.workers.dev`. Use an address and not the Worker itself, because Access for a whole Worker refuses WebSocket connections.
-3. Give it one policy with the action **Service Auth** that includes this token.
+2. On the Mac, open **Remozio > Settings > Push notifications** and save the token's Client ID and Client Secret. Do this **before the next step**: once Access is active, it refuses every request without the token, and push notifications stop.
+3. Create a self-hosted Access application for the relay's exact address, for example `remozio-push-relay.<your-subdomain>.workers.dev`. Use an address and not the Worker itself, because Access for a whole Worker refuses WebSocket connections.
+4. Give it one policy with the action **Service Auth** that includes this token.
+5. Wait until the Mac's settings say that Cloudflare Access protects the relay.
 
-A new Access application needs about half a minute until it works everywhere. During this time, some requests can still pass without the token, so do not trust one single check.
+A new Access application needs about half a minute until it works everywhere. During this time, some requests can still pass without the token, so do not trust one single check. The Mac asks every 10 seconds for two minutes, and then every 10 minutes. **Check** in the settings starts this again.
 
-From then on, Access also refuses push requests that do not have the token. Its answer is then status 403 with a web page, not the error format of the relay. The Mac app cannot send the token yet, so **do not turn on Access until the Mac app supports it**.
+When Access refuses a request, its answer is status 403 with a web page, not the error format of the relay. The Mac's settings then say that Access refused the token.
+
+The Mac keeps the token in Remozio's protected storage and sends it only to the relay address that you saved it for. The app never shows the secret again. A new relay address deletes the token, an uninstall deletes it with the other data, and the setup export does not contain it. A deleted token still works for anyone who has a copy, so rotate it in Cloudflare if you think that somebody does.
 
 **After you lose a phone,** do these steps in this order:
 
 1. Remove the phone on the Mac. This also ends the phone's open connections at the relay.
 2. In Cloudflare Zero Trust, **rotate** the service token. You cannot delete a token that an Access policy uses. The token keeps its client ID and gets a new secret. Cloudflare refuses the old secret after about 20 seconds.
-3. Give the new secret to your Mac and your other phones.
+3. On the Mac, select **Replace Token** in the push notification settings and enter the new secret. Your other phones need it too.
 
 After step 1, the lost phone cannot reach your Mac anymore, but it still has the old token. With it, somebody could use up the free daily requests of your Cloudflare account, and then push notifications stop too. Do not rotate the token first: Access would then also refuse the Mac's request to remove the phone, until the Mac has the new secret.
 

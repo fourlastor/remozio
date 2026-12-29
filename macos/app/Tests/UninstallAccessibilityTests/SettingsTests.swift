@@ -14,7 +14,7 @@ final class SettingsTests: XCTestCase {
     func testTheRelayRowNamesAWorkingRelayAndMarksOnlyProblems() {
         XCTAssertEqual(relay(.ready).summary, "push-relay.example.com")
         let calm: [PushRelayControlReply.Status] = [.notConfigured, .checking, .ready]
-        let problems: [PushRelayControlReply.Status] = [.macNotAllowed, .relayMisconfigured, .clockRejected, .unreachable, .invalidURL, .requestRefused]
+        let problems: [PushRelayControlReply.Status] = [.macNotAllowed, .relayMisconfigured, .clockRejected, .unreachable, .invalidURL, .requestRefused, .accessRefused]
         for status in calm { XCTAssertFalse(relay(status).needsAttention, "\(status)") }
         for status in problems {
             XCTAssertTrue(relay(status).needsAttention, "\(status)")
@@ -23,6 +23,19 @@ final class SettingsTests: XCTestCase {
         }
         XCTAssertTrue(relay(.checking, unanswered: true).needsAttention)
         XCTAssertFalse(PushRelayDisplay(notSetUp: true).needsAttention)
+    }
+
+    func testTheSheetSaysProtectedOnlyWhenTheRelayConfirmsIt() {
+        func display(_ status: PushRelayControlReply.Status, token: Bool = true, allowsPhones: Bool = false) -> PushRelayDisplay {
+            .init(reply: SampleModel.relayReply(status, endpoint: address, token: token, allowsPhones: allowsPhones))
+        }
+        let ready = display(.ready, allowsPhones: true), waiting = display(.ready)
+        XCTAssertNotEqual(ready.accessStatus, waiting.accessStatus)
+        XCTAssertFalse(ready.waitsForAccess)
+        XCTAssertTrue(waiting.waitsForAccess)
+        XCTAssertTrue(display(.accessRefused).waitsForAccess)
+        XCTAssertFalse(display(.ready, token: false).waitsForAccess, "Push alone needs no Access")
+        XCTAssertNotEqual(display(.accessRefused).status, display(.accessRefused, token: false).status)
     }
 
     func testTheSheetShowsTheCommandWhileTheRelayDoesNotAllowThisMac() {

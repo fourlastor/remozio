@@ -12,6 +12,7 @@ public struct PushRelaySettings: Equatable, Sendable {
     /// Set after a successful `info` call to the same endpoint. Phones must use this Firebase project and package.
     public let projectID: String?
     public let packageName: String?
+    let access: PushRelayAccessToken?
 }
 
 /// One paired phone's push registration at the relay.
@@ -42,6 +43,8 @@ struct PushRelayJournal {
     static let phonesTable = "push_relay_phones_v1"
     static let revocationsTable = "push_relay_revocations_v1"
     static let tables = [settingsTable, phonesTable, revocationsTable]
+    /// Not in `tables`: a journal from before the Access token has only those, and stays valid.
+    static let accessTable = "push_relay_access_v1"
     /// The relay refuses a 17th phone for one Mac.
     static let maximumPhones = 16
     static let maximumRevocations = 256
@@ -81,17 +84,49 @@ struct PushRelayJournal {
             let step = sqlite3_step(row)
             if step == SQLITE_DONE { return nil }
             guard step == SQLITE_ROW, let endpoint = text(row, 0) else { throw PushRelayJournalError.corruptData }
-            return PushRelaySettings(endpoint: try PushRelayEndpoint(endpoint), projectID: text(row, 1), packageName: text(row, 2))
+            return PushRelaySettings(endpoint: try PushRelayEndpoint(endpoint), projectID: text(row, 1), packageName: text(row, 2),
+                access: try access())
         }
+    }
+
+    private func access() throws -> PushRelayAccessToken? {
+        guard try AuthorityJournalSchema.pushRelayAccessInstalled(on: db) else { return nil }
+        return try query("SELECT client,secret FROM main.\(Self.accessTable) WHERE id=1", []) { row in
+            let step = sqlite3_step(row)
+            if step == SQLITE_DONE { return nil }
+            guard step == SQLITE_ROW, let client = text(row, 0), let secret = text(row, 1),
+                  let token = try? PushRelayAccessToken(clientID: client, clientSecret: secret) else { throw PushRelayJournalError.corruptData }
+            return token
+        }
+    }
+
+    /// Saves, replaces or removes the token of the current relay.
+    func setAccess(_ token: PushRelayAccessToken?) throws {
+        if try AuthorityJournalSchema.pushRelayAccessInstalled(on: db) {
+            try execute("DELETE FROM main.\(Self.accessTable)", [])
+        } else if token != nil {
+            try execute("""
+                CREATE TABLE main.\(Self.accessTable) (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    client TEXT NOT NULL CHECK(length(client) BETWEEN 1 AND \(PushRelayAccessToken.maximumBytes)),
+                    secret TEXT NOT NULL CHECK(length(secret) BETWEEN 1 AND \(PushRelayAccessToken.maximumBytes))
+                ) STRICT
+                """, [])
+        }
+        guard let token else { return }
+        guard try settings() != nil else { throw PushRelayJournalError.notConfigured }
+        try execute("INSERT INTO main.\(Self.accessTable) VALUES(1,?,?)", [.text(token.clientID), .text(token.clientSecret)])
     }
 
     /// A different relay knows none of the phones. Every phone registers again, and pending removals are dropped.
     /// A token can stay on the old relay. That is accepted: the old relay is the owner's own, only a Mac that the
     /// relay still allows can send through it, and the phone drops wakes for pairings that it does not know.
+    /// The Access token belongs to the old relay, so it goes too: another host must never see it.
     /// Setting the same endpoint again changes nothing.
     @discardableResult
     func setEndpoint(_ endpoint: PushRelayEndpoint?) throws -> Bool {
         guard try settings()?.endpoint != endpoint else { return false }
+        try setAccess(nil)
         try execute("DELETE FROM main.\(Self.settingsTable)", [])
         if let endpoint {
             try execute("INSERT INTO main.\(Self.settingsTable) VALUES(1,?,NULL,NULL)", [.text(endpoint.origin)])
