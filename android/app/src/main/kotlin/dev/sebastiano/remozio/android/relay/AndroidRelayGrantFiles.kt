@@ -38,7 +38,8 @@ internal class AndroidRelayGrantFiles(
 
     override fun read(recordID: CborValue.Bytes): PhoneRelayGrant? {
         val input = try { file(recordID).openRead() } catch (failure: FileNotFoundException) {
-            if (recordID !in records()) return null
+            // A first save that stopped halfway leaves only a ".new" file. Its hash never went out, so it costs nothing.
+            if (listOf("", ".bak").none { File(directory, recordID.hex() + it).exists() }) return null
             throw failure
         }
         val bytes = input.use { it.readNBytes(PhoneRelayGrantCipher.MAXIMUM_BYTES + 1) }

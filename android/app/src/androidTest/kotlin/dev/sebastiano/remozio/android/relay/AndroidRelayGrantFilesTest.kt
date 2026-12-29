@@ -3,12 +3,15 @@ package dev.sebastiano.remozio.android.relay
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.remozio.phone.relay.PhoneRelayGrant
 import dev.remozio.protocol.*
 import java.io.File
 import java.security.KeyStore
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -29,7 +32,8 @@ class AndroidRelayGrantFilesTest {
     private val second = CborValue.Bytes(ByteArray(16) { 0x2b })
     private val token = "synthetic-token"
     private val emulator = Build.HARDWARE == "ranchu"
-    private fun open() = if (emulator) AndroidRelayGrantFiles(context, alias, setOf(KeyProperties.SECURITY_LEVEL_SOFTWARE))
+    private fun open() = if (emulator) AndroidRelayGrantFiles(context, alias, setOf(KeyProperties.SECURITY_LEVEL_SOFTWARE,
+        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT, KeyProperties.SECURITY_LEVEL_STRONGBOX))
         else AndroidRelayGrantFiles(context, alias)
     private fun ready(secret: Int) = PhoneRelayGrant.create(ByteArray(32) { secret.toByte() }).let {
         it.answered(it.secretHash, PhoneRelayRoute("https://relay.example.org", ByteArray(32) { 1 }, ByteArray(32) { 2 },
@@ -80,7 +84,23 @@ class AndroidRelayGrantFilesTest {
 
     @Test fun theAppNeverUsesAKeyOutsideSecureHardware() {
         assumeTrue(emulator)
-        assertThrows(IllegalStateException::class.java) { AndroidRelayGrantFiles(context, alias).write(first, ready(1)) }
-        assertTrue(open().records().isEmpty())
+        open().write(first, ready(1))
+        val key = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null) as SecretKey
+        val info = SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java) as KeyInfo
+        assumeTrue(info.securityLevel == KeyProperties.SECURITY_LEVEL_SOFTWARE)
+        assertThrows(IllegalStateException::class.java) { AndroidRelayGrantFiles(context, alias).write(second, ready(1)) }
+        assertEquals(setOf(first), open().records())
+    }
+
+    @Test fun aFirstSaveThatStoppedHalfwayReadsAsNone() {
+        open().write(second, ready(2))
+        val unfinished = File(folder, "1a".repeat(16) + ".new")
+        unfinished.writeBytes(ByteArray(5))
+        assertNull(open().read(first))
+        open().write(first, ready(1)); assertTrue(checkNotNull(open().read(first)).ready)
+        // The sweep after a removed pairing also finds it.
+        open().delete(first); unfinished.writeBytes(ByteArray(5))
+        assertEquals(setOf(first, second), open().records())
+        open().delete(first); assertEquals(setOf(second), open().records()); assertFalse(unfinished.exists())
     }
 }
