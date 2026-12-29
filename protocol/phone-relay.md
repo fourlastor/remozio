@@ -56,12 +56,14 @@ One deterministic CBOR map with at most 8192 bytes:
 - It keeps one hash for each phone, and the newest wins. A late answer of the relay counts only for the hash that it answered.
 - It sends the relay at most one secret of a phone every 10 seconds, because each one closes the connections of that phone.
 - Unpairing, or a new pairing of the same phone, deletes the hash and asks the relay to forget the phone. A dead push token does not: it says nothing about the relay.
-- A new relay address deletes all hashes, because the old relay has seen the secrets.
+- When a pairing ends in any other way, for example through recovered gateway history, the same happens.
+- A new relay address deletes all hashes, because the old relay has seen the secrets. The Mac remembers which phones the old relay knows. When the same address comes back, it first asks that relay to forget them all, and the phones ask again.
 
 ## Rules for the phone
 
 - One secret for each relay address. A new address needs a new secret.
 - When it changes its secret, it keeps the old one until the new one is `ready`.
 - When the relay answers `phone_not_allowed`, it makes a new secret and asks the Mac over the local network.
+- When something in front of the relay refuses the phone, the answer is not in the relay's format, for example a login page of Cloudflare Access. The owner may have replaced the token. The phone then asks the Mac again over the local network, with the same hash, and gets the new headers.
 - It sends the headers only to the address in the same answer, and it never follows a redirect with them.
 - The secret, the headers and the hash never go into a log, a notification or a backup.

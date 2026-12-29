@@ -148,8 +148,12 @@ struct PushRelaySheet: View {
     let close: () -> Void
     @State private var token = AccessTokenEntry()
     @State private var confirmsRemoval = false
+    @State private var confirmsChange = false
 
     private var changed: Bool { !url.isEmpty && url != display.endpoint }
+
+    /// Another address also removes the token of the current relay.
+    private func save() { if display.hasAccessToken { confirmsChange = true } else { send(.set(url)) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -159,7 +163,7 @@ struct PushRelaySheet: View {
                 TextField("Relay address", text: $url, prompt: Text(verbatim: "https://relay.example.com"))
                     .textContentType(.URL).textFieldStyle(.roundedBorder).labelsHidden()
                     .disabled(display.working || display.notSetUp)
-                    .onSubmit { if changed, !display.working { send(.set(url)) } }
+                    .onSubmit { if changed, !display.working { save() } }
                 Button("Check") { send(.check) }
                     .disabled(display.working || display.endpoint == nil || changed)
             }
@@ -187,9 +191,12 @@ struct PushRelaySheet: View {
                 }
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
-                Button("Save") { send(.set(url)) }
+                Button("Save", action: save)
                     .keyboardShortcut(.defaultAction).mainAction()
                     .disabled(display.working || display.notSetUp || !changed)
+                    .confirmationDialog("Change the relay and remove its service token?", isPresented: $confirmsChange) {
+                        Button("Change Relay", role: .destructive) { send(.set(url)) }
+                    } message: { Text("The saved service token belongs to the current relay. Cloudflare does not show the Client Secret again.") }
             }
         }
         .fixedSize(horizontal: false, vertical: true)

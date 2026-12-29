@@ -901,6 +901,8 @@ final class GatewayAuthorityJournalTests: XCTestCase {
             }
         } catch Failure.injected { }
         let evidence = try XCTUnwrap(removal), history = try XCTUnwrap(gatewayEvidence([first, evidence], after: 1).1)
+        let binding = try candidate(first).binding
+        try allowAtRelay(db, phone: binding.phoneID, epoch: binding.enrollmentEpoch)
         let revision = try db.write { tx in
             let revision = try tx.recoverGatewayRevocation(canonicalPayload: evidence.canonicalPayload, signature: evidence.signature,
                 registration: trust().registration, expectedTrustRevision: before, eventID: id(22), receiptTimeMs: 1020,
@@ -911,13 +913,25 @@ final class GatewayAuthorityJournalTests: XCTestCase {
             return revision
         }
         XCTAssertNotEqual(revision, before)
+        XCTAssertEqual(try relayAccess(db), [])
         XCTAssertEqual(try db.read { try $0.gatewayAuthorityHead(trust().registration) }, 2)
         XCTAssertEqual(try db.read { try $0.gatewayAcknowledgment(trust().registration) }?.revision, 2)
         XCTAssertEqual(try f.scalar("SELECT count(*) FROM gateway_desired_tokens_v1"), "0")
+        try allowAtRelay(db, phone: binding.phoneID, epoch: id(99))
         XCTAssertTrue(try db.read { try $0.approvalTrustSnapshot() }.enrollments.isEmpty)
         XCTAssertEqual(try db.write { try $0.recoverGatewayRevocation(canonicalPayload: evidence.canonicalPayload, signature: evidence.signature,
             registration: trust().registration, expectedTrustRevision: revision, eventID: id(23), receiptTimeMs: 1020,
             writer: XCTUnwrap(writer), expectedAuditHead: 2) }, revision)
+        XCTAssertEqual(try relayAccess(db), [id(99)], "The old evidence says nothing about a newer pairing")
+    }
+    private func allowAtRelay(_ db: JournalDatabase, phone: Data, epoch: Data) throws {
+        try db.write { try $0.updatePushRelay {
+            try $0.setEndpoint(PushRelayEndpoint("https://relay.example.com"))
+            _ = try $0.allow(phoneID: phone, enrollmentEpoch: epoch, secretHash: Data(repeating: 40, count: 32))
+        } }
+    }
+    private func relayAccess(_ db: JournalDatabase) throws -> [Data] {
+        try db.read { try $0.withPushRelay { try $0?.relayPhones().map(\.enrollmentEpoch) ?? [] } }
     }
 
     func testReconciliationRequiresBothPermanentEvidenceAndInactiveEnrollment() throws {
@@ -1004,9 +1018,11 @@ final class GatewayAuthorityJournalTests: XCTestCase {
             relaySenderID: b.relaySenderID, lifecycleEpoch: b.lifecycleEpoch, phoneID: b.phoneID, enrollmentEpoch: id(99),
             candidateID: id(97), tokenDigest: b.tokenDigest, challenge: b.challenge, enrollmentTag: b.enrollmentTag)
         let unknown = try GatewayTokenCandidate(binding: binding, revision: 99, operationID: id(98), issuedAtUnixMillis: 100, expiresAtUnixMillis: 200)
+        try allowAtRelay(db, phone: b.phoneID, epoch: b.enrollmentEpoch)
         let restricted = try db.write { try $0.restrictUnknownGatewayTrust(kind: .candidate, canonicalPayload: unknown.encode(limits: limits),
             signature: sign(unknown), registration: trust().registration, expectedTrustRevision: revision,
             eventID: id(23), receiptTimeMs: 1020, writer: XCTUnwrap(writer), expectedAuditHead: 1) }
+        XCTAssertEqual(try relayAccess(db), [])
         XCTAssertEqual(try recover(db, history, revision: restricted.trustRevision).disposition, .requiresTrustRecovery)
         XCTAssertEqual(try db.read { try $0.gatewayAuthorityHead(trust().registration) }, 1)
         XCTAssertNil(try db.read { try $0.gatewayAcknowledgment(trust().registration) })

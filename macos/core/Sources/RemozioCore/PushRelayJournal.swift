@@ -58,6 +58,10 @@ struct PushRelayJournal {
     static let accessTable = "push_relay_access_v1"
     /// Not in `tables`, for the same reason. The first secret of a phone creates it.
     static let relayPhonesTable = "phone_relay_secrets_v1"
+    /// Not in `tables`, for the same reason. The first phone that stays behind at an old relay creates it.
+    static let leftPhonesTable = "push_relay_left_phones_v1"
+    /// Fewer than `maximumRevocations`, so their removals never leave unpairing without a place.
+    static let maximumLeftPhones = 128
     /// The relay refuses a 17th phone for one Mac.
     static let maximumPhones = 16
     static let maximumRevocations = 256
@@ -131,16 +135,18 @@ struct PushRelayJournal {
         try execute("INSERT INTO main.\(Self.accessTable) VALUES(1,?,?)", [.text(token.clientID), .text(token.clientSecret)])
     }
 
-    /// A different relay knows none of the phones. Every phone registers again, and pending removals are dropped.
-    /// A token can stay on the old relay. That is accepted: the old relay is the owner's own, only a Mac that the
-    /// relay still allows can send through it, and the phone drops wakes for pairings that it does not know.
+    /// A different relay knows none of the phones. Every phone registers again.
+    /// The old relay keeps its tokens and secrets while this Mac does not use it. When the owner sets the same address
+    /// again, that relay first forgets every phone that it knew, so a phone that was removed in between cannot come back.
     /// The Access token belongs to the old relay, so it goes too: another host must never see it.
     /// So do the hashes of the phones' secrets: the old relay has seen the secrets, and a phone makes a new one for a
-    /// new address. The old relay can keep the secret of a removed phone, but this Mac no longer connects to it.
+    /// new address.
     /// Setting the same endpoint again changes nothing.
     @discardableResult
     func setEndpoint(_ endpoint: PushRelayEndpoint?) throws -> Bool {
-        guard try settings()?.endpoint != endpoint else { return false }
+        let old = try settings()?.endpoint
+        guard old != endpoint else { return false }
+        if let old { try leavePhones(at: old) }
         try setAccess(nil)
         try execute("DELETE FROM main.\(Self.settingsTable)", [])
         if let endpoint {
@@ -149,7 +155,34 @@ struct PushRelayJournal {
         try execute("UPDATE main.\(Self.phonesTable) SET state=0", [])
         try execute("DELETE FROM main.\(Self.revocationsTable)", [])
         if try AuthorityJournalSchema.relayPhonesInstalled(on: db) { try execute("DELETE FROM main.\(Self.relayPhonesTable)", []) }
+        if let endpoint, try AuthorityJournalSchema.leftPhonesInstalled(on: db) {
+            try execute("INSERT INTO main.\(Self.revocationsTable) SELECT handle FROM main.\(Self.leftPhonesTable) WHERE endpoint=?", [.text(endpoint.origin)])
+            try execute("DELETE FROM main.\(Self.leftPhonesTable) WHERE endpoint=?", [.text(endpoint.origin)])
+        }
         return true
+    }
+
+    /// Remembers every phone that the relay may know. The oldest go first when there are too many.
+    private func leavePhones(at endpoint: PushRelayEndpoint) throws {
+        let handles = try revocations() + phones().map(\.handle) + relayPhones().map(\.handle)
+        guard !handles.isEmpty else { return }
+        if try !AuthorityJournalSchema.leftPhonesInstalled(on: db) {
+            try execute("""
+                CREATE TABLE main.\(Self.leftPhonesTable) (
+                    id INTEGER PRIMARY KEY,
+                    endpoint TEXT NOT NULL CHECK(length(endpoint) BETWEEN 9 AND 300),
+                    handle BLOB NOT NULL CHECK(length(handle)=32),
+                    UNIQUE(endpoint,handle)
+                ) STRICT
+                """, [])
+        }
+        for handle in handles {
+            try execute("INSERT OR REPLACE INTO main.\(Self.leftPhonesTable)(endpoint,handle) VALUES(?,?)", [.text(endpoint.origin), .blob(handle)])
+        }
+        try execute("""
+            DELETE FROM main.\(Self.leftPhonesTable) WHERE id NOT IN
+              (SELECT id FROM main.\(Self.leftPhonesTable) ORDER BY id DESC LIMIT \(Self.maximumLeftPhones))
+            """, [])
     }
 
     /// Records the relay's own answer to `info`, only for the endpoint that answered.
@@ -203,9 +236,10 @@ struct PushRelayJournal {
     }
 
     /// Unpairing removes the phone here at once and asks the relay to delete its token and its secret.
-    func remove(phoneID: Data) throws {
-        if let previous = try phone(phoneID) { try removePhone(previous) }
-        if let relay = try relayPhone(phoneID) { try removeRelayPhone(relay) }
+    /// With an enrollment, only that pairing of the phone is removed.
+    func remove(phoneID: Data, enrollmentEpoch: Data? = nil) throws {
+        if let previous = try phone(phoneID), enrollmentEpoch == nil || previous.enrollmentEpoch == enrollmentEpoch { try removePhone(previous) }
+        if let relay = try relayPhone(phoneID), enrollmentEpoch == nil || relay.enrollmentEpoch == enrollmentEpoch { try removeRelayPhone(relay) }
     }
     private func removePhone(_ phone: PushRelayPhone) throws {
         try execute("DELETE FROM main.\(Self.phonesTable) WHERE phone=?", [.blob(phone.phoneID)])
@@ -252,6 +286,8 @@ struct PushRelayJournal {
             INSERT INTO main.\(Self.relayPhonesTable) VALUES(?,?,?,0) ON CONFLICT(phone) DO UPDATE SET
               enrollment=excluded.enrollment,hash=excluded.hash,state=0
             """, [.blob(phoneID), .blob(enrollmentEpoch), .blob(secretHash)])
+        // The new secret replaces what the relay kept from before, and a late removal would delete it.
+        try completeRevocation(Self.handle(phoneID: phoneID, enrollmentEpoch: enrollmentEpoch))
         return .waiting
     }
 

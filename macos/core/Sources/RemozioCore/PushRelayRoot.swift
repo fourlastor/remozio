@@ -68,8 +68,8 @@ public final class PushRelayRoot: @unchecked Sendable {
     private struct Item: Sendable {
         let kind: Kind
         let fields: PushRelayFields
-        /// The relay request id. Every attempt of this item uses it, so the relay's dedupe catches a repeat.
-        let requestID = PushRelayRegistration.random(16)
+        /// The relay request id. An attempt without an answer is repeated with it, so the relay's dedupe catches the repeat.
+        var requestID = PushRelayRegistration.random(16)
         var notBefore: UInt64 = 0
         var leasedUntil: UInt64 = 0
         /// Monotonic deadline for a wake. Other kinds stay while the journal still needs them.
@@ -228,7 +228,8 @@ public final class PushRelayRoot: @unchecked Sendable {
         if needsInfo { standing.append((.info(settings.endpoint), .info)) }
         let ready = settings.projectID != nil
         if ready {
-            for phone in snapshot.phones {
+            // A relay that comes back first forgets what it kept of this phone. Then the phone registers again.
+            for phone in snapshot.phones where !snapshot.revocations.contains(phone.handle) {
                 switch phone.state {
                 case .register:
                     standing.append((.register(phoneID: phone.phoneID, candidate: phone.candidate),
@@ -526,6 +527,8 @@ public final class PushRelayRoot: @unchecked Sendable {
             let wait: UInt64 = if case .retry(let seconds?) = reply { UInt64(seconds) * 1000 } else { Self.failureBackoffMilliseconds }
             retained.leasedUntil = 0; retained.notBefore = transient ? wallNow + wait : .max
             retained.accessRefused = reply == .accessRefused
+            // The relay remembers this answer for the ID and would only repeat it.
+            if reply == .phoneLimit { retained.requestID = PushRelayRegistration.random(16) }
             current.items[result.workID] = retained
         }
     }
