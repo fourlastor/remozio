@@ -2,7 +2,7 @@
 
 A phone that is not on the Mac's network reaches it through the owner's [relay](../push-relay/RELAY-PROTOCOL.md). For that it needs an address, two names, sometimes headers, and a secret that the relay knows. This exchange gives it all of them, before it leaves the network.
 
-Both sides do this exchange already. The phone does not open connections through the relay yet.
+Both sides do this exchange, and the phone then uses the relay when it does not reach the Mac directly.
 
 ## Exchange
 
@@ -71,3 +71,21 @@ One deterministic CBOR map with at most 8192 bytes:
 The phone asks after pairing, when the app opens, and in the background after its push registration reached the Mac. While the state is not `ready`, it repeats with growing pauses. After `ready`, it asks again after one hour at the earliest, so it learns a new address or token while it is on the Mac's network. The question never goes through the relay.
 
 Each pairing has its own encrypted file, apart from the pairings. The phone deletes it when the pairing is removed or when the Mac answers `off`. A damaged file only costs a new question.
+
+## When the phone uses the relay
+
+Pairing, its receipt, its recovery and this exchange use only the local network. For every other connection, the phone decides for each Mac separately:
+
+| Situation | Order |
+|---|---|
+| Wi-Fi, Ethernet or USB | Local network, then the relay |
+| Only mobile data, and the relay access is `ready` | Relay, then the local network, because the Mac can use the phone's hotspot |
+| The local search found nothing and the relay worked in the last 5 minutes, on the same networks | Relay, then the local network |
+
+- The local search takes as long as the setting says, 1 to 10 seconds. When a request waits and the phone has relay access, it takes 3 seconds at most.
+- Each Mac gets at most three short connections through the relay at once, and further ones wait. The connection for requests never waits. So the relay, which allows four, never closes it.
+- Through the relay, the phone reads the Mac's mode every 20 seconds and not every 10. It counts 120 units for each read. At half of its daily budget, shared by its Macs on the same relay, the regular reads stop. After that it reads when the app opens, when a network arrives, when the user opens the page of the Mac or changes the mode. Requests keep the other half.
+- After `daily_limit`, the phone leaves the relay alone until `Retry-After`. After a refusal of the phone or its headers, it leaves the relay alone until the Mac answered `ready` again, or for 10 minutes.
+- A new route never sends a decision again. The Mac sends the same request on every route, so its ID and its end stay.
+
+When no route works for 20 seconds, the phone shows the reason if it knows one: the Mac is asleep or offline, the phone is offline, the Mac has no relay, the relay does not accept the phone, or the daily limit is used.

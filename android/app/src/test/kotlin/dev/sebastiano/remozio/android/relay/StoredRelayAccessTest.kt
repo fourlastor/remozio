@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android.relay
 
+import dev.remozio.phone.transport.PhoneRelayRefusal
 import dev.sebastiano.remozio.android.push.WakeTestArchive
 import dev.sebastiano.remozio.android.push.wakeTestRecord
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
@@ -156,5 +157,24 @@ class StoredRelayAccessTest {
         f.answer = { if (it.enrollment.recordID == f.record.recordID) error("storage") else route(PhoneRelayState.READY) }
         assertFailsWith<IllegalStateException> { f.owner.refreshAll() }
         assertTrue(assertNotNull(f.saved[second.recordID]).ready)
+    }
+
+    @Test fun aRefusalKeepsTheOldSecretUntilTheMacAnswers() = runTest {
+        val f = Fixture(this)
+        f.refresh(); val used = assertNotNull(f.owner.current(f.record.recordID)?.access)
+        f.owner.refused(f.record.recordID, used, PhoneRelayRefusal.Reason.PHONE_NOT_ALLOWED)
+        assertFalse(assertNotNull(f.grant).ready)
+        // The last answer was ready a moment ago, and the phone still asks, with the new secret.
+        assertEquals(RelayAccessOutcome.READY, f.refresh()); assertEquals(listOf(hash(1), hash(2)), f.asked)
+        val renewed = f.grant
+        f.owner.refused(f.record.recordID, used, PhoneRelayRefusal.Reason.PHONE_NOT_ALLOWED); assertSame(renewed, f.grant)
+    }
+
+    @Test fun aRefusalOfARemovedPairingWritesNothing() = runTest {
+        val f = Fixture(this)
+        f.refresh(); val before = assertNotNull(f.grant)
+        f.archive.remove(f.record)
+        f.owner.refused(f.record.recordID, assertNotNull(before.access), PhoneRelayRefusal.Reason.PHONE_NOT_ALLOWED)
+        assertSame(before, f.grant)
     }
 }

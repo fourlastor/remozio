@@ -4,6 +4,8 @@ import dev.remozio.phone.enrollment.EncryptedEnrollmentStore
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.remozio.phone.enrollment.StoredPhoneEnrollment
 import dev.remozio.phone.relay.PhoneRelayGrant
+import dev.remozio.phone.transport.PhoneRelayAccess
+import dev.remozio.phone.transport.PhoneRelayRefusal
 import dev.remozio.protocol.CborValue
 import dev.remozio.protocol.PhoneRelayFailure
 import dev.remozio.protocol.PhoneRelayFrame
@@ -130,6 +132,20 @@ internal class StoredRelayAccess(
                 }
                 is PhoneRelayFrame.Allow -> RelayAccessOutcome.INCOMPATIBLE
             }
+        }
+    }
+
+    /** What the phone has for this pairing now, without a question to the Mac. */
+    suspend fun current(recordID: CborValue.Bytes): PhoneRelayGrant? =
+        withContext(dispatcher) { enrollmentAccess.withLock { files.read(recordID) } }
+
+    /** The relay refused [used]. The phone can get new access only from the Mac, over the local network. */
+    suspend fun refused(recordID: CborValue.Bytes, used: PhoneRelayAccess, reason: PhoneRelayRefusal.Reason): Unit = withContext(dispatcher) {
+        enrollmentAccess.withLock {
+            if (active().none { it.enrollment.recordID == recordID }) return@withLock
+            val current = files.read(recordID) ?: return@withLock
+            val next = current.refused(used, reason, newSecret)
+            if (next !== current) files.write(recordID, next)
         }
     }
 

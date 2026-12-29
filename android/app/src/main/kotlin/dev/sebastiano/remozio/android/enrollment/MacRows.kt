@@ -34,6 +34,9 @@ import dev.remozio.protocol.RoutingStatusMode
 import dev.sebastiano.remozio.android.R
 import dev.sebastiano.remozio.android.requests.MacLink
 import dev.sebastiano.remozio.android.requests.MacStatus
+import dev.sebastiano.remozio.android.requests.macProblem
+import dev.sebastiano.remozio.android.requests.problemLine
+import dev.sebastiano.remozio.android.relay.MacProblem
 import dev.sebastiano.remozio.android.routing.MacRoutingAvailability
 import dev.sebastiano.remozio.android.routing.MacRoutingControls
 import dev.sebastiano.remozio.android.routing.MacRoutingDisplay
@@ -63,10 +66,12 @@ internal fun MacRows(macs: List<StoredMac>, status: @Composable (StoredMac) -> M
 
 /** The state of this Mac, and where its requests go while the phone reaches it. An old answer never reads as a current one. */
 @Composable
-internal fun macLine(link: MacLink, model: MacRoutingDisplay): String {
+internal fun macLine(link: MacLink, model: MacRoutingDisplay, problem: MacProblem? = null): String {
     val current = model.currentMode
     val known = model.lastKnownMode ?: current
     return when {
+        // The page of the Mac still has the last known mode. Both together do not fit in a row.
+        problem != null -> problemLine(problem)
         link == MacLink.UNREACHABLE && known != null -> stringResource(R.string.macs_line_offline_mode, stringResource(modeLabel(known)))
         link == MacLink.CONNECTING && known != null -> stringResource(modeLabel(known))
         link != MacLink.CONNECTED -> stringResource(link.line)
@@ -82,7 +87,7 @@ internal fun macLine(link: MacLink, model: MacRoutingDisplay): String {
 @Composable
 private fun MacRow(mac: StoredMac, status: MacStatus, model: MacRoutingDisplay, place: Place, open: Boolean, onOpen: () -> Unit) {
     val link = status.link
-    ListRow(mac.label, minHeight = 80.dp, place = place, open = open, support = macLine(link, model), onClick = onOpen, clickLabel = stringResource(R.string.macs_open),
+    ListRow(mac.label, minHeight = 80.dp, place = place, open = open, support = macLine(link, model, macProblem(mac.recordID, link)), onClick = onOpen, clickLabel = stringResource(R.string.macs_open),
         supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         mark = { MacInRow(LocalMacKinds.current(mac.recordID), macScreen(link), 48.dp) },
         end = status.repair?.takeIf { link.troubled }?.let { { FilledTonalButton(it.run, Modifier.focusRing()) { Text(stringResource(it.label)) } } })

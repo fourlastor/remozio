@@ -1,5 +1,8 @@
 package dev.sebastiano.remozio.android.enrollment
 
+import dev.sebastiano.remozio.android.relay.MacProblem
+import dev.sebastiano.remozio.android.requests.macProblem
+import dev.sebastiano.remozio.android.requests.problemDetail
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ColumnScope
@@ -189,7 +192,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                 if (mac != null && !fitsPanes(maxWidth)) {
                     val controls = routing(mac)
                     val current = statusOf(mac)
-                    SubPage(mac.label, macLine(current.link, controls.model), onBack = close) { details(mac, controls, current) }
+                    SubPage(mac.label, macLine(current.link, controls.model, macProblem(mac.recordID, current.link)), onBack = close) { details(mac, controls, current) }
                 } else MacRows(state.macs, statusOf, routing, onOpen = { removalError = null; openedID = it.recordID.copyBytes() }, onPair = onPair, pairLabel = pairLabel,
                     notice = error.takeIf { removalError != null && mac == null }, open = mac) {
                     if (mac != null) key(mac.recordID) { DetailPane(mac.label, onClose = close) {
@@ -199,7 +202,7 @@ internal fun StoredMacSurface(state: MacInventoryState, onChanged: () -> Unit, o
                         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                             Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(start = Edge, end = Edge, top = 8.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(mac.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-                                Text(macLine(current.link, controls.model), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(macLine(current.link, controls.model, macProblem(mac.recordID, current.link)), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 details(mac, controls, current)
                             }
                         }
@@ -225,6 +228,8 @@ private fun ColumnScope.MacDetails(mac: StoredMac, controls: MacRoutingControls,
     if (mac.setupIncomplete) {
         Text(stringResource(if (mac.rePair) R.string.pairing_repair_pending else R.string.macs_setup_incomplete_description))
     } else current.link.missing?.let { Text(stringResource(it)) }
+    // The line above already says it all about a Mac that sleeps, or a phone that is offline.
+    macProblem(mac.recordID, current.link)?.takeIf { it != MacProblem.Asleep && it != MacProblem.PhoneOffline }?.let { Text(problemDetail(it)) }
     // Only after a tap on this page. The attempts that the phone makes by itself stay silent.
     if (tried && current.link == MacLink.CONNECTING) Text(stringResource(R.string.macs_trying_again), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     current.repair?.let { Button(onClick = { tried = true; it.run() }, modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) { Text(stringResource(it.label)) }; LastAttempt(it) }

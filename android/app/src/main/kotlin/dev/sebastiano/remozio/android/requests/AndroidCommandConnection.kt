@@ -5,8 +5,8 @@ import android.util.Log
 import androidx.annotation.WorkerThread
 import dev.remozio.phone.enrollment.EnrollmentPhase
 import dev.sebastiano.remozio.android.decisions.AndroidDecisionIdentities
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
@@ -44,6 +44,7 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
             var channel: NegotiatedTLSChannel? = null
             try {
                 identity = AndroidTransportIdentities.load(context, e.transportKey)
+                val purpose = if (snapshot) EnrolledChannelPurpose.PENDING_SNAPSHOT else EnrolledChannelPurpose.APPROVALS
                 val maximumPayloadBytes = if (snapshot) CommandSnapshotReceiver.requiredChannelPayloadBytes(limits)
                     else maxOf(limits.body.maxBytes, limits.status.maxBytes) + ApprovalMessage.OVERHEAD_BYTES
                 val capabilities = if (snapshot) commandInspectionCapabilities() else liveCommandCapabilities(maximumPayloadBytes)
@@ -51,11 +52,9 @@ internal fun androidCommandConnection(context: Context, record: StoredPhoneEnrol
                     ChannelScope(e.macID.copyBytes(), e.accountID.copyBytes(), e.phoneID.copyBytes(), e.epoch.copyBytes()),
                     capabilities, emptySet(), maximumPayloadBytes,
                     trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u,
-                    purpose = if (snapshot) EnrolledChannelPurpose.PENDING_SNAPSHOT else EnrolledChannelPurpose.APPROVALS,
+                    purpose = purpose,
                     onRouteFailure = ::logRouteFailure)
-                val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { parent -> RelayConnector().connect(parent, credential) } }
-                channel = connector.connect(scope, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-                    directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+                channel = context.relayRoutes().connect(scope, e.recordID, purpose, connector, androidDirectRoutes(context, e.macID.copyBytes()))
                 return if (snapshot) NativeSnapshotWire(CommandSnapshotReceiver.bind(enrollment, channel,
                     e.phoneID.copyBytes(), e.epoch.copyBytes(), PendingRequestSnapshotFrame.MAXIMUM_FRAMES,
                     PendingRequestSnapshotFrame.MAXIMUM_SNAPSHOT_BYTES, RequestElapsedClock::now), identity)

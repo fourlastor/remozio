@@ -63,7 +63,8 @@ class ApprovalActivity : ComponentActivity() {
                     val repair by pairing.state.collectAsStateWithLifecycle()
                     val selected = model.target
                     if (repair.phase == PairingPhase.CLOSED && selected != null) {
-                        key(selected) {
+                        val problems by app.relayRoutes.problems.collectAsStateWithLifecycle()
+                        CompositionLocalProvider(LocalMacProblems provides problems) { key(selected) {
                             ApprovalRequest(app.foregroundCommands, app.denials, selected, model, {
                                 if (model.target === selected && !model.openWaiting()) finish()
                             }) { request ->
@@ -72,7 +73,7 @@ class ApprovalActivity : ComponentActivity() {
                                     pairing.openRecovery(request.owner.recordID)
                                 }
                             }
-                        }
+                        } }
                     } else PairingSetupSheet(pairing, this)
                 } else ApprovalWindow(onClose = ::finish) {
                     ApprovalMessageContent(R.string.approval_unprotected, ::finish)

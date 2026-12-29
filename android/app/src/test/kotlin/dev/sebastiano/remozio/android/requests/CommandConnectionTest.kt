@@ -514,4 +514,23 @@ class CommandConnectionTest {
         owner.close()
     }
 
+    /** The Mac sends the same request on every route, so a slow local search neither renews nor doubles it. */
+    @Test fun aRequestKeepsItsIdentityAndItsEndWhileTheRouteChanges() = runBlocking<Unit> {
+        var search: CompletableDeferred<Unit>? = null
+        val wires = mutableListOf<Wire>()
+        val owner = owner { _, enrollment -> search?.await(); issued(enrollment); Wire().also { wires += it } }
+        val local = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        val request = owner.requests.value.single()
+        val left = { checkNotNull(request.snapshot { time }.status).timing.authorizationRemainingUpperBoundMs }
+        assertEquals(59_000uL, left())
+        wires.single().end.complete(Unit); local.await()
+        search = CompletableDeferred()
+        val relay = async(start = CoroutineStart.UNDISPATCHED) { owner.run() }
+        time = ElapsedInstant(0, 3_100u)
+        assertSame(request, owner.requests.value.single()); assertEquals(56_000uL, left())
+        search.complete(Unit)
+        assertEquals(CommandConnectionState.CONNECTED, owner.connectionState.value)
+        assertSame(request, owner.requests.value.single()); assertEquals(56_000uL, left())
+        owner.close(); relay.cancelAndJoin()
+    }
 }

@@ -1,5 +1,8 @@
 package dev.sebastiano.remozio.android
 
+import dev.sebastiano.remozio.android.transport.phoneNetworks
+import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
+import dev.remozio.phone.transport.RelayConnector
 import android.app.Application
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
@@ -96,6 +99,13 @@ class RemozioApplication : Application() {
         )
     }
     private val relayAccessRefresh by lazy { RelayAccessRefresh(relayAccess::refreshAll, ::logRelayAccessFailure) }
+    /** Every connection of a pairing takes its way from here. */
+    internal val relayRoutes by lazy {
+        RelayRoutes(relayAccess::current, { id, used, reason ->
+            try { relayAccess.refused(id, used, reason) } finally { relayAccessRefresh.request() }
+        }, { phoneNetworks(this) }, { LocalNetworkSettings(this).timeoutSeconds() * 1000L }, { parent, access -> RelayConnector().connect(parent, access) },
+            AndroidRelayReads(this), SystemClock::elapsedRealtime, System::currentTimeMillis)
+    }
     private val wakeDemand by lazy { ApplicationWakeDemand(pushClient) { AndroidWakeDemand.open(this) } }
     internal val wakeFetches by lazy {
         StoredWakeFetches(
@@ -190,7 +200,11 @@ class RemozioApplication : Application() {
             val visible = ProcessLifecycleOwner.get().lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }
             runWhileNeeded(visible, denials.pending.map { it.isNotEmpty() }) {
                 coroutineScope {
-                    launch { networkArrivals(this@RemozioApplication).collect { foregroundCommands.networkAvailable() } }
+                    launch { networkArrivals(this@RemozioApplication).collect {
+                        foregroundCommands.networkAvailable()
+                        // The regular reads can have ended on the relay, and this network can reach the Mac directly.
+                        foregroundRouting.refresh()
+                    } }
                     foregroundCommands.runForeground()
                 }
             }
@@ -228,7 +242,7 @@ class RemozioApplication : Application() {
         )
     }
     internal val macModels by lazy { dev.sebastiano.remozio.android.routing.MacModels(this) }
-    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels) { ROUTING_REFRESH_MILLIS } }
+    internal val foregroundRouting by lazy { ForegroundRoutingConnections(routing::acquireActive, macModels, relayRoutes::readMillis) }
 
     /** The application owns explicit routing work across navigation and activity replacement. */
     internal fun setRoutingAway(connection: MacRoutingConnection): kotlinx.coroutines.Deferred<Boolean> =

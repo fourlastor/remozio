@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.remozio.protocol.CborValue
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.relay.MacProblem
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.enrollment.MacInventoryState
 import dev.sebastiano.remozio.android.enrollment.StoredMac
@@ -260,7 +261,10 @@ private fun InboxCard(state: ForegroundCommandState, headline: InboxHeadline?, o
     }
     val support = when (headline) {
         InboxHeadline.NEEDS_PAIRING -> stringResource(R.string.band_needs_pairing_detail)
-        InboxHeadline.UNREACHABLE -> stringResource(if (affected.size == 1) R.string.band_unknown_there else R.string.band_unknown_elsewhere)
+        // Several Macs get one reason only when it is the same for all of them.
+        InboxHeadline.UNREACHABLE -> affected.map { LocalMacProblems.current[it.recordID] }.distinct().singleOrNull()
+            ?.takeIf { affected.size == 1 || it == MacProblem.PhoneOffline }?.let { problemDetail(it) }
+            ?: stringResource(if (affected.size == 1) R.string.band_unknown_there else R.string.band_unknown_elsewhere)
         InboxHeadline.UNAVAILABLE -> stringResource(R.string.band_unavailable_detail)
         InboxHeadline.UNFINISHED -> stringResource(R.string.band_unfinished_detail)
         InboxHeadline.NO_MACS -> stringResource(R.string.pairing_empty_description)
@@ -352,7 +356,7 @@ private fun CommandPeerStatus(owner: StoredCommandOwner, owners: List<StoredComm
     val action = macRepair(link, owner.connection, onRetry, onReconnect, onRepair?.let { repair -> { repair(owner.recordID) } }, failedAt)
     ListRow(listOfNotNull(commandMacLabel(owner, owners), accountName(owner, owners)).joinToString(" · "), minHeight = 72.dp, place = place,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        support = stringResource(problemText(link, owner)), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        support = macProblem(owner.recordID, link)?.let { problemLine(it) } ?: stringResource(problemText(link, owner)), supportColor = if (link.broken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         mark = { MacInRow(LocalMacKinds.current(owner.recordID), if (link.reaches) MacScreen.ON else MacScreen.OFF, 40.dp) },
         end = action?.let { { TextButton(it.run) { Text(stringResource(it.label)) } } })
 }

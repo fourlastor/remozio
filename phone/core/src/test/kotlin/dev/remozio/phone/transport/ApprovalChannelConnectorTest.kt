@@ -84,4 +84,30 @@ class ApprovalChannelConnectorTest {
         job.join()
         assertEquals(listOf(1), released)
     }
+
+    @Test fun aRelayThatWorksNeedsNoLocalSearch(): Unit = runTest {
+        assertEquals(99, relayFirst(99, flow<Int> { fail("The local search must not start") }, 1000, { it }, { }))
+    }
+
+    @Test fun aRelayThatFailsLeavesTheLocalNetwork(): Unit = runTest {
+        val opened = mutableListOf<Int>()
+        assertEquals(1, relayFirst(99, flowOf(1), 1000, { opened += it; if (it == 99) throw PhoneRelayRefusal(PhoneRelayRefusal.Reason.MAC_OFFLINE); it }, { }))
+        assertEquals(listOf(99, 1), opened)
+    }
+
+    @Test fun theRefusalOfTheRelayExplainsATotalFailure(): Unit = runTest {
+        for (direct in listOf(emptyFlow(), flowOf(1), flow { awaitCancellation() })) {
+            val failure = assertFailsWith<PhoneRelayRefusal> { relayFirst<Int, Int>(99, direct, 1000,
+                { if (it == 99) throw PhoneRelayRefusal(PhoneRelayRefusal.Reason.MAC_OFFLINE) else throw IOException() }, { }) }
+            assertEquals(PhoneRelayRefusal.Reason.MAC_OFFLINE, failure.reason)
+        }
+        // A timeout of the relay is a failure. It must not look like a cancelled caller.
+        assertFailsWith<IOException> { relayFirst<Int, Int>(99, emptyFlow(), 1000, { withTimeout(10) { awaitCancellation() } }, { }) }
+    }
+
+    @Test fun aCancelledRelayAttemptStartsNoLocalSearch(): Unit = runTest {
+        val opened = mutableListOf<Int>()
+        val attempt = launch { relayFirst<Int, Int>(99, flowOf(1), 1000, { opened += it; awaitCancellation() }, { }) }
+        runCurrent(); attempt.cancelAndJoin(); assertEquals(listOf(99), opened)
+    }
 }

@@ -1,5 +1,6 @@
 package dev.sebastiano.remozio.android
 
+import dev.sebastiano.remozio.android.requests.LocalMacProblems
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.sebastiano.remozio.android.routing.MacModels
 import dev.sebastiano.remozio.android.ui.LocalMacKinds
@@ -144,7 +145,8 @@ private fun RemozioScreen(pairing: PairingViewModel, activity: ComponentActivity
     var troubled by remember { mutableIntStateOf(0) }
     TroubledCount(commands, manualRetry, reached) { troubled = it }
     val models by app.macModels.state.collectAsStateWithLifecycle()
-    CompositionLocalProvider(LocalMacKinds provides { macKind(models[MacModels.key(it)]) }) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
+    val problems by app.relayRoutes.problems.collectAsStateWithLifecycle()
+    CompositionLocalProvider(LocalMacKinds provides { macKind(models[MacModels.key(it)]) }, LocalMacProblems provides problems) { RemozioNavigation(destination, { destination = it }, waiting, troubled) {
         when (destination) {
             1 -> MacsScreen(pairing)
             2 -> AuditScreen()

@@ -1,9 +1,9 @@
 package dev.sebastiano.remozio.android.push
 
 import android.content.Context
+import dev.sebastiano.remozio.android.relay.relayRoutes
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentities
 import dev.sebastiano.remozio.android.transport.AndroidTransportIdentity
-import dev.sebastiano.remozio.android.transport.LocalNetworkSettings
 import dev.sebastiano.remozio.android.transport.androidDirectRoutes
 import dev.sebastiano.remozio.android.transport.logRouteFailure
 import dev.remozio.phone.enrollment.EnrollmentPhase
@@ -55,9 +55,7 @@ private suspend fun openPushCarrier(context: Context, parent: CoroutineScope, re
             emptyList(), emptySet(), PhonePushRecoveryFrame.MAXIMUM_BYTES,
             trustedMinimum = record.pairing?.minimumEnvelopeVersion ?: 1u, purpose = purpose,
             onRouteFailure = ::logRouteFailure)
-        val relay = e.relayCredential?.let { credential -> ApprovalCarrierRoute { owner -> RelayConnector().connect(owner, credential) } }
-        channel = connector.connect(parent, androidDirectRoutes(context, e.macID.copyBytes()), relay,
-            directTimeoutMillis = LocalNetworkSettings(context).timeoutSeconds() * 1000L)
+        channel = context.relayRoutes().connect(parent, e.recordID, purpose, connector, androidDirectRoutes(context, e.macID.copyBytes()))
         return PushCarrier(channel, identity)
     } catch (failure: Throwable) {
         withContext(NonCancellable) { try { channel?.closeAndJoin() } finally { identity?.close() } }

@@ -37,7 +37,7 @@ class ForegroundRoutingConnectionsTest {
     }
     @Test fun allScopesPollIndependentlyAndRefreshKeepsHealthyJobs() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher); val b = Peer(2, dispatcher)
-        var rows = listOf(a.row, b.row); val host = ForegroundRoutingConnections({ rows }) { 1000 }
+        var rows = listOf(a.row, b.row); val host = ForegroundRoutingConnections({ rows }) { _ -> 1000 }
         val run = launch { host.runForeground() }; runCurrent(); assertEquals(1, a.calls); assertEquals(1, b.calls)
         host.refresh(); runCurrent(); assertEquals(1, a.calls); assertEquals(1, b.calls)
         advanceTimeBy(1000); runCurrent(); assertEquals(2, a.calls); assertEquals(2, b.calls)
@@ -48,14 +48,14 @@ class ForegroundRoutingConnectionsTest {
     @Test fun removalAndMissingOwnersDoNotRestartAnotherMac() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher); val b = Peer(2, dispatcher)
         var rows = listOf(a.row, b.row, StoredRoutingOwner(CborValue.Bytes(id(8)), CborValue.Bytes(id(28)), CborValue.Bytes(id(21)), "Unavailable", null))
-        val host = ForegroundRoutingConnections({ rows }) { 1000 }; val run = launch { host.runForeground() }; runCurrent()
+        val host = ForegroundRoutingConnections({ rows }) { _ -> 1000 }; val run = launch { host.runForeground() }; runCurrent()
         a.connection.close(); rows = listOf(b.row); host.refresh(); runCurrent()
         assertEquals(1, b.calls); assertEquals(listOf(b.enrollment.recordID), assertIs<ForegroundRoutingState.Ready>(host.state.value).owners.map { it.recordID })
         run.cancelAndJoin(); assertEquals(MacRoutingAvailability.OFFLINE, b.connection.snapshot().availability)
     }
     @Test fun storageFailureExposesUnavailableAndCanResumeWithFreshOwners() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher); var fail = false; var rows = listOf(a.row)
-        val host = ForegroundRoutingConnections({ if (fail) error("Archive unavailable"); rows }) { 1000 }
+        val host = ForegroundRoutingConnections({ if (fail) error("Archive unavailable"); rows }) { _ -> 1000 }
         val run = launch { host.runForeground() }; runCurrent(); fail = true; host.refresh(); runCurrent()
         assertIs<ForegroundRoutingState.Unavailable>(host.state.value); advanceTimeBy(1000); runCurrent(); assertEquals(1, a.calls)
         val fresh = Peer(2, dispatcher); rows = listOf(fresh.row); fail = false; host.refresh(); runCurrent()
@@ -63,11 +63,23 @@ class ForegroundRoutingConnectionsTest {
     }
     @Test fun replacementActivityWaitsForActualNetworkCleanupBeforeStartingAnotherPoll() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler); val cleanup = CompletableDeferred<Unit>(); val a = Peer(1, dispatcher, cleanup)
-        var acquisitions = 0; val host = ForegroundRoutingConnections({ acquisitions++; listOf(a.row) }) { 1000 }
+        var acquisitions = 0; val host = ForegroundRoutingConnections({ acquisitions++; listOf(a.row) }) { _ -> 1000 }
         val first = launch { host.runForeground() }; runCurrent(); assertEquals(1, a.calls)
         first.cancel(); runCurrent(); a.enteredCleanup.await()
         val second = launch { host.runForeground() }; runCurrent(); assertEquals(1, acquisitions); assertEquals(1, a.calls)
         cleanup.complete(Unit); first.join(); runCurrent(); assertEquals(2, acquisitions); assertEquals(2, a.calls)
         second.cancelAndJoin(); assertIs<ForegroundRoutingState.Stopped>(host.state.value)
+    }
+
+    @Test fun aMacWithoutBudgetIsReadAgainOnlyAfterARefresh() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler); val a = Peer(1, dispatcher); val b = Peer(2, dispatcher)
+        var budget = false
+        val host = ForegroundRoutingConnections({ listOf(a.row, b.row) }) { if (it == a.row.recordID && !budget) null else 1000 }
+        val run = launch { host.runForeground() }; runCurrent()
+        advanceTimeBy(5000); runCurrent(); assertEquals(1, a.calls); assertEquals(6, b.calls)
+        assertEquals(2, assertIs<ForegroundRoutingState.Ready>(host.state.value).owners.size)
+        host.refresh(); runCurrent(); assertEquals(2, a.calls); assertEquals(6, b.calls)
+        budget = true; host.refresh(); runCurrent(); advanceTimeBy(1000); runCurrent(); assertEquals(4, a.calls)
+        run.cancelAndJoin()
     }
 }

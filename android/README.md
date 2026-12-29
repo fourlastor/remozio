@@ -266,6 +266,7 @@ Pairing registers the biometric key. The live inspector uses this key when the u
 The [overlay checks](../docs/experiments/android-overlay-checks.md) show on a phone that the request and the pairing comparison hide windows of other apps.
 
 The [command connection owner](../docs/android-command-connection.md) connects the enrolled Android identity, relay, pinned TLS, request inbox, and outgoing decision checks.
+The [relay rules](../protocol/phone-relay.md#when-the-phone-uses-the-relay) say when a connection uses the relay instead of the local network.
 The application runs these connections for its foreground inbox. Installed Mac and Pixel testing is pending.
 
 ## Native Mac pairing

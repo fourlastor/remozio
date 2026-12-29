@@ -40,6 +40,7 @@ import dev.sebastiano.remozio.android.routing.ROUTING_FRESHNESS_MILLIS
 import dev.sebastiano.remozio.android.routing.ROUTING_REFRESH_MILLIS
 import dev.sebastiano.remozio.android.CoarseElapsedText
 import dev.sebastiano.remozio.android.R
+import dev.sebastiano.remozio.android.relay.RELAY_READS_PAUSED_MILLIS
 import dev.sebastiano.remozio.android.RemozioApplication
 import dev.sebastiano.remozio.android.coarseElapsedText
 import dev.remozio.protocol.CborValue
@@ -111,7 +112,7 @@ internal fun MacUpdateStatusContent(recordID: CborValue.Bytes) {
             send = { status, action -> app.scheduleMacUpdate(scheduling, status, action).await() }) }
         LaunchedEffect(watch, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { watch.run { ROUTING_REFRESH_MILLIS } }
+                launch { watch.run { app.relayRoutes.readMillis(recordID) ?: RELAY_READS_PAUSED_MILLIS } }
                 // Eligibility follows freshness every second. Displayed ages change at most once a minute.
                 while (isActive) { tick++; delay(1000) }
             }

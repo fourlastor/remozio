@@ -449,7 +449,9 @@ internal fun CommandApprovalControls(
                     }
                     else -> {
                         if (!connected && offerReconnect) {
-                            Text(stringResource(R.string.approval_connection_failed, promptContext.host),
+                            val problem = LocalMacProblems.current[context.record.enrollment.recordID]
+                            Text(if (problem != null) stringResource(R.string.approval_connection_problem, promptContext.host, problemDetail(problem))
+                                else stringResource(R.string.approval_connection_failed, promptContext.host),
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             TextButton(onClick = { tries++; context.reconnect() }) { Text(stringResource(R.string.approval_try_again)) }
                         } else if (!connected && slow) {

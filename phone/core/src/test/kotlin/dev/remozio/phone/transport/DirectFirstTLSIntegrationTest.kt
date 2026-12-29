@@ -31,6 +31,7 @@ class DirectFirstTLSIntegrationTest {
                 Peer(mac, phone).use { relay ->
                     val owner = SupervisorJob()
                     var relayOpened = false
+                    val connected = mutableListOf<Boolean>()
                     val failures = mutableListOf<ChannelConnectFailure>()
                     val allowCleanup = CompletableDeferred<Unit>()
                     val directClosed = CompletableDeferred<Unit>()
@@ -55,10 +56,11 @@ class DirectFirstTLSIntegrationTest {
                                     assertFalse(allowCleanup.isCompleted)
                                 } else direct.finished.await()
                                 relay.open(it)
-                            }, directTimeoutMillis = if (mode == 3) 100 else 5_000)
+                            }, directTimeoutMillis = if (mode == 3) 100 else 5_000, onConnected = { connected += it })
                         }
                         assertNotNull(channel.negotiated)
                         assertEquals(mode != 0, relayOpened)
+                        assertEquals(listOf(mode != 0), connected)
                         assertEquals(if (mode == 0) emptyList() else listOf(false to ChannelConnectStage.AUTHENTICATION),
                             failures.map { it.relay to it.stage })
                         if (mode == 3) {
@@ -76,6 +78,22 @@ class DirectFirstTLSIntegrationTest {
                 }
             }
         }
+    }
+
+    @Test fun theRelayCanComeFirstWithTheSamePin(): Unit = runBlocking {
+        val phone = HeldCertificate.Builder().commonName("synthetic-phone").ecdsa256().build()
+        val mac = HeldCertificate.Builder().commonName("synthetic-mac").ecdsa256().build()
+        val other = HeldCertificate.Builder().commonName("synthetic-other").ecdsa256().build()
+        val phoneKeys = HandshakeCertificates.Builder().heldCertificate(phone).build()
+        for (works in listOf(true, false)) Peer(if (works) mac else other, phone).use { relay -> Peer(mac, phone).use { direct ->
+            val owner = SupervisorJob(); val connected = mutableListOf<Boolean>(); val failures = mutableListOf<ChannelConnectFailure>()
+            val connector = ApprovalChannelConnector(arrayOf(phoneKeys.keyManager), mac.certificate.publicKey.encoded,
+                scope, emptyList(), emptySet(), 1024, onRouteFailure = { failures += it })
+            val channel = withTimeout(10_000) { connector.connect(CoroutineScope(owner), flowOf(ApprovalCarrierRoute { direct.open(it) }),
+                ApprovalCarrierRoute { relay.open(it) }, 5_000, relayFirst = true, onConnected = { connected += it }) }
+            assertEquals(listOf(works), connected); assertEquals(if (works) emptyList() else listOf(true), failures.map { it.relay })
+            withTimeout(5_000) { channel.closeAndJoin(); owner.cancelAndJoin() }
+        } }
     }
 
     @Test fun reportsARouteThatTheCallerCancels(): Unit = runBlocking {
