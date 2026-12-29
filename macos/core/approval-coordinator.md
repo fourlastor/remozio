@@ -134,6 +134,8 @@ The host must not reuse a lifecycle revision for a changed time sample.
 A different wire form requires capability or schema negotiation.
 
 The configured request count includes terminal metadata until `forgetTerminal` removes it.
+When all slots are in use, a new admission forgets the oldest finished request. Live requests, and expired requests that `expirePending` has not returned yet, keep their slots.
+A phone that asks for a forgotten request gets no answer about it, the same as after a restart of Root.
 The capture byte limit includes Authorized and Executing requests until they reach a terminal outcome.
 Forgetting cannot remove a live request or its durable consumption receipt. Every new admission creates a new ID and challenge.
 
