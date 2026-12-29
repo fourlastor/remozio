@@ -16,9 +16,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -26,6 +32,7 @@ import kotlinx.coroutines.sync.withLock
  * Binary record framing over an already authenticated and upgraded HTTPS connection.
  * The host owns endpoint authentication, upgrade validation, deadlines, and enrollment checks.
  * Closing or cancelling an operation aborts this incarnation; it proves no request outcome.
+ * With [confirmsData], both sides confirm what they read, as `push-relay/RELAY-PROTOCOL.md` says. Without it, all text is refused.
  */
 @OptIn(InternalAPI::class)
 class WebSocketRecordTransport(
@@ -34,6 +41,7 @@ class WebSocketRecordTransport(
     private val output: ByteWriteChannel,
     override val maximumMessageBytes: Int,
     queueCapacity: Int,
+    private val confirmsData: Boolean = false,
     private val closeUnderlying: () -> Unit,
 ) : EncryptedRecordTransport {
     private val queues = WebSocketChannelsConfig().apply {
@@ -48,6 +56,10 @@ class WebSocketRecordTransport(
     private val released = AtomicBoolean(false)
     private val sendMutex = Mutex()
     private val receiveMutex = Mutex()
+    /** Bytes that the peer did not confirm yet. */
+    private val unconfirmed = MutableStateFlow(0)
+    /** Bytes that this side did not confirm yet. Only [receive] uses it, under its mutex. */
+    private var read = 0
     // Set the limit at construction, before the raw reader can consume its first header.
     private val raw = RawWebSocket(input, output, maximumMessageBytes.toLong(), true, parent.coroutineContext + owner, queues)
     private val session = DefaultWebSocketSession(raw, channelsConfig = queues)
@@ -73,6 +85,7 @@ class WebSocketRecordTransport(
         try {
             sendMutex.withLock {
                 if (closed.get() || parentJob.isCancelled || !owner.isActive) throw IOException("WebSocket transport closed")
+                if (confirmsData) awaitRoom(ciphertext.size)
                 session.send(Frame.Binary(true, ciphertext.copyOf()))
             }
         } catch (cancelled: CancellationException) { close(); throw cancelled }
@@ -82,27 +95,60 @@ class WebSocketRecordTransport(
     /** Drains messages that precede a peer close. Null is carrier EOF, not authenticated TLS closure. */
     override suspend fun receive(): ByteArray? = try {
         receiveMutex.withLock {
-            checkNotAborted()
-            val result = select {
-                session.incoming.onReceiveCatching { it }
-                owner.onJoin { session.incoming.tryReceive() }
+            // The caller asks for more, so it used what it got before. Each confirmation costs the phone's budget: send few.
+            if (confirmsData && read > PhoneRelayConfirmation.INTERVAL_BYTES - maximumMessageBytes) {
+                // After a close, the messages that arrived before it still count, and nobody needs the confirmation.
+                try { session.send(Frame.Text(true, PhoneRelayConfirmation.text(read))) }
+                catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                read = 0
             }
-            checkNotAborted()
-            if (result.isFailure && !result.isClosed) throw IOException("WebSocket transport stopped")
-            if (result.isClosed) {
-                close()
-                if (result.exceptionOrNull() != null) throw IOException("WebSocket input rejected")
-                null
-            } else {
-                val frame = result.getOrThrow()
-                if (frame !is Frame.Binary || frame.rsv1 || frame.rsv2 || frame.rsv3 || frame.data.size > maximumMessageBytes) {
-                    throw IOException("WebSocket binary records required")
+            var bytes: ByteArray? = null
+            var ended = false
+            while (bytes == null && !ended) {
+                val frame = nextFrame()
+                when {
+                    frame == null -> ended = true
+                    frame.rsv1 || frame.rsv2 || frame.rsv3 || frame.data.size > maximumMessageBytes -> throw IOException("WebSocket frame rejected")
+                    frame is Frame.Binary -> bytes = frame.data.copyOf().also { if (confirmsData) read += it.size }
+                    confirmsData && frame is Frame.Text -> confirmed(frame.data)
+                    else -> throw IOException("WebSocket binary records required")
                 }
-                frame.data.copyOf()
             }
+            bytes
         }
     } catch (cancelled: CancellationException) { close(); throw cancelled }
     catch (_: Exception) { close(); throw IOException("WebSocket transport rejected") }
+
+    private suspend fun nextFrame(): Frame? {
+        checkNotAborted()
+        val result = select {
+            session.incoming.onReceiveCatching { it }
+            owner.onJoin { session.incoming.tryReceive() }
+        }
+        checkNotAborted()
+        if (result.isFailure && !result.isClosed) throw IOException("WebSocket transport stopped")
+        if (!result.isClosed) return result.getOrThrow()
+        close()
+        if (result.exceptionOrNull() != null) throw IOException("WebSocket input rejected")
+        return null
+    }
+
+    /**
+     * Counts [size] as sent when the peer confirmed enough. The confirmations arrive in [receive], so a caller that sends this
+     * much must also read. The time limit ends a connection where nobody does.
+     */
+    private suspend fun awaitRoom(size: Int) {
+        val room = PhoneRelayConfirmation.MAXIMUM_UNCONFIRMED_BYTES - size
+        withTimeoutOrNull(CONFIRMATION_WAIT_MILLIS) { unconfirmed.first { it <= room } } ?: throw IOException("Relay data not confirmed")
+        checkNotAborted()
+        unconfirmed.update { it + size }
+    }
+
+    private fun confirmed(text: ByteArray) {
+        val bytes = PhoneRelayConfirmation.bytes(text)
+        if (bytes == null || bytes > unconfirmed.value) throw IOException("Relay confirmation rejected")
+        unconfirmed.update { it - bytes }
+    }
 
     /** Abort immediately. The underlying close callback must be nonblocking and release the host connection. */
     override fun close() {
@@ -127,6 +173,10 @@ class WebSocketRecordTransport(
             runCatching { input.cancel(cause) }
             runCatching { output.cancel(cause) }
             runCatching { closeUnderlying() }
+            // Wakes a send that waits for a confirmation. It then finds the closed transport.
+            unconfirmed.value = 0
         }
     }
+
+    private companion object { const val CONFIRMATION_WAIT_MILLIS = 30_000L }
 }

@@ -18,13 +18,26 @@ sequenceDiagram
     Note over Host,Mac: Only inner authentication can authorize Remozio traffic
 ```
 
+## Two kinds of relay
+
+| | Used for | Request | Data |
+|---|---|---|---|
+| `connect` with `PhoneRelayAccess` | The relay of [RELAY-PROTOCOL.md](../../push-relay/RELAY-PROTOCOL.md) | `/v1/relay/phone`, the headers `Remozio-Mac`, `Remozio-Phone` and `Remozio-Secret`, and the headers that the Mac sent | Both sides confirm what they read |
+| `connect` with `RelayAccessCredential`, and `connectRecovery` | The earlier tunnel design, on hold in issue #1418 | The path of the endpoint and the two Cloudflare Access headers | Any text ends the connection |
+
+The app does not use the first one yet (issue #1419).
+
+**Refusals.** `PhoneRelayRefusal` says why the relay refused: the Mac is offline or did not answer, the phone is not allowed, or the daily limit is used. Only the relay's own error format names such a reason. A redirect, 401 or 403 in another format comes from a service in front of the relay, so the phone's headers are probably old. The connector reads at most 1 KiB of an answer and never shows it.
+
+**Confirmations.** The phone confirms 256 KiB when its caller asks for more data, and stops sending at 1 MiB that the Mac did not confirm. The confirmations arrive while the caller reads. A send that waits for one longer than 30 seconds ends the connection.
+
 ## Trust and credentials
 
 The platform socket factory checks the HTTPS certificate and hostname. TLS 1.2 or TLS 1.3 protects this outer connection. The inner session still requires its enrolled peer pin and client identity.
 
 The host supplies the endpoint from trusted enrollment storage. Push payloads and discovery responses cannot select it. A credential is scoped to the exact host, port, and path. A mismatch fails before connecting. Credentials reach the relay only after HTTPS authentication succeeds.
 
-The upgrade sends the two Cloudflare Access service headers. It does not follow redirects, persist cookies, process response bodies, or negotiate compression. Errors and object descriptions omit credentials and endpoint details. Managed credential strings cannot promise secure erasure. The Android host must load them from protected storage and must not log them.
+The upgrade does not follow redirects, persist cookies, or negotiate compression. It reads a response body only to name a refusal. Errors and object descriptions omit credentials and endpoint details. Managed credential strings cannot promise secure erasure. The Android host must load them from protected storage and must not log them.
 
 ## Limits and ownership
 
